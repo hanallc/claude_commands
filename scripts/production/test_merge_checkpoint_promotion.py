@@ -39,6 +39,7 @@ from scripts.production.production_doc import Production, ProductionDocument
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment, save_promotion_verdict,
 )
@@ -49,6 +50,7 @@ MERGED_AT = datetime(2026, 10, 6, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
     state = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(state.cleanup)
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"ZONE_STATE": state.name}))

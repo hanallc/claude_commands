@@ -17,6 +17,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, showrunners, staff, the_list
 from scripts.production import test_merge_checkpoint_batch as group_tests
 from scripts.production.list_destination import ListDestination
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member
@@ -28,6 +29,7 @@ GATE = ["py", "/repo/scripts/production/gate.py", "--checkout", ".", "--tests-on
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 @final

@@ -17,9 +17,12 @@ from scripts.aws_target.daily_limit import (
 from scripts.production import merge_checkpoint
 from scripts.lib import scratch
 from scripts.production.merge_checkpoint_test_support import REAL_MERGE_TESTS, STARTED, STUB
-from scripts.production.checkpoint_merge_test_support import (
-    CheckpointMergeFixture, setUpModule as setUpModule,
-)
+from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
+from scripts.production.checkpoint_run_test_support import set_up_checkpoint_merge
+
+
+def setUpModule() -> None:
+    set_up_checkpoint_merge()
 
 
 @final

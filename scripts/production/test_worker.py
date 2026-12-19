@@ -1243,7 +1243,7 @@ class WorkerCommandTests(unittest.TestCase):
         prompt = self.fixture.prompts()[-1]
         self.assertEqual(prompt[2], opened.pane)
         self.assertEqual(prompt[3], (
-            '<system-reminder source="script">\nYou were stopped and resumed because .\n'
+            '<system-reminder source="script">\nYou were stopped and resumed.\n'
             + f"Continue pass {dispatch_id} in this conversation. Keep the same pass id.\n"
             + context + "\n</system-reminder>" if active else
             '<system-reminder source="script"> ' + context + " </system-reminder>"))

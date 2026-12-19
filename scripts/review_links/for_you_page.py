@@ -170,7 +170,9 @@ def card(row: ForYouRow, *,
     delivery_status = ''
     delivery = row.refusal_delivery
     if isinstance(delivery, (RefusalAnswerSending, RefusalAnswerFailed)):
-        delivery_attr = ' data-refusal-delivery'
+        # A card with a sending answer stays hidden. A failed delivery shows on the card.
+        state = "failed" if isinstance(delivery, RefusalAnswerFailed) else "sending"
+        delivery_attr = f' data-refusal-delivery="{state}"'
         if isinstance(delivery, RefusalAnswerFailed):
             reference = html.escape(delivery.reference, quote=True)
             delivery_status = (f'<p data-refusal-status data-refusal-failure="{reference}" role="status">'
@@ -415,6 +417,10 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  const notice=document.querySelector('[data-for-you-notice]');
  const sent=document.querySelector('[data-for-you-answer-sent]');
  const pending=new Set(),cleared=new Set();
+ let applied=0;
+ function drawUnavailable(){
+  unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
+ }
  const loadingFailures=new WeakSet();
  async function readFailure(status){
   if(loadingFailures.has(status)) return;
@@ -437,12 +443,16 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  function readFailures(){
   for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
  }
+ // A card leaves at the press. It comes back only when its action fails.
+ function held(card){
+  const id=card.dataset.clearId;
+  return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
+   (id!==undefined && (pending.has(id) || cleared.has(id)));
+ }
  function drawCards(){
   let hidden=0;
-  for(const card of cards.querySelectorAll('[data-clear-id],[data-action^="list-go/"]')){
-   const id=card.dataset.clearId;
-   card.hidden=pending.has(id) || cleared.has(id) || (card.dataset.action.startsWith('list-go/') &&
-    (pending.has(card.dataset.action) || cleared.has(card.dataset.action)));
+  for(const card of cards.querySelectorAll('[data-action]')){
+   card.hidden=held(card);
    if(card.hidden) hidden++;
   }
   cards.dataset.hiddenCount=String(hidden);
@@ -486,7 +496,8 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   readError.hidden=cards.hasAttribute('data-count');
   sources.textContent=fresh?.querySelector('[data-for-you-sources]')?.textContent ?? '';
   sources.hidden=!sources.textContent;
-  unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
+  applied++;
+  drawUnavailable();
   if(focused && !button.isConnected){
    cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
   }
@@ -535,7 +546,6 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   pending.add(key);
   sent.hidden=true;
   buttons.forEach(choice=>choice.disabled=true);
-  status.textContent='Sending answer.';status.hidden=false;
   drawCards();
   let saved=false;
   try{
@@ -556,13 +566,16 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
-   card.setAttribute('data-refusal-delivery','');
+   card.setAttribute('data-refusal-delivery','sending');
   }catch(error){
-   status.textContent=error.message || 'The answer failed.';
+   status.textContent=error.message || 'The answer failed.';status.hidden=false;
   }finally{
    pending.delete(key);drawCards();
    if(saved) void live.refresh(true);
-   else buttons.forEach(choice=>choice.disabled=false);
+   else{
+    buttons.forEach(choice=>choice.disabled=false);
+    if(document.activeElement===document.body) button.focus({preventScroll:true});
+   }
   }
  }
  function openRefusalControl(link){
@@ -639,7 +652,13 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   if(control && !event.defaultPrevented && event.button===0 && !event.metaKey && !event.ctrlKey &&
      !event.shiftKey && !event.altKey) openRefusalControl(control);
  });
- cards.querySelector('[data-for-you-retry]').addEventListener('click',()=>live.refresh());
+ // Retry hides the failure at the press. A refresh that applies nothing shows it again.
+ cards.querySelector('[data-for-you-retry]').addEventListener('click',async()=>{
+  const before=applied;
+  unavailable.hidden=true;
+  try{await live.refresh(true);}
+  finally{if(applied===before) drawUnavailable();}
+ });
  addEventListener('focus',()=>live.refresh());
  addEventListener('message',event=>{
   if(event.origin===location.origin && event.data==='for-you-completed' &&

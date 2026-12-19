@@ -3787,7 +3787,16 @@ class RefusalWatchTests(unittest.TestCase):
                 self.assertEqual(stored_group_labels(path)["units"], "claude1")
                 staged, = moves.open_group_batches("units")
                 self.assertEqual(staged.progress.selection_id, change.move_id)
-                with patch.object(moves, "group_batch_live", return_value=False):
+                # The publisher cannot finish until this stop returns. Advance only the drain clock.
+                elapsed = 0.0
+
+                def advance(seconds: float) -> None:
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+                with (patch.object(moves, "group_batch_live", return_value=False),
+                      patch.object(accounts, "time", clock)):
                     self.assertEqual(accounts.main(["stop-move", "units"]), 0)
                 stopped.append(staged.progress.batch_id)
             write(change, completion=completion)

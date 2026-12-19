@@ -1206,9 +1206,6 @@ finally:
             wait_for_metadata(root)
             with tempfile.TemporaryFile(dir=root) as filtered:
                 with timed(result, 'log_collection'):
-                    if links.get('production'):
-                        with log.open('a') as output:
-                            output.write('Cloud gate: uploading\n')
                     footer = b''
                     try:
                         snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
@@ -1218,6 +1215,9 @@ finally:
                         footer = ('\n' + '\n'.join(lines) + '\n').encode()
                     except (OSError, subprocess.SubprocessError):
                         pass
+                    # Only the final PUT carries this line. The periodic uploader reads the files.
+                    if links.get('production'):
+                        footer += b'\nCloud gate: uploading\n'
                     footer += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
                     collect_gate_log(filtered, footer)
                 with timed(result, 'log_put'):
@@ -1258,6 +1258,11 @@ SHELL_CURL = r'''gate_curl() {
 '''
 
 
+# The log push keeps the first 60 process rows.
+# awk reads all its input, so the record filter never writes to a closed pipe.
+PROCESS_LIST_AWK = '!/curl/ && n < 60 {n++; print substr($0,1,200)}'
+
+
 def log_upload(*, retry: bool = True) -> str:
     retries = shlex.join(BOX_CURL_RETRY) + ' ' if retry else ''
     return f'''(
@@ -1265,7 +1270,7 @@ def log_upload(*, retry: bool = True) -> str:
     trap 'rm -f "$filtered_log"' EXIT
     {{ cat "${{box_dir:-/var/lib/gate-trial}}/boot.log" "${{box_dir:-/var/lib/gate-trial}}/gate.log" "${{box_dir:-/var/lib/gate-trial}}/timeline.log" 2>/dev/null || :
         ps --ppid 2 -p 2 --deselect -o etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
-            awk '!/curl/ {{print substr($0,1,200); if (++n==60) exit}}' || :
+            awk {shlex.quote(PROCESS_LIST_AWK)} || :
         printf '\\n'
         date --utc '+UTC: %Y-%m-%dT%H:%M:%SZ'
     }} | safe_gate_record > "$filtered_log" &&
