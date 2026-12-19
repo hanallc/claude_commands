@@ -28,6 +28,7 @@ from scripts.mac_test import command_capture
 from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.direct import verify_mac_offload_test_support
+from scripts.direct.verify_doc_test_support import install_verify_answers
 from scripts.lint import prebuild
 from scripts.lint.memory_test_support import (
     UNREACHABLE_WAIT_FIXTURE_SECONDS, mac_on_configuration, write_config_fixture, write_config_fault,
@@ -1440,6 +1441,7 @@ route_test
         self.assertEqual(self.local_runs(), [])
 
     def test_unreadable_history_ends_verify_without_a_retry(self) -> None:
+        install_verify_answers(self.home)
         git = self.bin_directory / "git"
         source = git.read_text().replace("#!/bin/bash\n",
             '#!/bin/bash\nif [[ " $* " == *" rev-list "* ]]; then exit 1; fi\n', 1)
