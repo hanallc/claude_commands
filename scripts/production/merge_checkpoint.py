@@ -406,8 +406,24 @@ def report_pushed_worktrees(production: ProductionDocument, *, present: bool) ->
         report_worktree_result(result)
 
 
+def _measure(words: tuple[str, ...]) -> None:
+    caller = sys._getframe(2)
+    while caller.f_code.co_name in ("_git", "<genexpr>", "<listcomp>", "<lambda>") and caller.f_back:
+        caller = caller.f_back
+    key = words[0]
+    if key == "rev-parse":
+        key += "/" + (words[1] if words[1].startswith("--") or words[1] == "HEAD" else "ref")
+    if key == "rev-parse/--git-path":
+        key += "/" + words[2].split("/")[0][:28]
+    if not os.path.isfile("/var/lib/gate-trial/boot.log"):
+        return
+    with open("/var/lib/gate-trial/boot.log", "a") as output:
+        _ = output.write("L643G me " + caller.f_code.co_name + " " + key + "\n")
+
+
 def git(checkout: Path, *args: str, berth_session: str = "") -> subprocess.CompletedProcess[str]:
     """Allow a stop during the Git process wait in a deferred loop."""
+    _measure(args)
     command = ["git", "-C", str(checkout), *args]
     if args[:1] == ("merge",):
         if berth_session:
@@ -427,6 +443,7 @@ def git(checkout: Path, *args: str, berth_session: str = "") -> subprocess.Compl
 
 def local_git(checkout: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     """Read Git state without a lazy fetch and use stable diagnostics."""
+    _measure(args)
     command = ["git", "-C", str(checkout), *args]
     environment = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
     return cancellation.interruptible(lambda: subprocess.run(command, env=environment, capture_output=True,
