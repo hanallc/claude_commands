@@ -210,6 +210,8 @@ Other sibling files remain separate.
   It saves the phase ID before it calls `progress_history.py drop-phase`.
   If the command stops after `phase_finished`, a retry records `phase_dropped` before release.
   Batch recovery and rule cancellation also retry pending drops.
+  Rule cancellation reports each failed drop and continues with the other tickets.
+  If the ledger lacks a claim, the checkpoint supplies its ID and worktree even after the phase closes.
   The ledger releases each claim by ID and uses the saved work name when available.
   If Berth refuses release, the phase keeps its claim. Repeat `ticket drop` to retry.
   `ticket merge` reports each saved holder release that it removes because only a phase can release the claim.

@@ -1824,12 +1824,26 @@ def saved_ticket_claim(phase_dir: Path, ticket: str, *, publishing: bool = False
     fields = _object(state)
     if publishing and fields.get("kind") == ACTIVE:
         return _active_claim(path, fields)
+    record = _ticket_checkpoint(path, state, ticket)
+    return record.reservation_id if record else ""
+
+
+def _ticket_checkpoint(path: Path, state: object, ticket: str) -> PendingPhaseRelease | None:
     record = _pending_release_record(path, state)
     if not isinstance(record, PendingPhaseRelease):
-        return ""
+        return None
     if record.ticket != ticket:
         raise StateRefused(f"{path}: the pending phase record does not name ticket {ticket}")
-    return record.reservation_id
+    return record
+
+
+def saved_ticket_checkpoint(phase_dir: Path, ticket: str) -> PendingPhaseRelease | None:
+    """Read the claim and its original worktree from the same checkpoint."""
+    path = phase_dir / STATE_FILE
+    try:
+        return _ticket_checkpoint(path, _read_release_state(path), ticket)
+    except FileNotFoundError:
+        return None
 
 
 def _holder_staff_rows() -> tuple[staff.StaffRow, ...]:

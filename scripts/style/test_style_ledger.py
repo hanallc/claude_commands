@@ -2549,6 +2549,46 @@ else:
                                                             STALL_WATCH_STATE_DIR=str(self.root / "watch"))))
         return directory, events, calls
 
+    def test_drop_recovers_a_closed_checkpoint_without_a_claim_row(self) -> None:
+        with mock.patch.object(style_ledger, "record_phase_berth_claim"):
+            directory, _, calls = self.prepare_drop()
+        self.checkpoint_ticket("1583", self.sources[0], "global:rust/berth-claim-1583.md", directory)
+        _ = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", "finish-phase",
+                            "--session-dir", str(directory.parent.parent), "--phase-id", "7",
+                            "--status", "completed"], check=True)
+        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+            ledger.ticket_drop("1583")
+        self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            query = "SELECT ticket FROM pending_ticket_drops"
+            self.assertEqual(connection.execute(query).fetchall(), [("1583",)])
+            ledger.ticket_drop("1583")
+            self.assertEqual(connection.execute(query).fetchall(), [])
+            ledger.ticket_drop("1583")
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_pending_drop_does_not_block_another_unit(self) -> None:
+        _ = self.prepare_drop()
+        calls = self.fake_berth_release(retry="phase-1583", retry_attempts=2)
+        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+            ledger.ticket_drop("1583")
+        _ = self.modules_unit()
+        _ = self.assign_ticket("1589", self.sources[1], unit="modules")
+        rule = self.rule_dir / "berth-claim-1589.md"
+        _ = rule.write_text(rule.read_text() + "Changed body.\n")
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        errors = io.StringIO()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection, redirect_stderr(errors):
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertIn("waiting for integration", errors.getvalue())
+            self.assertEqual(ledger.ticket_get("1589")["state"], "dropped")
+            query = "SELECT ticket FROM pending_ticket_drops"
+            self.assertEqual(connection.execute(query).fetchall(), [("1583",)])
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertEqual(connection.execute(query).fetchall(), [])
+        self.assertEqual(self.released(calls), ["phase-1583"] * 3)
+
     def test_batch_recovery_retries_release_after_drop(self) -> None:
         batch = style_ledger.BatchOwner("test-batch")
         directory, _, calls = self.prepare_drop(batch)
@@ -2564,8 +2604,10 @@ else:
         rule = self.rule_dir / "berth-claim-1583.md"
         _ = rule.write_text(rule.read_text() + "Changed body.\n")
         definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
-        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+        errors = io.StringIO()
+        with self.ledger() as ledger, redirect_stderr(errors):
             _ = ledger.withdraw_superseded(definitions)
+        self.assertIn("waiting for integration", errors.getvalue())
         with self.ledger() as ledger:
             _ = ledger.withdraw_superseded(definitions)
         self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])

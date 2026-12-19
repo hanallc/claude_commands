@@ -5941,6 +5941,14 @@ class Ledger:
             self._queue_ticket_drop(ticket)
             saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
                 "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
+        session, checkpoint = self._ticket_reservation(id)
+        checkpoint_claim = ""
+        if session and checkpoint:
+            checkpoint_folder = phase_reservation.phase_directory(Path(session), checkpoint)
+            held = phase_reservation.saved_ticket_checkpoint(checkpoint_folder, id)
+            if held is not None and held.worktree is not None:
+                checkpoint_claim = held.reservation_id
+                self._save_phase_claim(id, checkpoint_claim, held.worktree, checkpoint_folder, "dropped")
         claims: list[tuple[str, str, str, str]] = []
         if self._has_berth_table("ticket_berth_claims"):
             has_work = self._has_berth_table("ticket_berth_claim_work")
@@ -5978,14 +5986,8 @@ class Ledger:
                     _ = self._connection.execute(
                         "UPDATE pending_ticket_drops SET phase_run=?,phase=? WHERE ticket=?", (str(run), phase_id, id))
                 self._record_phase_drop(ticket, run, phase_id)
-        session, checkpoint = self._ticket_reservation(id)
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
-            if folder is None and session and checkpoint:
-                candidate = phase_reservation.phase_directory(Path(session), checkpoint)
-                if phase_reservation.holds_ticket_claim(candidate, id, reservation):
-                    folder = candidate
-                    name = phase_reservation.read_phase_work_name(folder, staff.caller_identity(), root=Path(worktree))
             if folder is not None and any(
                     phase_reservation.phase_directory_name(phase_id) == folder.name
                     for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
@@ -5998,6 +6000,10 @@ class Ledger:
             with self._connection:
                 _ = self._connection.execute("UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
                                              (reservation, id))
+                if reservation == checkpoint_claim:
+                    _ = self._connection.execute(
+                        "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? "
+                        + "AND reservation_session_dir=? AND reservation_phase=?", (id, session, checkpoint))
 
         with self._connection:
             _ = self._connection.execute("DELETE FROM pending_ticket_drops WHERE ticket=?", (id,))
@@ -7943,7 +7949,10 @@ class Ledger:
             pending = cast(list[tuple[str]], self._connection.execute(
                 "SELECT ticket FROM pending_ticket_drops ORDER BY ticket").fetchall())
             for (id,) in pending:
-                self._drop_ticket_phases(self._ticket(id))
+                try:
+                    self._drop_ticket_phases(self._ticket(id))
+                except (OSError, ValueError, sqlite3.Error, staff.StaffRefused) as error:
+                    print(f"Style ticket {id} drop stays pending. {error}", file=sys.stderr)
         return plan
 
     def _changed_since(self, commit: str, tip: str) -> frozenset[str]:
