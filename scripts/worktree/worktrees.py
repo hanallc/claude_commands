@@ -973,8 +973,6 @@ def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = Fal
         return record
     adopted = replace(record, branch=branch)
     if discard:
-        if git(path, "merge-base", "--is-ancestor", f"refs/heads/{record.branch}", ref, check=False).returncode:
-            return record
         log = git(path, "reflog", "show", "--format=%gs", "HEAD", check=False)
         move = f"checkout: moving from {record.branch} to {branch}"
         if log.returncode or move not in log.stdout.splitlines():
