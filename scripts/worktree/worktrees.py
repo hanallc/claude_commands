@@ -1222,15 +1222,19 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
             deletion = run("update-ref", "--no-deref", "-d", ref, local)
             if deletion.returncode:
                 return Kept(path, "the local branch stays: " + " ".join(failure_detail(deletion).splitlines()))
-        section = f"branch.{branch}"
-        config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
-                                capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
-        if config.returncode and not (config.returncode == 128
-                                      and config.stderr == f"fatal: no such section: {section}\n"):
-            raise Refused(1, failure_detail(config))
+        _remove_branch_config(repo, branch)
         release_worktree_pair(path)
         pending.record_path.unlink()
     return Ended(path, branch)
+
+
+def _remove_branch_config(repo: Path, branch: str) -> None:
+    section = f"branch.{branch}"
+    config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
+                            capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
+    if config.returncode and not (config.returncode == 128
+                                  and config.stderr == f"fatal: no such section: {section}\n"):
+        raise Refused(1, failure_detail(config))
 
 
 def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
@@ -2085,6 +2089,7 @@ class _OriginRename:
     destination: str
     made_at: str
     log_line: str = ""
+    replaced_tip: str = ""
 
     def complete(self, path: Path, pending: Path, url: str, old_tip: str, new_tip: str) -> str:
         log = discard_log().with_name("renamed.log")
@@ -2223,10 +2228,12 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
                 line = (f"{stamp} old={old} new={expected} local={tip} origin={remote_old or '-'}"
                         + f" replaced={expected if replaced else '-'} tip={replaced or '-'}"
                         + f" origin_target={remote_new or '-'}\n")
-                plan = replace(plan, log_line=line)
+                plan = replace(plan, log_line=line, replaced_tip=replaced or "")
                 write_text_atomic(pending, json.dumps(asdict(plan)))
             if replaced:
                 _ = git(path, "update-ref", "--no-deref", "-d", new_ref, replaced)
+            if replaced or plan.replaced_tip:
+                _remove_branch_config(path, expected)
             _ = git(path, "branch", "-m", "--", old, expected)
             _refresh_branch(record, entry, expected)
             details += plan.complete(path, pending, url, remote_old, remote_new)

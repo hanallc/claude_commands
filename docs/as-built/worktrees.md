@@ -53,6 +53,7 @@ Each existing target tip must be an ancestor of the current tip.
 The command refuses a rename if another worktree uses the source or target branch.
 A rebase or bisect in another worktree can reserve the target branch.
 Git deletes a local target only if its tip still matches the checked commit.
+Git moves the source branch settings to the new name and discards the settings of any local branch it replaces.
 The command keeps local-only branches local.
 
 Before each local rename, the command saves a `.rename` file beside the worktree record.

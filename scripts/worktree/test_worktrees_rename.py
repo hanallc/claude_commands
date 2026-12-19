@@ -45,6 +45,24 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state(), before)
         self.assertFalse((self.state / "renamed.log").exists())
 
+    def check_branch_config(self) -> None:
+        values = {"cargoBerthTarget": "source-berth", "description": "source description"}
+        for key, value in values.items():
+            _ = self.git(self.tree, "config", "--local", f"branch.demo-round.{key}", value)
+        _ = self.rename(str(self.tree))
+        for key, value in values.items():
+            actual = self.git(self.tree, "config", "--local", "--get-all", f"branch.demo-fix.{key}")
+            self.assertEqual(actual.splitlines(), [value])
+
+    def test_plain_rename_moves_the_branch_config(self) -> None:
+        self.check_branch_config()
+
+    def test_replace_rename_keeps_only_the_source_branch_config(self) -> None:
+        _ = self.git(self.tree, "branch", "demo-fix")
+        _ = self.git(self.tree, "config", "--local", "branch.demo-fix.cargoBerthTarget", "stale-berth")
+        _ = self.git(self.tree, "config", "--local", "branch.demo-fix.description", "stale description")
+        self.check_branch_config()
+
     def test_home_uses_the_staff_unit_name(self) -> None:
         self.migration_unit("demo", staff.PresentWorktree(remote.local_machine(), self.tree))
         _ = self.rename(str(self.tree))
