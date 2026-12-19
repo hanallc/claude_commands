@@ -21,7 +21,7 @@ from unittest.mock import patch
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_run_roots, private_waiter
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import conf, module_budget, process_group, process_start, process_supervisor
+from scripts.lib import conf, module_budget, process_group, process_start, process_stop, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint.memory_test_support import copy_config_file_fixture
@@ -313,7 +313,7 @@ finally:
             environment = {**private_run_roots(root), "BUILDLOG_SCOPE": "0", "TMPDIR": directory,
                            "TEMP": directory, "TMP": directory}
             _ = private_waiter(root / "scripts", FAKE_SEND + "from scripts.agents import detached_runs\n"
-                               "raise SystemExit(detached_runs.main(sys.argv[1:]))")
+                               + "raise SystemExit(detached_runs.main(sys.argv[1:]))")
             ready, control = root / "ready", root / "control"
             os.mkfifo(ready)
             os.mkfifo(control)
@@ -345,7 +345,7 @@ finally:
                             self.assertTrue(select.select([notice], [], [], 20)[0])
                             self.assertEqual(notice.read(1), b"1")
                             self.assertTrue((Path((root / "folder").read_text()) / "data").exists())
-                            with patch.object(detached_runs.process_stop, "supported", return_value=False):
+                            with patch.object(process_stop, "supported", return_value=False):
                                 self.assertEqual(detached_runs.main(["stop", str(path), "--reason", "fixture"]), 0)
                         self.assertEqual(process.wait(timeout=30), 0)
                     finally:
