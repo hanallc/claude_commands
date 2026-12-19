@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 import errno
 import io
@@ -24,6 +24,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -37,6 +38,7 @@ from unittest import mock
 from scripts.aws_target import admin_secrets, deploy, plan_identity, plan_run, test_deploy, test_plan_identity, test_test_identity
 from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, command_arguments, execute_command
 from scripts.aws_target.aws_cli_host_test_support import AwsCliHosts
+from scripts.lib.process_group import send_process_group
 
 SOURCE = Path(__file__).resolve().parent
 MODEL = Path('iam/2010-05-08/service-2.sdk-extras.json')
@@ -576,9 +578,11 @@ from contextlib import redirect_stderr, redirect_stdout
 program, requests, replies = sys.argv[1], os.fdopen(int(sys.argv[2])), os.fdopen(int(sys.argv[3]), 'w')
 linux = sys.platform == 'linux'
 if linux:
-    import gc, runpy, time
+    import gc, runpy, tempfile, time
     host = runpy.run_path(sys.argv[4])
     home, paths_from_home = host['_load'](program)
+    # A large error message must not block the child while the parent waits for its exit.
+    result = tempfile.TemporaryFile(mode='w+', encoding='utf-8', dir=home)
     from botocore.exceptions import UnknownServiceError
 else:
     source = open(program).read()
@@ -642,14 +646,22 @@ for line in requests:
             gc.freeze()
         if len(os.listdir('/proc/self/task')) != 1:
             raise RuntimeError('Cannot fork a CLI with active threads')
+        result.seek(0)
+        result.truncate()
         pid = os.fork()
         if pid:
             code = host['_wait'](pid, request['timeout'])
-            if code != 0:
-                failure = {'timeout': True} if code is None else {'returncode': 1, 'stderr': 'CLI child failed'}
-                replies.write(json.dumps(failure) + '\n')
-                replies.flush()
+            result.seek(0)
+            if code is None:
+                reply = json.dumps({'timeout': True})
+            else:
+                reply = result.read() if code == 0 else ''
+                if not reply:
+                    reply = json.dumps({'returncode': 1, 'stderr': 'CLI child failed'})
+            print(reply, file=replies, flush=True)
             continue
+        requests.close()
+        replies.close()
         for value in paths_from_home:
             value.put(home, os.environ['HOME'])
         host['_start_logging']()
@@ -664,10 +676,12 @@ for line in requests:
                     status = awscli.clidriver.AWSCLIEntryPoint(driver).main(words)
         except SystemExit as stop:
             status = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
-    replies.write(json.dumps({'returncode': status, 'stderr': errors.getvalue()}) + '\n')
-    replies.flush()
+    reply = json.dumps({'returncode': status, 'stderr': errors.getvalue()})
     if linux:
+        result.write(reply)
+        result.flush()
         os._exit(0)
+    print(reply, file=replies, flush=True)
 '''
 
 
@@ -702,7 +716,7 @@ class CliDriver:
             [self.python, str(self.script), str(self.program), str(requests), str(replies),
              str(SOURCE / "aws_cli_host_test_support.py")],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            pass_fds=(requests, replies), env={**environment, 'HOME': str(self.script.parent)})
+            start_new_session=True, pass_fds=(requests, replies), env={**environment, 'HOME': str(self.script.parent)})
         os.close(requests)
         os.close(replies)
         self.requests: io.TextIOWrapper = os.fdopen(request_end, 'w')
@@ -720,6 +734,8 @@ class CliDriver:
             return CLI_TIMED_OUT if not ready else CliReply(1, 'the CLI driver stopped')
         reply = cast(dict[str, object], json.loads(line))
         if reply.get('timeout'):
+            self.close()
+            self.start()
             return CLI_TIMED_OUT
         return CliReply(cast(int, reply['returncode']), cast(str, reply['stderr']))
 
@@ -732,9 +748,12 @@ class CliDriver:
         return parent, children
 
     def close(self) -> None:
+        # The outer deadline can expire before the driver reaps its child.
+        if self.process.returncode is None:
+            with suppress(ProcessLookupError):
+                send_process_group(self.process.pid, signal.SIGKILL)
+            _ = self.process.wait()
         self.requests.close()
-        self.process.kill()
-        _ = self.process.wait()
         self.replies.close()
 
 
@@ -976,8 +995,20 @@ class RealAwsCliTests(unittest.TestCase):
             _ = (root / 'aws-credentials').write_text(
                 f'[fixture]\naws_access_key_id = {environment["AWS_ACCESS_KEY_ID"]}\n'
                 + f'aws_secret_access_key = {environment["AWS_SECRET_ACCESS_KEY"]}\n')
+            if sys.platform == 'linux':
+                # Fail one child after it writes a valid result. The next command must get its own reply.
+                _ = (root / 'cli_driver.py').write_text('''import os
+normal_exit = os._exit
+def finish(status):
+    normal_exit(1 if os.environ.get('FAIL_CLI_CHILD') else status)
+os._exit = finish
+''' + CLI_DRIVER)
             driver = CliDriver(binary, root)
             self.addCleanup(driver.close)
+            self.assertEqual(os.getpgid(driver.process.pid), driver.process.pid)
+            if sys.platform == 'linux':
+                failed = driver.run(['--profile', 'fixture', 'configure', 'list'], environment | {'FAIL_CLI_CHILD': '1'})
+                self.assertEqual(failed, CliReply(1, 'CLI child failed'))
             commands = (['aws', '--profile', 'fixture', 'configure', 'list'],
                         ['aws', '--region', 'us-east-1', 'ec2', 'describe-instances', '--cli-error-format', 'legacy'],
                         ['aws', '--region', 'us-east-1', 'ec2', 'run-instances', '--no-such-option'])
