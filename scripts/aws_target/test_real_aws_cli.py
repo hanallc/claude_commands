@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Generator, Iterator, Sequence
-from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 import errno
@@ -20,7 +20,6 @@ from io import StringIO
 from multiprocessing import get_context
 import os
 from pathlib import Path
-import queue
 import re
 import select
 import shlex
@@ -575,10 +574,19 @@ def cli_verdict(command: CliCommand, endpoint: str, reply: CliReply | CliTimedOu
 CLI_DRIVER = r'''import io, json, os, sys
 from contextlib import redirect_stderr, redirect_stdout
 program, requests, replies = sys.argv[1], os.fdopen(int(sys.argv[2])), os.fdopen(int(sys.argv[3]), 'w')
-source = open(program).read()
-exec(compile(source[:source.index('import awscli.clidriver')], program, 'exec'), {'__name__': 'aws_cli_setup'})
+linux = sys.platform == 'linux'
+if linux:
+    import runpy
+    host = runpy.run_path(sys.argv[4])
+    home, paths_from_home = host['_load'](program)
+else:
+    source = open(program).read()
+    exec(compile(source[:source.index('import awscli.clidriver')], program, 'exec'), {'__name__': 'aws_cli_setup'})
 import awscli, awscli.clidriver
 data = os.path.join(os.path.dirname(os.path.abspath(awscli.__file__)), 'data')
+# Only the parent builds the command tables. Each child gets an unused session.
+previous = None
+driver = None
 for line in requests:
     request = json.loads(line)
     os.environ.clear()
@@ -588,15 +596,51 @@ for line in requests:
     paths = [os.path.expanduser(os.path.expandvars(path)) for path in os.environ['AWS_DATA_PATH'].split(os.pathsep)] if 'AWS_DATA_PATH' in os.environ else []
     os.environ['AWS_DATA_PATH'] = os.pathsep.join([*paths, data])
     sys.argv = [sys.argv[0], *request['words']]
+    if linux:
+        words = request['words']
+        if paths or '--debug' in words:
+            driver = previous = None
+        else:
+            with open(os.environ['AWS_CONFIG_FILE'], 'rb') as config, open(os.environ['AWS_SHARED_CREDENTIALS_FILE'], 'rb') as credentials:
+                key = config.read(), credentials.read()
+            if key != previous:
+                driver = awscli.clidriver.create_clidriver(words)
+                previous = key
+            index = 0
+            while index < len(words) and words[index] in ('--endpoint-url', '--region', '--profile'):
+                index += 2
+            if index < len(words):
+                service = driver.subcommand_table.get(words[index])
+                if isinstance(service, awscli.clidriver.ServiceCommand):
+                    _ = service.subcommand_table
+        if len(os.listdir('/proc/self/task')) != 1:
+            raise RuntimeError('Cannot fork a CLI with active threads')
+        pid = os.fork()
+        if pid:
+            code = host['_wait'](pid, request['timeout'])
+            if code != 0:
+                failure = {'timeout': True} if code is None else {'returncode': 1, 'stderr': 'CLI child failed'}
+                replies.write(json.dumps(failure) + '\n')
+                replies.flush()
+            continue
+        for value in paths_from_home:
+            value.put(home, os.environ['HOME'])
+        host['_start_logging']()
     errors = io.StringIO()
     with open(os.devnull) as empty, redirect_stdout(io.StringIO()), redirect_stderr(errors):
         sys.stdin = empty
         try:
-            status = awscli.clidriver.main()
+            if driver is None:
+                status = awscli.clidriver.main()
+            else:
+                with awscli.clidriver.start_as_current_context():
+                    status = awscli.clidriver.AWSCLIEntryPoint(driver).main(words)
         except SystemExit as stop:
             status = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
     replies.write(json.dumps({'returncode': status, 'stderr': errors.getvalue()}) + '\n')
     replies.flush()
+    if linux:
+        os._exit(0)
 '''
 
 
@@ -628,9 +672,10 @@ class CliDriver:
         # The CLI wrapper removes these before it starts the program.
         environment = {name: value for name, value in os.environ.items() if name not in ('PYTHONPATH', 'NIX_PYTHONPATH')}
         self.process: subprocess.Popen[bytes] = subprocess.Popen(
-            [self.python, str(self.script), str(self.program), str(requests), str(replies)],
+            [self.python, str(self.script), str(self.program), str(requests), str(replies),
+             str(SOURCE / "aws_cli_host_test_support.py")],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            pass_fds=(requests, replies), env=environment)
+            pass_fds=(requests, replies), env={**environment, 'HOME': str(self.script.parent)})
         os.close(requests)
         os.close(replies)
         self.requests: io.TextIOWrapper = os.fdopen(request_end, 'w')
@@ -638,7 +683,7 @@ class CliDriver:
 
     def run(self, words: list[str], environment: dict[str, str]) -> CliReply | CliTimedOut:
         """Run one call with the CLI words after the program name."""
-        _ = self.requests.write(json.dumps({'words': words, 'environment': environment}) + '\n')
+        _ = self.requests.write(json.dumps({'words': words, 'environment': environment, 'timeout': CLI_TIME_LIMIT_S}) + '\n')
         self.requests.flush()
         ready, _, _ = select.select([self.replies], [], [], CLI_TIME_LIMIT_S)
         line = self.replies.readline() if ready else ''
@@ -647,6 +692,8 @@ class CliDriver:
             self.start()
             return CLI_TIMED_OUT if not ready else CliReply(1, 'the CLI driver stopped')
         reply = cast(dict[str, object], json.loads(line))
+        if reply.get('timeout'):
+            return CLI_TIMED_OUT
         return CliReply(cast(int, reply['returncode']), cast(str, reply['stderr']))
 
     def close(self) -> None:
@@ -654,26 +701,6 @@ class CliDriver:
         self.process.kill()
         _ = self.process.wait()
         self.replies.close()
-
-
-class CliDrivers:
-    """A pool of CLI drivers that threads share, one call for each driver at a time."""
-
-    def __init__(self, binary: str, folder: Path, count: int) -> None:
-        self.idle: queue.Queue[CliDriver] = queue.Queue()
-        for _ in range(count):
-            self.idle.put(CliDriver(binary, folder))
-
-    def verdict(self, command: CliCommand, endpoint: str, words: list[str], environment: dict[str, str]) -> str:
-        driver = self.idle.get()
-        try:
-            return cli_verdict(command, endpoint, driver.run(words, environment))
-        finally:
-            self.idle.put(driver)
-
-    def close(self) -> None:
-        while not self.idle.empty():
-            self.idle.get().close()
 
 
 def scenario_names() -> list[str]:
@@ -959,38 +986,50 @@ class RealAwsCliTests(unittest.TestCase):
             root = Path(folder)
             expected = source_calls()
             origins: dict[CliCommand, set[CallSite]] = {}
-            replayed: dict[CliCommand, Future[str]] = {}
-            # One CLI interpreter for each replay thread runs the calls; it loads the CLI once, not once for each call.
-            drivers = CliDrivers(binary, root, 8) if CliDriver.available(binary) else None
-            self.addCleanup(lambda: drivers.close() if drivers is not None else None)
-            with (ThreadPoolExecutor(max_workers=8 if drivers is not None else 32) as replays,
-                  ProcessPoolExecutor(max_workers=8, mp_context=get_context('spawn')) as fixtures):
+            before = os.times()
+            with ProcessPoolExecutor(max_workers=2, mp_context=get_context('spawn')) as fixtures:
                 jobs = [fixtures.submit(fixture_commands, root, endpoint, os.environ['PATH'], name)
                         for name in scenario_names()]
-                for job in as_completed(jobs):
+                for job in jobs:
                     for command, sites in job.result().items():
                         origins.setdefault(command, set()).update(sites)
-                        if command not in replayed:
-                            item = (len(replayed), command)
-                            if drivers is None:
-                                replayed[command] = replays.submit(validate, binary, root, endpoint, item)
-                            else:
-                                call = prepare_call(binary, root, endpoint, item)
-                                replayed[command] = replays.submit(drivers.verdict, command, endpoint,
-                                                                   call.arguments[1:], call.environment)
-                covered = {site for sites in origins.values() for site in sites}
-                missing = sorted(expected - covered)
-                if missing:
-                    self.fail('Uncovered AWS call sites:\n' + '\n'.join(map(str, missing)))
-                collected = time.monotonic()
-                errors: list[str] = []
-                for command, verdict in replayed.items():
-                    error = verdict.result()
-                    if error:
-                        sites = ', '.join(map(str, sorted(origins[command] & expected)))
-                        errors.append(f'{error} [{sites}]')
-        operations = {command.operation for command in replayed}
-        print(f'Real AWS CLI: {len(replayed)} argument lists, {len(expected)} call sites, '
+            covered = {site for sites in origins.values() for site in sites}
+            missing = sorted(expected - covered)
+            if missing:
+                self.fail('Uncovered AWS call sites:\n' + '\n'.join(map(str, missing)))
+            collected = time.monotonic()
+            after = os.times()
+            fixture_cpu = after.children_user + after.children_system - before.children_user - before.children_system
+            # Group calls with the same credentials so the driver can keep the command tables.
+            def replay_order(command: CliCommand) -> tuple[str, Operation]:
+                words = command.arguments
+                profile = words[words.index('--profile') + 1] if '--profile' in words else ''
+                return profile, command.operation
+
+            commands = sorted(origins, key=replay_order)
+            if CliDriver.available(binary):
+                driver = CliDriver(binary, root)
+                try:
+                    verdicts: list[str] = []
+                    for item in enumerate(commands):
+                        call = prepare_call(binary, root, endpoint, item)
+                        reply = driver.run(call.arguments[1:], call.environment)
+                        verdicts.append(cli_verdict(item[1], endpoint, reply))
+                finally:
+                    driver.close()
+            else:
+                with ThreadPoolExecutor(max_workers=32) as replays:
+                    runs = [replays.submit(validate, binary, root, endpoint, item) for item in enumerate(commands)]
+                    verdicts = [run.result() for run in runs]
+            errors: list[str] = []
+            for command, error in zip(commands, verdicts, strict=True):
+                if error:
+                    sites = ', '.join(map(str, sorted(origins[command] & expected)))
+                    errors.append(f'{error} [{sites}]')
+        finished = os.times()
+        replay_cpu = finished.children_user + finished.children_system - after.children_user - after.children_system
+        operations = {command.operation for command in commands}
+        print(f'Real AWS CLI: {len(commands)} argument lists, {len(expected)} call sites, '
               + f'{len(operations)} operation pairs, {time.monotonic() - started:.1f} s '
-              + f'({collected - started:.1f} s collection)', flush=True)
+              + f'({collected - started:.1f} s collection, {fixture_cpu:.1f} fixture CPU s, {replay_cpu:.1f} replay CPU s)', flush=True)
         self.assertEqual(list(dict.fromkeys(errors)), [])
