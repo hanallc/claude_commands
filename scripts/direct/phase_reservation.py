@@ -2033,7 +2033,7 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
 
 
 def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) -> None:
-    """Finish each checkpoint that uses this checkout before the removal notice."""
+    """Confirm phase releases before the checkout removal notice."""
     if not isinstance(owner.run, staff.OpenRun):
         return
     run = owner.run.path
@@ -2046,11 +2046,13 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) ->
         _, state = _read_located_phase_state(directory)
         phase = _state_phase(state)
         checkpoint = _string(_object(state.get(PENDING_FIELD)).get("checkpoint_commit"))
-        if _recorded(state):
+        if reservation := _recorded(state):
             if not checkout.is_dir():
                 _ = clear(directory, repo=repository)
                 continue
             checkpoint = _recorded_checkpoint(directory, include_finished=True)
+            if not checkpoint and lifecycle(repository, reservation) == RELEASED_WITHOUT_CHECKPOINT:
+                _ = clear(directory, repo=repository)
         if checkpoint:
             _ = release_bound_checkpoint(owner, phase, checkpoint, checkpoint, work=CheckpointWork(run, phase),
                                          checkout=checkout, repository=repository)
