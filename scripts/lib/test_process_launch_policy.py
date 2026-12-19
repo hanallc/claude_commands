@@ -5,8 +5,11 @@ import ast
 from collections import Counter
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import NamedTuple
 import unittest
+
+from scripts.lib.source_scan_test_support import module_nodes, parse_module, repository_scan
 
 
 class LaunchSite(NamedTuple):
@@ -75,10 +78,11 @@ ALLOWED_LAUNCHES = (
 
 
 def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
+    nodes = module_nodes(tree)
     calls: list[ast.Call] = []
     os_modules = {"os"}
     os_calls: dict[str, str] = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Call):
             calls.append(node)
         elif isinstance(node, ast.Import):
@@ -114,13 +118,45 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
             continue
 
         if parents is None:
-            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+            parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
         scope: ast.AST = call
         while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scope = parents[scope]
         function_name = scope.name if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) else "<module>"
         launches.append((LaunchSite(path, function_name, name), call.lineno))
     return launches
+
+
+def file_launches(path: Path, relative: str) -> list[tuple[LaunchSite, int]]:
+    source = path.read_bytes()
+    # Parse every file so a syntax error still fails the test.
+    tree = parse_module(source, str(path))
+    # A coding declaration or Unicode identifier can change the spelling of a name.
+    if source.isascii() and b"coding" not in source and not any(
+            word in source for word in (b"fork", b"setsid", b"process_group", b"start_new_session")):
+        return []
+    return bare_launches(relative, tree)
+
+
+class LaunchScannerTests(unittest.TestCase):
+    def test_launch_spellings_and_invalid_source(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "test_launch.py"
+            for call, expected in (
+                ("from os import fork as start; start()", "os.fork"),
+                ("import os as system; system.setsid()", "os.setsid"),
+                ("os.ｆｏｒｋ()", "os.fork"),
+                ("launch(process_group=0)", "launch"),
+                ("launch(start_new_session=True)", "launch"),
+            ):
+                with self.subTest(call=call):
+                    _ = path.write_text(call, encoding="utf-8")
+                    self.assertEqual(file_launches(path, path.name), [(LaunchSite(path.name, "<module>", expected), 1)])
+            _ = path.write_text("pass", encoding="utf-8")
+            self.assertEqual(file_launches(path, path.name), [])
+            _ = path.write_text("if", encoding="utf-8")
+            with self.assertRaises(SyntaxError):
+                _ = file_launches(path, path.name)
 
 
 class ProcessLaunchPolicyTests(unittest.TestCase):
@@ -132,6 +168,7 @@ class ProcessLaunchPolicyTests(unittest.TestCase):
             (LaunchSite("fixture.py", "inner", "os.setsid"), 4),
         ])
 
+    @repository_scan()
     def test_isolated_test_launches_have_a_guardian(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
         allowed = Counter(entry.site for entry in ALLOWED_LAUNCHES)
@@ -142,7 +179,7 @@ class ProcessLaunchPolicyTests(unittest.TestCase):
                     continue
                 path = Path(directory) / name
                 relative = path.relative_to(scripts).as_posix()
-                for site, line in bare_launches(relative, ast.parse(path.read_bytes(), filename=str(path))):
+                for site, line in file_launches(path, relative):
                     if allowed[site]:
                         allowed[site] -= 1
                     else:
