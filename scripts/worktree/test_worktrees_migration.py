@@ -27,7 +27,7 @@ from scripts.buildlog.store import host_name
 from scripts.agents import remote
 from scripts.build_queue import mac_run
 from scripts.herdr import pane_reader, herdr, pane_launch
-from scripts.lib import build_folders, conf, copy_record, git_exclude, git_files, scratch
+from scripts.lib import build_folders, conf, git_exclude, git_files, scratch
 from scripts.message import sessions
 from scripts.lint import sweep, tmp_sweep
 from scripts.lint.memory_test_support import require_prefix_before_legacy, write_config_fixture
@@ -715,6 +715,22 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertTrue(retired_checkout.is_dir())
         self.assertFalse((retired_checkout / "target").is_symlink())
         self.assertFalse((self.root / "build/origin/former-unit").exists())
+
+    def test_migration_takes_the_home_branch_from_the_staff_row(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        home = self.add_linked_tree(main, self.trees / "origin/cables/physical", "cables")
+        probe = self.add_linked_tree(main, self.trees / "origin/cables/probe", "cables-probe")
+        # No staff row names this folder as a home, so its bare unit branch is off the rule.
+        stray = self.add_linked_tree(main, self.trees / "origin/drums/stray", "drums")
+        self.migration_unit("cables", staff.PresentWorktree(remote.local_machine(), home))
+        dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        for folder in (home, probe):
+            self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        self.assertIn(f"keep {stray}: unit unknown", dry.stdout)
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=True), "cables")
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=False), "cables-physical")
 
     def test_migration_uses_producer_model_paths_and_checks_the_branch_suffix(self) -> None:
         self.layout_fixture()
@@ -2283,27 +2299,6 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertIn(f"keep {sibling}: keeps its current output; {main} is the main checkout for origin",
                       migration.stdout)
         self.assertNotIn(f"main output {sibling} ->", migration.stdout)
-
-
-class UnitRuleBranchTests(unittest.TestCase):
-    def test_the_staff_home_takes_the_unit_branch_and_each_other_folder_its_extra_branch(self) -> None:
-        root = Path("/fixture/worktrees")
-        repo = worktrees.RepositoryNames("hana", "hana")
-        short_names = worktrees.MigrationShortNames(frozenset(), frozenset(), {})
-        home, other = root / "hana/cables/physical", root / "hana/cables/probe"
-        homes = frozenset((home,))
-        with patch.object(copy_record, "worktree_root", return_value=root):
-            for path, branch, expected in (
-                (home, "cables", worktrees.WorktreePathNames("hana", "cables", "physical")),
-                (other, "cables-probe", worktrees.WorktreePathNames("hana", "cables", "probe")),
-                (other, "cables", worktrees.UnrecognizedUnitName("cables")),
-            ):
-                with self.subTest(path=path, branch=branch):
-                    tree = worktrees.RegisteredTree(root / "hana/main", path, branch)
-                    found = worktrees._branch_worktree_names(tree, repo, short_names, homes)  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(found, expected)
-        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=True), "cables")
-        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=False), "cables-physical")
 
 
 if __name__ == "__main__":
