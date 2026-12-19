@@ -814,22 +814,48 @@ OWNER_OPTIONS_PROBE = r"""
    words.value = 'Check the queue. Start Fri Jan 15 2027 13:00. Repeat Daily.';
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted;
+   let posted, release, started;
+   const originalWords = words.value;
    window.fetch = (path, options) => {
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
       posted = payload;
-      return Promise.resolve(Response.json({id:'L12', receipt:'Scheduled → cargo-liner. Producer: morty. List item 12.', readback:[
-       'Starts: Fri Jan 15 2027 13:00 PST (16:00 EST)', 'Repeats: Daily'
-      ]}));
+      started();
+      return new Promise(resolve => { release = resolve; });
      }
     }
     return sendResponse(path, options);
    };
+   async function press(label) {
+    const request = new Promise(resolve => { started = resolve; });
+    check(send.textContent === label && !send.disabled, label + ' is available.');
+    send.click();
+    check(!dialog.open, label + ' closes Scheduled at the press.');
+    await request;
+    check(!dialog.open, 'Scheduled stays closed until the reply.');
+   }
+   for (const label of ['Send', 'Retry']) {
+    await press(label);
+    const finished = new Promise(resolve => {
+     const observer = new MutationObserver(() => {
+      if (send.form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
+     });
+     observer.observe(send.form, {attributes:true, attributeFilter:['aria-busy']});
+    });
+    const reason = label + ' failed.';
+    release(Response.json({error:reason}, {status:503}));
+    await finished;
+    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').textContent === reason,
+          label + ' restores the words and the reason.');
+   }
    const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-   send.click();
+   await press('Retry');
+   release(Response.json({id:'L12', receipt:'Scheduled → cargo-liner. Producer: morty. List item 12.', readback:[
+    'Starts: Fri Jan 15 2027 13:00 PST (16:00 EST)', 'Repeats: Daily'
+   ]}));
    await saved;
+   check(dialog.open, 'The Scheduled confirmation opens.');
    check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
          'Scheduled Send has exactly the fields for a selected recipient.');
    check(posted?.recipient_id === alternate.value && posted.words === words.value &&

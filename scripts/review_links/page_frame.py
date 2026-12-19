@@ -1825,7 +1825,7 @@ async function showImmediateReceipt(response,filedReceipt,isCurrent){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,undoLabel}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1895,7 +1895,11 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   if(!canUndo) return;
   const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
   button.addEventListener('click',async()=>{
-   button.disabled=true;countdown.pause();shrink.pause();
+   if(done || !button.parentNode) return;
+   countdown.cancel();shrink.cancel();
+   button.remove();bar.remove();
+   text.textContent='Undo requested.';
+   const rollback=onUndo?.();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
@@ -1905,6 +1909,9 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    const result=saved || (resumable && answer?.ok) ? await answer?.json().catch(()=>null) : null;
    if(answer?.ok && (!(saved || resumable) || result?.outcome==='undone')){finish(true);return;}
    if(request.closed) return;
+   const failed=answer?.status===409 ? 'Too late to undo. Checking the result…' :
+    'Undo failed. The send can still leave.';
+   if(result?.outcome!=='undone') rollback?.(failed);
    if(saved){
     done=true;remove();
     reject(Object.assign(new Error(result?.reason || 'The Undo time could not be restored.'),
@@ -1919,7 +1926,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    done=true;
    removeUndo();countdown.cancel();
    if(answer?.status===409){
-    text.textContent='Too late to undo. Checking the result…';
+    text.textContent=failed;
     resolve((response,pending)=>{
      if(pending){
       if(!request.closed && toast.parentNode) text.textContent='Too late to undo. Saved. Delivery is pending.';
@@ -1929,7 +1936,6 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
     });
     return;
    }
-   const failed='Undo failed. The send can still leave.';
    text.textContent=failed;
    const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
    resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
@@ -1937,7 +1943,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  });
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          undoText='',undoLabel,releaseOnPageHide=true,joinHold=false,...init}={},
+                          undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
@@ -1974,7 +1980,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
   const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
-  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,onUndo,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
@@ -2052,9 +2058,9 @@ heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);
 };
-heldFetch.showSaved=({hold,seconds,reason,undoLabel})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){
@@ -2097,7 +2103,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoPressed}={}){
  let held=false,motion;
  function setHeld(value,undoEnded=false){
   if(held===value) return false;
@@ -2113,8 +2119,26 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-   releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
+  async post(url,init,receiver,id){
+   let warning;
+   function onUndo(){
+    if(!setHeld(false)) return;
+    undoPressed?.();
+    return message=>{
+     warning=document.createElement('span');
+     warning.setAttribute('role','alert');
+     warning.textContent=message;
+     card.append(warning);
+     if(releaseAtUndoEnd) changed?.(false,true);
+    };
+   }
+   try{
+    return await heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
+     releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined);
+   }finally{
+    warning?.remove();
+   }
+  },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };

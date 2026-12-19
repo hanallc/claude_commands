@@ -442,7 +442,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
  box.setSelectionRange(box.value.length,box.value.length);
  box.dispatchEvent(paste);
  check(paste.defaultPrevented,'Studio did not handle the image paste.');
- const preview=()=>box.nextElementSibling?.querySelector('img');
+ const preview=()=>box.nextElementSibling?.querySelector('[data-paste-image-name] img');
  // The server checks the image with ImageMagick, which can take the page request time under load.
  const status=()=>box.parentElement.querySelector('.paste-image-status')?.textContent||'no status';
  await until(()=>preview()||status()!=='no status'&&!status().startsWith('Saving'),

@@ -3237,7 +3237,7 @@ function bindDraft(dialog, fresh = false) {
   let saved, usedPreview = false, posted = false;
   setError('');
   setSending(true);
-  if (!isScheduled()) hideDialog();
+  hideDialog();
   try {
    const item = await submissionPayload();
    if (submittedDraft?.payload !== item) {
@@ -3368,6 +3368,7 @@ function bindDraft(dialog, fresh = false) {
     if (!onList) target.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
     target.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: saved}));
    } else {
+    if (!dialog.open) showDialog();
     showConfirmation(saved);
     dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
    }

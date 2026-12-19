@@ -14,8 +14,10 @@ ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
 STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
+[data-paste-sending]{display:none!important}
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
+.paste-image-preview[data-upload=failed]{outline:2px solid var(--error,#ef7372)}
 .paste-image-preview a{display:block}
 .paste-image-preview a img{display:block;height:56px;max-width:120px;object-fit:cover;
  border:1px solid var(--line,#555);border-radius:6px}
@@ -58,10 +60,30 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
  },
  set(text) {
   if (!marked(this)) { nativeValue.set.call(this, text); return; }
+  if (text === '') {
+   for (const tile of parts.get(this)?.previews.querySelectorAll('[data-upload]') || [])
+    tile.querySelector('button').click();
+  }
   storeValue(this, text);
   preview(this);
  },
 });
+// Keep the submitter so the normal form handler sends the same action after the upload.
+const uploads = new WeakMap();
+document.addEventListener('submit', async event => {
+ const form = event.target;
+ const tiles = [...form.querySelectorAll('[data-upload]')].filter(tile => uploads.has(tile));
+ if (!tiles.length) return;
+ event.preventDefault();
+ event.stopImmediatePropagation();
+ const card = form.closest('[data-list-item]') || form;
+ if (card.hasAttribute('data-paste-sending') || tiles.some(tile => tile.dataset.upload === 'failed')) return;
+ card.setAttribute('data-paste-sending', '');
+ await Promise.all(tiles.map(tile => uploads.get(tile)));
+ card.removeAttribute('data-paste-sending');
+ if (form.isConnected && (!event.submitter || event.submitter.form === form))
+  form.requestSubmit(event.submitter);
+}, true);
 // A form read takes the box value with its image lines.
 document.addEventListener('formdata', event => {
  for (const box of event.target.querySelectorAll('textarea[__ATTRIBUTE__][name]'))
@@ -73,8 +95,17 @@ function adopt(root) {
   if (!images.has(box)) { storeValue(box, nativeValue.get.call(box)); preview(box); }
 }
 new MutationObserver(records => {
- for (const record of records) for (const node of record.addedNodes) {
-  if (marked(node)) adopt(node.parentNode); else if (node.nodeType === 1) adopt(node);
+ for (const record of records) {
+  for (const node of record.removedNodes) {
+   if (node.nodeType !== 1 || node.isConnected) continue;
+   const tiles = node.matches('[data-upload]') ? [node] : node.querySelectorAll('[data-upload]');
+   for (const tile of tiles) {
+    if (uploads.delete(tile)) URL.revokeObjectURL(tile.querySelector('img').src);
+   }
+  }
+  for (const node of record.addedNodes) {
+   if (marked(node) && node.parentNode) adopt(node.parentNode); else if (node.nodeType === 1) adopt(node);
+  }
  }
 }).observe(document, {childList: true, subtree: true});
 adopt(document);
@@ -102,35 +133,40 @@ function preview(box) {
  const found = partsOf(box), key = names.join(',');
  if (found.names === key) return;
  found.names = key;
+ const local = [...found.previews.querySelectorAll('[data-upload]')];
  found.previews.replaceChildren(...names.map(name => {
   const url = PATH + '?name=' + encodeURIComponent(name);
-  const preview = document.createElement('span');
-  preview.className = 'paste-image-preview';
-  preview.dataset.pasteImageName = name;
-  // A click opens the shared image zoom of the page (page_frame.py).
-  const link = document.createElement('a');
-  link.href = url;
-  link.target = '_blank';
-  link.rel = 'noopener';
-  link.dataset.imageZoom = '';
-  link.title = 'Magnify';
-  const photo = document.createElement('img');
-  photo.src = url;
-  photo.alt = 'Pasted image';
-  photo.loading = 'lazy';
-  link.append(photo);
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'paste-image-remove';
-  remove.textContent = '×';
-  remove.setAttribute('aria-label', 'Delete image');
-  remove.title = 'Delete image';
-  remove.addEventListener('click', () => deleteImage(box, name));
-  preview.append(link, remove);
-  return preview;
- }));
- found.previews.hidden = !names.length;
+  const tile = imageTile(url, () => deleteImage(box, name));
+  tile.dataset.pasteImageName = name;
+  return tile;
+ }), ...local);
+ found.previews.hidden = !found.previews.childElementCount;
  if (names.length) shown.add(box); else shown.delete(box);
+}
+function imageTile(url, discard) {
+ const preview = document.createElement('span');
+ preview.className = 'paste-image-preview';
+ // A click opens the shared image zoom of the page (page_frame.py).
+ const link = document.createElement('a');
+ link.href = url;
+ link.target = '_blank';
+ link.rel = 'noopener';
+ link.dataset.imageZoom = '';
+ link.title = 'Magnify';
+ const photo = document.createElement('img');
+ photo.src = url;
+ photo.alt = 'Pasted image';
+ photo.loading = 'lazy';
+ link.append(photo);
+ const remove = document.createElement('button');
+ remove.type = 'button';
+ remove.className = 'paste-image-remove';
+ remove.textContent = '×';
+ remove.setAttribute('aria-label', 'Delete image');
+ remove.title = 'Delete image';
+ remove.addEventListener('click', discard);
+ preview.append(link, remove);
+ return preview;
 }
 function deleteImage(box, name) {
  images.set(box, (images.get(box) || []).filter(path => NAME.exec(path)?.[1] !== name));
@@ -167,20 +203,43 @@ document.addEventListener('paste', async event => {
   status.textContent = `Paste an image of at most ${LIMIT} bytes.`;
   return;
  }
- status.textContent = 'Saving the image…';
- try {
-  for (const file of files) {
-   const response = await fetch(PATH, {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                        body: JSON.stringify({media_type: file.type, base64_data: await readImage(file)})});
-   const reply = await response.json().catch(() => null);
-   if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
-   insert(box, reply.path);
+ const {previews} = partsOf(box);
+ status.textContent = '';
+ let previous;
+ for (const file of files) {
+  const url = URL.createObjectURL(file);
+  const discard = () => {
+   if (uploads.delete(tile)) URL.revokeObjectURL(url);
+   tile.remove();
+   previews.hidden = !previews.childElementCount;
+  };
+  const tile = imageTile(url, discard);
+  tile.dataset.upload = 'pending';
+  const note = document.createElement('span');
+  note.setAttribute('role', 'status');
+  note.textContent = 'Saving the image…';
+  tile.append(note);
+  previews.append(tile);
+  previews.hidden = false;
+  previous = save(previous);
+  uploads.set(tile, previous);
+  async function save(before) {
+   await before;
+   if (!uploads.has(tile)) return;
+   try {
+    const response = await fetch(PATH, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                         body: JSON.stringify({media_type: file.type, base64_data: await readImage(file)})});
+    const reply = await response.json().catch(() => null);
+    if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
+    if (!uploads.has(tile)) return;
+    discard();
+    insert(box, reply.path);
+   } catch (error) {
+    tile.dataset.upload = 'failed';
+    note.textContent = error.message || 'The image was not saved.';
+   }
   }
-  status.textContent = '';
- } catch (error) {
-  status.textContent = error.message;
  }
- preview(box);
 });
 })();</script>"""
 

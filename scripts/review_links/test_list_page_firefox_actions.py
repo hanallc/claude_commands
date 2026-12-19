@@ -55,7 +55,8 @@ class ListPageFirefoxTests(ListPageFixture):
   if(undo){
    await wait(()=>toast()?.querySelector('button'));
    toast().querySelector('button').click();
-   await wait(()=>!picture().hidden);
+   check(!picture().hidden,'Undo after reload must restore the picture at the press.');
+   await wait(()=>!toast());
    const result=await fetch(HOLD_PATH+'/'+hold);
    check(result.status===404 && result.headers.get('X-Send-Hold-Outcome')==='undone',
          'Undo after reload cancels the original hold.');
@@ -112,8 +113,12 @@ class ListPageFirefoxTests(ListPageFixture):
  check(toast().querySelector('span').textContent==='Picture deleted. 7 seconds left.' &&
        toast().getAnimations()[0].effect.getTiming().duration===7000 && currentHold.seconds===7,
        'The browser and server use the configured 7 seconds.');
+ const restored=new Promise(resolve=>picture().querySelector('[data-delete-picture]')
+  .addEventListener('focus',resolve,{once:true}));
  toast().querySelector('button').click();
- await wait(()=>!picture().hidden && !toast());
+ check(!picture().hidden,'Undo must restore the picture at the press.');
+ await restored;
+ check(!picture().hidden && !toast(),'The confirmed Undo keeps the picture and removes the notice.');
  check(undos.length===1 && undos[0]===HOLD_PATH+'/'+currentHold.hold+'/undo','Undo cancels the held request.');
  click();
  await wait(()=>toast());

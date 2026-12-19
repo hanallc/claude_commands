@@ -654,14 +654,18 @@ function connectSettingsSlider(root){
     if(reason && remaining<=0){showActionFailure(error,reason);return;}
     showActionFailure(error);
     const current=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
-     seconds:remaining>0 ? remaining : 3,reason});
+     seconds:remaining>0 ? remaining : 3,reason,onUndo(){
+      if(toast!==current || form.dataset.saving) return;
+      select(result.previous);
+      return ()=>{if(toast===current) select(result.seconds,!form.dataset.saving);};
+     }});
     current.done.then(undone=>{
      if(toast!==current) return;
-     if(undone) select(result.previous);
+     if(undone) select(result.previous,!form.dataset.saving);
      else if(reason && error.hidden) showActionFailure(error,reason);
     }).catch(failure=>{
      if(toast!==current) return;
-     if(failure.undone) select(result.previous);
+     if(failure.undone) select(result.previous,!form.dataset.saving);
      showActionFailure(error,failure.message);
     });
    }else if(reason){
