@@ -193,3 +193,25 @@ class KeyRefusalTests(CostFixture):
                 _ = gpu_size_trial.start_service(folder, self.state, self.settings, execute)
             self.assertEqual(str(refusal.exception), key_refusal.REFUSED_REASON)
             execute.assert_called_once()
+
+    def assert_gpu_service_refused(self, mode: str) -> None:
+        folder = config.gpu_trial_root() / 'trial'
+        folder.mkdir(parents=True)
+        arguments = [mode, str(folder), '--directory', str(self.state), '--settings', str(self.settings)]
+        key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+        with (mock.patch.object(gpu_size_trial, 'gate_deployment'),
+              mock.patch.object(gpu_size_trial, 'cleanup_trial_id', return_value=folder.name),
+              mock.patch.object(gpu_size_trial.GpuTrialWorker, 'execute') as execute,
+              mock.patch.object(gpu_size_trial.GpuTrialWorker, 'cleanup', return_value=False) as cleanup,
+              redirect_stderr(StringIO()) as errors):
+            status = gpu_size_trial.main(arguments)
+        execute.assert_not_called()
+        cleanup.assert_not_called()
+        self.assertEqual(status, 1)
+        self.assertIn(key_refusal.REFUSED_REASON, errors.getvalue())
+
+    def test_a_refused_key_stops_the_gpu_worker_at_service_entry(self) -> None:
+        self.assert_gpu_service_refused('--worker')
+
+    def test_a_refused_key_stops_gpu_cleanup_at_service_entry(self) -> None:
+        self.assert_gpu_service_refused('--cleanup')

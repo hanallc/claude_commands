@@ -5646,6 +5646,8 @@ def online_main(arguments: Sequence[str]) -> int:
     cleanup = cast(Path | None, args.cleanup)
     folder = cleanup if cleanup is not None else cast(Path, args.worker)
     try:
+        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            raise ValueError(key_refusal.REFUSED_REASON)
         folder = host_trial_folder(folder)
     except ValueError as error:
         print('GPU size trial refused: ' + str(error), file=sys.stderr)
