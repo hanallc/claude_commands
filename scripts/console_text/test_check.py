@@ -260,7 +260,8 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 key = check.draft_key("test-field", kind)
                 with self.assertRaises(ValueError) as refused:
                     check.require(text, kind, identity=key)
-                self.assertEqual(str(refused.exception), f"Revise the {kind} draft. console-standard-5: Step B")
+                self.assertEqual(str(refused.exception),
+                                 f"Revise the {kind} draft. console-standard-5: Step B. {check.FIXED_RULES}")
                 reader.assert_called_once()
                 rewriter.assert_not_called()
                 approval.assert_not_called()
@@ -276,7 +277,7 @@ class ConsoleTextCheckTests(unittest.TestCase):
             with (redirect_stderr(errors),
                   patch.object(review, "review_question", return_value=review.QuestionReviewFailed(text, (reason,)))):
                 self.assertEqual(check.main(["--kind", "question", "--file", str(draft)]), 1)
-            self.assertEqual(errors.getvalue(), f"Console text: Revise the question draft. {reason}\n")
+            self.assertEqual(errors.getvalue(), f"Console text: Revise the question draft. {reason}. {check.FIXED_RULES}\n")
 
     def test_console_reader_holds_a_rewrite_with_its_quote(self) -> None:
         text = "Step B finished."
