@@ -5720,8 +5720,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(self.book, 'require_gate_launchable', wraps=self.book.require_gate_launchable) as launchable,
               mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
-        self.assertEqual(at_upload, [1, 1, 1])
-        self.assertEqual(at_launch, [(2, 1, 1)])
+        # The worker checks the booking before and after upload. Each check takes one lock.
+        self.assertEqual(at_upload, [2, 2, 2])
+        self.assertEqual(at_launch, [(3, 2, 1)])
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now
