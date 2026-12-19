@@ -6,6 +6,7 @@ from collections import Counter
 from io import BytesIO
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 import unicodedata
@@ -129,6 +130,10 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
     return launches
 
 
+# A keyword can have a comment or a line continuation before its equals sign.
+LAUNCH_MARKER = re.compile(r"\b(?:fork|setsid)\b|\b(?:process_group|start_new_session)\s*[=#\\]")
+
+
 def file_launches(path: Path, relative: str) -> list[tuple[LaunchSite, int]]:
     source = path.read_bytes()
     # Parse every file so a syntax error still fails the test.
@@ -139,6 +144,8 @@ def file_launches(path: Path, relative: str) -> list[tuple[LaunchSite, int]]:
         # Python normalizes identifiers before it builds the syntax tree.
         text = unicodedata.normalize("NFKC", source.decode("utf-8"))
         if not any(word in text for word in ("fork", "setsid", "process_group", "start_new_session")):
+            return []
+        if not LAUNCH_MARKER.search(text):
             return []
     return bare_launches(relative, tree)
 
@@ -153,6 +160,8 @@ class LaunchScannerTests(unittest.TestCase):
                 ("os.ｆｏｒｋ()", "os.fork"),
                 ("launch(ｐrocess_group=0)", "launch"),
                 ("launch(process_group=0)", "launch"),
+                ("launch(process_group # group\n =0)", "launch"),
+                ("launch(start_new_session \\\n =True)", "launch"),
                 ("launch(start_new_session=True)", "launch"),
             ):
                 with self.subTest(call=call):
