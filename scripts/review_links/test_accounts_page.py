@@ -300,7 +300,7 @@ class MovesBoardTests(unittest.TestCase):
         late = AT + timedelta(seconds=12)
         now = AT + timedelta(seconds=45)
         active = replace(move, members=(replace(row, state=moves.MemberMoving(late, "claude1")),))
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf", "move.start_default_seconds=73\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.start_default_seconds=73\n")
         self.assertIn("about 40 s left", accounts_page.moves_board((active,), now, timezone.utc))
         success = replace(row, state=moves.MemberMoved(AT, timedelta(minutes=1), target="claude1"))
         past = replace(move, batch_id="b" * 32, started=AT - timedelta(minutes=1), members=(success,))

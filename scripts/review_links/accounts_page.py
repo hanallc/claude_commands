@@ -2153,8 +2153,8 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
                  and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
     if durations:
         return max(durations)
-    settings = conf.read_or_repository("shutdown", missing_keys_from_repository=True)
-    return settings.whole("move.start_default_seconds")
+    account_config = conf.read_or_repository("accounts", missing_keys_from_repository=True)
+    return account_config.whole("move.start_default_seconds")
 
 
 def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:

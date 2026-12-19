@@ -541,7 +541,7 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-An automatic move starts free rows first. At `move.stuck_seconds`, it sends SIGTERM to the confirmed holder of a busy row.
+An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
 It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
 It sends SIGKILL if the same job still holds the row after the grace period.
 A row that another move marks as moving can return **not moved** at once.
@@ -866,7 +866,7 @@ A closed worker without an active dispatch has nothing to move.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
-`config/shutdown.conf` sets the stop deadline from `stop_grace_seconds`, `kill_grace_seconds`, and `move_stop_margin_seconds`.
+The stop deadline adds `stop_grace_seconds` and `kill_grace_seconds` from `config/shutdown.conf` to `move.stop_margin_seconds` from `config/accounts.conf`.
 The [quota guide](../quota_alerts.md) owns phone episodes, forecasts, routing notices, and delivery retries.
 
 Login renewal uses named success and failure results.
@@ -1544,7 +1544,7 @@ The card uses neutral text and counts during the move. Only an ended move can sh
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
 The card uses the longest successful start for this group on this machine before the move or latest retry.
-Without a sample, it uses `move.start_default_seconds` in `config/shutdown.conf` (72 seconds).
+Without a sample, it uses `move.start_default_seconds` in `config/accounts.conf` (72 seconds).
 It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
 While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
 A late row shows how much longer it takes than usual.

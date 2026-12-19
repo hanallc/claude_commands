@@ -77,8 +77,6 @@ producer_folder_root=~/rust/hanadocs
 stop_grace_seconds=2
 # whole: 1..300
 kill_grace_seconds=5
-# whole: 1..300
-move_stop_margin_seconds=3
 # range: 5e-324..
 start_seconds=20
 # range: 5e-324..

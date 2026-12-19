@@ -549,17 +549,13 @@ queue_timeout_seconds=30
 agents_slice=app-agents.slice
 """)
     _ = (configuration / "script_prompts.conf").write_text("# whole: 1..\nmax_records=4096\n")
+    with (configuration / "accounts.conf").open("a") as settings:
+        _ = settings.write("# range: 0..300\nmove.stuck_seconds=75\n# whole: 1..10080\nmove.alert_repeat_minutes=1440\n")
     _ = (configuration / "shutdown.conf").write_text("""\
 # whole: 1..300
 stop_grace_seconds=2
 # whole: 1..300
 kill_grace_seconds=5
-# whole: 1..300
-move_stop_margin_seconds=3
-# range: 0..300
-move.stuck_seconds=75
-# whole: 1..10080
-move_alert_repeat_minutes=1440
 # range: 0..300
 start_seconds=20
 # range: 0..300
@@ -10260,7 +10256,7 @@ class StopResumeTests(unittest.TestCase):
 
         def send(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(command[command.index("--repeat-minutes") + 1],
-                             str(conf.read("shutdown").whole("move_alert_repeat_minutes")))
+                             str(conf.read("accounts").whole("move.alert_repeat_minutes")))
             action = next(argument.removeprefix("action=") for argument in command if argument.startswith("action="))
             self.assertLessEqual(len(action), pushover.ACTION_TEXT_MAX)
             key = command[command.index("--key") + 1]
@@ -10867,7 +10863,7 @@ class MoveNowTests(unittest.TestCase):
         environment = config_environment(configuration)
         environment.update(HOME=str(self.root), STAFF_FILE=str(self.root / "staff.json"), HERDR_BIN=MISSING_HERDR_BIN,
                            HERDR_PROC=str(self.root / "proc"))
-        _ = write_config_fixture(configuration / "shutdown.conf", "move_stop_margin_seconds=3\nmove.stuck_seconds=75\n")
+        _ = write_config_fixture(configuration / "accounts.conf", "move.stop_margin_seconds=3\nmove.stuck_seconds=75\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, environment)))
         _ = self.enterContext(patch.object(sys, "platform", "linux"))
         self.moved = []
@@ -11170,7 +11166,7 @@ class MoveNowTests(unittest.TestCase):
         message = "Resume the last step."
         live = sessions.LiveSessionProcess(900, "generation")
         _ = write_config_fixture(self.root / "config" / "shutdown.conf",
-            "move_stop_margin_seconds=3\nmove.stuck_seconds=75\nstart_seconds=20\nstay_seconds=10\n"
+            "start_seconds=20\nstay_seconds=10\n"
             + "opening_prompt_seconds=90\n")
         attempts: list[herdr.OpeningPrompt] = []
 
@@ -11950,8 +11946,8 @@ with operation as activity, ExitStack() as locks:
         operation = uuid4().hex
         signals: list[int] = []
         _ = write_config_fixture(self.root / "config/shutdown.conf",
-                                 "move.stuck_seconds=0.01\nkill_grace_seconds=5\nupkeep_row_wait_seconds=5\n"
-                                 + "move_stop_margin_seconds=3\n")
+                                 "kill_grace_seconds=5\nupkeep_row_wait_seconds=5\n")
+        _ = write_config_fixture(self.root / "config/accounts.conf", "move.stuck_seconds=0.01\n")
         with self.hung_operation("resume", row=identity) as child, ExitStack() as stack:
             sources = self._scheduled_sources(stack, (identity,), signals)
             _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))
@@ -11964,8 +11960,8 @@ with operation as activity, ExitStack() as locks:
             self.assertEqual(result, self.up(identity))
             self.assertEqual(signals, [123])
             limit.assert_called_once()
-            self.assertEqual(limit.call_args.args[:2], (limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"),
-                                                        conf.read("shutdown").number("move.stuck_seconds")))
+            self.assertEqual(limit.call_args.args[:2], (limit_stops.ConfigLimit("accounts", "move.stuck_seconds"),
+                                                        conf.read("accounts").number("move.stuck_seconds")))
             record = moves.read_tracked_move(operation)
             self.assertIsInstance(record.ended, datetime)
             self.assertEqual(record.progress.moved_count, 1)
@@ -11980,7 +11976,7 @@ with operation as activity, ExitStack() as locks:
         self.assertEqual(self.moved, [["alpha"]])
         self.assertEqual(output.getvalue(), f"alpha: ended a hung resume (pid {child.pid}) after 0.01 s "
                          + "and moved it to claude3\n")
-        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"), 0.01,
+        stop.assert_called_once_with(limit_stops.ConfigLimit("accounts", "move.stuck_seconds"), 0.01,
                                      f"account move ended a hung resume (pid {child.pid}) that held alpha")
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
@@ -12654,7 +12650,7 @@ finally:
 
         def poll(_seconds: float) -> None:
             if past_limit:
-                clock[0] = conf.read("shutdown").number("move.stuck_seconds") + 1
+                clock[0] = conf.read("accounts").number("move.stuck_seconds") + 1
             if not automatic:
                 holder.close()
                 automatic.append(stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto"))
@@ -12675,7 +12671,7 @@ finally:
         self.assertEqual(self.automatic_move_at_a_poll(past_limit=True), [self.up("alpha", "claude4")])
 
     def test_the_child_of_a_self_move_by_hand_keeps_its_row_from_an_automatic_move(self) -> None:
-        request = stop_resume.DetachedHandMoveRequest("d" * 32, frozenset(), conf.read("shutdown").number("move.stuck_seconds"))
+        request = stop_resume.DetachedHandMoveRequest("d" * 32, frozenset(), conf.read("accounts").number("move.stuck_seconds"))
         # The parent wrote the claim before the handoff and then ended; the child takes the claim at its first try.
         parent = moves.ClaimOwner(os.getpid(), "the parent process ended")
         moves.write_latest_request("alpha", moves.LatestMoveRequest(request.request_id, "claude4", owner=parent))
@@ -12772,7 +12768,7 @@ finally:
         from threading import Event
 
         clock = [0.0]
-        limit = conf.read("shutdown").number("move.stuck_seconds")
+        limit = conf.read("accounts").number("move.stuck_seconds")
         real_send = signal.pidfd_send_signal
         for caller in ("alpha", "free"):
             clock[0] = 0.0
@@ -12836,7 +12832,7 @@ finally:
                                                                      owner=moves.ClaimOwner(ended.pid, ""))))
 
     def test_the_child_counts_the_limit_from_the_start_of_its_parent(self) -> None:
-        limit = conf.read("shutdown").number("move.stuck_seconds")
+        limit = conf.read("accounts").number("move.stuck_seconds")
         request = stop_resume.DetachedHandMoveRequest("d" * 32, frozenset(), deadline=limit)
         moves.write_latest_request("alpha", moves.LatestMoveRequest(request.request_id, "claude3",
                                                                     owner=moves.own_claim_owner()))
@@ -12919,7 +12915,7 @@ finally:
 
         def during_beta() -> None:
             # The move of beta ends after the limit; the holder of alpha ends during it.
-            clock[0] = conf.read("shutdown").number("move.stuck_seconds") + 5
+            clock[0] = conf.read("accounts").number("move.stuck_seconds") + 5
             holder.close()
             automatic.append(stop_resume.move_sessions(["alpha"], "claude5", why="auto: head", cause="auto"))
 
@@ -13157,7 +13153,7 @@ finally:
         assert isinstance(waiting, moves.MoveWaitingForRow)
         self.assertEqual(waiting.reason, f"another operation holds this row (pid {os.getpid()}: {shlex.join(arguments)})")
         self.assertEqual(waiting.command, moves.batch_move_command("alpha", "claude3", user_command=True))
-        self.assertGreaterEqual(clock[0], conf.read("shutdown").number("move.stuck_seconds"))
+        self.assertGreaterEqual(clock[0], conf.read("accounts").number("move.stuck_seconds"))
         self.assertFalse(moves.latest_request_path("alpha").exists())
         self.assertEqual(self.moved, [])
         # The command at the limit runs as a user command.
@@ -13177,7 +13173,7 @@ finally:
 
     def test_an_automatic_move_checks_the_holder_at_the_same_limit_as_a_hand_move(self) -> None:
         _ = self.hold_row()
-        limit = conf.read("shutdown").number("move.stuck_seconds")
+        limit = conf.read("accounts").number("move.stuck_seconds")
 
         def expire(deadline: float) -> bool:
             self.assertEqual(deadline, 10 + limit)
