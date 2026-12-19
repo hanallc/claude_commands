@@ -6,6 +6,7 @@ Memory files and other files in the projects folders stay writable, and reads st
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -33,6 +34,12 @@ COPIERS = frozenset({"cp", "install", "rsync", "ln", "scp"})
 IN_PLACE_EDITORS = frozenset({"sed", "perl"})
 SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
 INTERPRETER = re.compile(r"python[\d.]*|py|pypy\d*|perl|ruby|node|awk|gawk|mawk")
+PYTHON = re.compile(r"python[\d.]*|py|pypy\d*")
+HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?:\n|$)", re.DOTALL)
+# Python calls that change the path they are called on. A write call's arguments are the content, not a path.
+PATH_METHODS = frozenset({"write_text", "write_bytes", "touch", "unlink", "rmdir", "symlink_to", "hardlink_to"})
+MOVE_METHODS = frozenset({"rename", "replace"})
+OPEN_WRITE_MODE = re.compile(r"[wax+]")
 # Inline program text that writes, moves or removes a file.
 WRITE_CODE = re.compile("|".join((
     r"\.write\w*\(", r"\.rename\(", r"\.unlink\(", r"\.touch\(", r"os\.(?:remove|rename|replace|truncate)\b",
@@ -211,8 +218,89 @@ def command_refusal(program: str, words: list[str], text: str, cwd: Path, roots:
         if names_projects(text, cwd, roots) and any(word in CHANGERS or word in COPIERS for word in words):
             return "xargs that changes files in a projects folder"
     elif INTERPRETER.fullmatch(program) and names_projects(text, cwd, roots) and WRITE_CODE.search(text):
-        return f"{program} code that writes in a projects folder"
+        if not PYTHON.fullmatch(program):
+            return f"{program} code that writes in a projects folder"
+        # A Python file or module run holds none of the inline code in the command text.
+        sources = python_sources(words, text)
+        if sources is not None and (not sources or any(python_writes_conversation(source, cwd, roots) for source in sources)):
+            return f"{program} code that writes in a projects folder"
     return ""
+
+
+def python_sources(words: Sequence[str], text: str) -> list[str] | None:
+    """The inline Python of a command: its -c text or its here-documents; None for a file or module run.
+
+    An empty list means standard input code that the text does not show, such as a pipe.
+    """
+    for index, word in enumerate(words):
+        if word == "-c" and index + 1 < len(words):
+            return [words[index + 1]]
+        if word == "-m" or not word.startswith("-"):
+            return None
+    return [match[3] for match in HEREDOC.finditer(text)]
+
+
+def python_writes_conversation(source: str, cwd: Path, roots: Sequence[Path]) -> bool:
+    """Whether a write call in the Python source targets a projects path. Unreadable code counts as a write.
+
+    Only the target of each write counts: the path that a write method is called on, the path that open
+    gets in a write mode, or the path arguments of an os or shutil call. Text that a call writes does not count.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return True
+    values: dict[str, list[ast.expr]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for name in (target for target in node.targets if isinstance(target, ast.Name)):
+                values.setdefault(name.id, []).append(node.value)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name) and node.value:
+            values.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name):
+            values.setdefault(node.optional_vars.id, []).append(node.context_expr)
+
+    def text(node: ast.expr, depth: int = 0) -> str:
+        parts = [ast.get_source_segment(source, node) or ""]
+        if depth < 4:
+            for name in (item for item in ast.walk(node) if isinstance(item, ast.Name)):
+                parts.extend(text(value, depth + 1) for value in values.get(name.id, ()))
+        return "\n".join(parts)
+
+    def conversation(node: ast.expr) -> bool:
+        named = text(node)
+        if not (PROJECTS_TEXT.search(named) or (CONVERSATION_SUFFIX in named and any(under(cwd, root) for root in roots))):
+            return False
+        return CONVERSATION_SUFFIX in named or "/memory" not in named
+
+    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+        if any(conversation(node) for node in write_targets(call)):
+            return True
+    return False
+
+
+def write_targets(call: ast.Call) -> list[ast.expr]:
+    """The path expressions that a call writes, moves or removes; empty for a call that writes no file."""
+    function = call.func
+    name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else ""
+    owner = function.value if isinstance(function, ast.Attribute) else None
+    module = owner.id if isinstance(owner, ast.Name) and owner.id in ("os", "shutil") else ""
+    mode = next((argument for argument in (*call.args[1 if name == "open" and owner is None else 0:][:1],
+                                           *(keyword.value for keyword in call.keywords if keyword.arg == "mode"))), None)
+    if module == "os" and name in ("remove", "unlink", "truncate", "rmdir"):
+        return call.args[:1]
+    if module == "os" and name in MOVE_METHODS or module == "shutil" and name == "move":
+        return list(call.args)
+    if module == "shutil":
+        return call.args[:1] if name == "rmtree" else call.args[1:]
+    if name == "open" and isinstance(mode, ast.Constant) and isinstance(mode.value, str) and OPEN_WRITE_MODE.search(mode.value):
+        return call.args[:1] if owner is None else [owner]
+    if owner is not None and (name in PATH_METHODS or name.startswith("write")):
+        return [owner]
+    # Path.rename and Path.replace take one target; str.replace takes two or more arguments.
+    if owner is not None and name in MOVE_METHODS and len(call.args) == 1 and not call.keywords:
+        return [owner, *call.args]
+    return []
 
 
 def names_projects(text: str, cwd: Path, roots: Sequence[Path]) -> bool:

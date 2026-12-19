@@ -91,6 +91,35 @@ class TranscriptGuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertNotEqual(self.bash(command), "")
 
+    def test_python_refuses_a_write_whose_target_is_a_conversation_file(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for code in (
+            f"p = Path('{path}')\np.write_text('x')",
+            f"with open('{path}', 'w') as f:\n    f.write('x')",
+            f"import os\nos.remove('{path}')",
+            f"import shutil\nshutil.copy('/tmp/forged', '{path}')",
+            f"import shutil\nshutil.rmtree('~/.claude/projects/{PROJECT}')",
+            f"p = '{path}'\nopen(p, 'w').write('x') (",
+        ):
+            with self.subTest(code=code):
+                self.assertNotEqual(self.bash(f"python3 - <<'PY'\n{code}\nPY"), "")
+
+    def test_python_allows_a_write_to_another_file_whose_text_names_a_projects_path(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for code in (
+            f"from pathlib import Path\nPath('/tmp/state.json').write_text('read {path}')",
+            f"s = 'home / \".claude4/projects/builds\" / name'\nPath('test_x.py').write_text(s)",
+            f"open('/tmp/out.txt', 'w').write(open('{path}').read())",
+            f"import shutil\nshutil.copy('{path}', '/tmp/copy.jsonl')",
+            f"Path('~/.claude/projects/{PROJECT}/memory/note.md').write_text('x')",
+            f"p = Path('test_x.py')\np.write_text(p.read_text().replace('a', 'home / \".claude/projects\"'))",
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(self.bash(f"python3 - <<'PY'\n{code}\nPY"), "")
+        self.assertEqual(self.bash(f"python3 -c \"open('/tmp/x', 'w').write('{path}')\""), "")
+        self.assertEqual(self.bash(f"py - <<'PY'\nPath('t.py').write_text('{path}')\nPY\npy -m unittest t"), "")
+        self.assertNotEqual(self.bash(f"printf \"open('{path}', 'w')\" | python3 -"), "")
+
     def test_bash_refuses_a_relative_path_inside_a_projects_folder(self) -> None:
         self.assertNotEqual(self.bash("echo x >> session.jsonl", cwd=self.folder), "")
         self.assertNotEqual(self.bash("mv session.jsonl old.jsonl", cwd=self.folder), "")
