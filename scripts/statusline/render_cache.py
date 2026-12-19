@@ -1,8 +1,4 @@
-"""The saved session rows of the status line: their file, their file stamps and their reuse check.
-
-statusline.sh and the Codex footer server read the same file; assignment.py writes it (List 2924).
-This module uses only the standard library, so the long-lived Codex footer server can hold it.
-"""
+"""Read and validate the session rows that assignment.py saves for statusline.sh."""
 from __future__ import annotations
 
 import json
@@ -100,24 +96,9 @@ def _holds(path: Path, stamp: tuple[int, int, int, int] | None) -> bool:
     return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns) == stamp
 
 
-_parsed: dict[Path, tuple[tuple[int, int, int, int], SavedRows | None]] = {}
-
-
 def fresh_rows(file: Path) -> SavedRows | None:
-    """The saved rows when each watched file keeps its stamp and the deadline holds.
-
-    A file that keeps its own stamp is parsed once.
-    """
-    try:
-        stat = file.stat()
-    except OSError:
-        return None
-    own = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
-    known = _parsed.get(file)
-    if known is None or known[0] != own:
-        known = own, read_rows(file)
-        _parsed[file] = known
-    rows = known[1]
+    """Check the deadline and each watched file before reuse."""
+    rows = read_rows(file)
     if rows is None or not time.time() < rows.deadline:
         return None
     return rows if all(_holds(path, stamp) for path, stamp in rows.sources) else None

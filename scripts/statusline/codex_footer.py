@@ -1,8 +1,4 @@
-"""Serve the shared status line as a Codex MCP resource.
-
-The server holds only the standard library and render_cache.py. It reuses the saved session rows itself and runs
-statusline.sh to format them, or to read and save them when they are out of date.
-"""
+"""Answer one Codex MCP request. The shell owns the input stream."""
 from __future__ import annotations
 
 import json
@@ -10,24 +6,14 @@ import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import TypedDict, cast
-
-from scripts.statusline import render_cache
 
 SERVER = "local-statusline"
 URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
 # The render time limit in statusline.conf, the config file that statusline.sh reads.
 RENDER_TIMEOUT_KEY = "codex.render_timeout"
-# The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
-SAVED_KEYS: dict[tuple[str, str], str] = {}
-# The last footer of each session and folder, with the inputs that made it. A read with the same inputs reuses it.
-LAST_FOOTERS: dict[tuple[str, str], tuple[str, dict[str, object]]] = {}
-# The footer shows times to the minute, and statusline.jq compares stored quota times with the clock.
-# The minute is an input, so a reused footer is never older than its minute.
-FOOTER_SECONDS = 60
 TOOL_NAME = "statusline"
 TOOL: dict[str, object] = {
     "name": TOOL_NAME,
@@ -159,10 +145,10 @@ def render_timeout() -> int:
     raise ValueError(f"statusline.conf has no valid {RENDER_TIMEOUT_KEY}")
 
 
-def run_status_line(folder: Path, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
+def run_status_line(folder: Path, env: dict[str, str], payload: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
-        input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
+        input=payload, cwd=folder, env=env, capture_output=True, text=True,
         timeout=render_timeout(), check=False,
     )
 
@@ -177,35 +163,12 @@ def render(state: dict[str, object]) -> dict[str, object]:
     env = {name: value for name, value in os.environ.items()
            if name not in ("CONF_READ_LOG", "STATUSLINE_FIELDS", "STATUSLINE_KEY_FD")}
     env.update(STATUSLINE_CODEX_HOME=str(account_home), PWD=str(folder))
-    reader = (payload["session_id"], str(folder))
-    rows_file = render_cache.cache_file(payload["session_id"]) if payload["session_id"] else None
-    saved = render_cache.fresh_rows(rows_file) if rows_file is not None and reader in SAVED_KEYS else None
-    inputs = ""
-    if saved is not None and saved.key == SAVED_KEYS[reader]:
-        env["STATUSLINE_FIELDS"] = json.dumps(saved.fields)
-        # List 2924: the same payload, rows and minute give the same footer, so no shell starts.
-        inputs = json.dumps([payload, saved.key, saved.fields, int(time.time()) // FOOTER_SECONDS])
-        last = LAST_FOOTERS.get(reader)
-        if last is not None and last[0] == inputs:
-            return last[1]
-    key_read, key_write = os.pipe()
-    env["STATUSLINE_KEY_FD"] = str(key_write)
-    try:
-        result = run_status_line(folder, env, json.dumps(payload), key_write)
-    finally:
-        os.close(key_write)
-        with os.fdopen(key_read, encoding="utf-8") as told:
-            key = told.readline().rstrip("\n")
-    if key:
-        SAVED_KEYS[reader] = key
+    result = run_status_line(folder, env, json.dumps(payload))
     if result.returncode:
         return {"type": "text", "children": ["Status line unavailable"]}
-    tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [
+    return {"type": "col", "props": {"gap": 0}, "children": [
         styled_row(row) for row in result.stdout.rstrip("\n").split("\n")
     ]}
-    if inputs:
-        LAST_FOOTERS[reader] = (inputs, tree)
-    return tree
 
 
 def respond(method: str, params: dict[str, object]) -> dict[str, object]:
@@ -239,26 +202,27 @@ def respond(method: str, params: dict[str, object]) -> dict[str, object]:
 
 
 def main() -> None:
-    for line in sys.stdin.buffer:
-        reply: dict[str, object] = {"jsonrpc": "2.0", "id": None}
-        try:
-            request = fields(cast(object, json.loads(line)))
-            method = request.get("method")
-            if not isinstance(method, str):
-                reply["error"] = {"code": -32600, "message": "Invalid request"}
-            elif "id" not in request:
-                continue
-            else:
-                reply["id"] = request["id"]
-                reply["result"] = respond(method, fields(request.get("params")))
-        except json.JSONDecodeError:
-            reply["error"] = {"code": -32700, "message": "Parse error"}
-        except KeyError:
-            reply["error"] = {"code": -32601, "message": "Method not found"}
-        except ValueError:
-            reply["error"] = {"code": -32602, "message": "Invalid parameters"}
-        print(json.dumps(reply), flush=True)
+    line = sys.stdin.buffer.readline()
+    reply: dict[str, object] = {"jsonrpc": "2.0", "id": None}
+    try:
+        request = fields(cast(object, json.loads(line)))
+        method = request.get("method")
+        if not isinstance(method, str):
+            reply["error"] = {"code": -32600, "message": "Invalid request"}
+        elif "id" not in request:
+            return
+        else:
+            reply["id"] = request["id"]
+            reply["result"] = respond(method, fields(request.get("params")))
+    except json.JSONDecodeError:
+        reply["error"] = {"code": -32700, "message": "Parse error"}
+    except KeyError:
+        reply["error"] = {"code": -32601, "message": "Method not found"}
+    except ValueError:
+        reply["error"] = {"code": -32602, "message": "Invalid parameters"}
+    print(json.dumps(reply), flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    # Existing Codex registrations start this module with runpy.
+    os.execlp("sh", "sh", str(Path(__file__).with_suffix(".sh")), sys.executable)
