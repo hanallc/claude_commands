@@ -1504,6 +1504,7 @@ class StudioRowFacts(TypedDict):
     replies: list[tuple[str, str, str, str]]
     search_words: NotRequired[tuple[str, str]]
     feedback_recovery: NotRequired[bool]
+    closed_import: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -1903,6 +1904,20 @@ def _import_stamps(index: Path, _revision: record_store.FileStamp) -> dict[str, 
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         # An unavailable index costs a full scan. It cannot hide a List row.
         return {}
+
+
+def closed_import(item: ListItem) -> bool:
+    return item.state is ItemState.CLOSED and bool(item.log) and item.log[0].source == CLOSED_IMPORT_SOURCE
+
+
+def projected_import(keeper: staff.StaffId, identity: str, facts: StudioRowFacts) -> bool:
+    if "closed_import" in facts:
+        return facts["closed_import"]
+    # Older projections use the stamp from the original import.
+    folder = list_records.list_folder_identity(keeper)
+    index = _closed_import_index(folder)
+    stamp = _import_stamps(index, record_store.file_stamp(index)).get(identity + ".md")
+    return stamp is not None and stamp == record_store.file_stamp(folder / (identity + ".md"))
 
 
 type DeferredImports = dict[staff.StaffId, list[str]]

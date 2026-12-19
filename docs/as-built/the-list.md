@@ -437,3 +437,10 @@ The hook has no delivery implementation yet.
 Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
 
 The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
+
+## Closed imports
+
+Studio shows the saved verdict and the available fields from each live review on an imported Closed item.
+It skips deleted proposals and changes.
+When Studio hides Closed items, the page omits the list of import keys.
+An old link requests only its item.
