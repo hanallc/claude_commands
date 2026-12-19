@@ -3571,6 +3571,35 @@ class LedgerTests(CostFixture):
         write_text_atomic(staging / 'charges' / bill_path.name, bill_path.read_text())
         return book, request, ended, bill
 
+    def test_queue_spending_reads_only_changed_ledger_files(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        history = book.directory / ledger.GATE_BOOKING_HISTORY_NAME
+        document = ledger.mapping(cast(object, json.loads(book.path.read_bytes())))
+        _ = document.pop('shared_resources', None)
+        write_text_atomic(book.path, json.dumps(document))
+
+        def check(shift: int) -> str:
+            reader = ledger.GateSpendingReader(book.directory)
+            preview = replace(request, at=request.at + shift, expires=request.expires + shift)
+            with reader.locked_snapshot() as snapshot:
+                return reader.gate_booking_refusal(snapshot, self.settings, preview, ledger_locked=True)
+
+        self.assertEqual(check(0), '')
+        with (mock.patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opens,
+              mock.patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connections):
+            self.assertEqual(check(1), '')
+            self.assertEqual(sum(call.args[0] == book.path for call in opens.call_args_list), 0)
+            self.assertEqual(sum(history.name in str(cast(object, call.args[0])) for call in connections.call_args_list), 0)
+
+            with closing(sqlite3.connect(history)) as db, db:
+                db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', '8') "
+                           + 'WHERE attempt = ?', (ended.attempt,)).close()
+            self.assertEqual(check(2), 'daily_limit')
+            self.assertEqual(sum(call.args[0] == book.path for call in opens.call_args_list), 0)
+        document['last_booking_number'] = 0
+        write_text_atomic(book.path, json.dumps(document))
+        self.assertEqual(check(3), '')
+
     def test_compact_availability_reuses_totals_until_its_inputs_change(self) -> None:
         book, request, ended, bill = self.compact_availability_fixture()
         staging = book.directory
