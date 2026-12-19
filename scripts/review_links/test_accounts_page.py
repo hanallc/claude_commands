@@ -13,6 +13,7 @@ import html
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import io
+from importlib import import_module
 from io import StringIO
 import json
 import os
@@ -480,33 +481,58 @@ class MovesBoardTests(unittest.TestCase):
                 self.assertIn(f'<td class="left">{name}</td><td class="left"><strong>Moved and running on claude4.</strong>', view)
             self.assertEqual(view.count("Resume message delivery is unknown."), 4)
 
-    def test_late_resume_receipt_removes_only_the_delivery_warning(self) -> None:
+    def _unconfirmed_move(self) -> tuple[moves.TrackedMove, str, str]:
         start = datetime.fromisoformat("2026-12-19T08:52:55+07:00")
         session = str(uuid4())
-        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture.jsonl"
-        _ = self.enterContext(patch("scripts.lib.transcripts.claude_transcript_candidates", return_value=(path,)))
         message = '<system-reminder source="script">\nResume the move.\n</system-reminder>'
         command = stop_resume._resume_send_command(session, message)  # pyright: ignore[reportPrivateUsage]
         row = moves.MoveMemberProgress(moves.MoveMember("staff-id", "linus/builds/aws"),
             moves.MemberMoved(start + timedelta(seconds=22), timedelta(seconds=20), target="claude4"),
             resume_command=command, resume_message=moves.MoveResumeMessage.UNCONFIRMED)
         move = replace(move_progress_fixture(), started=start, target="claude4", members=(row,))
-        now = start + timedelta(seconds=147)
+        record = moves.TrackedMove(move, moves.ClaimOwner(21, "start"), start + timedelta(seconds=147))
+        moves.finish_move_progress(record)
+        return record, session, message
 
-        def record(at: datetime, text: str) -> str:
-            return json.dumps({"type": "user", "isMeta": True, "sessionId": session, "timestamp": at.isoformat(),
-                               "message": {"content": text}}) + "\n"
-
-        _ = path.write_text(record(start - timedelta(minutes=1), message) + record(now, "Another message."))
-        self.assertIn("delivery is unknown", accounts_page.moves_board((move,), now, timezone.utc))
+    def test_late_resume_receipt_updates_the_move_before_the_page_reads_it(self) -> None:
+        record, session, message = self._unconfirmed_move()
         stamped = message.replace("\n", "\nSender native id: unavailable\nShown sender: shutdown\nSent: 08:54 +07\n", 1)
-        for text in (stamped, message):
-            _ = path.write_text(record(now, "From shutdown\n" + text))
-            for view in (accounts_page.moves_board((move,), now, timezone.utc), accounts_page.moves_dialog((move,), timezone.utc)):
-                self.assertIn("linus/builds/aws", view)
-                self.assertIn("Moved and running on claude4.", view)
-                self.assertNotIn("delivery is unknown", view)
-                self.assertNotIn("needs attention", view)
+        prompt = f'<cross-session-message from="uds:/fixture" from-name="shutdown">\n{stamped}\n</cross-session-message>'
+        hook = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
+        payload = json.dumps({"session_id": session, "prompt": prompt})
+        with (patch("sys.stdin", StringIO(payload)), patch.object(hook, "_record_activity"),
+              patch("scripts.hooks.conversation_pause.session_staff", return_value=staff.StaffSnapshot(()))):
+            cast(Callable[[], None], getattr(hook, "main"))()
+        saved = moves.read_tracked_move(record.progress.batch_id)
+        self.assertIs(saved.progress.members[0].resume_message, moves.MoveResumeMessage.DELIVERED)
+        self.assertEqual(saved.progress.members[0].resume_command, "")
+        self.assertEqual(saved.ended, record.updated)
+        for view in (accounts_page.moves_board((saved.progress,), record.updated, timezone.utc),
+                     accounts_page.moves_dialog((saved.progress,), timezone.utc)):
+            self.assertIn("linus/builds/aws", view)
+            self.assertIn("Moved and running on claude4.", view)
+            self.assertNotIn("delivery is unknown", view)
+            self.assertNotIn("needs attention", view)
+
+    def test_batch_writer_preserves_a_receipt_from_the_destination_session(self) -> None:
+        record, session, message = self._unconfirmed_move()
+        moves.record_resume_delivery(str(uuid4()), message)
+        moves.record_resume_delivery(session, "A different message")
+        saved = moves.read_tracked_move(record.progress.batch_id)
+        self.assertIs(saved.progress.members[0].resume_message, moves.MoveResumeMessage.UNCONFIRMED)
+        moves.record_resume_delivery(session, message)
+        moves.finish_move_progress(record)
+        saved = moves.read_tracked_move(record.progress.batch_id)
+        self.assertIs(saved.progress.members[0].resume_message, moves.MoveResumeMessage.DELIVERED)
+        self.assertEqual(saved.progress.members[0].resume_command, "")
+
+    def test_no_delivery_keeps_the_warning_without_a_transcript_read(self) -> None:
+        record, _, _ = self._unconfirmed_move()
+        saved = moves.read_tracked_move(record.progress.batch_id)
+        with patch("scripts.lib.transcripts.claude_transcript_candidates", return_value=()) as lookup:
+            view = accounts_page.moves_board((saved.progress,), record.updated, timezone.utc)
+            self.assertIn("Resume message delivery is unknown.", view)
+            lookup.assert_not_called()
 
     def test_saved_unconfirmed_resume_message_keeps_the_member_in_the_running_count(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
