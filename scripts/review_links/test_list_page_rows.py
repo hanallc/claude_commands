@@ -54,7 +54,141 @@ REFUSE_REVIEW = r"""
 """
 
 
+HOLD_REVIEW_REFRESH = r"""
+ const original=window.fetch;
+ let posts=0,release,requested;
+ const refreshing=new Promise(resolve=>requested=resolve);
+ const held=new Promise(resolve=>release=resolve);
+ window.fetch=async(path,options={})=>{
+  if(options.method==='POST'){
+   posts++;
+   return save(path,options);
+  }
+  if(posts && replacement(new URL(path,location.href))){
+   requested();
+   await held;
+  }
+  return original(path,options);
+ };
+ const checkSaved=async(card,button)=>{
+  button.click();
+  await refreshing;
+  try{
+   check(card.isConnected && !card.getClientRects().length,'The old card stays hidden during the read.');
+   button.click();
+   check(posts===1,'A second press cannot repeat the save.');
+  }finally{release();}
+  await until(()=>!card.isConnected);
+ };
+"""
+
+
 class ListPageTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_verdict_stays_hidden_until_the_new_card_arrives(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with self.studio_linked_changes_fixture():
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await ready(()=>thumb(1,'works'),'the Works button');
+ const replacement=url=>url.pathname===location.pathname && !url.search;
+ const save=(path,options)=>original(path,options);
+""" + HOLD_REVIEW_REFRESH + r"""
+ await checkSaved(change(1),thumb(1,'works'));
+ await until(()=>thumb(1,'works')?.getAttribute('aria-pressed')==='true');
+ check(change(1).getClientRects().length,'The refreshed change shows the saved verdict.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_question_stays_hidden_until_the_new_form_arrives(self) -> None:
+        _ = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(r"""
+ await openRow(row(1));
+ const ask=()=>recordDetails(row(1)).querySelector('[data-studio-question-card] [value="question"]');
+ await until(ask);
+ const replacement=url=>url.searchParams.has('body');
+ const save=()=>Response.json({answer:'question',words_saved:true});
+""" + HOLD_REVIEW_REFRESH + r"""
+ const button=ask(),form=button.form;
+ form.elements.feedback.value='Can the wide layout fit?';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ await checkSaved(form,button);
+ await until(()=>ask()?.getClientRects().length);
+ check(ask().form!==form,'The new form replaces the submitted form.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_failed_title_save_restores_the_editor_after_the_row_reopens(self) -> None:
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ const toggle=()=>row.querySelector('.list-toggle').click();
+ const editor=()=>row.querySelector('[data-title-editor]');
+ const title=()=>row.querySelector('[data-label="Item"] strong').textContent;
+ const before=title(),draft='  Keep my draft  ';
+ row.querySelector('[data-edit-title]').click();
+ const old=editor();
+ old.elements.title.value=draft;
+ old.requestSubmit();
+ toggle();
+ check(!old.isConnected && !recordIsOpen(row),'Closing removes the submitted editor.');
+ finishPost({reason:'Disk full.'});
+ await changed(()=>title()===before);
+ toggle();
+ await changed(()=>editor() && !editor().hidden);
+ check(editor()!==old && editor().elements.title.value===draft,'The new editor shows the exact draft.');
+ const error=row.querySelector('[data-title-error]');
+ check(!error.hidden && error.textContent==='Disk full.','The reopened editor shows its own failure.');
+ editor().querySelector('[data-cancel-title]').click();
+ toggle();toggle();
+ check(editor().hidden,'Cancel removes the failed draft.');
+""", reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_for_you_keeps_each_go_and_no_refusal_on_its_card(self) -> None:
+        rows = tuple(for_you.ForYouRow(f"list-go/{MORTY.id}/L{number}/ask{number}", "action", f"Request {number}",
+                                       "", "", "", MORTY.id, "Check the request.", "", "", "open", "automatic", "",
+                                       question_href=f"/console/list.html#item=L{number}") for number in (1, 2))
+        with patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot(rows, ())):
+            markup = for_you_page.render().decode()
+        self.browser_actions(markup, "", r"""<script>
+(async()=>{
+ const errors=[];
+ try{
+  const replies=new Map();
+  window.fetch=(path,options)=>new Promise(resolve=>replies.set(path,resolve));
+  const cards=[...document.querySelectorAll('[data-action^="list-go/"]')];
+  const paths=['/console/list-go','/console/list-go-no'];
+  for(const [index,card] of cards.entries()){
+   const [,keeper,id,ask]=card.dataset.action.split('/');
+   const detail={path:paths[index],body:new URLSearchParams({keeper,id,ask}).toString()};
+   bugDialog.showModal();
+   bugFrame.dispatchEvent(new CustomEvent('studio-go',{cancelable:true,detail}));
+   if(!card.hidden) throw new Error('The press must hide its own card.');
+  }
+  for(const index of [1,0]){
+   const card=cards[index];
+   const returned=new Promise(resolve=>{
+    const observer=new MutationObserver(()=>{if(!card.hidden){observer.disconnect();resolve();}});
+    observer.observe(card,{attributes:true});
+   });
+   replies.get(paths[index])(Response.json({reason:'Failure '+index},{status:400}));
+   await returned;
+  }
+  for(const [index,card] of cards.entries()){
+   const notice=card.querySelector('[role="alert"]');
+   if(!notice?.getClientRects().length || !notice.textContent.startsWith('Not sent: Failure '+index))
+    errors.push('The failure must stay on card '+index);
+  }
+  if(!document.querySelector('[data-for-you-notice]').hidden) errors.push('The shared notice must stay empty.');
+ }catch(error){errors.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';
+ result.textContent=JSON.stringify(errors);
+ document.body.append(result);
+})();
+</script>""")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_refused_schedule_actions_keep_the_instruction(self) -> None:
         start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Check the time.")

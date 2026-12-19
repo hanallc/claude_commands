@@ -7940,7 +7940,8 @@ function bindLinkedChange(card,view){
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
    finished:()=>{
     saving--;
-    hold.restore();
+    // saveReviewAction restores the controls on failure or Undo. Only a fresh card can submit after success.
+    if(hold.pending) return refreshAfterListSave(refresh);
     delete card.dataset.changeSaving;
     setCardSubmitting(form,false);
     form.syncSendLabels?.();
@@ -8309,7 +8310,7 @@ function bindStudioQuestion(item,card,form,view){
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
     if(action==='answer' && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
    },
-   saved:()=>{},
+   saved:()=>closes ? undefined : loadStudioQuestion(item,card,view),
    refused:()=>{},
    failed:refuse,unconfirmed:reason=>showNotice('Not saved: '+reason),
    undone:message=>{
@@ -8326,10 +8327,9 @@ function bindStudioQuestion(item,card,form,view){
     view.preserveRecordRowTop(()=>{
      if(saved && closes){
       view.closeCard(key,{focusShow:true});
-     }else if(form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
+     }else if(!saved && form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
      view.applyAction();
     });
-    if(saved && action==='question') void loadStudioQuestion(item,card,view);
     refreshAfterListSave(saved);
    },
   });
@@ -11043,7 +11043,7 @@ function studioReviewCard(link,row){
  if(row.dataset.key && (copy || !marked)) query.set('list-item',row.dataset.key);
  return new URL(studioCardPath+'?'+query,location.href).href;
 }
-const titleSaves=new Set();
+const titleSaves=new Set(),failedTitles=new Map();
 function setTitleText(title,text){
  const pencil=title.closest('[data-title-line]')?.querySelector('[data-edit-title]');
  if(!pencil){title.textContent=text;return;}
@@ -11067,6 +11067,7 @@ function mountTitleControls(item){
  title.before(controls);
  controls.querySelector('[data-title-line]').prepend(title);
  setTitleText(title,title.textContent);
+ if(failedTitles.has(item.dataset.key)) showTitleEditor(pencil);
 }
 function unmountTitleControls(item){
  const controls=item.querySelector('[data-title-controls]');
@@ -11077,6 +11078,7 @@ function unmountTitleControls(item){
 }
 function resetTitleEditor(form,focus=false){
  if(!form || form.hidden) return;
+ if(focus) failedTitles.delete(recordFromDetail(form).dataset.key);
  form.removeAttribute('data-send-pending');
  form.hidden=true;
  const line=form.previousElementSibling;
@@ -11103,7 +11105,13 @@ function showTitleEditor(button){
    refreshAfterListSave(false);
   }
  };
- input.value=line.querySelector('strong').textContent;
+ const failed=failedTitles.get(item.dataset.key);
+ input.value=failed?.draft ?? line.querySelector('strong').textContent;
+ if(failed){
+  form.nextElementSibling.textContent=failed.message;
+  form.nextElementSibling.hidden=false;
+  input.oninput=()=>{failed.draft=input.value;};
+ }
  line.hidden=true;
  form.hidden=false;
  reachTitleEditor(form);
@@ -11156,6 +11164,8 @@ async function submitTitleEditor(form){
  if(!title){error.textContent='Enter a title.';error.hidden=false;input.focus();return;}
  if(before===title){resetTitleEditor(form,true);refreshAfterListSave(false);return;}
  error.hidden=true;
+ failedTitles.delete(key);
+ const draft=input.value;
  const sort=JSON.parse(item.dataset.sortValues)[4];
  form.setAttribute('data-send-pending','');
  form.previousElementSibling.hidden=false;
@@ -11173,13 +11183,12 @@ async function submitTitleEditor(form){
     }catch{return false;}
    },failure:'Could not restore the title.'});
  }catch(reason){
-  if(item.querySelector('[data-label="Item"] strong').textContent===title) showListTitle(key,before,sort);
+  const current=activeListCard()?.item?.dataset.key===key ? activeListCard().item : rowIn(content,key);
+  if(current?.querySelector('[data-label="Item"] strong')?.textContent===title) showListTitle(key,before,sort);
+  failedTitles.set(key,{draft,message:reason.message});
   form.removeAttribute('data-send-pending');
-  form.previousElementSibling.hidden=true;
-  form.hidden=false;
-  reachTitleEditor(form);
-  error.textContent=reason.message;error.hidden=false;
-  if(item.isConnected && !item.hidden) input.focus({preventScroll:true});
+  const pencil=current?.querySelector('[data-edit-title]');
+  if(pencil && recordIsOpen(current)) showTitleEditor(pencil);
  }
 }
 document.addEventListener('submit',event=>{

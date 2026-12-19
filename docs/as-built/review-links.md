@@ -3236,6 +3236,9 @@ A failed request restores the item with the failure message and the draft.
 - Title and description edits show the new text. A failure opens the editor with the draft.
 - Sequence edits show the new number or wait. A failure restores the controls.
 
+After a linked change or Studio question saves, the old controls stay inactive until the new content arrives.
+If a title save fails after you close the row, the editor shows your draft and the error when you reopen it.
+
 The server still controls the Undo period. A second press during the same save sends no duplicate request.
 
 #### Asks for nate's Go
@@ -3263,6 +3266,7 @@ A Go or No press removes the request and updates the count before the server ans
 For you opens Studio for a `list-go` row. For you takes the matching request and closes the dialog.
 Both pages use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the request and shows “Not sent: <reason>”.
+For you keeps each save failure on its own request card.
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server tells the team to drop the step. If the request has no team, the server tells the target.

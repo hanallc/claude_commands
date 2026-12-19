@@ -2118,6 +2118,7 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  return {
   post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
    releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
+  get pending(){return held || Boolean(preview);},
   preview:(node=card)=>{
    preview=node;
    node.setAttribute('data-send-pending','');
