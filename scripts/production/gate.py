@@ -2606,6 +2606,17 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                selected: AllModules | SelectedModules | NamedModules = ALL_MODULES,
                imports: tuple[str, ...] = (),
                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT) -> GateRun:
+    if (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
+            and isinstance(selected, SelectedModules)
+            and selected.paths == ("scripts/direct/test_verify_doc_checkout.py",)):
+        print("L643 AWS module_cost start", flush=True)
+        result = subprocess.run([
+            sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[3]); from scripts.test_times.module_cost import box_cost; box_cost()",
+            str(suite_location.path), "--tree", str(repo), "--tests", "20", "--commands", "30",
+            "direct/test_verify_doc_checkout.py",
+        ], cwd=repo, stdout=sys.stdout, stderr=sys.stderr, check=False)
+        print("L643 AWS module_cost exit", result.returncode, flush=True)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
                            mode=mode, machine=machine, suite_location=suite_location, local_grant=local_grant,
