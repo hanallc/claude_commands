@@ -19,11 +19,15 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import change_review, checkpoint_gate, merge_checkpoint, staff
 from scripts.production.checkpoint_run_test_support import (
     GROUP_MAIN as GROUP_MAIN, GROUP_X as GROUP_X, GroupBatchFixture as GroupBatchFixture,
-    GroupGateCall as GroupGateCall, MergeCheckpointBatchFixture, VALIDATION_STUB, setUpModule as setUpModule,
+    GroupGateCall as GroupGateCall, MergeCheckpointBatchFixture, VALIDATION_STUB,
 )
-from scripts.production.merge_checkpoint_test_support import STUB
+from scripts.production.merge_checkpoint_test_support import STUB, configure_test_environment
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
+
+
+def setUpModule() -> None:
+    configure_test_environment()
 
 
 @final

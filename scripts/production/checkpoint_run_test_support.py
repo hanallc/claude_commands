@@ -3,41 +3,61 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, NamedTuple, cast, final, override
+from typing import ClassVar, NamedTuple, Never, TextIO, cast, final, override
 from unittest import mock
 from unittest.mock import Mock, patch
 import argparse
+import fcntl
+import gettext
+import importlib
 import json
+import linecache
+import locale
 import multiprocessing
 import os
+import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+import traceback
+import unittest
+import zoneinfo
 
-from scripts.agents import remote
+from scripts.agents import pane_record, remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_client, admission_wire, placement
 from scripts.build_targets import gate_targets
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, code_pin, process_group
+from scripts.herdr import pane_launch
+from scripts.lib import (
+    build_folders, code_pin, conf, conf_reads, file_lock, folder_publication, main_push_lock, names as runtime_names,
+    process_group, step_report, unit_runs,
+)
 from scripts.lib.checkout_test_support import copy_test_runner, write_stdlib_tool
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_supervisor import run as managed_run
+from scripts.lib.testing_marker import TEST_RUN_FOLDER_ENV
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.message import process_table
 from scripts.production import (
-    change_review, checkpoint_gate, fast_track, land_queue, land_runs, list_records, merge_bisect,
-    merge_checkpoint, merge_group_record, merge_records, staff,
+    change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, land_queue,
+    delivery_store, land_runs, list_records, merge_bisect, merge_checkpoint, merge_group_record, merge_records,
+    production_doc, record_store, showrunners, staff, the_list, unit_lookup,
 )
+from scripts.review_links import image_store
 from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
-from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
+from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case, production_paths
 from scripts.production.gate_test_support import MergeGateFixture
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment,
@@ -48,8 +68,176 @@ from scripts.production.staff_test_support import (
 )
 
 
+_PUBLISHER = [sys.executable, "-I", "-B", merge_checkpoint.__file__, "--publish-review"]
+_REAL_RUN = subprocess.run
+_REAL_POPEN = subprocess.Popen
+_REAL_FSYNC = os.fsync
+_REAL_EXECV = os.execv
+_REAL_FLOCK = fcntl.flock
+# Save the publisher bindings before the CLI and the cases install their patches.
+_PUBLISHER_BINDINGS = tuple((module, cast(dict[str, object], vars(module).copy())) for module in (
+    merge_checkpoint, change_review, change_routing, merge_records, checkpoint_gate, step_report,
+    staff, production_doc, showrunners, unit_lookup, process_group, list_records, record_store,
+    delivery_store, image_store, conf, conf_reads, file_lock, main_push_lock, build_folders, the_list, process_table,
+    folder_publication, runtime_names, land_queue, pane_record,
+))
+# Both functools.cache and functools.lru_cache use this wrapper.
+_CACHE_TYPE = type(change_review.git_step_timeout)
+
+
+def _reset_publisher_runtime() -> None:
+    """Read time, locale and import settings again in the child."""
+    tempfile.tempdir = None
+    sys.path_importer_cache.clear()
+    importlib.invalidate_caches()
+    linecache.clearcache()
+    re.purge()
+    # Python starts in the C locale and selects LC_CTYPE from the environment.
+    _ = locale.setlocale(locale.LC_ALL, "C")
+    try:
+        _ = locale.setlocale(locale.LC_CTYPE, "")
+    except locale.Error:
+        pass  # An unavailable locale leaves LC_CTYPE at C.
+    # argparse uses gettext for its messages.
+    _ = gettext.textdomain("messages")
+    for name in ("_translations", "_localedirs"):
+        cast(dict[object, object], vars(gettext)[name]).clear()
+    time.tzset()
+    _ = sys.modules.pop("_strptime", None)
+    # A missing zone file can cause a search in the optional tzdata package.
+    for name in tuple(sys.modules):
+        if name == "tzdata" or name.startswith("tzdata."):
+            del sys.modules[name]
+    zoneinfo.reset_tzpath()
+    zoneinfo.ZoneInfo.clear_cache()
+
+
+def _reset_publisher() -> None:
+    """Restore the production functions and discard the parent process's cached reads and lock records."""
+    _reset_publisher_runtime()
+    for module, bindings in _PUBLISHER_BINDINGS:
+        vars(module).update(bindings)
+        for value in bindings.values():
+            if isinstance(value, _CACHE_TYPE):
+                value.cache_clear()
+    os.fsync = _REAL_FSYNC
+    os.execv = _REAL_EXECV
+    fcntl.flock = _REAL_FLOCK
+    subprocess.run = _REAL_RUN
+    subprocess.Popen = _REAL_POPEN
+    for module, names in (
+        (change_review, ("_COMMON_DIRS", "_MAIN_TIPS", "_MAIN_COMMITS")),
+        (conf, ("_repository_fixtures", "_reported_bad_edits")),
+        (record_store, ("_history_cache", "_question_encoding")),
+        (list_records, ("_decoded_items",)),
+        (the_list, ("feedback_claims", "_projection_rejections", "_decoded_projections", "_after_indexes")),
+        (staff, ("_PARSED", "_staff_lock_exports")),
+        (main_push_lock, ("_HELD_LOCKS",)),
+        (file_lock, ("_held",)),
+        (build_folders, ("_locks", "_lock_owners", "_unit_lock_claims", "_publication_indexes")),
+    ):
+        for name in names:
+            cast(dict[object, object] | set[object], vars(module)[name]).clear()
+    file_lock._inherited = None  # pyright: ignore[reportPrivateUsage]
+    conf_reads._read_log = None  # pyright: ignore[reportPrivateUsage]
+    _ = conf_reads.set_shift_read_log(os.environ.get(conf_reads.CONF_SHIFT_READ_LOG, ""))
+    folder_publication._publication_inherited_run = (  # pyright: ignore[reportPrivateUsage]
+        os.environ.get(folder_publication.GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_RUN_FOLDER_ENV))
+    process_table.PS = shlex.split(os.environ.get("PROCESS_TABLE_PS") or "ps -eo pid=,ppid=,comm=,args=")
+    pane_record.PROC = Path(os.environ.get("HERDR_PROC", "/proc"))
+    pane_record.RECORD_DIR = pane_launch.record_directory()
+    unit_runs.RUN_ROOT = Path(os.environ.get("SCRATCH_ROOT") or "/tmp/claude/scratch").parent / "unit"
+    unit_runs.FORMER_RUN_ROOT = unit_runs.RUN_ROOT.parent / "delegate"
+    unit_runs.ASTRA_RUN_ROOT = Path(os.environ.get("ASTRA_REVIEW_DIR") or "/tmp/claude/astra")
+    showrunners.SCRATCH_ROOT = Path(os.environ.get("SHOWRUNNER_SCRATCH_ROOT") or "/tmp")
+
+
+@dataclass
+class _Publisher:
+    """The parent watches the leader before it stops the group and reaps the child."""
+
+    pid: int
+    args: list[str]
+    returncode: int | None = None
+    stdin: None = None
+    stdout: None = None
+    stderr: None = None
+
+    def wait(self, timeout: float) -> int:
+        if self.returncode is None:
+            with process_group.watch_process_exit(self.pid, self.args) as await_exit:
+                await_exit(timeout)
+            _, status = os.waitpid(self.pid, 0)
+            self.returncode = os.waitstatus_to_exitcode(status)
+        return self.returncode
+
+
+def _publisher_child(command: list[str], stdin: TextIO, stdout: TextIO, stderr: TextIO,
+                     pass_fds: tuple[int, ...]) -> Never:
+    status = 1
+    try:
+        os.setsid()
+        for target, stream in enumerate((stdin, stdout, stderr)):
+            _ = os.dup2(stream.fileno(), target)
+        first = 3
+        for fd in sorted(set(pass_fds)):
+            os.closerange(first, fd)
+            os.set_inheritable(fd, True)
+            first = fd + 1
+        os.closerange(first, os.sysconf("SC_OPEN_MAX"))
+        sys.stdin = open(0, encoding="utf-8", closefd=False)
+        sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+        sys.stderr = open(2, "w", encoding="utf-8", buffering=1, closefd=False)
+        sys.argv = command[3:]
+        sys.dont_write_bytecode = True
+        _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+        for sig in (signal.SIGHUP, signal.SIGALRM, signal.SIGQUIT):
+            _ = signal.signal(sig, signal.SIG_DFL)
+        _reset_publisher()
+        with production_paths(os.environ):
+            status = Context().run(merge_checkpoint._publish_review_command, sys.argv[2:])  # pyright: ignore[reportPrivateUsage]
+    except BaseException:
+        traceback.print_exc()
+    finally:
+        try:
+            _ = sys.stdout.flush()
+            _ = sys.stderr.flush()
+        finally:
+            os._exit(status)
+
+
+class _CheckpointProcesses:
+    """Fork only the ordinary publisher. A fixture that installs other code needs exec."""
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(subprocess, name))
+
+    @staticmethod
+    def Popen(command: list[str], **options: object) -> object:
+        if command[:len(_PUBLISHER)] != _PUBLISHER:
+            return cast(Callable[..., object], subprocess.Popen)(command, **options)
+        assert options["start_new_session"] is True and options["text"] is True
+        _ = sys.stdout.flush()
+        _ = sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            _publisher_child(command, cast(TextIO, options["stdin"]), cast(TextIO, options["stdout"]),
+                             cast(TextIO, options["stderr"]), cast(tuple[int, ...], options["pass_fds"]))
+        return _Publisher(pid, command)
+
+
+def use_forked_publisher() -> None:
+    _ = unittest.enterModuleContext(patch.object(merge_checkpoint, "subprocess", _CheckpointProcesses()))
+
+
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
+
+
+def set_up_checkpoint_merge() -> None:
+    checkpoint_merge_test_support.setUpModule()
+    use_forked_publisher()
 
 
 def is_checkpoint_merge(arguments: tuple[str, ...]) -> bool:
