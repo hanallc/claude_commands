@@ -143,12 +143,12 @@ class CallSite:
         return f'{self.path}:{self.line}:{self.column + 1}'
 
 
-@lru_cache(maxsize=None)
+@lru_cache
 def source_path(filename: str) -> Path:
     return Path(filename).absolute().relative_to(SOURCE, walk_up=True)
 
 
-@lru_cache(maxsize=None)
+@lru_cache
 def source_positions(code: CodeType) -> tuple[tuple[int | None, int | None, int | None, int | None], ...]:
     return tuple(code.co_positions())
 
@@ -579,7 +579,6 @@ if linux:
     import gc, runpy, time
     host = runpy.run_path(sys.argv[4])
     home, paths_from_home = host['_load'](program)
-    from botocore import xform_name
     from botocore.exceptions import UnknownServiceError
 else:
     source = open(program).read()
@@ -614,11 +613,8 @@ for line in requests:
                 with open(os.path.join(paths[0], 'iam/2010-05-08/service-2.sdk-extras.json'), 'rb') as model:
                     key += (model.read(),)
             if key != previous:
-                gc.unfreeze()
                 driver = awscli.clidriver.create_clidriver(words)
-                _ = driver.arg_table
                 loader = driver.session.get_component('data_loader')
-                prepared = set()
                 loader.load_data_with_path('endpoints')
                 loader.load_data('partitions')
                 previous = key
@@ -636,17 +632,12 @@ for line in requests:
                     name = 's3'
                 else:
                     name = None
-                if name and name not in prepared:
-                    # The CLI uses hyphens. The client also needs Python names for every operation.
-                    model = loader.load_service_model(name, 'service-2')
-                    for api_name in model['operations']:
-                        xform_name(api_name)
-                    for kind in ('endpoint-rule-set-1', 'paginators-1'):
-                        try:
-                            loader.load_service_model(name, kind)
-                        except UnknownServiceError:
-                            pass
-                    prepared.add(name)
+                if name:
+                    loader.load_service_model(name, 'service-2')
+                    try:
+                        loader.load_service_model(name, 'endpoint-rule-set-1')
+                    except UnknownServiceError:
+                        pass
             # Keep the collector in each child from copying the parent's model pages.
             gc.freeze()
         if len(os.listdir('/proc/self/task')) != 1:
@@ -659,8 +650,6 @@ for line in requests:
                 replies.write(json.dumps(failure) + '\n')
                 replies.flush()
             continue
-        # This child exits after one call. It needs no cycle collection.
-        gc.disable()
         for value in paths_from_home:
             value.put(home, os.environ['HOME'])
         host['_start_logging']()
@@ -971,8 +960,6 @@ class RealAwsCliTests(unittest.TestCase):
                                          (real.returncode, real.stdout, real.stderr))
                 # On Linux a host runs the commands; elsewhere each command is a new process.
                 self.assertEqual(len(hosts.hosts), int(sys.platform == 'linux'))
-            for host in hosts.hosts:
-                host.replies.close()
 
     def driver_binary(self) -> str:
         binary = shutil.which('aws')
@@ -1074,10 +1061,9 @@ class RealAwsCliTests(unittest.TestCase):
             if CliDriver.available(binary):
                 # Contiguous batches keep commands for the same service together.
                 items = list(enumerate(commands))
-                workers = 3
-                size = max(1, (len(items) + workers - 1) // workers)
+                size = max(1, (len(items) + 3) // 4)
                 verdicts: list[str] = []
-                with ThreadPoolExecutor(max_workers=workers) as replays:
+                with ThreadPoolExecutor(max_workers=4) as replays:
                     batches = [replays.submit(replay_batch, binary, root, endpoint, items[start:start + size])
                                for start in range(0, len(items), size)]
                     for batch in batches:
