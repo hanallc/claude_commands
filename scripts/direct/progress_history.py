@@ -3476,7 +3476,7 @@ def load_events(event_types: Collection[str] = (), *,
     runs_dir = plan_history.history_root() / "runs"
     # A checkpoint read also reads the voids that cancel checkpoints.
     read_types = (*event_types, pass_recorder.CHECKPOINT_VOIDED) if "checkpoint" in event_types else tuple(event_types)
-    wanted = re.compile(r'"event_type"\s*:\s*"(?:' + "|".join(map(re.escape, read_types)) + r')"')
+    type_field = re.compile(r'"event_type"\s*:\s*"([a-zA-Z0-9_]+)"')
     if not runs_dir.exists():
         return events, ignored
     for path in sorted(runs_dir.glob("*.jsonl")):
@@ -3490,8 +3490,11 @@ def load_events(event_types: Collection[str] = (), *,
             continue
         run_events: list[dict[str, object]] = []
         for line in lines:
-            if event_types and not wanted.search(line):
-                continue
+            if event_types:
+                # Parse incomplete rows because they can hide a selected event.
+                field = type_field.search(line)
+                if field and field[1] not in read_types and line.find('"event_type"', field.end()) == -1:
+                    continue
             event = pass_recorder.json_object(line)
             if event is None or pass_recorder.integer(event.get("schema_version")) != pass_recorder.SCHEMA_VERSION:
                 ignored += 1
@@ -7363,13 +7366,26 @@ def _record_external_wait(args: argparse.Namespace, attribution: ResolvedCheckpo
     print(event["wait_id"])
 
 
+def _wait_file_version(path: Path) -> tuple[int, int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def _finish_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
     path = _external_wait_file()
     wait_id = pass_recorder.arg_string(args, "wait_id")
+    version = _wait_file_version(path)
+    wait = _waits_by_id(_external_wait_events()).get(wait_id)
+    if wait is not None and wait.get("event_type") == "wait_started":
+        _check_external_wait_run(wait)
     with _external_wait_lock():
-        wait = _waits_by_id(_external_wait_events()).get(wait_id)
+        if version is None or version != _wait_file_version(path):
+            wait = _waits_by_id(_external_wait_events()).get(wait_id)
         if wait is None:
             raise SystemExit("External wait was not recorded")
         if wait.get("event_type") == "wait_started":
