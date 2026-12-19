@@ -48,6 +48,7 @@ from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.herdr import pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
 from scripts.message import review_hold, send, send_later
@@ -2916,10 +2917,14 @@ subprocess.run(command, env=environment, check=True)
 print(detached_runs.prune_finished(path.parent))
 """
         # Bind the parent so that the test can detect removal of the outside folder itself.
-        result = subprocess.run([
-            bwrap, "--ro-bind", "/", "/", "--bind", str(external), str(external),
-            "--bind", str(self.session), str(self.session), sys.executable, "-c", script, str(child),
-        ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        command = [bwrap, "--ro-bind", "/", "/", "--bind", str(external), str(external),
+                   "--bind", str(self.session), str(self.session)]
+        for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
+            if log := os.environ.get(name):
+                folder = str(Path(log).absolute().parent)
+                command.extend(["--bind", folder, folder])
+        result = subprocess.run([*command, "--", sys.executable, "-c", script, str(child)],
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "['child']")
         self.assertIn(str(linked), result.stderr)
