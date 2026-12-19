@@ -7,6 +7,7 @@ from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
+import hashlib
 import io
 import json
 import os
@@ -528,6 +529,35 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), [f"BROADCAST_NOTICE={digest} session:first",
                                                         f"BROADCAST_NOTICE={digest} session:second"])
         self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER))))
+
+    def test_peer_exits_one_after_saving_a_failure_before_the_report(self) -> None:
+        self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]
+        run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        digest = hashlib.sha256(b"Report.").hexdigest()
+
+        def stop_peer(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] == "ssh" and "BROADCAST_NOTICE_ID=" in command[-1]:
+                identifier = command[-1].split("BROADCAST_NOTICE_ID=")[1].split()[0]
+                send.save_broadcast_failure("session:peer", "natedev", "Report.",
+                                            f"peer-report:broadcast:{identifier}:{digest}")
+                return subprocess.CompletedProcess(command, 1, "", "")
+            return run_process(command, **options)
+
+        path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        with patch.object(subprocess, "run", side_effect=stop_peer):
+            result, output, errors = self.run_main("--all", "Report.", here=False)
+        self.assertEqual((result, errors), (1, ""), output)
+        pending, = send.read_queue(path)
+        identifier = (pending["key"] or "").split(":")[-2]
+        with redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(broadcast.main(["--read-notices", identifier]), 0)
+        with (patch.object(peer_reach, "run", return_value=(0, report.getvalue(), "")),
+              patch.object(send, "keep_for_reader") as notice):
+            _ = send.recover_broadcast_notice(pending)
+            _ = send.recover_broadcast_notice(pending)
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[:3], ("mac session:peer", "natedev", "Report."))
+        self.assertFalse(send.read_queue(path))
 
     def test_one_reader_notice_per_body_lists_failures_on_both_machines(self) -> None:
         self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]

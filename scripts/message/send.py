@@ -1758,6 +1758,15 @@ def _new_queue_row(entry: QueuedMessage) -> ReadableQueueRow:
     return ReadableQueueRow(entry, (json.dumps(entry) + "\n").encode("utf-8"))
 
 
+def _insert_queue_entry(rows: list[QueueRow], entry: QueuedMessage) -> None:
+    insertion = len(rows)
+    while insertion and isinstance(rows[insertion - 1], QueueRowNeedsInspection):
+        insertion -= 1
+    if insertion == len(rows) and rows and not rows[-1].raw.endswith(b"\n"):
+        insertion -= 1
+    rows.insert(insertion, _new_queue_row(entry))
+
+
 def _matches_queued_key(entry: QueuedMessage, key: str,
                         recipient: StableRecipient | TransportQueueOwner, *, own_path: bool,
                         push: PushIdentity | None = None) -> bool:
@@ -1955,12 +1964,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         kept = [old for old in queues[0][1] if message.key is None
                 or isinstance(old, QueueRowNeedsInspection)
                 or not _matches_queued_key(old.message, message.key, recipient, own_path=True)]
-        insertion = len(kept)
-        while insertion and isinstance(kept[insertion - 1], QueueRowNeedsInspection):
-            insertion -= 1
-        if insertion == len(kept) and kept and not kept[-1].raw.endswith(b"\n"):
-            insertion -= 1
-        kept.insert(insertion, _new_queue_row(entry))
+        _insert_queue_entry(kept, entry)
         socket_failure = bounded_socket_fault(reason)
         if (attempted or socket_failure) and kept_after_busy:
             states = read_key_states(require_readable=True)
@@ -9563,7 +9567,7 @@ def save_broadcast_failure(targets: str, sender: str, body: str, receipt: str, *
             entry["kept_id"] = uuid.uuid4().hex
             entry["kept_notice_at"] = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
             path.parent.mkdir(parents=True, exist_ok=True)
-            rows.append(_new_queue_row(entry))
+            _insert_queue_entry(rows, entry)
         _write_queue(path, rows)
     review_hold.request_kept_delivery(PENDING_READER)
 

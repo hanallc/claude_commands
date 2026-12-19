@@ -1757,6 +1757,43 @@ class SendTests(SendFixture):
             delay.assert_not_called()
         self.assertEqual(errors.getvalue().splitlines().count("BROADCAST_NOTICE"), 2)
 
+    def test_broadcast_preserves_a_pending_row_without_a_final_newline(self) -> None:
+        path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        with mock.patch.object(review_hold, "request_kept_delivery"):
+            send.save_broadcast_failure("first", "job", "First.", "broadcast:one:first")
+            raw = path.read_bytes().rstrip(b"\n")
+            _ = path.write_bytes(raw)
+            send.save_broadcast_failure("second", "job", "Second.", "broadcast:one:second")
+        self.assertTrue(path.read_bytes().endswith(raw))
+        self.assertEqual([entry["text"] for entry in send.read_queue(path)], ["Second.", "First."])
+
+    def test_exhaustion_absence_and_delay_each_update_the_pending_broadcast(self) -> None:
+        path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        receipt = "broadcast:one:report"
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(send, "hand_off_kept", return_value=send.DirectorHandoff.NO_DIRECTOR),
+              mock.patch.object(send, "sustained_absence", return_value=True)):
+            send.save_broadcast_failure("first", "job", "Report.", receipt)
+            expected = ["first"]
+            for name, outcome in (("exhaustion", send.DeliveryLimitReached("retry", "Limit.")),
+                                  ("absence", send.KeptLookupMiss("retry", "Absent.")),
+                                  ("delay", None)):
+                self.session(name, name)
+                address = "session:" + name
+                identity = staff.StaffId(address)
+                send.enqueue(send.Message(address, "job", "", "Report.", None), "busy", send.now(),
+                             recipient=send.StableRecipient(address), kept_after_busy=True, broadcast_notice=receipt)
+                if outcome is None:
+                    with mock.patch.object(send, "now", return_value=send.now() + timedelta(days=1)):
+                        self.assertIsNone(send.check_kept_notices(send.kept_member(identity)))
+                else:
+                    with mock.patch.object(send, "_send_kept", return_value=outcome) as attempt:
+                        self.assertEqual(send.deliver_kept(identity), 0)
+                        attempt.assert_called_once()
+                expected.append(address)
+                pending, = send.read_queue(path)
+                self.assertEqual(pending["summary"], ", ".join(expected))
+
     def test_stopped_broadcast_reports_both_failures_once_after_the_deadline(self) -> None:
         self.outcome = send.RecipientNotReached("failed", "Cannot prepare the relay.")
         reader = self.staff_rows["id-1"]

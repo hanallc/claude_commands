@@ -49,6 +49,7 @@ AGENTS = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
 UNPAUSE_WHY = "nate announced an unpause"
 RETRY_LINE = "Retry with: "
 PEER_NOTICE = "BROADCAST_NOTICE="
+PEER_REPORT_END = "BROADCAST_REPORT_END="
 PEER_RETRY_PROOF = "BROADCAST_RETRYABLE="
 USAGE = ("usage: broadcast.py [--here] [--announcement [--unpause]] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
          + " | --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...")
@@ -1148,11 +1149,20 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         deliveries.append(Delivery(PeerOutput(origin, line, receipt), outcome, ""))
     if announcement:
         deliveries.append(Delivery(PeerAnnouncementSent(host, sent), "no live session", ""))
+    complete = False
     for line in stderr.splitlines():
+        if notice_id and line == PEER_REPORT_END + notice_id:
+            complete = True
+            continue
         if not peer_id or line != PEER_RETRY_PROOF + peer_id:
             deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
     if returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
         deliveries.append(_machine_not_sent(host, f"exit {returncode}", message_kind))
+    if returncode != 0 and notice_id and not complete:
+        # A peer can stop after it saves a failure and before it prints the report.
+        first = deliveries[0]
+        assert isinstance(first.recipient, PeerOutput)
+        deliveries[0] = first._replace(recipient=replace(first.recipient, recover_notices=True))
     return deliveries
 
 
@@ -1299,6 +1309,7 @@ def _orchestrate(
         else:
             for line in lines:
                 print(line, file=sys.stderr)
+            print(PEER_REPORT_END + notice_id, file=sys.stderr)
             failures.clear()
     for body, addresses in failures.items():
         from scripts.message import send as message_send
