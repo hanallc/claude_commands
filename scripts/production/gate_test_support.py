@@ -67,6 +67,8 @@ def fixture_type_folders(suites: Sequence[str]) -> list[str]:
 
 GATE_TEST_SETTINGS = """# range: 1..
 gate_time_limit_factor=100
+# range: 1..
+whole_machine_jobs_per_cpu=1.0
 # whole: 0..
 memory_stop_reruns=1
 # whole: 0..

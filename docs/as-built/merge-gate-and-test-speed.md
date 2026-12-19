@@ -1008,8 +1008,18 @@ A failed delivery prints its cause. A test failure keeps its marker after a fail
 
 `SharedMachine` is the default and keeps the existing shared scheduling behavior.
 `HoldExemptNamedModuleMachine` uses shared scheduling and skips the build hold.
-`WholeMachine` uses one job per CPU and runs every discovered module without reruns.
-It uses no admission service, hold check, queue reservation, memory governor, CPU pool, systemd scope, or test ledger.
+`WholeMachine` multiplies the CPU count by `whole_machine_jobs_per_cpu` in `config/gate.conf`.
+The gate rounds the result down to a minimum of one job.
+The default factor of 1.0 permits one job per CPU.
+The full run uses every discovered module without reruns.
+It uses no admission service, hold check, queue reservation, CPU pool, systemd scope, or test ledger.
+At 1.0, the gate uses no aggregate memory limit.
+Above 1.0, the gate reads `MemAvailable` before each additional job.
+It subtracts the part of each reservation that the latest memory sample does not cover.
+A job that started after the sample keeps its full reservation.
+It adds 20% to the recorded peak or to the 640 MiB estimate when no module has history.
+If the next job cannot fit, it waits until enough memory is available or it can run alone.
+AWS records the job limit separately from the CPU count. Mac Linux records only the job limit.
 All three modes use the same launch loop, commands, test environments, module timeouts, tripwires, and process cleanup.
 `WholeMachine` prints each completed job's name, exit status, and seconds.
 `WholeMachine.module_seconds` supplies recorded times to `module_order`, which places unknown modules first, then measured modules from slowest to fastest.
