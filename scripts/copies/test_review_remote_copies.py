@@ -1329,6 +1329,7 @@ socket.gethostname = lambda: 'mirror-host'
 from scripts.mac_test import floor_claims
 
 case = Path(os.environ["REMOVAL_CASE"]).name
+advance = int(os.environ["REMOVAL_ADVANCE_SECONDS"])
 clock = time.monotonic
 read = floor_claims.claim_reader_reply
 
@@ -1336,13 +1337,12 @@ def timed_read(command, deadline):
     # Advance only the receiver clock. The caller and all children keep real time.
     remote = command[0] == "ssh"
     if case in ("partial", "exit") and not remote:
-        time.monotonic = lambda: clock() + 4
+        time.monotonic = lambda: clock() + advance
     result = read(command, deadline)
     if case == "combined" and not remote:
-        time.monotonic = lambda: clock() + 6
+        time.monotonic = lambda: clock() + advance
     if remote and case in ("record", "receipt"):
-        elapsed = 7 if case == "record" else 12
-        time.monotonic = lambda: clock() + elapsed
+        time.monotonic = lambda: clock() + advance
     return result
 
 floor_claims.claim_reader_reply = timed_read
@@ -1380,13 +1380,13 @@ os.execv(original, [original, *arguments])
         staff_file = Path(os.environ["STAFF_FILE"])
         # The combined case charges six seconds to the local read and nine to the remote read.
         # Each read fits alone. Together they exceed the shared 14 s deadline.
-        for name, receiver_seconds, started, refusal in (
-            ("combined", 14, "remote", "claim evidence unavailable"),
-            ("partial", 6, "local", "claim evidence unavailable"),
-            ("exit", 6, "local", "claim evidence unavailable"),
-            ("record", 11, "remote", "timed out acquiring lock"),
-            ("receipt", 17, "receipt", "staff remote deadline expired"),
-            ("fits", 15, "receipt", ""),
+        for name, receiver_seconds, advance, started, refusal in (
+            ("combined", 14, 6, "remote", "claim evidence unavailable"),
+            ("partial", 6, 4, "local", "claim evidence unavailable"),
+            ("exit", 6, 4, "local", "claim evidence unavailable"),
+            ("record", 11, 7, "remote", "timed out acquiring lock"),
+            ("receipt", 17, 12, "receipt", "staff remote deadline expired"),
+            ("fits", 15, 0, "receipt", ""),
         ):
             with self.subTest(wait=name):
                 _ = write_config_fixture(config, f"git_timeout_seconds={receiver_seconds + reply_reserve:g}\n")
@@ -1405,6 +1405,7 @@ os.execv(original, [original, *arguments])
                 lock_path = floor_claims.record_lock_path(tree)
                 hold = file_lock.exclusive(lock_path) if name == "record" else nullcontext()
                 with (mock.patch.dict(os.environ, {"REMOVAL_CASE": str(case),
+                                                  "REMOVAL_ADVANCE_SECONDS": str(advance),
                                                   "REMOVAL_STAFF_FILE": str(staff_file)}), hold):
                     before = time.monotonic()
                     error = None
@@ -1413,7 +1414,7 @@ os.execv(original, [original, *arguments])
                             copies.remove_remote_mirror(mirror, retirement=request)
                     except copies.CopyError as caught:
                         error = caught
-                    elapsed = time.monotonic() - before
+                    elapsed = time.monotonic() - before + advance
                 children = ", ".join(sorted(path.stem for path in case.glob("*.pid")))
                 diagnostic = f"{elapsed:.3f}s of {allowance}s; receiver result: {error}; children: {children}"
                 self.assertLess(elapsed, allowance, diagnostic)
