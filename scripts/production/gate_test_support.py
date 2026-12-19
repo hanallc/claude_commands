@@ -40,6 +40,7 @@ from scripts.lib import build_folders
 from scripts.lib.git_test_support import fixture_git_environment, write_fixture_git_config
 from scripts.lint import memory_admit, sweep
 from scripts.lint.memory_test_support import config_environment, fake_memory_readings, write_config_fixture
+from scripts.production.nightly_test_support import nightly_gate
 from scripts.production import change_review, gate, showrunners, staff, unit_lookup
 from scripts.production.checkpoint_gate import PromotionCiPolicy
 from scripts.production.change_review_test_support import fixture_list_items
@@ -90,6 +91,11 @@ def install_test_runner(checkout: Path) -> Path:
 
 def prepared_gate_main(arguments: Sequence[str]) -> int:
     """Run fixture suites on their private runner or supplied queue placement."""
+    with nightly_gate() if "--types-only" in arguments else contextlib.nullcontext():
+        return _prepared_gate_main(arguments)
+
+
+def _prepared_gate_main(arguments: Sequence[str]) -> int:
     if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
         return gate.main(arguments)
     if os.environ.get(admission_client.RESERVED_STEP_ENV) and "BUILDLOG_PLACEMENT_FILE" not in os.environ:

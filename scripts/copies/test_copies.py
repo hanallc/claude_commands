@@ -33,6 +33,7 @@ from textwrap import dedent
 from scripts.mac_test import floor_claims
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.lib import finished_output, removal_guard
+from scripts.production.nightly_test_support import nightly_cgroup
 from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 from scripts.worktree import worktrees
@@ -973,7 +974,7 @@ class RunCopyTests(unittest.TestCase):
             for command in (["cargo", "test"], [*script, "--promote-only", "--merge-branch", "fixture"],
                             [*script, "nightly-check"], [*script, "--types-only", "--merge-branch", "fixture"],
                             [*script, "--tests-only", "--help"]):
-                with (self.subTest(action=action, command=command), redirect_stderr(io.StringIO()) as errors,
+                with (self.subTest(action=action, command=command), nightly_cgroup(), redirect_stderr(io.StringIO()) as errors,
                       mock.patch.object(copies, "detach_run", return_value=None),
                       mock.patch.object(copies, "caller_owner", side_effect=copies.CopyError("reached copy")),
                       mock.patch.object(first_step, "gate_targets", side_effect=copies.CopyError("reached placement"))):
@@ -1121,8 +1122,38 @@ class TypeCheckVerbTests(unittest.TestCase):
         return cast(mock.MagicMock, nightly_run.tell_not_run)
 
     def type_check(self, *extra: str) -> int:
-        with redirect_stderr(io.StringIO()):
+        with nightly_cgroup(), redirect_stderr(io.StringIO()):
             return copies.main(["basedpyright", "--repo", str(self.source), "--production", "sdlc", *extra])
+
+    def assert_type_check_refused(self, arguments: list[str]) -> None:
+        from scripts.lib import process_stop
+
+        with (redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(process_stop, "cgroup_path", return_value=Path("/fixture/worker.service")) as path,
+              mock.patch.object(copies, "detach_run") as detach, mock.patch.object(nightly_run, "git") as git,
+              mock.patch.object(copies, "run_copy") as run):
+            self.assertEqual(copies.main(arguments), 2)
+            self.assertEqual(errors.getvalue(), "copies: a full type check runs only in the nightly check "
+                             + "(claude-nightly.service). Run basedpyright on your changed files.\n")
+            path.assert_called_once_with(os.getpid())
+            detach.assert_not_called()
+            git.assert_not_called()
+            run.assert_not_called()
+
+    def test_basedpyright_refuses_before_fetch_or_placement(self) -> None:
+        self.assert_type_check_refused(["basedpyright", "--repo", str(self.source), "--production", "fixture"])
+
+    def test_run_refuses_the_type_gate_before_detach_or_placement(self) -> None:
+        self.assert_type_check_refused(["run", "--repo", str(self.source), "--commit", "HEAD", "--", "./scripts/lib/py",
+                                        "scripts/production/gate.py", "--types-only", "--nightly-report",
+                                        "--merge-branch", "main"])
+
+    def test_nightly_run_accepts_the_type_gate(self) -> None:
+        with (nightly_cgroup(), mock.patch.object(copies, "detach_run", return_value=None),
+              mock.patch.object(copies, "run_copy", return_value=0) as run):
+            self.assertEqual(copies.main(["run", "--repo", str(self.source), "--commit", "HEAD", "--",
+                                          "./scripts/lib/py", "scripts/production/gate.py", "--types-only"]), 0)
+            run.assert_called_once()
 
     def test_scheduled_type_check_fetches_the_branch_and_enables_nightly_reporting(self) -> None:
         git = nightly_run.git
