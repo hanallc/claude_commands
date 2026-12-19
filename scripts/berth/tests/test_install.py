@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 from typing import override
 
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
 INSTALL_SCRIPT = Path(__file__).resolve().parents[1] / "install/install.sh"
 CHECK_MODULE = "berth.tests.check_installed_hooks"
 FAKE_CARGO = """#!/usr/bin/env bash
@@ -77,7 +79,7 @@ class InstallCheckTests(unittest.TestCase):
         if check_fails:
             environment["CHECK_FAILS"] = "1"
         return subprocess.run(["bash", str(self.installer), str(self.repository)], env=environment,
-                              capture_output=True, text=True, check=False, timeout=60)
+                              capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def test_install_runs_the_installed_hook_check_last(self) -> None:
         result = self.install(check_fails=False)
