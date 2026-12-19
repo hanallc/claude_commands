@@ -99,7 +99,7 @@ class ListPageTests(ListPageFixture):
  words.value='Keep this note.';words.dispatchEvent(new Event('input',{bubbles:true}));
  for(const action of ['unpause','tell']){
   submit(action);
-  check(action==='tell' ? !words.value : !row.getClientRects().length,action+' changes the item before the reply.');
+  check(!(action==='tell' ? words : row).getClientRects().length,action+' changes the item before the reply.');
   finishPost({reason:action+' failed.'});
   await changed(()=>row.getClientRects().length && row.textContent.includes(action+' failed.') && !form.dataset.sending);
   check(words.value==='Keep this note.' && !form.querySelector('[value="unpause"]').hidden,action+' keeps the paused draft.');
@@ -171,9 +171,9 @@ class ListPageTests(ListPageFixture):
  const delivered=document.querySelector('#filter-show-delivered'),mark=()=>delivered.querySelector('.new-mark');
  check(mark(),'The delivery starts with a mark.');
  delivered.click();delivered.click();
- check(!mark() && posts===1,'Two presses remove the mark and start one save.');
+ check(!mark()?.getClientRects().length && posts===1,'Two presses remove the mark and start one save.');
  reply();
- await changed(()=>mark() && !document.querySelector('#delivered-seen-failure').hidden);
+ await changed(()=>mark()?.getClientRects().length && !document.querySelector('#delivered-seen-failure').hidden);
 """, markup=markup, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -187,9 +187,9 @@ class ListPageTests(ListPageFixture):
   const count=requests.length;
   input.value='Keep this '+name;
   editor.requestSubmit();editor.requestSubmit();
-  check(editor.hidden && text.textContent===input.value && requests.length===count+1,name+' changes before one reply.');
+  check(!editor.getClientRects().length && text.getClientRects().length && text.textContent===input.value && requests.length===count+1,name+' changes before one reply.');
   finishPost({reason:'Disk full.'});
-  await changed(()=>!editor.hidden && !error.hidden);
+  await changed(()=>editor.getClientRects().length && !error.hidden);
   check(text.textContent===before && input.value==='Keep this '+name && error.textContent.includes('Disk full.'),
    name+' returns with the draft and the failure.');
   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));

@@ -6020,6 +6020,7 @@ overflow-wrap:anywhere;pointer-events:auto}
 .list-tag-notice button{border:none;background:none;color:var(--accent);font:inherit;cursor:pointer;padding:2px}
 [data-title-controls]{display:contents}
 [data-title-tail]{display:inline-block;max-width:100%;overflow-wrap:anywhere}
+#filter-show-delivered .new-mark[hidden]{display:none}
 [data-title-line] [data-edit-title]{display:none}
 [data-list-item]:not([data-state="Closed"]) .list-row.open [data-edit-title]{display:inline-flex;
 vertical-align:middle;align-items:center;justify-content:center;min-width:24px;min-height:24px;
@@ -7926,7 +7927,7 @@ function bindLinkedChange(card,view){
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
    sending:()=>{
     card.dataset.changeSaving='true';
-    hold.hide();
+    hold.preview();
     setCardSubmitting(form,true);quick.forEach(control=>control.disabled=true);
    },
    confirmedSave:result=>{
@@ -8302,7 +8303,7 @@ function bindStudioQuestion(item,card,form,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
-   sending:()=>{setCardSubmitting(form,true);hold.hide();},
+   sending:()=>{setCardSubmitting(form,true);hold.preview();},
    confirmedSave:result=>{
     saved=true;
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
@@ -8583,7 +8584,11 @@ function drawDeliveredMark(){
  const mark=button?.querySelector('.new-mark');
  const keys=unseenDeliveryKeys();
  if(keys.length){
-  if(!mark) button?.append(content.querySelector('[data-studio-delivery-news]').content.cloneNode(true));
+  if(mark) mark.hidden=false;
+  else button?.append(content.querySelector('[data-studio-delivery-news]').content.cloneNode(true));
+ }else if(mark && visibleUnseenDeliveries.some(key=>pendingDeliveries.has(key))){
+  // Keep the icon inside its button until the filter handles the click.
+  mark.hidden=true;
  }else mark?.remove();
  const notice=content.querySelector('#delivered-seen-failure');
  const failure=keys.find(key=>deliverySaveFailures.has(key));
@@ -9302,7 +9307,8 @@ function bindFeedbackForm(form,view=tableView){
    const stamp=draftStamp,sent=words.value;
    return {words:sent,clear:()=>clearSavedDraft(stamp,sent)};
   };
-  words.addEventListener('input',edit);until.addEventListener('input',edit);
+  words.addEventListener('input',()=>{words.removeAttribute('data-send-pending');edit();});
+  until.addEventListener('input',edit);
   const parkToggle=form.querySelector('[data-later-toggle]');
   const formatParkingTime=listPickerSummary(zone);
   if(scheduleEditor) bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'',
@@ -9514,11 +9520,10 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(hidden || rejectsRepair) view.applyAction();
    },{releaseAtUndoEnd:rejectsRepair});
-   // Keep the inline Tell editor available for a new draft until the Undo hold starts.
-   const inlineTell=action==='tell' && view===tableView;
-   if(inlineTell) words.value='';
+   // Hide the submitted words but keep the priority action available.
+   if(action==='tell' && view===tableView) hold.preview(words);
    else if(!changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
-      action==='unpause' || action==='works')) hold.hide();
+      action==='unpause' || action==='works')) hold.preview();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -9775,7 +9780,6 @@ function bindFeedbackForm(form,view=tableView){
      }
     });
    }catch(error){
-    if(inlineTell && !saved && draftStamp===stampAtSubmit && !words.value) words.value=attempt.words;
     stale=!currentRequest();
     refreshListToken=refused && error.message===listTokenRefusal;
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
@@ -11073,6 +11077,7 @@ function unmountTitleControls(item){
 }
 function resetTitleEditor(form,focus=false){
  if(!form || form.hidden) return;
+ form.removeAttribute('data-send-pending');
  form.hidden=true;
  const line=form.previousElementSibling;
  line.hidden=false;
@@ -11152,10 +11157,12 @@ async function submitTitleEditor(form){
  if(before===title){resetTitleEditor(form,true);refreshAfterListSave(false);return;}
  error.hidden=true;
  const sort=JSON.parse(item.dataset.sortValues)[4];
- resetTitleEditor(form,true);
+ form.setAttribute('data-send-pending','');
+ form.previousElementSibling.hidden=false;
  showListTitle(key,title,normalizeWords(title));
  try{
   const saved=await saveListTitle(key,form.dataset,before,title);
+  resetTitleEditor(form,document.activeElement===document.body || form.contains(document.activeElement));
   tableView.apply();
   if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
    restore:async()=>{
@@ -11167,6 +11174,7 @@ async function submitTitleEditor(form){
    },failure:'Could not restore the title.'});
  }catch(reason){
   if(item.querySelector('[data-label="Item"] strong').textContent===title) showListTitle(key,before,sort);
+  form.removeAttribute('data-send-pending');
   form.previousElementSibling.hidden=true;
   form.hidden=false;
   reachTitleEditor(form);

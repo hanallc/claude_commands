@@ -1000,7 +1000,7 @@ color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 font:15px/1.45 system-ui,sans-serif;color:var(--ink,CanvasText);
 border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
 .page-warning b{color:var(--warning);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
-[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
+[data-send-pending],[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
 .page-status>span:not(:first-child):not(.page-status-announcement)::before{content:'·';margin:0 10px;color:var(--ink-3)}
@@ -2098,8 +2098,11 @@ function setCardSubmitting(form,submitting,controls=form){
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
 function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
- let held=false,motion;
+ let held=false,motion,preview;
+ // Keep the row in its current filter until the server starts Undo.
  function setHeld(value,undoEnded=false){
+  preview?.removeAttribute('data-send-pending');
+  preview=null;
   if(held===value) return false;
   held=value;
   if(held && card.hasAttribute('data-list-item')){
@@ -2115,6 +2118,10 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  return {
   post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
    releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
+  preview:(node=card)=>{
+   preview=node;
+   node.setAttribute('data-send-pending','');
+  },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };

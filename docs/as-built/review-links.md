@@ -3226,7 +3226,7 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
-- Tell clears the submitted words in the table. A failure restores them unless you wrote a new draft.
+- Tell hides the submitted words in the table. The priority button stays available until Undo starts.
 - Ask, follow-up, Not fixed, Works, Unpause and conversion to a work item hide the item.
 - Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
 - A verdict, a check request, a question or feedback hides the linked change.
