@@ -2748,6 +2748,14 @@ def ready_investigations(owner: staff.StaffId, *, sources: list[Path] | None = N
                        datetime.now(zone))
 
 
+def next_item_text(item: ReviewItem) -> str:
+    """Keep the read command separate from the investigation title and answer."""
+    if isinstance(item.source, InvestigationSource):
+        record = item.source.record
+        return f"{item.text}\n  investigation.py read --owner {record.owner} --id {record.id}"
+    return item.text
+
+
 def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: staff.StaffSnapshot) -> tuple[str,list[urgency.Entry[str]]]:
     zone = user_zone()
     items = read_kind(ReviewType(kind),scope,members,below=below,show='open',zone=zone)
@@ -2770,7 +2778,7 @@ def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: st
     else:
         owner = scope if isinstance(scope,staff.StaffRow) else unit_lookup.doc_owner(scope,members)
         queue = urgency.scope_queue('investigation-'+owner.id,below)
-    return queue,[urgency.Entry(item.queue_key,item.text,item.urgency,item.times.filed.replace(tzinfo=None),
+    return queue,[urgency.Entry(item.queue_key,next_item_text(item),item.urgency,item.times.filed.replace(tzinfo=None),
         item.value,item.queue_after) for item in selected]
 
 

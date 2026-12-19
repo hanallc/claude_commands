@@ -333,8 +333,11 @@ class NextItemTests(unittest.TestCase):
                     with self.subTest(finding="F025", arguments=arguments):
                         code, output, error = run(*arguments)
                         self.assertEqual((code, error), (0, ""))
-                        self.assertEqual(output.splitlines()[:2],
-                                         ["investigation", "planner/"+ready.id+" Producer investigation"])
+                        self.assertEqual(output.splitlines(), [
+                            "investigation", "Producer investigation", "Read the producer log.", "",
+                            "Answer", "The producer answer is ready.",
+                            f"  investigation.py read --owner {producer.id} --id {ready.id}",
+                        ])
                 for kind in ("change", "proposal", "efficiency"):
                     with self.subTest(finding="F025", kind=kind):
                         self.assertEqual(run("show", "--kind", kind),

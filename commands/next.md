@@ -187,7 +187,8 @@ prints whom the answer goes to:
 ## investigation
 
 `/next investigation` reads answer-ready records through `review_items.py`.
-Show the question and answer, then record the user's read result with `investigation.py read --owner <owner> --id <id>`.
+Show the user the title, question and answer. Keep the final command line private.
+When the user marks the answer read, run `investigation.py read --owner <owner> --id <id>` with the supplied arguments.
 Open investigations wait for the owner and do not appear in `/next`.
 
 ## Review actions
