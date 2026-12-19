@@ -263,7 +263,9 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     with gate.gate_suite_target(args, Path.cwd(), target):
                         return interrupt()
 
-                with (mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True),
+                private_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(root),
+                               "UNIT_HISTORY_DIR": str(root / "history")}
+                with (mock.patch.dict(os.environ, private_env, clear=True),
                       mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(('natedev',), ())),
                       mock.patch.object(first_step, 'admitted_run', side_effect=admit),
                       mock.patch.object(treekey, 'tree_key', return_value='fixture-source'),

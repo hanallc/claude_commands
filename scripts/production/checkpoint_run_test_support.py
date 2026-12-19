@@ -1525,6 +1525,7 @@ class Killed(BaseException):
 
 
 class ReviewBaseline(NamedTuple):
+    uninterrupted: subprocess.CompletedProcess[str]
     snapshot: Path
     checkpoint: str
     review: Path
@@ -1607,8 +1608,11 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
 """))
         if baseline is None:
             uninterrupted = self.run_checkpoint(checkpoint).process
-            self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
-            baseline = ReviewBaseline(snapshot, checkpoint, review, review.read_bytes(),
+        else:
+            uninterrupted = baseline.uninterrupted
+        self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
+        if baseline is None:
+            baseline = ReviewBaseline(uninterrupted, snapshot, checkpoint, review, review.read_bytes(),
                                       self.git("rev-parse", "HEAD"), self.events("checkpoint-test"))
             cls.review_baseline = baseline
             cls.addClassCleanup(setattr, cls, "review_baseline", None)

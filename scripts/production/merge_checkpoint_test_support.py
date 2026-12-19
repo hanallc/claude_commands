@@ -401,7 +401,8 @@ class MergeCheckpointFixture(unittest.TestCase):
 
     def restore_fixture(self, snapshot: Path) -> None:
         """Restore the original absolute paths that Git stores for linked worktrees."""
-        shutil.rmtree(self.root)
+        with suppress(FileNotFoundError):
+            shutil.rmtree(self.root)
         _ = subprocess.run(["cp", "-a", "--", snapshot, self.root], check=True, timeout=TEST_HANG_GUARD_SECS)
         self.bind_fixture(self.root)
 
