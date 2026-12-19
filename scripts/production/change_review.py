@@ -50,7 +50,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum, StrEnum
-from functools import cache, cached_property, lru_cache
+from functools import cache, cached_property
 from hashlib import sha256
 from importlib import import_module
 from itertools import accumulate, combinations
@@ -5446,7 +5446,7 @@ type PreparedReviewedRanges = dict[Path, PreparedReviewedList]
 _prepared_reviewed_ranges: ContextVar[PreparedReviewedRanges] = ContextVar('prepared_reviewed_ranges')
 
 
-@lru_cache(maxsize=128)
+@record_store.newest_revision
 def _prepare_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> ReviewedRanges:
     ranges = _saved_reviewed_ranges(path, stamp)
     if isinstance(ranges, ReviewedRanges):

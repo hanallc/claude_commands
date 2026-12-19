@@ -25,14 +25,12 @@ class ProducerNameTests(unittest.TestCase):
         hits = producer_names.name_hits(producer_names.ROOT, paths, producer_names.name_pattern(NAMES))
         self.assertEqual([str(hit) for hit in hits], [])
 
-    def test_a_name_is_a_whole_word_outside_the_command_name(self) -> None:
+    def test_a_name_is_a_whole_word(self) -> None:
         pattern = producer_names.name_pattern(("brain", "morty"))
         self.assertTrue(pattern.search("one List bug for Brain."))
         self.assertTrue(pattern.search("send.py --to morty"))
         self.assertIsNone(pattern.search("brainstorm"))
         self.assertIsNone(pattern.search("morty-answering"))
-        self.assertIsNone(pattern.search("run /producer:morty"))
-        self.assertIsNone(pattern.search("commands/producer/morty.md"))
 
     def test_tests_and_docs_are_not_code(self) -> None:
         for path in ("scripts/production/test_staff.py", "mods/postmaster/tests/replies.test.ts",

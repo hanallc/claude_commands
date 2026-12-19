@@ -32,7 +32,6 @@ import re
 import sys
 from dataclasses import replace
 from datetime import date, datetime
-from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -117,7 +116,7 @@ def proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple
     return rows
 
 
-@lru_cache(maxsize=128)
+@record_store.newest_revision
 def _indexed_proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
     saved = record_store.load_review_source_index(path, IMPROVEMENT_INDEX, revision)
     if not isinstance(saved, record_store.ReviewSourceIndex):

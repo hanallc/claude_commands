@@ -80,8 +80,6 @@ that builds the wrong thing.
   Convert old raw Cargo/full-clippy entries to
   scoped `verify.sh`, and a folder-wide basedpyright line to one line per
   slot over its own files; the unit director retains live smoke ownership.
-  For a repository-wide type check, commit locally. Run
-  `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
 - Three Gods: <WritePromptContract/> item 9's section, verbatim.
 - Build rules: <WritePromptContract/> item 10's section, verbatim.
 
