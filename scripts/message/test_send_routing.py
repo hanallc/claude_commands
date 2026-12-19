@@ -2833,12 +2833,61 @@ class PaneWorkerMessageTests(unittest.TestCase):
         entry, = send.read_queue(archive)
         self.assertEqual(entry["text"], "Read this.")
 
+    def test_unreadable_staff_archives_the_once_only_program_body(self) -> None:
+        options = send.parse(["--here", "--to", self.row.id, "--from", "detached-runs",
+                              "--text", "Run complete.", "--key", "detached-run:missing", "--once-per-key"])
+        errors = io.StringIO()
+        with (mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unreadable staff.")),
+              redirect_stderr(errors)):
+            result = send.send(options)
+        archive, = (self.state / "undelivered-messages").glob("*.jsonl")
+        self.assertIn(str(archive), errors.getvalue())
+        self.assertIn(str(archive), result.detail)
+        entry, = send.read_queue(archive)
+        self.assertEqual((entry["from"], entry["to"], entry["text"]), ("detached-runs", self.row.id, "Run complete."))
+
+    def test_absence_notice_reaches_the_owner_when_the_director_exhausts_the_limit(self) -> None:
+        director = self.row
+        reader = self.fixture.parent
+        address = "session:gone"
+        message = send.Message(address, "job", "", "Read this.", None)
+        send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
+        entry, = send.read_queue(send.queue_for(address))
+        entry["director_id"] = director.id
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader) as duty,
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "Offline."))):
+            send.queue_delivery_notice(entry, staff.snapshot(), "no longer exists")
+            for _ in range(send.delivery_copy_limit() + 1):
+                _ = send.deliver_kept(director.id)
+        duty.assert_called_once()
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertEqual(notice["key"], "missing-recipient:owner:" + send.kept_attempt_key(entry))
+        self.assertIn("Read this.", notice["text"])
+
+    def test_implicit_agent_keeps_its_native_notice_address(self) -> None:
+        address = "session:gone"
+        options = send.parse(["--here", "--to", address, "--text", "Read this."])
+        membership = staff.snapshot()
+        self.assertFalse(send.program_sender(options, membership))
+        message = send.Message(address, send.default_sender(), "", "Read this.", None,
+                               stamp=send.sender_stamp(), implicit_sender=True)
+        send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
+        entry, = send.read_queue(send.queue_for(address))
+        self.assertEqual(send.queued_reader(entry, membership), f"codex:{self.fixture.parent.current_session}")
+
     def test_exhausted_owner_notice_creates_no_more_notices(self) -> None:
+        self.check_owner_limit(send.Result("failed", "Offline."))
+
+    def test_unconfirmed_owner_notice_stops_at_the_copy_limit(self) -> None:
+        self.check_owner_limit(send.UncertainRelayDelivery("failed", "No receipt."))
+
+    def check_owner_limit(self, result: send.Result) -> None:
         reader = self.row
         address = send.staff_queue_key(reader.id)
         with (mock.patch.object(staff, "require_duty_holder", return_value=reader) as duty,
               mock.patch.object(review_hold, "start_kept_delivery"),
-              mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "Offline.")) as attempt):
+              mock.patch.object(send, "_send_kept", return_value=result) as attempt):
             _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot())
             for _ in range(send.delivery_copy_limit() + 1):
                 _ = send.deliver_kept(reader.id)

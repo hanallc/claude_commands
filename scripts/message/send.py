@@ -378,6 +378,7 @@ KeyedMessage = TypedDict(
         "shown_sender": NotRequired[str],
         "sender_native_id": NotRequired[str],
         "sender_staff_id": NotRequired[staff.StaffId],
+        "implicit_sender": NotRequired[bool],
         "review_batch": NotRequired[bool],
         "urgent": NotRequired[bool],
         "socket_recovery": NotRequired[str],
@@ -414,6 +415,7 @@ UnkeyedMessage = TypedDict(
         "shown_sender": NotRequired[str],
         "sender_native_id": NotRequired[str],
         "sender_staff_id": NotRequired[staff.StaffId],
+        "implicit_sender": NotRequired[bool],
         "review_batch": NotRequired[bool],
         "urgent": NotRequired[bool],
         "socket_recovery": NotRequired[str],
@@ -943,6 +945,7 @@ class Message:
     relay_sender_stamp: SenderStamp | None = field(default=None, compare=False, repr=False)
     kept_batch_text: bool = False
     socket_reply: bool = field(default=False, compare=False, repr=False)
+    implicit_sender: bool = False
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -1646,7 +1649,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     order = values.get("send_order")
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
-    if any(field in values and not isinstance(values[field], bool) for field in ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed")):
+    if any(field in values and not isinstance(values[field], bool) for field in ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender")):
         return None
     if "sender_native_id" in values:
         try:
@@ -1809,7 +1812,9 @@ def enqueue(message: Message, reason: str, at: datetime, *,
     if kept_after_busy:
         if membership is None:
             membership = staff.snapshot()
-        reader = reader_address(message.sender, membership, sender_native_id(message.stamp))
+        if message.implicit_sender:
+            entry["implicit_sender"] = True
+        reader = queued_reader(entry, membership)
         if reader.startswith(STAFF_PREFIX):
             entry["sender_staff_id"] = staff.StaffId(reader.removeprefix(STAFF_PREFIX))
         elif not reader:
@@ -9014,10 +9019,13 @@ def send_with_membership(options: Options) -> Result:
                       else staff.StaffSnapshot(()))
     except staff.StaffUnreadable as error:
         reason = f"staff lookup for {options.to!r}: {error}"
+        membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
+        if not _roster_announcement(options) and program_sender(options, membership):
+            return archive_program_message(options.to, options.sender or default_sender(), body_text(options),
+                                           reason, uuid.uuid4().hex)
         print(f"send.py: {reason}", file=sys.stderr)
         if not _roster_announcement(options):
             raise RecipientStaffLookupFailed(reason) from error
-        membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     if not isinstance(options.recipient_identity, LogicalRecipientIdentity):
         return _send(options, membership=membership)
     identity = Message(options.recipient_identity.name, options.sender or default_sender(),
@@ -9260,18 +9268,36 @@ def reader_address(sender: str, membership: staff.StaffSnapshot, native: str = "
     return staff_queue_key(member.id) if isinstance(member, staff.StaffRow) else ""
 
 
+def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
+    native = entry.get("sender_native_id", "unavailable")
+    return reader_address(native if entry.get("implicit_sender") else entry["from"], membership, native)
+
+
+def program_sender(options: Options, membership: staff.StaffSnapshot) -> bool:
+    if (options.to == USER or options.human or options.retains_body or options.review_delivery
+            or not isinstance(options.selection, RosterLookup) or options.no_accounting):
+        return False
+    # A program can inherit the thread ID of the agent that started it.
+    native = sender_native_id(sender_stamp())
+    return not reader_address(options.sender or native, membership, native)
+
+
+def archive_program_message(target: str, sender: str, body: str, reason: str, receipt: str) -> Result:
+    archive = STATE / "undelivered-messages" / f"{text_hash(receipt)}.jsonl"
+    original = Message(target, sender, "Delivery failure", body, receipt)
+    _write_queue(archive, [_new_queue_row(_queue_entry(original, reason, now()))])
+    detail = f"{reason} Archived the message in {archive}"
+    print(f"send.py: {detail}", file=sys.stderr)
+    return Result("failed", detail)
+
+
 def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: str,
                     membership: staff.StaffSnapshot, director: staff.StaffRow | None = None) -> Result:
     """Give the reader one durable copy. The owner notice cannot create another notice."""
     try:
         reader = director or staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
     except staff.StaffRefused as error:
-        archive = STATE / "undelivered-messages" / f"{text_hash(receipt)}.jsonl"
-        original = Message(target, sender, "Delivery failure", body, receipt)
-        _write_queue(archive, [_new_queue_row(_queue_entry(original, reason, now()))])
-        detail = f"{reason} {error} Archived the message in {archive}"
-        print(f"send.py: {detail}", file=sys.stderr)
-        return Result("failed", detail)
+        return archive_program_message(target, sender, body, f"{reason} {error}", receipt)
     address = staff_queue_key(reader.id)
     key = ("missing-recipient:director:" if director else "missing-recipient:owner:") + receipt
     text = f"Delivery to {target} from {sender} failed. {reason}\n{body}"
@@ -9283,12 +9309,7 @@ def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: s
 
 
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
-    if (options.to == USER or options.human or options.retains_body or options.review_delivery
-            or not isinstance(options.selection, RosterLookup) or options.no_accounting):
-        return _attempt_send(options, membership=membership)
-    # A program can inherit the thread ID of the agent that started it.
-    sender = options.sender or sender_native_id(sender_stamp())
-    if reader_address(sender, membership):
+    if not program_sender(options, membership):
         return _attempt_send(options, membership=membership)
     failures: list[tuple[Message, datetime, Route]] = []
     text = body_text(options)
@@ -10843,22 +10864,16 @@ def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot,
     """Give each notice its own receipt and retry budget before the original leaves the timer."""
     target = entry["to"]
     director = membership.by_id(entry["director_id"]) if "director_id" in entry else None
-    if director is not None:
-        address = staff_queue_key(director.id)
-        text = f"The session for {target} {reason}.\nFrom {entry['from']}:\n{entry['text']}"
-    else:
-        text = f"not delivered: {target} {reason}"
-        subject = entry["summary"].strip() or _message_summary(entry["text"])
-        text += f"\nMessage: {subject}"
-        if "peer_host" in entry:
-            text += f"\nIf the peer refuses the transfer, recover the message from {queue_path(_saved_mailbox_key(entry))}"
-        address = reader_address(entry["from"], membership, entry.get("sender_native_id", ""))
-        if not address or address in (USER, target):
-            _ = keep_for_reader(target, entry["from"], entry["text"], reason, kept_attempt_key(entry), membership)
-            return
+    address = queued_reader(entry, membership)
+    if director is not None or not address or address in (USER, target):
+        _ = keep_for_reader(target, entry["from"], entry["text"], reason, kept_attempt_key(entry), membership, director)
+        return
+    text = f"not delivered: {target} {reason}"
+    subject = entry["summary"].strip() or _message_summary(entry["text"])
+    text += f"\nMessage: {subject}"
+    if "peer_host" in entry:
+        text += f"\nIf the peer refuses the transfer, recover the message from {queue_path(_saved_mailbox_key(entry))}"
     key = "missing-recipient:" + kept_attempt_key(entry)
-    if director is not None and "peer_host" in entry:
-        key += ":director"
     if not once_accepted(key):
         notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
         enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
@@ -10993,9 +11008,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             copies = record_copy(keys, owner)
         if copies < limit:
             return EXIT["failed"]
-        if (entry["key"] or "").startswith("missing-recipient:director:"):
+        notice_key = entry["key"] or ""
+        if notice_key.startswith("missing-recipient:director:"):
             _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
-                                kept_attempt_key(entry), staff.authority_snapshot())
+                                notice_key.removeprefix("missing-recipient:director:"), staff.authority_snapshot())
         park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
         accepted = park
     elif not accepted and isinstance(result, (KeptLookupMiss, RecipientNotReached)) and bounded_socket_fault(result.detail):
@@ -11168,7 +11184,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
                 due.append(deadline)
                 continue
             membership = staff.authority_snapshot()
-            address = reader_address(entry["from"], membership, entry.get("sender_native_id", ""))
+            address = queued_reader(entry, membership)
             if not address:
                 _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
                                     kept_attempt_key(entry), membership)
@@ -11846,7 +11862,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     producer_release = saved_batch.batch if isinstance(saved_batch, LegacyReviewDelivery) else saved_batch
     batch_delivery = isinstance(producer_release, review_hold.ReservedMessageBatch)
     message = Message(destination, sender, summary, text, key, display, options.human, stamp,
-                      review_delivery=options.review_delivery, sent_header=sent_line(started),
+                      review_delivery=options.review_delivery, sent_header=sent_line(started), implicit_sender=options.sender is None,
                       review_batch=batch_delivery or options.director_release and claude_route,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
