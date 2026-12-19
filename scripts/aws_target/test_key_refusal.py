@@ -4,14 +4,18 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr
 from io import StringIO
+import json
 import subprocess
 from typing import override
 from unittest import mock
 
-from scripts.aws_target import aws_target, cloud_gate, cloud_gate_run, key_refusal
+from scripts.aws_target import aws_target, cloud_gate, cloud_gate_run, hana_placement_adapter, key_refusal
 from scripts.aws_target.aws_cli import AwsUnavailable
+from scripts.aws_target.hana_placement import HanaStepRefused
 from scripts.aws_target.ledger_test_support import CostFixture, git_only
 from scripts.build_targets import target_config
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.build_queue import placement
 from scripts.production import gate
 
 REFUSED_KEY = AwsUnavailable('An error occurred (AuthFailure) when calling the GetCostAndUsage operation: Fixture')
@@ -130,3 +134,32 @@ class KeyRefusalTests(CostFixture):
         self.assertEqual(outcome, cloud_gate.CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed'))
         service.assert_not_called()
         self.assertEqual(commands, [])
+
+    def test_the_hana_gpu_route_refuses_its_step_while_the_record_exists(self) -> None:
+        self.switch(gpu='on', gate='on')
+        self.configure_gate('hana_gpu_repository=hana\ntest_machines=g6.2xlarge gpu 8')
+        directory = target_config.ssh_target_state_directory('aws')
+        directory.mkdir(parents=True, exist_ok=True)
+        _ = (directory / 'gate-deployment.json').write_text(json.dumps({'gpu_instance_types': ['g6.2xlarge']}) + '\n')
+        transport = HanaGpuNextestTransport(self.root / 'cloud_gate.conf', 'hana-gpu')
+        self.assertEqual(hana_placement_adapter.gpu_setup(transport), ('g6.2xlarge',))
+        self.assertEqual(hana_placement_adapter.gpu_step(transport, 'hana', '', 'test', ()), placement.AllowedHost())
+        key_refusal.write(directory, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+        self.assertEqual(hana_placement_adapter.gpu_setup(transport), HanaStepRefused(key_refusal.REFUSED_REASON))
+        self.assertEqual(hana_placement_adapter.gpu_step(transport, 'hana', '', 'test', ()),
+                         placement.FixedExclusion(key_refusal.REFUSED_REASON))
+
+    def test_the_cloud_gate_off_cleanup_waits_while_the_record_exists(self) -> None:
+        self.switch(gpu='off', gate='off')
+        directory = target_config.ssh_target_state_directory('aws')
+        service = mock.Mock(side_effect=AssertionError('A cloud gate service started after a refused key'))
+        with mock.patch.object(cloud_gate_run, 'end_open_gates') as cleanup, redirect_stderr(StringIO()):
+            _ = cloud_gate_run.run(self.root, mode=gate.SuiteMode.GATE, full=False,
+                                   module_time_limit_s=1800, service=service)
+            self.assertEqual(cleanup.call_count, 1)
+            key_refusal.write(directory, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+            outcome = cloud_gate_run.run(self.root, mode=gate.SuiteMode.GATE, full=False,
+                                         module_time_limit_s=1800, service=service)
+        self.assertEqual(outcome, cloud_gate.CloudDeclined(target_config.CLOUD_GATE_OFF_REASON, 'aws_closed'))
+        self.assertEqual(cleanup.call_count, 1)
+        service.assert_not_called()

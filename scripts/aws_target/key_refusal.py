@@ -2,7 +2,8 @@
 
 A refused key refuses every later call too, so each tick would only repeat the refusal.
 The record holds the calls until a tick sees every AWS machine off and a later tick sees one on.
-The hourly job and the cloud gate route read the record too, so they also make no call while it exists.
+The record also stops AWS calls from the hourly job, the cloud gate route and the Hana GPU route.
+When the cloud gate is off, the record stops cleanup of open gates.
 """
 from __future__ import annotations
 
