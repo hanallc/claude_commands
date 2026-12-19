@@ -622,13 +622,18 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         except OSError as error:
             raise checkpoint_gate.Stop("gate checkout", "failed", str(error),
                                        "the showrunner will inspect the failed checkout") from error
-    git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "gate checkout"))
-    top = Path(good(git(checkout, "rev-parse", "--show-toplevel"), "gate checkout"))
+    metadata = good(git(checkout, "rev-parse", "--absolute-git-dir", "--show-toplevel"), "gate checkout")
+    directory, separator, toplevel = metadata.partition("\n")
+    if not separator or "\n" in toplevel:
+        raise Refusal(refusal)
+    git_dir, top = Path(directory), Path(toplevel)
     owner = git_dir / worktrees.CHECKPOINT_GATE_OWNER
     registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
     if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
             or owner.is_symlink()):
         raise Refusal(refusal)
+    if (directories := _CHECKOUT_DIRS.get()) is not None:
+        directories[checkout] = git_dir
     locked = git_dir / "locked"
     created_by_gate = bool(reason and locked.is_file() and not locked.is_symlink()
                            and locked.read_text(encoding="utf-8").rstrip("\n") == reason)
@@ -681,7 +686,7 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
         require_merge_branch(production.showrunner)
         branch = f"refs/heads/{production.merge_branch}"
         before = good(git(checkout, "rev-parse", branch), "showrunner checkout")
-        git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "showrunner checkout"))
+        git_dir = _checkout_git_dir(checkout, "showrunner checkout")
         if any((git_dir / name).exists() for name in (*IN_PROGRESS, "REVERT_HEAD", "sequencer")):
             reason = "a Git operation is in progress"
         elif good(git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
@@ -1188,8 +1193,32 @@ def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     return commits
 
 
+# The checkpoint records and MERGE_HEAD belong to the worktree. Read their contents on each use.
+_CHECKOUT_DIRS = ContextVar[dict[Path, Path] | None]("checkpoint_git_dirs", default=None)
+
+
+@contextmanager
+def _checkout_directories() -> Generator[None]:
+    token = _CHECKOUT_DIRS.set({})
+    try:
+        yield
+    finally:
+        _CHECKOUT_DIRS.reset(token)
+
+
+def _checkout_git_dir(checkout: Path, step: str) -> Path:
+    directories = _CHECKOUT_DIRS.get()
+    key = checkout.absolute()
+    if directories is not None and key in directories:
+        return directories[key]
+    directory = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), step))
+    if directories is not None:
+        directories[key] = directory
+    return directory
+
+
 def git_record_path(checkout: Path, relative: str, step: str) -> Path:
-    return checkout / good(git(checkout, "rev-parse", "--git-path", relative), step)
+    return _checkout_git_dir(checkout, step) / relative
 
 
 def checkpoint_step_record(checkout: Path, merge_head: str, step: str) -> Path:
@@ -1940,7 +1969,7 @@ OPEN_MERGE_ERROR = "You have not concluded your merge (MERGE_HEAD exists)."
 
 
 def merge_head_path(checkout: Path) -> Path:
-    return Path(good(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"), "merge"))
+    return _checkout_git_dir(checkout, "merge") / "MERGE_HEAD"
 
 
 def read_open_merge(path: Path) -> OpenMerge | NoOpenMerge:
@@ -3666,11 +3695,17 @@ def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
         dirty = good(git(checkout, "status", "--porcelain", "--untracked-files=no"), "prepare group")
         if dirty:
             return _group_no_verdict(f"{checkout} has local changes\n{dirty}")
-        base = good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{run.base_commit}^{{commit}}"),
-                    "prepare group")
-        commits = tuple(good(git(checkout, "rev-parse", "--verify", "--end-of-options",
-                                 f"{row if row_commits is None else row_commits[row]}^{{commit}}"), "prepare group")
-                        for row in run.rows)
+        ids = (run.base_commit, *(row if row_commits is None else row_commits[row] for row in run.rows))
+        if all(MERGE_TARGET_ID.fullmatch(value) for value in ids):
+            revisions = [f"{value}^{{commit}}" for value in ids]
+            resolved = good(git(checkout, "rev-parse", "--revs-only", "--end-of-options", *revisions, "--"),
+                            "prepare group").splitlines()
+            if len(resolved) != len(ids) or not all(MERGE_TARGET_ID.fullmatch(value) for value in resolved):
+                return _group_no_verdict("Git did not resolve each group commit")
+        else:
+            resolved = [good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"),
+                             "prepare group") for value in ids]
+        base, commits = resolved[0], tuple(resolved[1:])
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a", encoding="utf-8") as output:
             _ = output.write(f"Prepare {run.purpose} on {base}\n")
@@ -4255,13 +4290,23 @@ class SavedBatchRows(NamedTuple):
                 or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop))
 
     def has_published_checkpoint(self, checkout: Path, published: str) -> bool:
-        for commit in self.commits:
-            probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
-            object_type = good(probe, "batch")
-            if object_type == f"{commit} missing" and not probe.stderr:
+        probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)",
+                          input_text="".join(f"{commit}\n" for commit in self.commits))
+        types = probe.stdout.splitlines()
+        # A batch diagnostic has no commit ID. Retry in order to keep the first decisive result.
+        retry = probe.returncode or probe.stderr or len(types) != len(self.commits)
+        for index, commit in enumerate(self.commits):
+            if retry:
+                single = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
+                object_type = good(single, "batch")
+                if single.stderr:
+                    raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {single.stderr.strip()}")
+            else:
+                object_type = types[index]
+            if object_type == f"{commit} missing":
                 continue
-            if object_type != "commit" or probe.stderr:
-                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {probe.stderr.strip() or object_type}")
+            if object_type != "commit":
+                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {object_type}")
             if batch_ancestor(checkout, commit, published, local_only=True):
                 return True
         return False
@@ -4638,9 +4683,11 @@ def finish_stopped_batch(requests: tuple[MergeRequest, ...], *, group_id: str = 
     return finish_batch_stop(stop, batch_stop_notices(requests, stop), group_id=group_id)
 
 
-def _group_scope(batch: _GroupBatch, group: merge_group_record.GroupRecord, main: str, base: str) -> frozenset[str]:
+def _group_scope(batch: _GroupBatch, group: merge_group_record.GroupRecord, main: str, base: str,
+                 gate_rows: tuple[MergeRequest, ...] | None = None) -> frozenset[str]:
     checkout = batch.production.checkout
-    _, gate_rows = batch.test_selection(group, main)
+    if gate_rows is None:
+        _, gate_rows = batch.test_selection(group, main)
     paths = {path for request in gate_rows for path in changed_paths(request, main)}
     paths.update(good(git(checkout, "diff", "--name-only", main, base), "scope").splitlines())
     return frozenset(paths)
@@ -4690,7 +4737,7 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
                 for commit in commits}
     members = _resolve_member_items(batch, members, base)
     pinned = batch.inputs(main, base)
-    scope = _group_scope(batch, claimed, main, base)
+    scope = _group_scope(batch, claimed, main, base, gate_rows)
     return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
         current, members=members, pinned=pinned, base_commit=base, contains=contains, scope=scope,
         upstream_commit=published))
@@ -5821,6 +5868,7 @@ def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupReco
     return restored
 
 
+@_checkout_directories()
 def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None) -> int:
     """Run a batch under the merge lock. Use the saved group when the queue claims it."""
     try:
@@ -6412,6 +6460,7 @@ def _resume_reloaded_group(reload: str) -> int:
         os.close(merge_fd)
 
 
+@_checkout_directories()
 def main() -> int:
     if reload := os.environ.pop(GROUP_RELOAD_ENV, ""):
         try:
