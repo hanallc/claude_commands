@@ -457,6 +457,18 @@ class StylePlanTests(StylePlanFixture):
         self.write("crates/beta/src/other.rs", "pub fn sample() {}\nfn run() {}\n")
         self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
 
+    def test_extraction_refuses_an_unused_default_library_root(self) -> None:
+        ticket = self.extraction_ticket()
+        manifest = "crates/beta/Cargo.toml"
+        self.widen_for_pipeline(ticket, manifest)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        package = (self.repo / manifest).read_text()
+        self.write(manifest, package + '\n[lib]\npath = "src/other.rs"\n')
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write(manifest, package + '\n[lib]\npath = "src/lib.rs"\n')
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+
     def test_extraction_checks_the_file_named_by_the_path_attribute(self) -> None:
         ticket = self.extraction_ticket()
         entry = "crates/beta/src/lib.rs"

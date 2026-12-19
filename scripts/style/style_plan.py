@@ -589,7 +589,7 @@ def crate_root(repo: Path, file: str, *,
     return NoCrateRoot()
 
 
-def crate_library(repo: Path, root: PurePosixPath) -> Library | NoLibrary:
+def crate_library(repo: Path, root: PurePosixPath, *, require_default_root: bool = False) -> Library | NoLibrary:
     """The library of the crate whose root files are in root: its `[lib]` name, else its package name in snake case."""
     manifest = repo / root.parent / "Cargo.toml"
     if not (repo / root / "lib.rs").is_file() or not manifest.is_file():
@@ -598,6 +598,15 @@ def crate_library(repo: Path, root: PurePosixPath) -> Library | NoLibrary:
         data: dict[str, object] = tomllib.loads(manifest.read_text())
     except (OSError, UnicodeError, tomllib.TOMLDecodeError):
         return NoLibrary()
+    if require_default_root:
+        library = data.get("lib", {})
+        package = data.get("package")
+        if root.name != "src" or not isinstance(library, dict) or not isinstance(package, dict):
+            return NoLibrary()
+        if cast(dict[str, object], library).get("path", "src/lib.rs") != "src/lib.rs":
+            return NoLibrary()
+        if "lib" not in data and cast(dict[str, object], package).get("autolib", True) is not True:
+            return NoLibrary()
     for table in (data.get("lib"), data.get("package")):
         if isinstance(table, dict) and isinstance(name := cast(dict[str, object], table).get("name"), str):
             return Library(name.replace("-", "_"))
@@ -1582,10 +1591,13 @@ def extraction_items(text: str) -> Counter[tuple[str, ...]]:
 def extraction_target(repo: Path, path: str, library: str, name: str) -> bool:
     """Follow a direct library export to the file that supplies the approved item."""
     root = crate_root(repo, path)
-    if not isinstance(root, PurePosixPath) or crate_library(repo, root) != Library(library):
+    if not isinstance(root, PurePosixPath) or crate_library(repo, root, require_default_root=True) != Library(library):
         return False
     entry = root / "lib.rs"
-    text = (repo / entry).read_text()
+    try:
+        text = (repo / entry).read_text()
+    except (OSError, UnicodeError):
+        return False
     words = tuple(token.value for token in style_footprint.tokens(text))
     items = style_footprint.source_items(words) or ()
     if path == str(entry):
