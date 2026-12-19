@@ -627,7 +627,10 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   The check reads the saved claims, ticket phase references and pending checkpoint publications.
   It scans the configured run roots and the runs that staff or the ledger name.
   It compares the directory lists before and after it reads the phase records.
-  A missing checkout in another run is skipped if the ledger does not name that run.
+  The ledger skips a missing phase checkout in another run if the ledger does not name that run.
+  For the merging unit's own run or a run the ledger names, the ledger checks the claim on the Berth board.
+  It skips the missing checkout if Berth reports a status other than active or outstanding.
+  An active or outstanding claim or an unreadable status keeps holder releases pending. The error names the phase record.
   The warning names the checkout and the phase record.
   A Berth board claim with a missing checkout is skipped with the same warning.
   A run whose recorded owner has no staff row is skipped with a warning that names the run and the phase record.

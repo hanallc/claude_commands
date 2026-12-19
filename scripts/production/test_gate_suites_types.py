@@ -396,9 +396,18 @@ class MergeGateTypesTests(GateSuitesFixture):
             with self.subTest(status=status, summary=summary):
                 self.write(self.bin / "basedpyright",
                            f"#!{sys.executable}\nprint({summary!r})\nraise SystemExit({status})\n")
-                result = self.run_nightly()
-                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                self.assertIn("basedpyright: " + ("OK" if expected == 0 else "RED"), result.stdout)
+                # Exit 3 tests the nightly result when only the exit status indicates failure.
+                if status == 1:
+                    checker = self.bin / "basedpyright"
+                    job = gate.start_gate_job("types", checker, [str(checker)], self.checkout,
+                                              self.environment, self.root / "types.log", kind=gate.GateJobKind.TYPE_CHECK)
+                    finished = gate.finish_gate_job(job, job.process.wait(timeout=TEST_HANG_GUARD_SECS))
+                    self.assertEqual(finished.returncode, expected, finished.output)
+                    self.assertIn(summary, finished.output)
+                else:
+                    result = self.run_nightly()
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertIn("basedpyright: " + ("OK" if expected == 0 else "RED"), result.stdout)
 
     @gate_suites("hooks")
     def test_types_owns_a_shared_slot_until_it_finishes(self) -> None:
