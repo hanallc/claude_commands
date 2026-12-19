@@ -1102,6 +1102,7 @@ New answers mark the navigation entry until the user visits the page.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
   A filing with a stable key can receive one model refusal. Fixed rules apply on every retry.
+  A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
   List fields and efficiency candidates show the original refusal.
   For other drafts, the check can ask for one rewrite after a code or model rule fails.
   The rewrite keeps the `ask` title and the proposal file stem exact.

@@ -3026,6 +3026,37 @@ the_list.fire_scheduled(timedelta(minutes=2))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual((saved.latest_status, saved.next_step), (status, step))
 
+    def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
+        """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
+        rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed("", ("Split the first sentence.",)))):
+            code, _, before = self.command(*first)
+            self.assertEqual(code, 1)
+            self.assertIn("Split the first sentence.", before)
+            code, _, after = self.command(*second)
+            self.assertEqual(code, 1)
+        return set(rules.findall(before)), set(rules.findall(after))
+
+    def test_a_second_refusal_names_no_new_rule(self) -> None:
+        """List 2474: a model refusal names the fixed rules, so the edit that breaks one is no new rule."""
+        three = "The fix and its test go in one change. It is small. It merges today."
+        four = "The fix goes in one change. Its test too. It is small. It merges today."
+        path = "Read config/accounts.conf for the delay."
+        item = self.add()
+        update = ("update", "--source", "nate", "--id", item.id, "--latest-status")
+        ask = ("ask", item.id, "--kind", "go", "--target", OWNER.id, "--what", "Merge the fix.", "--why")
+        add = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id, "--title", "Rename the delay",
+               "--next-step")
+        for name, first, second, rule in (("update", (*update, three), (*update, four), "point-at-most-three-sentences"),
+                                          ("ask", (*ask, three), (*ask, four), "point-at-most-three-sentences"),
+                                          ("add", (*add, "Read the delay."), (*add, path), "omit-file-path")):
+            with self.subTest(name):
+                before, after = self.second_refusal_rules(first, second)
+                self.assertIn(rule, after)
+                self.assertLessEqual(after, before)
+
     def test_list_fields_accept_edits_after_one_model_refusal(self) -> None:
         item = self.add()
         arguments = ("update", "--source", "nate", "--id", item.id)

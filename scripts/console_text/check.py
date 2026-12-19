@@ -317,6 +317,19 @@ class ConsoleRefusal:
         return f"{self.findings}\n\n{self.rewrite_block}" if self.rewrite_block else self.findings
 
 
+# A model refusal names the fixed rules too. An edit for the model findings then keeps them, so a
+# second refusal of the edited text names no rule that the first refusal did not name (List 2474).
+FIXED_RULES = ("Keep the fixed rules: point-at-most-three-sentences (at most 3 sentences in the first block), "
+               "yes-no-at-most-three-fact-lines, omit-file-path, omit-commit-hash, omit-session-id, omit-run-id "
+               "and command-for-user-only.")
+
+
+def _model_refused(held: HeldDraft) -> bool:
+    if isinstance(held, review.QuestionAwaitingFacts):
+        return not held.model_unavailable
+    return held.model_refusal and not held.model_unavailable
+
+
 def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: str = "") -> ConsoleRefusal:
     findings: list[str] = []
     rewrite = ""
@@ -332,6 +345,9 @@ def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: st
     message = "; ".join(findings)
     if finding_hint:
         message += f". {finding_hint}"
+    if any(map(_model_refused, held_drafts)):
+        end = " " if message.endswith((".", "?", "!")) else ". "
+        message = f"{message}{end}{FIXED_RULES}" if message else FIXED_RULES
     block = ("The Console check rewrote the draft.\n\n"
              f"{rewrite}\n\n"
              "Send this text again as written only if it is clear and keeps the same facts. "
