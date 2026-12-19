@@ -578,9 +578,10 @@ class ReleaseScopeTests(unittest.TestCase):
               mock.patch.object(review_hold, "release_inbox", return_value=Path(directory))):
             command = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
             expected = {"PATH": os.environ["PATH"], "LC_ALL": "C", "CONF_DIR": directory, "XDG_STATE_HOME": directory}
+            baseline = subprocess.run(command, check=True, capture_output=True, text=True, env=expected)
             result = subprocess.run(review_hold.timer_gate(command), check=True, capture_output=True, text=True,
                                     env={**expected, "CLAUDE_CONFIG_DIR": "/fixture/claude1"})
-            self.assertEqual(json.loads(result.stdout), expected)
+            self.assertEqual(json.loads(result.stdout), json.loads(baseline.stdout))
 
     def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
