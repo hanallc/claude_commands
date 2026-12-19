@@ -2251,7 +2251,7 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
     merge_target = merge_refs[-1]
     run_git = partial(retirement_git, unit, settings=settings)
     for tip in dict.fromkeys(refs):
-        commits = run_git("rev-list", tip, "--not", *merge_refs)
+        commits = run_git("rev-list", "--max-count=1", tip, "--not", *merge_refs)
         if commits.returncode:
             raise OSError(retirement_failure(commits))
         merge_ref = f"refs/heads/{merge_branch}"
@@ -2262,7 +2262,7 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
         if commits.stdout.strip() and not git_merge_tree.leaves_target_unchanged(
                 run_git, tip, merge_target, failure=retirement_failure):
             reason = f"unmerged commits on {unit.branch or 'HEAD'}: {commits.stdout.splitlines()[0]}"
-            main_commits = run_git("rev-list", "--no-merges", tip, "--not", *merge_refs)
+            main_commits = run_git("rev-list", "--max-count=1", "--no-merges", tip, "--not", *merge_refs)
             if main_commits.returncode:
                 raise OSError(retirement_failure(main_commits))
             if main_commits.stdout.strip():
