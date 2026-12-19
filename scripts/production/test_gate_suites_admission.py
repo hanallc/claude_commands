@@ -807,6 +807,19 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
         self.assertEqual(len(observed.gate.jobs), self.module_count)
 
+        with self.subTest(factor=2.0, history=False):
+            self.restore_fixture(("lib",))
+            _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "whole_machine_jobs_per_cpu=2.0")
+            initial = iter((32768,))
+            with (mock.patch.object(gate, "whole_machine_memory_mib", side_effect=lambda: next(initial, 1100)),
+                  mock.patch.object(os, "cpu_count", return_value=1)):
+                observed = self.observe_gate({}, machine=gate.WholeMachine())
+            self.assertTrue(observed.gate.passed, observed.report)
+            self.assertIn("at most 2 modules at once", observed.report)
+            self.assertEqual(observed.reservations_mib, {"lib/test_first.py": 640.0, "lib/test_second.py": 640.0})
+            self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
+            self.assertEqual(len(observed.gate.jobs), self.module_count)
+
     @gate_suites("types")
     def test_a_types_suite_module_keeps_its_own_reservation_and_peak_record(self) -> None:
         self.record_module_peaks({"types/test_first.py": 100.0})

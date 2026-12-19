@@ -249,7 +249,7 @@ def whole_machine_jobs(factor: float, cpus: int) -> int:
 
 
 def whole_machine_memory_mib() -> float:
-    """Use available memory before the first job. Without a reading, run one job at a time."""
+    """Read live available memory. Without a reading, run one job at a time."""
     try:
         with Path("/proc/meminfo").open(encoding="ascii") as source:
             for line in source:
@@ -2994,8 +2994,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             break
                         request = pending[index]
                         reservation_mib = recorded_peaks.reservation_mib(request)
-                        if admission is not None and not admission.admits(reservation_mib):
-                            break
+                        if admission is not None:
+                            if not shared and running:
+                                # MemAvailable already excludes the memory in use. The governor subtracts it again.
+                                admission.governor_mib = admission.latest_mib + whole_machine_memory_mib()
+                            if not admission.admits(reservation_mib):
+                                break
                         if hold is not None and not hold.admits():
                             if not running:
                                 cancellation.interruptible(hold.wait_until_free)

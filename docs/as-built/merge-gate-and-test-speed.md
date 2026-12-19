@@ -1004,8 +1004,9 @@ The default factor of 1.0 permits one job per CPU.
 The full run uses every discovered module without reruns.
 It uses no admission service, hold check, queue reservation, CPU pool, systemd scope, or test ledger.
 At 1.0, the gate uses no aggregate memory limit.
-Above 1.0, the gate reads `MemAvailable` before it starts jobs.
-It checks the sampled memory and the remaining reservations against that budget before each start.
+Above 1.0, the gate reads `MemAvailable` before each additional job.
+It subtracts the part of each reservation that the latest memory sample does not cover.
+A job that started after the sample keeps its full reservation.
 It uses recorded module peaks when available and reserves 640 MiB per test without history.
 If the next job cannot fit, it waits until enough memory is available or it can run alone.
 AWS records the job limit separately from the CPU count. Mac Linux records only the job limit.
