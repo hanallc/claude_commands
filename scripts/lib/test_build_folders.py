@@ -2163,6 +2163,19 @@ for path in (original, staged, original.parent, staged / "child"):
                 with self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Git checkout"):
                     _ = folders.check_fixed_repository_placement("example", machine="mac")
 
+    def test_configured_fixed_folder_refusal_names_the_rules_without_a_lease(self) -> None:
+        fixed = folders.build_root() / "hana/mac"
+        fixed.mkdir(parents=True)
+        self.assertFalse(folders.lease_path(fixed).exists())
+        reason = f"{fixed}: cannot remove a fixed build folder: the build folder rules configure it"
+        for target in (fixed, fixed.parent):
+            with self.subTest(target=target):
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused) as refusal:
+                    folders.require_no_fixed_build_folders(target)
+                self.assertEqual(str(refusal.exception), reason)
+                with folders.folder_removal_lease(target, children=True, wait=False) as lease:
+                    self.assertEqual(lease, folders.FixedFolderRemovalLeaseRefused(reason))
+
     def test_fixed_build_root_refuses_a_checkout_ancestor(self) -> None:
         checkout = self.root / "checkout"
         _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
