@@ -66,9 +66,13 @@ class JobTests(unittest.TestCase):
         with (patch.object(subprocess, "Popen", side_effect=launch) as child,
               patch.object(job, "run_part", side_effect=active) as run,
               redirect_stdout(io.StringIO()) as output):
-            notify("authentication_failed")
-            child.assert_not_called()
-            notify("rate_limit")
+            with patch.object(sys, "platform", "darwin"):
+                notify("rate_limit")
+                child.assert_not_called()
+            with patch.object(sys, "platform", "linux"):
+                notify("authentication_failed")
+                child.assert_not_called()
+                notify("rate_limit")
         run.assert_called_once_with(Part.REFUSALS, ANY, ANY)
         self.assertIn("another pass is running", output.getvalue())
 

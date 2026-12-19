@@ -2306,13 +2306,6 @@ worker.{row.id}=320000
         command = hooks["hooks"]["Stop"][0]["hooks"][0]
         self.assertIn("turn_end.py", str(command["command"]))
         self.assertTrue(command["async"])
-        shared = Path(__file__).resolve().parents[2] / "settings.json"
-        failure = hooks["hooks"]["StopFailure"]
-        self.assertEqual(failure, json.loads(shared.read_text())["hooks"]["StopFailure"])
-        self.assertEqual(failure[0]["matcher"], "rate_limit")
-        handler = failure[0]["hooks"][0]
-        self.assertIn("stop_failure.py", str(handler["command"]))
-        self.assertTrue(handler["async"])
 
     def test_codex_launch_ignores_the_between_turn_compaction_limit(self) -> None:
         config = self.root / "conf/direct.conf"

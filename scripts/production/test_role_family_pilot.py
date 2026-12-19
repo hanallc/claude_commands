@@ -663,11 +663,8 @@ status.accounts.age_limit_seconds=45
                 expected_permissions = ["--no-daemon", *expected_permissions, "--sandbox", "read-only",
                                         "--ask-for-approval", "never", "-c", "notice.hide_rate_limit_model_nudge=true"]
         elif role == "workers":
-            shared = SCRIPTS.parent / "settings.json"
-            hooks = {"hooks": {
-                "Stop": [{"hooks": [{"type": "command", "command": shlex.join(worker_panes.turn_end_command()), "async": True}]}],
-                "StopFailure": json.loads(shared.read_text(encoding="utf-8"))["hooks"]["StopFailure"],
-            }}
+            stop_command = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "herdr/turn_end.py")])
+            hooks = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": stop_command, "async": True}]}]}}
             expected_permissions = ["--permission-mode", "plan", "--settings", json.dumps(hooks, separators=(",", ":"))]
         else:
             expected_permissions = ["--settings", '{"disableAgentView": true}']

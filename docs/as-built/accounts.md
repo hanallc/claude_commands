@@ -1253,7 +1253,8 @@ The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
 Claude calls the asynchronous `StopFailure` hook for a `rate_limit` error.
-The hook reads only the event and starts a detached job.
+On the Mac, the hook returns immediately.
+On natedev, the hook reads only the event and starts a detached job.
 The job skips the refusal pass if another job holds the schedule lock.
 Otherwise, it runs the refusal pass immediately and records a successful pass in the usual schedule.
 The watcher checks the transcript and the group account before it starts a move.
