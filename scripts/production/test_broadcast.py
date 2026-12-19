@@ -524,6 +524,8 @@ class BroadcastTests(unittest.TestCase):
         receipt = f"peer-report:broadcast:{identifier}:{digest}"
         for target in ("session:first", "session:second", "session:first"):
             send.save_broadcast_failure(target, "job", "Report.", receipt)
+        self.assertEqual(broadcast.main(["--read-notices", identifier]), 1)
+        _ = broadcast.save_peer_notices(identifier, [], complete=True)
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(broadcast.main(["--read-notices", identifier]), 0)
         self.assertEqual(json.loads(output.getvalue()), [f"BROADCAST_NOTICE={digest} session:first",
@@ -549,6 +551,11 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((result, errors), (1, ""), output)
         pending, = send.read_queue(path)
         identifier = (pending["key"] or "").split(":")[-2]
+        self.assertEqual(broadcast.main(["--read-notices", identifier]), 1)
+        with patch.object(peer_reach, "run", return_value=(1, "", "")):
+            self.assertEqual(send.recover_broadcast_notice(pending).outcome, "retry")
+        self.assertEqual(send.read_queue(path), [pending])
+        _ = broadcast.save_peer_notices(identifier, [], complete=True)
         with redirect_stdout(io.StringIO()) as report:
             self.assertEqual(broadcast.main(["--read-notices", identifier]), 0)
         with (patch.object(peer_reach, "run", return_value=(0, report.getvalue(), "")),
@@ -558,6 +565,47 @@ class BroadcastTests(unittest.TestCase):
         notice.assert_called_once()
         self.assertEqual(notice.call_args.args[:3], ("mac session:peer", "natedev", "Report."))
         self.assertFalse(send.read_queue(path))
+
+    def test_timeout_after_first_peer_failure_keeps_both_bodies_until_the_report_is_complete(self) -> None:
+        self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]
+        run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        probes: list[str] = []
+
+        def fail(identifier: str, body: str, target: str) -> None:
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            send.save_broadcast_failure(target, "natedev", body, f"peer-report:broadcast:{identifier}:{digest}")
+
+        def cut_ssh(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] == "ssh" and "BROADCAST_NOTICE_ID=" in command[-1]:
+                identifier = command[-1].split("BROADCAST_NOTICE_ID=")[1].split()[0]
+                if "BROADCAST_RECOVER_PROOF=1" not in command[-1]:
+                    fail(identifier, "Update.", "session:peer")
+                    raise subprocess.TimeoutExpired(command, 120)
+                probes.append(identifier)
+            return run_process(command, **options)
+
+        path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        with (patch.object(broadcast, "_peer_has_recorded_tests", return_value=True),
+              patch.object(subprocess, "run", side_effect=cut_ssh),
+              patch.object(send, "keep_for_reader") as notice):
+            result, output, errors = self.run_main("--all", "Update.", "--units", "Units.", here=False)
+            self.assertEqual((result, errors), (1, ""), output)
+            identifier, = probes
+            pending = send.read_queue(path)
+            self.assertCountEqual([row["text"] for row in pending], ["Update.", "Units."])
+            self.assertEqual(broadcast.main(["--read-notices", identifier]), 1)
+            notice.assert_not_called()
+            fail(identifier, "Units.", "session:unit")
+            _ = broadcast.save_peer_notices(identifier, [], complete=True)
+            with redirect_stdout(io.StringIO()) as report:
+                self.assertEqual(broadcast.main(["--read-notices", identifier]), 0)
+            with patch.object(peer_reach, "run", return_value=(0, report.getvalue(), "")):
+                for row in pending:
+                    _ = send.recover_broadcast_notice(row)
+                    _ = send.recover_broadcast_notice(row)
+            self.assertCountEqual([call.args[:3] for call in notice.call_args_list],
+                                  [("mac session:peer", "natedev", "Update."), ("mac session:unit", "natedev", "Units.")])
+            self.assertFalse(send.read_queue(path))
 
     def test_one_reader_notice_per_body_lists_failures_on_both_machines(self) -> None:
         self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]

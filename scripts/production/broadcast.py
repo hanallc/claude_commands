@@ -473,7 +473,15 @@ def _peer_proof_path(delivery_id: str, *, origin: bool = False) -> Path:
     return folder / (f"{delivery_id}.origin.json" if origin else f"{delivery_id}.json")
 
 
-def save_peer_notices(identifier: str, lines: list[str]) -> list[str]:
+def completed_peer_notices(identifier: str) -> list[str]:
+    path = _peer_proof_path(identifier).with_suffix(".notices.complete.json")
+    lines = cast(list[str], json.loads(path.read_text()))
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        raise ValueError("Invalid peer report.")
+    return lines
+
+
+def save_peer_notices(identifier: str, lines: list[str], *, complete: bool = False) -> list[str]:
     """Keep each failed send available to the origin even if the peer stops."""
     path = _peer_proof_path(identifier).with_suffix(".notices.json")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -485,7 +493,10 @@ def save_peer_notices(identifier: str, lines: list[str]) -> list[str]:
         if not isinstance(saved, list) or not all(isinstance(line, str) for line in saved):
             raise ValueError("Invalid peer report.")
         combined = list(dict.fromkeys([*saved, *lines]))
-        if combined != saved or not path.exists():
+        # The final snapshot is its own completion marker, even for an empty report.
+        if complete:
+            atomic_file.write_text_atomic(path.with_suffix(".complete.json"), json.dumps(combined))
+        elif combined != saved or not path.exists():
             atomic_file.write_text_atomic(path, json.dumps(combined))
         return combined
 
@@ -1302,7 +1313,7 @@ def _orchestrate(
         lines = [f"{PEER_NOTICE}{hashlib.sha256(body.encode()).hexdigest()} {address}"
                  for body, addresses in failures.items() for address in addresses]
         try:
-            lines = save_peer_notices(notice_id, lines)
+            lines = save_peer_notices(notice_id, lines, complete=True)
         except (OSError, ValueError) as error:
             if failures:
                 print(f"Cannot save the peer notice. A local reader gets the notice. {error}", file=sys.stderr)
@@ -1383,7 +1394,7 @@ def _report_restarts(restarts: Sequence[DirectorRestart]) -> bool:
 def main(arguments: list[str]) -> int:
     if len(arguments) == 2 and arguments[0] == "--read-notices":
         try:
-            print(_peer_proof_path(arguments[1]).with_suffix(".notices.json").read_text())
+            print(json.dumps(completed_peer_notices(arguments[1])))
         except (OSError, ValueError):
             return 1
         return 0
@@ -1431,7 +1442,7 @@ def main(arguments: list[str]) -> int:
     if os.environ.get("BROADCAST_RECOVER_PROOF") == "1" and (saved_id := os.environ.get("BROADCAST_DELIVERY_ID")):
         proof = _read_peer_proof(saved_id)
         try:
-            notices = cast(list[str], json.loads(_peer_proof_path(saved_id).with_suffix(".notices.json").read_text()))
+            notices = completed_peer_notices(saved_id)
             notices_saved = True
         except (OSError, ValueError):
             notices = []
