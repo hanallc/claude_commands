@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from enum import Enum, StrEnum
-from functools import cache, cached_property, partial
+from functools import cache, cached_property, lru_cache, partial
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -1854,11 +1854,90 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
             _publish_list_projection(store, store.path(identity))
 
 
+def _closed_import_index(folder: Path) -> Path:
+    return folder.with_name(f".{folder.name}-closed-imports.json")
+
+
+def index_closed_imports(keeper: staff.StaffId, identities: Iterable[str]) -> None:
+    """Record the verified Closed batch under the List lock. Each edit invalidates its own stamp."""
+    store = item_store(keeper)
+    index = _closed_import_index(record_store.folder_identity(store.folder()))
+    stamps: dict[str, record_store.FileStamp] = {}
+    for identity in identities:
+        path = store.path(identity)
+        stamp = record_store.file_stamp(path)
+        item = list_records.load(keeper, identity)
+        if (item.state is not ItemState.CLOSED or item.unread_at is not NoTimestamp.UNSET
+                or item.marks or item.log[0].source != CLOSED_IMPORT_SOURCE or record_store.file_stamp(path) != stamp):
+            raise ListError(f"{identity}: expected an unchanged Closed import")
+        stamps[path.name] = stamp
+    content = json.dumps(stamps, separators=(",", ":"))
+    if not index.exists() or index.read_text() != content:
+        write_locked_atomic(index, content, mode=0o600)
+
+
+CLOSED_IMPORT_SOURCE = "List 2304 archive"
+
+
+@lru_cache(maxsize=8)
+def _import_stamps(index: Path, _revision: record_store.FileStamp) -> dict[str, record_store.FileStamp]:
+    if _revision == record_store.MISSING_STAMP:
+        return {}
+    try:
+        values = cast(dict[str, list[int]], json.loads(index.read_bytes()))
+        return {name: cast(record_store.FileStamp, tuple(value)) for name, value in values.items()}
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        # An unavailable index costs a full scan. It cannot hide a List row.
+        return {}
+
+
+type DeferredImports = dict[staff.StaffId, list[str]]
+
+
+@lru_cache(maxsize=8192)
+def _list_record_path(folder: Path, name: str) -> Path:
+    return folder / name
+
+
+def _defer_closed_imports(folder: Path, keeper: staff.StaffId, names: list[str], deferred: DeferredImports,
+                          seen: set[Path] | None, source_stamps: dict[Path, record_store.FileStamp] | None) -> list[str]:
+    index = _closed_import_index(folder)
+    imports = _import_stamps(index, record_store.file_stamp(index))
+    if not imports:
+        return names
+    # Resolve the folder once for the whole batch. A changed file needs the normal projection check.
+    remaining = set(names)
+    skipped: list[str] = []
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name, stamp in imports.items():
+            if name not in remaining:
+                continue
+            try:
+                if record_store.stat_stamp(os.stat(name, dir_fd=descriptor, follow_symlinks=False)) != stamp:
+                    continue
+            except OSError:
+                continue
+            remaining.remove(name)
+            skipped.append(name[:-3])
+            path = _list_record_path(folder, name)
+            if seen is not None:
+                seen.add(path)
+            if source_stamps is not None:
+                _ = source_stamps.setdefault(path, stamp)
+    finally:
+        os.close(descriptor)
+    if skipped:
+        deferred[keeper] = skipped
+    return list(remaining)
+
+
 def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = False,
                            sources: record_store.RecordReadFailures | None = None,
                            source_stamps: dict[Path, record_store.FileStamp] | None = None,
                            stopping: Callable[[], bool] = lambda: False,
-                           seen: set[Path] | None = None) -> ListProjectionScan:
+                           seen: set[Path] | None = None,
+                           defer_imports: DeferredImports | None = None) -> ListProjectionScan:
     if stopping():
         return ListProjectionScan((), True, False)
     store = item_store(keeper)
@@ -1867,14 +1946,23 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
     unindexed = unreadable = False
     allowance = _projection_allowance_stamp()
     zone = user_zone().key
-    for path in issues.source_paths(folder, "L*.md", sources=[]):
+    try:
+        names = os.listdir(folder)
+        if defer_imports is not None:
+            names = _defer_closed_imports(folder, keeper, names, defer_imports, seen, source_stamps)
+    except FileNotFoundError:
+        return ListProjectionScan((), False, False)
+    for name in sorted(names):
         if stopping():
             return ListProjectionScan(tuple(rows), True, unreadable)
-        if not store.valid_id(path.stem):
+        if not name.startswith("L") or not name.endswith(".md"):
             continue
+        path = _list_record_path(folder, name)
         if seen is not None:
             seen.add(path)
         try:
+            if not store.valid_id(path.stem):
+                continue
             row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps, repair=repair)
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
@@ -1904,7 +1992,8 @@ def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) ->
     return _scan_projections(repair=True, stopping=stopping)
 
 
-def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadFailures | None = None,
+def _scan_projections(*, repair: bool = False, defer_imports: DeferredImports | None = None,
+                      sources: record_store.RecordReadFailures | None = None,
                       aliases: dict[Path, list[staff.StaffId]] | None = None,
                       source_stamps: dict[Path, record_store.FileStamp] | None = None,
                       stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
@@ -1913,7 +2002,7 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
     limit = _projection_cache_limit()
     folders = _display_list_folders(lambda keeper: [_projected_list_folder(
                                         keeper, limit, repair=repair, sources=failures, source_stamps=source_stamps,
-                                        stopping=stopping, seen=seen)],
+                                        stopping=stopping, seen=seen, defer_imports=defer_imports)],
                                     sources=failures, aliases=aliases)
     if not stopping():
         with _list_cache_lock:
@@ -1929,13 +2018,14 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
                               bool(failures.unavailable) or any(folder.unreadable for folder in folders))
 
 
-def list_projections(*, require_root: bool = False, sources: record_store.RecordReadFailures | None = None,
+def list_projections(*, require_root: bool = False, defer_imports: DeferredImports | None = None,
+                     sources: record_store.RecordReadFailures | None = None,
                      aliases: dict[Path, list[staff.StaffId]] | None = None,
                      source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
     """Read published rows and mark revisions that still need validation."""
     if require_root and not record_store.saved_path_exists(record_store.state_root()):
         raise IncompleteListScan(f"{record_store.state_root()}: missing List root")
-    return _scan_projections(sources=sources, aliases=aliases, source_stamps=source_stamps)
+    return _scan_projections(sources=sources, aliases=aliases, source_stamps=source_stamps, defer_imports=defer_imports)
 
 
 def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[staff.StaffId]],
