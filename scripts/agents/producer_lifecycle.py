@@ -123,6 +123,26 @@ def _print_started(row: staff.StaffRow, account: str, tab: str) -> None:
     print(f"{row.name}: staff {row.id}, account {account}, tab {tab}")
 
 
+def _tell_list_producer(row: staff.StaffRow, job: str) -> None:
+    """Tell the List producer the new name, staff ID and job; the key stops a second notice on a repeat."""
+    try:
+        keeper = staff.list_keeper_id()
+    except staff.ListKeeperUnset as error:
+        print(f"{row.name}: no notice to the List producer: {error}", file=sys.stderr)
+        return
+    if keeper == row.id:
+        return
+    text = f"Added producer {row.name} with staff ID {row.id}. Job is {job or 'No job supplied'}."
+    try:
+        outcome = restart_support.send_message(keeper, "producer added", text, key=f"producer-added-{row.id}",
+                                               repeat_minutes=1440, recipient_kind="producer")
+    except RuntimeError as error:
+        raise ValueError(f"{row.name}: the List producer notice failed: {error}. Repeat the command.") from error
+    if outcome["kind"] not in ("sent", "queued", "kept", "acknowledged", "accepted", "previously sent",
+                               "window skipped"):
+        raise ValueError(f"{row.name}: the List producer notice is unconfirmed: {outcome}. Repeat the command.")
+
+
 def _create_readme(path: Path, text: str) -> None:
     if path.is_file():
         return
@@ -154,6 +174,7 @@ def add(name: str, *, job: str = "") -> int:
                 if own is None or own.id != _text(saved, "staff"):
                     raise ValueError(f"{name}: the saved creation belongs to another staff state")
                 if isinstance(saved.get("opening_confirmed"), str):
+                    _tell_list_producer(own, _text(saved, "job"))
                     _print_started(own, _text(saved, "account"), _text(saved, "tab"))
                     return 0
             if own is not None and (own.doc != staff.LiveDoc(remote.local_machine(), folder)
@@ -183,6 +204,7 @@ def add(name: str, *, job: str = "") -> int:
             raise ValueError(f"{name}: the first start did not record the producer")
         producer_creation.write_record(path, {**producer_creation.read_record(path), "staff": admitted.id,
                                                "account": result.account, "tab": result.pane_id})
+        _tell_list_producer(admitted, _text(saved, "job"))
         _print_started(admitted, result.account, result.pane_id)
         return 0
 
