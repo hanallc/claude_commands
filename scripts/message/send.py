@@ -13144,6 +13144,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                            retries: dict[staff.StaffId, float] | None = None, *,
                            failed: dict[Path, tuple[int, int]] | None = None) -> set[staff.StaffId]:
     notices: set[staff.StaffId] = set()
+    rescan = False
     for request, info in sorted(release_requests(folder, failed), key=lambda pair: pair[1]):
         try:
             try:
@@ -13155,6 +13156,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                     raise ValueError("invalid release request")
                 key = review_hold.BatchRecipientKey(args[1])
             except (OSError, ValueError, RecursionError) as error:
+                rescan = True
                 saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
                 print(f"invalid release request saved at {saved}: {error}", file=sys.stderr)
                 continue
@@ -13188,6 +13190,9 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             if failed is not None and isinstance(error, OSError):
                 failed[request] = info
             print(f"release request: {request}: {error}", file=sys.stderr)
+    if rescan:
+        # A request can arrive after the first scan. Recover its work from the queues.
+        notices.update(release_waiting_batches(retries, respect_deadlines=True))
     return notices
 
 

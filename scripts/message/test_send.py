@@ -4339,6 +4339,34 @@ class SendTests(SendFixture):
         self.assertFalse(request.exists())
         self.assertEqual(errors.getvalue().count(str(saved)), 1)
 
+    def test_worker_recovers_a_result_when_the_request_is_unreadable_after_the_scan(self) -> None:
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        request, _ = review_hold.release_request(review_hold.kept_command(member.id))
+        read = Path.read_text
+
+        def read_request(path: Path, *, encoding: str = "utf-8") -> str:
+            if path == request:
+                raise PermissionError("cannot read the request")
+            return read(path, encoding=encoding)
+
+        def wake(timeout: float) -> list[object]:
+            if select.call_count == 1:
+                send.queue_run_result(member.id, "late-result", "Run finished.")
+                review_hold.request_kept_delivery(member.id)
+                return [object()]
+            self.assertEqual(select.call_count, 2)
+            return []
+
+        with ((folder / "owner").open("a") as lock, mock.patch.object(Path, "read_text", new=read_request),
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=wake) as select,
+              redirect_stderr(io.StringIO())):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        self.assertEqual([item.text for item in self.relayed], ["Run finished."])
+        self.assertEqual(self.kept_entries(member), [])
+
     def test_busy_timer_fires_and_sends_one_copy(self) -> None:
         self.session("recipient", "Recipient")
         self.session("origin", "Origin")
