@@ -1608,6 +1608,12 @@ def extraction_target(repo: Path, path: str, library: str, name: str) -> bool:
     if len(exports) != 1:
         return False
     module = exports[0]
+    for item in items:
+        if item.kind == "mod" and item.name == module:
+            prefix = words[item.start:item.keyword]
+            if any(prefix[start + 2].removeprefix("r#") in {"cfg", "cfg_attr"}
+                   for start, _ in style_footprint.attribute_spans(prefix)):
+                return False
     scan = module_declaration_text(text)
     if isinstance(scan, UnreadableDeclarationText):
         return False

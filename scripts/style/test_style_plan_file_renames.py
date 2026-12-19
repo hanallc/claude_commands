@@ -457,6 +457,17 @@ class StylePlanTests(StylePlanFixture):
         self.write("crates/beta/src/other.rs", "pub fn sample() {}\nfn run() {}\n")
         self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
 
+    def test_extraction_refuses_a_conditional_module(self) -> None:
+        ticket = self.extraction_ticket()
+        entry = "crates/beta/src/lib.rs"
+        self.widen_for_pipeline(ticket, entry)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        for attribute in ("#[cfg(any())]", "#[cfg_attr(all(), cfg(any()))]"):
+            with self.subTest(attribute=attribute):
+                self.write(entry, attribute + "\nmod shared;\nmod shared { pub fn sample() { panic!(); } }\npub use shared::sample;\n")
+                self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
     def test_extraction_refuses_an_unused_default_library_root(self) -> None:
         ticket = self.extraction_ticket()
         manifest = "crates/beta/Cargo.toml"
