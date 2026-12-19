@@ -148,10 +148,23 @@ class ListPageDeliveryTests(ListPageFixture):
     def test_linked_change_thumb_sends_your_words(self) -> None:
         delivered = threading.Event()
         with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, _page, _status, deliveries):
-            self.check_studio_linked_changes(r"""
+            self.check_linked_verdict_upload("not works")
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            fault, = deliveries
+            self.assertIn('The window closes too soon.', fault.message)
+            self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_quick_works_waits_for_the_review_image(self) -> None:
+        with self.studio_linked_changes_fixture():
+            self.check_linked_verdict_upload("works")
+
+    def check_linked_verdict_upload(self, verdict: str) -> None:
+        self.check_studio_linked_changes("const verdict=" + json.dumps(verdict) + ";" + r"""
  await openRow(row(1));
  await openChange(1);
- const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
+ const words=verdict==='works' ? change(1).querySelector('[data-review-form]').elements.feedback
+  : recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The window closes too soon.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
  const original=window.fetch,feedback=[];
@@ -159,25 +172,21 @@ class ListPageDeliveryTests(ListPageFixture):
  const uploading=new Promise(resolve=>{started=resolve;});
  window.fetch=(url,options)=>{
   if(url==='/console/pasted-image') return new Promise(resolve=>{finishUpload=resolve;started();});
-  if(options?.body?.get?.('outcome')==='not works') feedback.push(options.body.get('feedback'));
+  if(options?.body?.get?.('outcome')===verdict) feedback.push(options.body.get('feedback'));
   return original(url,options);
  };
  const clipboard=new DataTransfer();
  clipboard.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
  words.dispatchEvent(new ClipboardEvent('paste',{clipboardData:clipboard,bubbles:true,cancelable:true}));
  await ready(()=>words.nextElementSibling.querySelector('[data-upload]'),'the local preview');
- thumb(1,'not works').click();
+ thumb(1,verdict).click();
  check(!feedback.length && !row(1).getClientRects().length,'The item leaves while the upload continues.');
  await uploading;
  const path='/srv/attachments/pasted/'+'a'.repeat(20)+'.png';
  finishUpload(Response.json({path}));
- await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work');
- check(feedback.length===1 && feedback[0].includes('Image: '+path),'The verdict includes the image once.');
+ await ready(()=>thumb(1,verdict).getAttribute('aria-pressed')==='true',verdict);
+ check(feedback.length===1 && feedback[0].includes('The window closes too soon.') && feedback[0].split('Image: '+path).length===2,'The verdict includes the image once.');
 """)
-            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
-            fault, = deliveries
-            self.assertIn('The window closes too soon.', fault.message)
-            self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_mark_read_receipt_clears_the_unknown_save_line(self) -> None:
