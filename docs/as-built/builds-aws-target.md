@@ -224,6 +224,7 @@ While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
 When the cloud gate is off, `run_cloud` returns the off reason and skips cleanup of open gates while the record exists.
+While the record exists, `cloud_gate.main` reports `key_refusal.REFUSED_REASON` for `--reconcile` and exits with status 1 before any AWS call.
 The Hana GPU route (`gpu_setup` and `gpu_step`) refuses the step with `key_refusal.REFUSED_REASON` before any AWS call.
 While the record exists, `request_assigned_gpu_cleanup` skips reconciliation and `start_service` refuses prepared GPU trials with `key_refusal.REFUSED_REASON`.
 At service entry, `gpu_size_trial.online_main` checks the record again for `--worker` and `--cleanup`.

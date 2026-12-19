@@ -4,6 +4,7 @@ A refused key refuses every later call too, so each tick would only repeat the r
 The record holds the calls until a tick sees every AWS machine off and a later tick sees one on.
 The hourly job and run_cloud check the record before AWS calls.
 When the cloud gate is off, run_cloud skips cleanup of open gates.
+cloud_gate.main checks the record at the --reconcile service entry.
 The Hana GPU route checks the record in gpu_setup and gpu_step.
 request_assigned_gpu_cleanup skips reconciliation and start_service refuses prepared GPU trials.
 online_main checks the record again for --worker and --cleanup.

@@ -7,6 +7,7 @@ from decimal import Decimal
 from io import StringIO
 import json
 import subprocess
+import sys
 from typing import override
 from unittest import mock
 
@@ -215,3 +216,16 @@ class KeyRefusalTests(CostFixture):
 
     def test_a_refused_key_stops_gpu_cleanup_at_service_entry(self) -> None:
         self.assert_gpu_service_refused('--cleanup')
+
+    def test_a_refused_key_stops_cloud_gate_reconciliation_at_service_entry(self) -> None:
+        arguments = ['cloud_gate', '--reconcile', '--directory', str(self.state), '--settings', str(self.settings)]
+        with (mock.patch.object(sys, 'argv', arguments),
+              mock.patch.object(cloud_gate.GateWorker, 'reconcile') as reconcile,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(cloud_gate.main(), 0)
+            reconcile.assert_called_once()
+            key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+            status = cloud_gate.main()
+            reconcile.assert_called_once()
+            self.assertEqual(status, 1)
+            self.assertIn(key_refusal.REFUSED_REASON, errors.getvalue())
