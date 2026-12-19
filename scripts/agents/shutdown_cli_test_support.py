@@ -419,12 +419,16 @@ class ShutdownRepositoryFixture(unittest.TestCase):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
 
+    @classmethod
+    def release_repository(cls, root: Path) -> None:
+        shutil.rmtree(root)
+        cls.available_roots.append(root)
+
     def restore_repository(self) -> None:
         cls = type(self)
         if cls.available_roots:
             self.root = cls.available_roots.pop()
-            self.addCleanup(cls.available_roots.append, self.root)
-            self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+            self.addCleanup(cls.release_repository, self.root)
             _ = shutil.copytree(self.root.with_suffix(".snapshot"), self.root)
             self.bind_repository()
         else:
