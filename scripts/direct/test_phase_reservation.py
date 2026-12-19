@@ -1020,6 +1020,36 @@ class WorktreeAttributionTests(unittest.TestCase):
             phase_reservation.release_checkout(owner, self.first, self.main)
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_checkout_removal_keeps_an_open_phase_with_a_missing_checkout(self) -> None:
+        directory, missing = self.gone_checkout_phase()
+        self.assertFalse(missing.exists())
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        _ = self.closed_phase_history("2", None)
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            phase_reservation.release_checkout(owner, self.first, self.main)
+        self.assertEqual(phase_reservation.read_state(directory).get("kind"), phase_reservation.ACTIVE)
+
+    def test_checkout_removal_checks_the_receipt_for_another_missing_checkout(self) -> None:
+        directory, missing = self.gone_checkout_phase()
+        self.assertFalse(missing.exists())
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
+        head = phase_reservation.commit_id(self.first, "HEAD")
+        history = self.closed_phase_history("2", head)
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint", "protected_tip": head}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "No merge receipt"):
+                phase_reservation.release_checkout(owner, self.first, self.main)
+            self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
+            receipt = {"event_type": "merge_receipt", "phase_id": "2", "source_checkpoint": head, "merge_commit": head}
+            _ = (history / "merge_receipts.jsonl").write_text(json.dumps(receipt) + "\n")
+            phase_reservation.release_checkout(owner, self.first, self.main)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), head)
+
     def test_checkout_removal_keeps_a_new_enrollment(self) -> None:
         owner, directory, checkout = self.finished_phase_without_checkpoint()
         checkout.mkdir()
