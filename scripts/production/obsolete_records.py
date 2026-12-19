@@ -513,7 +513,9 @@ def run(path: Path, *, apply: bool, import_only: bool = False) -> int:
         if not atomic_file.create_text_atomic(path, plan.encode()):
             raise ValueError(f"{path} already exists")
         return 0
-    if path.read_bytes() != plan.encode().encode():
+    saved = cast(dict[str, object], json.loads(path.read_text()))
+    current = asdict(plan)
+    if any(saved.get(key) != current[key] for key in ("removals", "imports", "keep")):
         raise ValueError("The sources differ from the saved plan")
     plan = import_closed(plan, path)
     if import_only:
