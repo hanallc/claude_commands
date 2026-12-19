@@ -10602,7 +10602,12 @@ done
                 if setup != self.mac_linux_state:
                     self.mac_linux_state = setup
                     self.pass_stale = True
-            self._schedule_pass()
+            # A waiting client sends the same request again each waiting pass. The repeat carries no new input,
+            # so it waits for the next pass that other input or the pass interval makes due.
+            repeat = (previous is not None and not self.pass_stale
+                      and self.placement_request_digests.get(request.episode) == digest.hex())
+            if not repeat:
+                self._schedule_pass()
             self.placement_requests[request.episode] = request
             self.placement_request_digests[request.episode] = digest.hex()
             self.placement_heard_at[request.episode] = self.clock.now()
@@ -10612,7 +10617,7 @@ done
             if self._placement_waiting(request):
                 self._save_place(request, self._placement_row(request))
             self._watch_owner(request.owner)
-            if isinstance(connection, Connection) and (self.park_placements or not self._pass_gap_open()):
+            if isinstance(connection, Connection) and (repeat or self.park_placements or not self._pass_gap_open()):
                 self.persist()
                 self.parked_placements.append(ParkedPlacement(request, connection))
                 return []

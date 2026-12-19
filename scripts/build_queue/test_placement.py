@@ -8987,6 +8987,30 @@ class PassGapTests(unittest.TestCase):
                 self.assertIsInstance(reply, wire.Assignment | wire.PlacementWait)
             self.assertFalse(fixture.server.parked_placements)
 
+    def test_a_repeat_placement_poll_waits_for_the_next_pass_without_making_one_due(self) -> None:
+        with PlacementFixture() as fixture:
+            self.gap_fixture(fixture)
+            fixture.clock.advance(0.25)
+            request = placement_request(fixture)
+            first, = fixture.connect(request).replies()
+            self.assertIsInstance(first, wire.PlacementWait)
+            fixture.clock.advance(0.25)
+            _ = fixture.run_pass()
+            self.assertFalse(fixture.server.pass_stale)
+            # A reading or a timed pass changes the input count, so the published wait no longer answers the poll.
+            fixture.server.input_event_count += 1
+            due = fixture.clock.monotonic() + 1
+            fixture.server.next_pass = due
+            fixture.clock.advance(0.25)
+            with mock.patch.object(fixture.server, "run_pass", wraps=fixture.server.run_pass) as passes:
+                peer = fixture.connect(request)
+                self.assertEqual(peer.replies(), [])
+                self.assertEqual(passes.call_count, 0)
+                self.assertEqual(fixture.server.next_pass, due)
+                fixture.clock.advance(0.75)
+                reply, = peer.replies()
+            self.assertIsInstance(reply, wire.PlacementWait)
+
     def test_a_closed_connection_drops_its_parked_placement(self) -> None:
         with PlacementFixture() as fixture:
             self.gap_fixture(fixture)
