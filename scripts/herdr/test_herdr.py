@@ -4717,6 +4717,25 @@ with open({str(published)!r}, 'w') as output:
         self.assertEqual(Path(words[1]).name, "pane_end.py")
         self.assertEqual(words[2:], ["--session", "agents", "--pane", "worker", "--terminal", "terminal-one"])
 
+    def test_resume_sends_only_a_script_path_and_preserves_the_configuration(self) -> None:
+        client = herdr.Herdr("agents")
+        snapshot = "model's value\n" * 1000
+        command = herdr.AgentLaunchCommand(["env", f"MODELS_LAUNCH_CONFIGURATION={snapshot}",
+                                            "printenv", "MODELS_LAUNCH_CONFIGURATION"])
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run") as run):
+            client.run_in_pane("worker", command)
+        line = cast(str, run.call_args.args[3])
+        self.assertNotIn("MODELS_LAUNCH_CONFIGURATION", line)
+        source, name = shlex.split(line)
+        self.assertEqual(source, ".")
+        script = Path(name)
+        self.addCleanup(script.unlink, missing_ok=True)
+        self.assertEqual(script.stat().st_mode & 0o077, 0)
+        _, body = split_scope_preamble(script.read_text().split("\n", 1)[1])
+        self.assertEqual(shlex.split(body), command)
+
     def test_pane_launch_waits_for_shell_cleanup_before_sending_the_command(self) -> None:
         client = herdr.Herdr("agents")
         clock = StartupClock()
