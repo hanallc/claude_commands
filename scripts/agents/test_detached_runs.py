@@ -46,6 +46,7 @@ from scripts.lib import atomic_file, conf, process_group, process_start, process
 from scripts.lib import session_call, testing_marker, unit_runs
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.herdr import pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
@@ -595,26 +596,43 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(detached_runs._main_checkout(work), main.resolve())  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(detached_runs._main_checkout(main), main)  # pyright: ignore[reportPrivateUsage]
 
-    def test_start_names_the_copy_variable_that_excludes_the_director_run(self) -> None:
-        source = (self.root / "install").resolve()
+    @contextlib.contextmanager
+    def scripts_outside_test_folder(self, source: Path) -> Generator[None]:
         entry = source / "scripts/agents/detached_runs.py"
+        with (patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": "", "GATE_MODULE_TEMP_DIR": "",
+                                      "COPIES_COMMAND_LEASE_FDS": "", "NUMBERED_COPY_LOCK_FD": ""}),
+              patch.object(testing_marker, "active_test_run_folder", return_value=None),
+              patch.object(detached_runs, "__file__", str(entry))):
+            yield
+
+    def test_start_names_the_numbered_copy_that_excludes_the_director_run(self) -> None:
+        write_private_build_roots(self.root / "config/build_folders.conf", self.root, "natedev")
+        source = self.root.resolve() / "build/hana/startup/3"
         runs = self.session.resolve() / detached_runs.DETACHED_RUNS_DIR
         director = detached_runs.DirectorCaller(self.unit.name, self.unit.id)
-        for lease, variable in (("3", "COPIES_COMMAND_LEASE_FDS"), ("", "NUMBERED_COPY_LOCK_FD")):
+        with (self.scripts_outside_test_folder(source),
+              patch.object(detached_runs, "caller_from_environment", return_value=director),
+              patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(subprocess, "Popen") as launch,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
+            self.assertEqual(errors.getvalue(), f"detached_runs: {runs} is outside the private run root {source} "
+                             + "(set by a numbered copy source). Started nothing.\n")
+            launch.assert_not_called()
+            self.assertFalse(runs.exists())
+
+    def test_record_exit_from_verify_scripts_keeps_the_session_record_with_a_copy_lease(self) -> None:
+        owner = os.getpid()
+        started = process_start.process_start(owner)
+        assert isinstance(started, process_start.Started)
+        for variable in ("NUMBERED_COPY_LOCK_FD", "COPIES_COMMAND_LEASE_FDS"):
             with (self.subTest(variable=variable),
-                  patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": "", "GATE_MODULE_TEMP_DIR": "",
-                                          "COPIES_COMMAND_LEASE_FDS": lease, "NUMBERED_COPY_LOCK_FD": "4"}),
-                  patch.object(testing_marker, "active_test_run_folder", return_value=None),
-                  patch.object(detached_runs, "__file__", str(entry)),
-                  patch.object(detached_runs, "caller_from_environment", return_value=director),
-                  patch.object(detached_runs, "director_run_folder", return_value=self.session),
-                  patch.object(subprocess, "Popen") as launch,
-                  contextlib.redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
-                self.assertEqual(errors.getvalue(), f"detached_runs: {runs} is outside the private run root {source} "
-                                 + f"(set by {variable}). Started nothing.\n")
-                launch.assert_not_called()
-                self.assertFalse(runs.exists())
+                  self.scripts_outside_test_folder(self.root / "verify-scripts"),
+                  patch.dict(os.environ, {variable: "4"})):
+                path = self.record(["bash", "verify.sh", "lint"], run_id=variable)
+                self.update_record(path, command_pid=owner, command_started=started.start)
+                self.assertEqual(detached_runs.main(["record-exit", str(path), "143", "--pid", str(owner)]), 0)
+                self.assertEqual(worker_lifecycle.read_json_object(path)["exit_code"], 143)
 
     def test_start_refuses_read_only_reviewers_before_writing(self) -> None:
         roles: tuple[staff.WorkerRole, ...] = ("review", "astra-reviewer")

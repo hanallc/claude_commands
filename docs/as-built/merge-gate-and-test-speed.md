@@ -645,7 +645,10 @@ The limit still uses the greater of the largest module median and the sum of mod
 The first module without a sample ends the history read and disables the limit.
 
 The full gate limit uses passing full gates at the same vCPU count and job count.
-Its partial index includes only runs that ran test modules and recorded a positive wall time.
+Its partial index requires a positive module count and a positive wall time.
+The limit excludes runs that contain only the `types` suite.
+The trend report lists these runs under `type check alone runs` for each place.
+It counts runs with both tests and type checks under `full suite runs`.
 Both limits multiply the calculation by `gate_time_limit_factor`.
 The gate writes one line to the shared limit record when this deadline stops work.
 A CPU-slot wait that reaches the deadline uses the same stop.
