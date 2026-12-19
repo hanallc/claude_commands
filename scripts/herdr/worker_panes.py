@@ -27,7 +27,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from enum import Enum, IntEnum
+from enum import Enum
 from functools import cache, partial
 from importlib import import_module
 from typing import BinaryIO, TYPE_CHECKING, Protocol, Literal, cast, final
@@ -43,6 +43,7 @@ from scripts.production import development_roles, hold_registry, session_staff, 
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
+from scripts.production.worker_codes import ExitCode as ExitCode
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
 from scripts.agents.codex_trust import trust_config
 from scripts.direct import phase_reservation, progress_history, recorder_state
@@ -340,17 +341,6 @@ class Kept:
 @dataclass(frozen=True)
 class WorkerRoleUnavailable:
     reason: str
-
-
-class ExitCode(IntEnum):
-    OK = 0
-    REFUSED = 2
-    NO_DONE = 3
-    BLOCKED = 4
-    STALLED = 5
-    BUSY = 6
-    KEPT = 7
-    UNCERTAIN = 8
 
 
 class ConfiguredWorkerAccount(Enum):

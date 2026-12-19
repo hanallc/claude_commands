@@ -87,8 +87,13 @@ from scripts.agents import worker_lifecycle
 from scripts.worktree import worktree_records
 
 from scripts.direct import recorder_state  # noqa: E402
+from scripts.direct.phase_paths import (
+    PHASES_DIR as PHASES_DIR,
+    WORKTREE_FILE as WORKTREE_FILE,
+    phase_directory as phase_directory,
+    phase_directory_name as phase_directory_name,
+)
 
-PHASES_DIR = "phases"
 REPAIRS_FILE = "reservation_repairs.log"
 SWITCH_LOG_ENTRY = "reservation_switch_log_entry"
 RELEASED_FILE = "reservation_released"
@@ -96,7 +101,6 @@ STATE_FILE = "delegated_phase_reservation_state.json"
 BASELINE_FILE = "phase_baseline"
 BASELINE_STATUS_FILE = "progress_baseline_status"
 FILES_FILE = "files"
-WORKTREE_FILE = "worktree"
 MOVE_UNIT_HOME = "Move the unit home into the worktree model by the showrunner's order."
 AWAITING_FIRST_TOUCH = "enrolled_awaiting_first_touch"
 ACTIVE = "active"
@@ -486,16 +490,6 @@ def _state_phase(state: dict[str, object]) -> str:
     nested = (_object(value) for value in state.values())
     return _string(state.get("phase")) or next((_string(fields.get("phase")) for fields in nested
                                                 if _string(fields.get("phase"))), "")
-
-
-def phase_directory_name(phase: str) -> str:
-    """The phase id's letters, digits, `.`, `_` and `-`: `ad hoc` is `adhoc`, as the launchers name it."""
-    name = "".join(character for character in phase if character.isalnum() or character in "._-")
-    return "" if name in (".", "..") else name
-
-
-def phase_directory(session_dir: Path, phase: str) -> Path:
-    return session_dir / PHASES_DIR / phase_directory_name(phase)
 
 
 class RetainedPhaseReservation(TypedDict):

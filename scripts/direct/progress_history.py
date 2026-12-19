@@ -2550,10 +2550,10 @@ def _recovered_delivery_state(recorded: pass_recorder.AssignmentDeliveryState, e
 
 
 def _recovery_worktree_file(run: Path, passed: dict[str, object]) -> Path:
-    from scripts.direct import phase_reservation
+    from scripts.direct import phase_paths
 
     phase = pass_recorder.object_dict(passed.get("phase")) or {}
-    return phase_reservation.phase_directory(run, pass_recorder.string(phase.get("id"))) / phase_reservation.WORKTREE_FILE
+    return phase_paths.phase_directory(run, pass_recorder.string(phase.get("id"))) / phase_paths.WORKTREE_FILE
 
 
 def _restore_result(run: Path, state: dict[str, object], passed: dict[str, object], key: pass_recorder.AssignmentRecoveryKey,
