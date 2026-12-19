@@ -1855,6 +1855,31 @@ class PlacementTests(unittest.TestCase):
             self.assertNotIn(fallback, fixture.server.host_readers)
             settle.assert_called_once_with(guest.episode, int(guest.attempt, 16), legacy_holder_ended=False)
 
+    def test_persist_keeps_one_episode_file_for_each_placement_request(self) -> None:
+        # L3203: a verify waiter watches its own episode file, not each state.json write.
+        with PlacementFixture(private_child_starts=True) as fixture:
+            folder = fixture.state_dir / "episodes"
+            fixture.hold_starts()
+            waiting = placement_request(fixture)
+            waiting = replace(waiting, constraints=replace(waiting.constraints, candidates=(local_candidate(fixture),)))
+            self.assertIsInstance(fixture.server.handle_request(waiting)[0], wire.PlacementWait)
+            fixture.server.persist()
+            self.assertEqual((folder / waiting.episode).read_text(), "waiting\n")
+            request = scaler_gate_request(fixture)
+            _ = publish_candidate(fixture, request)
+            destination = assignment_for(fixture, request).destination
+            fixture.server.persist()
+            self.assertEqual((folder / request.episode).read_text(),
+                             f"available {destination.provider} {destination.target}\n")
+            stray = folder / "ended-episode"
+            _ = stray.write_text("waiting\n")
+            fixture.restart()
+            fixture.server.persist()
+            self.assertFalse(stray.exists())
+            del fixture.server.placement_requests[waiting.episode]
+            fixture.server.persist()
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), [request.episode])
+
     def test_startup_drops_invalid_current_assignments(self) -> None:
         with PlacementFixture(private_child_starts=True) as fixture:
             request = scaler_gate_request(fixture)

@@ -1725,6 +1725,8 @@ class _GitConfigFacts:
     rewrites: list[tuple[str, str]] = field(default_factory=list)
 
 
+# An episode id that can name a file in admission/episodes: no path separator, and no "." or ".." name.
+_EPISODE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
 
 
@@ -3340,6 +3342,8 @@ class AdmissionServer:
         self.pending_coordinators: dict[placement.SubmittingOwner, PendingCoordinatorEvidence] = {}
         self.assignments: dict[str, records.SavedPlacementAssignment] = {}
         self.current_assignments: dict[str, str] = {}
+        # The line last written to admission/episodes/<episode>; None until the first persist reads the folder.
+        self.episode_lines: dict[str, str] | None = None
         self.mac_outages: dict[str, MacOutageFence] = {}
         self.mac_linux_state: MacLinuxStateReady | MacLinuxStateUnavailable = MacLinuxStateUnavailable(
             "The Mac Linux state root setup has not run.")
@@ -3843,8 +3847,41 @@ class AdmissionServer:
             if wrote:
                 self.fault("after_state_write")
         self.durable_encodings = encodings
+        self._write_episode_files()
         self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _write_episode_files(self) -> None:
+        """Keep one line in admission/episodes/<episode> for each placement request (L3203).
+
+        A verify waiter watches its own file, so it wakes only when its episode changes, not at each state.json write.
+        The line is "waiting", "assigned <provider> <target>", or "available <provider> <target>" while it may start.
+        A file is replaced only when its line changes. The file of an ended episode is removed.
+        The first call removes every file it does not know, so a file from an earlier run does not stay.
+        """
+        lines: dict[str, str] = {}
+        for episode in self.placement_requests:
+            if _EPISODE_FILE_NAME.fullmatch(episode) is None:
+                continue
+            saved = self.assignments.get(self.current_assignments.get(episode, ""))
+            if saved is None or not isinstance(saved.state, placement.CurrentAssignment):
+                lines[episode] = "waiting\n"
+                continue
+            destination = saved.assignment.destination
+            word = "available" if isinstance(saved.permission, placement.PermissionAvailable) else "assigned"
+            lines[episode] = f"{word} {destination.provider} {destination.target}\n"
+        folder = self.state_dir / "episodes"
+        written = self.episode_lines
+        if written is None:
+            self.writes.require(folder)
+            folder.mkdir(exist_ok=True)
+            written = {path.name: "" for path in folder.iterdir()}
+        for episode in written.keys() - lines.keys():
+            (folder / episode).unlink(missing_ok=True)
+        for episode, line in lines.items():
+            if written.get(episode) != line:
+                write_text_atomic(folder / episode, line)
+        self.episode_lines = lines
 
     def _encoded_replay_ledger(self, name: str, ledger: ReplayLedger) -> str:
         """Encode a replay ledger as wire.encode_record does, and encode again only the entries that changed."""
