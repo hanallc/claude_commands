@@ -1134,7 +1134,7 @@ class UnverifiedRecipient(RecipientNotReached):
 
 
 class UnknownPeerRecipient(RecipientNotReached):
-    """The peer found no recipient before submission."""
+    """The peer could not select a unique recipient before submission."""
 
 
 class RelayNotStarted(RecipientNotReached, RelayTransportFailure):
@@ -5364,7 +5364,7 @@ def _ambiguous_name(name: str, entries: list[roster.RosterEntry]) -> NoReturn:
     lines = [f"{name} matches {len(entries)} sessions:"]
     for entry in entries:
         recipient = (
-            entry.reach.address
+            f"--to {entry.reach.address}"
             if isinstance(entry.reach, roster.Messageable)
             else f"(cannot take messages: {entry.reach.reason})"
         )
@@ -7813,8 +7813,11 @@ def remote(message: Message, host: str, options: Options) -> Result:
     budget = send_budget.remote_seconds(options.timeout)
     code, out, err = peer_reach.run(host, [remote_command], lambda command: run(command, message.text, budget))
     receiver, err = recipient_report(err)
-    if code == 2 and "SEND_RECIPIENT_MISSING" in err.splitlines() and options.failure_log is not None:
-        reason = f"no staff row or live session for {target!r} on {host}"
+    ambiguous = "SEND_RECIPIENT_AMBIGUOUS" in err.splitlines()
+    missing = "SEND_RECIPIENT_MISSING" in err.splitlines() and options.failure_log is not None
+    if code == 2 and (ambiguous or missing):
+        reason = (f"on {host}: {out.removeprefix('REFUSED: ').rstrip()}" if ambiguous
+                  else f"no staff row or live session for {target!r} on {host}")
         print(f"send.py: {reason}", file=sys.stderr)
         if first_attempt and once_key is not None:
             with key_states() as states:
@@ -9716,7 +9719,13 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
     if isinstance(options.sender_origin, RuntimeSender) and options.sender_origin.stamp is None and options.to != USER:
         options = options._replace(sender_origin=RuntimeSender(sender_stamp()))
     if not keeps_failed_send(options):
-        return _attempt_send(options, membership=membership)
+        try:
+            return _attempt_send(options, membership=membership)
+        except RecipientNameAmbiguous as error:
+            if not options.report_recipient:
+                raise
+            print("SEND_RECIPIENT_AMBIGUOUS", file=sys.stderr)
+            return Result("refused", error.reason)
     failures: list[tuple[Message, datetime, Route, str]] = []
     text = body_text(options)
     try:
