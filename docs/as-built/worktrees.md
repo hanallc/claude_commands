@@ -46,7 +46,13 @@ Before it removes the checkout, it checks these conditions.
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
 
-Then it runs `git worktree remove` under the checkout publication names and the move lock.
+For a fixed lease, `finish` reports `<folder>: cannot remove a fixed build folder: lease <file> holds machine <machine>, repository <repository>`.
+For a configured folder, `finish` reports `<folder>: cannot remove a fixed build folder: the build folder rules configure it`.
+If a process holds a lease lock, `finish` reports `the folder or a child holds a lease`.
+When both conditions apply, `finish` reports the first refusal that it finds.
+In each case, `finish` exits with code 1 and keeps the checkout and its output.
+
+After the checks pass, `finish` runs `git worktree remove` under the checkout publication names and the move lock.
 `finished_output.remove_finished_output` removes the build output.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.

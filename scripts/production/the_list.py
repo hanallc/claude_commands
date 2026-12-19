@@ -3328,7 +3328,13 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
                     and any(reply.words == answer.text and reply.time == answer.time
                             for reply in item.conversation.replies().values())):
                 continue
-            if answer.read is list_exchange.AnswerRead.UNREAD and isinstance(answer.time, datetime):
+            # The Works verdict at close cannot acknowledge a later reply to a linked change.
+            if not isinstance(answer.time, datetime):
+                continue
+            late_reply = (filing is QuestionFiling.LIVE and current.source is list_exchange.Source.SCOPED_REPLY
+                          and current.source_key in item.reviews and change_keys.split_row_key(current.source_key) is not None
+                          and isinstance(item.closed, datetime) and answer.time > item.closed)
+            if answer.read is list_exchange.AnswerRead.UNREAD or late_reply:
                 author = current.answerer
                 source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
                 returns.append(ItemChange(answer.time, ReturnedAnswer(ReturnedAnswerId(*key), answer.text), source))
@@ -4628,6 +4634,10 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal)
+    if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
+            and result.item.state is ItemState.CLOSED and result.item.reviews):
+        from scripts.production import change_review
+        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
@@ -4713,6 +4723,15 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
+        if item.state is ItemState.CLOSED and review_keys and isinstance(what, ReviewLinksChanged):
+            # List 2304. Only the link and its log entry change. Keep the time of the last work.
+            _require_available_reviews(keeper, identity, review_keys)
+            if changed == item:
+                return UnchangedEdit(item)
+            changed = replace(changed, log=(*item.log, ItemChange(moment, what, source)))
+            validate_item(changed)
+            _save(store, changed, previous_producer=item.producer)
+            return SavedEdit(item, changed)
         conversation = changed.conversation
         if (changed.state is ItemState.CLOSED
                 or (question_move is QuestionMove.READ and changed != item and conversation is not None
@@ -7352,11 +7371,17 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
     chosen = tuple(dict.fromkeys(reviews))
     validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
-        _open(item)
         return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *chosen))))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
                        review_keys=chosen).item
+
+
+def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...]) -> None:
+    for row in _scan_change_links(keys):
+        for key in keys:
+            if key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, keeper, identity):
+                raise ListError(f"{identity}: another List item already holds {key}")
 
 
 def link_published_change(destination: list_destination.ListDestination, key: str) -> None:
@@ -7369,9 +7394,7 @@ def link_published_change(destination: list_destination.ListDestination, key: st
 
     with record_store.list_destination_lock():
         identity = f"L{destination.number}"
-        if any(key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, destination.keeper, identity)
-               for row in _scan_change_links(keys)):
-            raise ListError(f"{identity}: another List item already holds {key}")
+        _require_available_reviews(destination.keeper, identity, keys)
         _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
 
 
@@ -11462,9 +11485,7 @@ def main(argv: list[str] | None = None) -> int:
             selections = cast(list[ReviewByShownId | ReviewByKey], args.reviews)
             current = list_records.load(keeper, identity)
             uses_shown_id = any(isinstance(selection, ReviewByShownId) for selection in selections)
-            if name == "link":
-                _open(current)
-            elif uses_shown_id:
+            if name == "unlink" and uses_shown_id:
                 _require_open_for_shown_unlink(current)
             from scripts.production import change_routing
             from scripts.review_links import review_items, review_link

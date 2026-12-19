@@ -282,6 +282,11 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return cast(LastBackup, json.loads(self.last_path.read_text(encoding="utf-8")))
 
+    def backup_manifest(self) -> LastBackup:
+        """Run the backup with a successful receiver for tests of file selection."""
+        with patch.object(state_backup, "receive_on_mac", autospec=True):
+            return self.backup()
+
     def check_run_failed(self, result: subprocess.CompletedProcess[str], message: str) -> None:
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr)
@@ -318,7 +323,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         (self.source / "gate-trial-link.json").symlink_to(outside / "private")
         (self.source / "affinity/link").symlink_to(outside, target_is_directory=True)
         os.mkfifo(self.source / "gate-trial-pipe.txt")
-        self.assertEqual(set(self.backup()["manifest"]["files"]), set(included))
+        self.assertEqual(set(self.backup_manifest()["manifest"]["files"]), set(included))
 
     def test_excluded_provider_locks_logs_and_markers_do_not_refuse_backup(self) -> None:
         self.replace_setting("state_backup.conf", "include.patterns = cost-ledger.json", "include.patterns = ** cost-ledger.json")
@@ -327,7 +332,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         for name in ("hana/provider/x.json", "release-evidence/worker.lock", "paired-trials/a/b/worker.log",
                      "worker.lock", "worker.log", "up", "gate-up", "unreachable_until"):
             self.put(name, b"X-Amz-Signature=excluded")
-        self.assertEqual(set(self.backup()["manifest"]["files"]), {"cost-ledger.json", "hana/unlisted.txt"})
+        self.assertEqual(set(self.backup_manifest()["manifest"]["files"]), {"cost-ledger.json", "hana/unlisted.txt"})
         self.assertFalse(self.send_log.exists())
 
     def test_backup_skips_atomic_writer_temporary_files(self) -> None:
@@ -338,7 +343,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
               prepared_replacement(evidence, "AWS_SESSION_TOKEN=fixture", mode=0o600) as evidence_stage):
             self.assertTrue(launch_stage.is_file())
             self.assertTrue(evidence_stage.is_file())
-            self.assertEqual(set(self.backup()["manifest"]["files"]), {"paired-trials/a/b/result.json"})
+            self.assertEqual(set(self.backup_manifest()["manifest"]["files"]), {"paired-trials/a/b/result.json"})
         self.assertFalse(self.send_log.exists())
 
     def test_backup_and_restore_pair_the_ledger_with_the_sqlite_snapshot(self) -> None:
@@ -516,7 +521,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
 
     def test_lowercase_key_ids_do_not_match_the_exact_patterns(self) -> None:
         self.put_ledger("akia" + "0" * 16 + " ASIA" + "a" * 16)
-        self.assertIn("cost-ledger.json", self.backup()["manifest"]["files"])
+        self.assertIn("cost-ledger.json", self.backup_manifest()["manifest"]["files"])
         self.assertFalse(self.send_log.exists())
 
     def test_mac_refuses_a_symlink_in_a_parent_folder(self) -> None:
@@ -1866,8 +1871,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
     def test_managed_export_and_import_allow_a_move_of_the_same_staff_row(self) -> None:
         self.use_private_recovery_config()
-        _ = (self.root / "config/shutdown.conf").write_text(
-            "# whole: 1..300\nmove_stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
+        _ = (self.root / "config/accounts.conf").write_text(
+            "# whole: 1..300\nmove.stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
         source, target = self.root / "source", self.root / "target"
         unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)

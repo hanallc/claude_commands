@@ -21,7 +21,7 @@ import time
 import traceback
 import types
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase
@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from types import CodeType
-from typing import Literal, TextIO, TypedDict, cast, override
+from typing import IO, Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
@@ -1136,8 +1136,25 @@ def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProc
     return route
 
 
+def use_direct_git_locks() -> None:
+    """Run short Git lock commands with the same timeout and publication descriptors."""
+    from scripts.lib import process_supervisor
+
+    supervised = process_supervisor.run
+
+    def run(command: Sequence[str], *, timeout: float, cwd: Path | None = None, env: Mapping[str, str] | None = None,
+            stdin: int | IO[bytes] | IO[str] | None = None, pass_fds: Sequence[int] = (),
+            ) -> subprocess.CompletedProcess[str]:
+        if command[:2] == ["git", "-C"] and command[3:5] in (["worktree", "lock"], ["worktree", "unlock"]):
+            return subprocess.run(command, timeout=timeout, cwd=cwd, env=env, stdin=stdin, pass_fds=pass_fds,
+                                  capture_output=True, text=True, check=False)
+        return supervised(command, timeout=timeout, cwd=cwd, env=env, stdin=stdin, pass_fds=pass_fds)
+
+    _ = unittest.enterModuleContext(mock.patch.object(process_supervisor, "run", run))
+
+
 class SharedStaffOwner:
-    """Own one lazy import cache and all request children for a test."""
+    """Keep one import cache and own all request children for the fixture."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root

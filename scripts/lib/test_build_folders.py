@@ -1276,7 +1276,7 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertEqual(calls, ["lock", "unlock"])
         self.assertFalse((registration / "locked").exists())
 
-    def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
+    def released_copy(self) -> Path:
         self.init_repository()
         self.set_origin("git@example.invalid:team/widget.git")
         revision = commit_repository(self.root, "source", allow_empty=True)
@@ -1285,6 +1285,54 @@ for path in (original, staged, original.parent, staged / "child"):
                                        copy_checkout=folders.CopyCheckout(self.root, revision))
         with folders.copy_build_folder(spec) as copy:
             self.assertIs(folders.folder_lease_fields(copy)["ready"], False)
+        return copy
+
+    def test_overlapping_inventories_share_a_released_copy_lock(self) -> None:
+        copy = self.released_copy()
+        current = build_folder_lock.lock_current
+        second: list[folders.HeldFolderLease] = []
+
+        def overlap(path: Path, directory: int, descriptor: int) -> bool:
+            self.assertEqual(path, copy)
+            with mock.patch.object(build_folder_lock, "lock_current", current):
+                second.extend(folders.held_folder_leases())
+            return current(path, directory, descriptor)
+
+        with mock.patch.object(build_folder_lock, "lock_current", side_effect=overlap) as first:
+            self.assertEqual(list(folders.held_folder_leases()), [])
+            first.assert_called_once()
+        self.assertEqual(second, [])
+
+    def test_inventory_reads_the_new_owner_after_the_probe_wait(self) -> None:
+        copy = self.released_copy()
+        record = folders.folder_lease_fields(copy)
+        record.update(released=False, commit="b" * 40)
+        take = build_folder_lock.take_lock
+        configured = folder_publication.probe_timing(wait=True)
+
+        def publish(descriptor: int, mode: int, timing: build_folder_lock.ProbeTiming) -> bool:
+            if timing == configured:
+                _ = folders.lease_path(copy).write_text(json.dumps(record))
+            return take(descriptor, mode, timing)
+
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.object(build_folder_lock, "take_lock", side_effect=publish):
+                owner, = folders.held_folder_leases()
+            self.assertIsInstance(owner, folders.KnownFolderLease)
+            assert isinstance(owner, folders.KnownFolderLease)
+            self.assertEqual(owner.commit, record["commit"])
+
+    def test_busy_copy_with_a_persistent_released_record_stays_unknown(self) -> None:
+        copy = self.released_copy()
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lease, = folders.held_folder_leases()
+            self.assertIsInstance(lease, folders.UnknownFolderLease)
+            self.assertEqual(lease.path, copy)
+
+    def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
+        copy = self.released_copy()
         fields = folders.folder_lease_fields(copy)
         self.assertIs(fields["released"], True)
         self.assertIs(fields["ready"], False)
@@ -2162,6 +2210,19 @@ for path in (original, staged, original.parent, staged / "child"):
                 (private.parent / ".git").mkdir()
                 with self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Git checkout"):
                     _ = folders.check_fixed_repository_placement("example", machine="mac")
+
+    def test_configured_fixed_folder_refusal_names_the_rules_without_a_lease(self) -> None:
+        fixed = folders.build_root() / "hana/mac"
+        fixed.mkdir(parents=True)
+        self.assertFalse(folders.lease_path(fixed).exists())
+        reason = f"{fixed}: cannot remove a fixed build folder: the build folder rules configure it"
+        for target in (fixed, fixed.parent):
+            with self.subTest(target=target):
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused) as refusal:
+                    folders.require_no_fixed_build_folders(target)
+                self.assertEqual(str(refusal.exception), reason)
+                with folders.folder_removal_lease(target, children=True, wait=False) as lease:
+                    self.assertEqual(lease, folders.FixedFolderRemovalLeaseRefused(reason))
 
     def test_fixed_build_root_refuses_a_checkout_ancestor(self) -> None:
         checkout = self.root / "checkout"

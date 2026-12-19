@@ -1225,7 +1225,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         from scripts.agents.stop_results import ClaudeStartState
         from scripts.herdr import herdr
 
-        _ = write_config_fixture(self.root.parent / "config" / "shutdown.conf", "move.stuck_seconds=75\n")
+        _ = write_config_fixture(self.root.parent / "config" / "accounts.conf", "move.stuck_seconds=75\n")
         parent = fixture_member("showrunner", name="fixture-production")
         row = fixture_member("unit", name="fixture", parent=parent.id)
         now = datetime.now(timezone.utc)
@@ -1995,7 +1995,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         path = serve.AWS_IMAGE_READ_PATH
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(aws_page, "publish_configured", return_value=0) as publish):
+              patch.object(aws_page, "read_images_now", side_effect=OSError("Private diagnostic")) as publish):
             self.assertEqual(self.request(path).status, 404)
             for sent_origin in ("", "http://wrong.invalid"):
                 with self.subTest(origin=sent_origin):
@@ -2012,17 +2012,44 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     self.assertEqual(status, 400)
             publish.assert_not_called()
             status, response = self.post(path, "read_images=now", origin=origin)
-            self.assertEqual((status, json.loads(response)), (200, {"state": "read"}))
-            publish.assert_called_once_with(force_image_read=True, notice_sender=aws_reads.send_notice)
-            publish.side_effect = OSError("Private diagnostic")
-            status, response = self.post(path, "read_images=now", origin=origin)
-            self.assertEqual((status, json.loads(response)), (503, {"reason": "Image storage could not be read. Try again."}))
+            self.assertEqual((status, json.loads(response)["state"]), (202, "reading"))
+            _ = self.server.image_read.result(TEST_HANG_GUARD_SECS)
+            publish.assert_called_once_with()
+            reply = self.request(path + "?status=1")
+            self.assertEqual(json.loads(reply.body), {"state": "failed", "failed_regions": [], "last_read_at": ""})
+
+    def test_aws_image_read_joins_a_slow_read_and_reports_failed_regions(self) -> None:
+        path = serve.AWS_IMAGE_READ_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        stamp = "2026-12-01T12:00:00+00:00"
+
+        def slow_read(*_args: object, **_options: object) -> aws_page.ImageStorageData:
+            _ = threading.Event().wait(2)
+            return {"last_read_at": stamp, "last_read_label": stamp, "periods": {}, "rows": [],
+                    "errors": [{"region": region, "text": "Unavailable"} for region in ("us-east-2", "eu-west-1")]}
+
+        with (self.bounded_aws_publish(), patch.object(aws_page, "image_storage", side_effect=slow_read) as read):
+            for _ in range(2):
+                start = time.monotonic()
+                status, body = self.post(path, "read_images=now", origin=origin)
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.assertEqual((status, json.loads(body)["state"]), (202, "reading"))
+            self.assertEqual(json.loads(self.request(path + "?status=1").body)["state"], "reading")
+            _ = self.server.image_read.result(TEST_HANG_GUARD_SECS)
+            read.assert_called_once()
+            self.assertTrue(read.call_args.kwargs["force"])
+            self.assertEqual(json.loads(self.request(path + "?status=1").body),
+                             {"state": "failed", "last_read_at": stamp, "failed_regions": ["us-east-2", "eu-west-1"]})
 
     def test_aws_read_now_publishes_with_bounded_history_reads(self) -> None:
         origin = f'http://127.0.0.1:{self.port}'
         with self.bounded_aws_publish() as page:
             status, body = self.post(serve.AWS_IMAGE_READ_PATH, 'read_images=now', origin=origin)
-        self.assertEqual((status, json.loads(body)), (200, {'state': 'read'}))
+            self.assertEqual((status, json.loads(body)['state']), (202, 'reading'))
+            result = self.server.image_read.result(TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.state, serve.ImageReadState.DONE)
+            self.assertTrue(result.last_read_at)
+            self.assertIn(result.last_read_at, page.read_text())
         self.assertIn('"code": "AuthFailure"', page.read_text())
 
     def test_aws_quota_save_publishes_with_bounded_history_reads(self) -> None:

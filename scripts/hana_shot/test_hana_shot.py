@@ -3323,6 +3323,18 @@ class MacLaunchTests(HanaShotTest):
 
 
 class RemoteTests(HanaShotTest):
+    def use_fixture_console(self) -> None:
+        """Read the console fixture directly. Keep the display and file transfer processes."""
+        _ = self.fake_remote(copies=True, system="Darwin")
+        console = self.scratch / "mac-console.plist"
+
+        def probe(remote: str | None, _timeout: float) -> hana_shot.MacConsole:
+            self.assertEqual(remote, REMOTE_HOST)
+            return hana_shot.mac_console_state(console.read_bytes())
+
+        _ = self.enterContext(mock.patch.object(hana_shot, "remote_system", return_value="Darwin"))
+        _ = self.enterContext(mock.patch.object(hana_shot, "probe_mac_console", probe))
+
     def fake_remote(self, copies: bool, system: str = "Linux") -> Path:
         """Point the fake Hana's writes at a folder standing in for the remote host, and fake scp and ssh."""
         remote = self.scratch / "remote"
@@ -3445,7 +3457,7 @@ class RemoteTests(HanaShotTest):
                 sleep.assert_not_called()
 
     def test_shot_alerts_once_and_waits_for_console_login(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         console = self.scratch / "mac-console.plist"
         unlocked = MAC_IOREG_UNLOCKED.read_bytes()
         properties = cast(dict[str, object], plistlib.loads(unlocked))
@@ -3484,7 +3496,7 @@ class RemoteTests(HanaShotTest):
                 self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
     def test_views_check_saves_passing_views_before_stopping_on_invalid_mac_console_output(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         views_path = self.scratch / "views.toml"
         _ = views_path.write_text(''.join(f'[views.{name}]\nmode = "home"\n' for name in ("first", "second", "third")))
         read_console = hana_shot.probe_mac_console
@@ -3516,7 +3528,7 @@ class RemoteTests(HanaShotTest):
         self.assertNotIn("verified", views["third"])
 
     def test_shot_waits_before_the_camera_read_and_each_capture_retry(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         self.fake.screenshot = "busy-once"
         ready = hana_shot.MacConsole.UNLOCKED
         locked = hana_shot.MacConsole.LOCKED
@@ -3555,7 +3567,7 @@ class RemoteTests(HanaShotTest):
         self.assertTrue((self.scratch / "shot.png").is_file())
 
     def test_views_check_waits_then_retires_the_alert_before_capture(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         _ = (self.scratch / "views.toml").write_text('[views.home]\nmode = "home"\n')
         ready = hana_shot.MacConsole.UNLOCKED
         states = iter((ready, hana_shot.MacConsole.LOCKED, ready))
@@ -3581,7 +3593,7 @@ class RemoteTests(HanaShotTest):
         self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
     def test_stopping_a_locked_shot_retires_its_alert(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         with (
             mock.patch.object(hana_shot, "probe_mac_console", return_value=hana_shot.MacConsole.LOCKED),
             mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=mock.Mock(side_effect=KeyboardInterrupt))),

@@ -391,7 +391,10 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
                 environment["SHOWN_ZONE"] = ""
             else:
                 environment["SHOWN_ZONE"] = zone.stdout.rstrip("\n") if zone.returncode == 0 else ""
-        # A tick can exit before its background jobs finish. Keep ownership until test cleanup.
+        if args[:1] not in (("tick",), ("fire",)):
+            return subprocess.run(command, env=environment, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS, check=False)
+        # A tick or fire command can leave jobs that need a guardian until test cleanup.
         child = self.enterContext(launch_process(
             command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ))

@@ -155,15 +155,17 @@ class TipTests(unittest.TestCase):
         return copy
 
     def test_copy_use_skips_a_free_build_copy_without_a_prepared_source(self) -> None:
+        _ = self.push("disk", self.first)
+        tip = tips.Tip.read(self.rows()["example-disk-r1"])
         spec = build_folders.BuildFolderSpec(kind="copy", parent=build_folders.build_root(), suffix_length=0,
                                              repository="sample", unit="example", number=1,
                                              copy_checkout=build_folders.CopyCheckout(self.checkout, self.first))
         with build_folders.copy_build_folder(spec) as path:
-            self.assertIn(f"numbered copy {path} holds the commit", tips.copy_use(self.first))
+            self.assertIn(f"numbered copy {path} holds the commit", tips.copy_use(self.checkout, tip))
         fields = build_folders.folder_lease_fields(path)
         self.assertIs(fields["ready"], False)
         self.assertIs(fields["released"], True)
-        self.assertEqual(tips.copy_use(self.first), "")
+        self.assertEqual(tips.copy_use(self.checkout, tip), "")
 
     def test_free_copy_sidecars_without_a_folder_do_not_keep_a_tip(self) -> None:
         copy = self.write_copy_sidecars("sample")
@@ -177,8 +179,27 @@ class TipTests(unittest.TestCase):
         self.assertTrue(copy.with_suffix(".lock").is_file())
         self.assertTrue(build_folders.lease_path(copy).is_file())
 
-    def test_held_copy_with_an_unreadable_lease_keeps_a_tip(self) -> None:
+    def test_an_unreadable_lease_in_another_repository_allows_tip_deletion(self) -> None:
         copy = self.write_copy_sidecars("other")
+        _ = self.push("disk", self.first)
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = self.push("disk", self.second)
+        self.assertNotIn("example-disk-r1", self.branches())
+        self.assertEqual(self.rows()["example-disk-r1"]["state"], "deleted")
+
+    def test_a_held_copy_of_the_same_commit_in_another_repository_allows_tip_deletion(self) -> None:
+        _ = self.push("disk", self.first)
+        _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.root / "other.git"))
+        with build_copies.take_copy(self.checkout, self.first, showrunner="tools", unit="example",
+                                    work="test", purpose="tip use") as copy:
+            self.assertEqual(copy.path.parent.parent.name, "other")
+            _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.origin))
+            _ = self.push("disk", self.second)
+        self.assertNotIn("example-disk-r1", self.branches())
+
+    def test_held_copy_with_an_unreadable_lease_keeps_a_tip(self) -> None:
+        copy = self.write_copy_sidecars("sample")
         copy.mkdir()
         _ = self.push("disk", self.first)
 

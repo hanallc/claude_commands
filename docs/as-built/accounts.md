@@ -541,7 +541,7 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-An automatic move starts free rows first. At `move.stuck_seconds`, it sends SIGTERM to the confirmed holder of a busy row.
+An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
 It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
 It sends SIGKILL if the same job still holds the row after the grace period.
 A row that another move marks as moving can return **not moved** at once.
@@ -866,7 +866,7 @@ A closed worker without an active dispatch has nothing to move.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
-`config/shutdown.conf` sets the stop deadline from `stop_grace_seconds`, `kill_grace_seconds`, and `move_stop_margin_seconds`.
+The stop deadline adds `stop_grace_seconds` and `kill_grace_seconds` from `config/shutdown.conf` to `move.stop_margin_seconds` from `config/accounts.conf`.
 The [quota guide](../quota_alerts.md) owns phone episodes, forecasts, routing notices, and delivery retries.
 
 Login renewal uses named success and failure results.
@@ -1229,7 +1229,7 @@ Other assignments show a minus icon.
 One queue read supplies those entries and the upcoming list for the text and JSON status output.
 The first entries are unavailable off the role-map host.
 The dialog reads the target, threshold, and quota measure, or the reset time, from the group's first queued entry.
-With no queued move, the **Percent left** input uses `next_move_percent` from `config/accounts.conf`.
+With no queued move, the **Percent left** input uses `move.next_percent` from `config/accounts.conf`.
 The default is 0%. The move becomes due when the source account has 0% left.
 Save keeps the hold mode, fallback accounts, and queue position.
 A reset save sets a fixed hold of 0 and removes the fallback accounts.
@@ -1242,7 +1242,7 @@ The entry ID, hold mode, source account, selection ID, and percent must match.
 A hold without a saved target or measure matches only an all-models entry.
 The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
-For a new percent move, the Accounts editor uses the configured `next_move_percent`.
+For a new percent move, the Accounts editor uses the configured `move.next_percent`.
 It selects Fable if the group launches Fable. Other groups start with all models.
 The percent choice for a saved reset move uses the same defaults.
 A saved percent move keeps its threshold and measure.
@@ -1548,7 +1548,7 @@ The card uses neutral text and counts during the move. Only an ended move can sh
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
 The card uses the longest successful start for this group on this machine before the move or latest retry.
-Without a sample, it uses `move.start_default_seconds` in `config/shutdown.conf` (72 seconds).
+Without a sample, it uses `move.start_default_seconds` in `config/accounts.conf` (72 seconds).
 It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
 While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
 A late row shows how much longer it takes than usual.

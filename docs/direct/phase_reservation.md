@@ -177,6 +177,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When several pieces of work use the checkout, exactly one files list must cover each path.
    When the checkout has no open work, the first edit opens ad hoc work.
    The unit's next checkpoint in that checkout ends the ad hoc work.
+   When Berth released the ad hoc reservation first, `clear --released <checkpoint>` ends the record.
+   Berth's protected tip must be that checkpoint or contain it.
    The edit hook records its reservation as `Active`.
    A path a sibling phase holds can produce `left_unmapped`.
    The hook allows that edit without recording the sibling's reservation.

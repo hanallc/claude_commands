@@ -11090,7 +11090,7 @@ def _workers_status_lines(now: datetime, selected: CodexWorkersAccount, continua
 def _move_status_lines(entries: list[moves.MoveEntry], zone: tzinfo, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     account_config = read_account_settings(account_config)
     lines: list[str] = []
-    for entry in entries[-account_config.whole("move_status_count"):]:
+    for entry in entries[-account_config.whole("move.status_count"):]:
         at = datetime.fromisoformat(entry["at"]).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
         detail: str = entry["kind"]
         if entry["kind"] == "requested":

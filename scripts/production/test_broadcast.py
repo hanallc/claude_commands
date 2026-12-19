@@ -226,6 +226,13 @@ class BroadcastTests(unittest.TestCase):
             codex_daemon, "loaded_sessions", side_effect=AssertionError("use the fake roster"),
         ))
 
+    def use_fixture_peer_roster(self) -> None:
+        """Read the peer list in memory. Delivery still runs in the peer process."""
+        def read(environment: Mapping[str, str]) -> roster.Roster:
+            return roster.RosterSnapshot.decode_peer(environment["SSH_SNAPSHOT"]).result
+
+        _ = self.enterContext(patch.object(roster, "peer_roster", read))
+
     def fixture_roster(
         self, environment: Mapping[str, str], scope: roster.RosterScope, *,
         membership: staff.StaffSnapshot | None = None,
@@ -849,6 +856,7 @@ class BroadcastTests(unittest.TestCase):
             _ = write_config_fixture(config_dir / f"{config}.conf")
         _ = write_config_fixture(config_dir / "staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
         _ = write_config_fixture(config_dir / "send_repeat_guard.conf", "# whole: 3..\nrepeat_count=10\n")
+        _ = fixture_member("test_showrunner", name="natedev")
         row = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=datetime.now(timezone.utc))
         ready = fixture_member("test_showrunner", name=f"{prefix}-ready")
@@ -1130,6 +1138,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(self.sends(), [])
 
     def test_unknown_unit_names_the_known_units(self) -> None:
+        self.use_fixture_peer_roster()
         result, _output, errors = self.run_main("--of", "unknown", "--workers", "finish")
         self.assertEqual(result, 2)
         self.assertIn("unknown", errors)
@@ -1642,6 +1651,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(errors, f"broadcast: roster: mac: not reached: {reason}\n")
 
     def test_production_keeps_local_delivery_when_only_the_peer_cannot_read_staff(self) -> None:
+        self.use_fixture_peer_roster()
         self.peer_rows = [replace(self.rows[2], machine="mac", name="fps", director=roster.DirectsUnit("fps"),
                                   session=roster.ClaudeSession("peer-fps"),
                                   reach=roster.Messageable("session:peer-fps"))]
@@ -1713,6 +1723,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertIn(" - NOT sent: staff membership: natedev not reached", output)
 
     def test_production_peer_resolves_name_when_initiator_cannot_read_staff(self) -> None:
+        self.use_fixture_peer_roster()
         document = self.root / "hana.md"
         _ = document.write_text("- **Merge branch:** main\n", encoding="utf-8")
         owner = staff.StaffRow(staff.native_id(str(uuid4())), "showrunner", "hana", staff.StaffRoot(),

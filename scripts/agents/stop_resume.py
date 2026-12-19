@@ -4210,7 +4210,7 @@ def _send_move_push(push: RenderedPush, key: str, *, require_sent: bool = False)
     from scripts.notify import push_texts, review
 
     try:
-        window = conf.read("shutdown").whole("move_alert_repeat_minutes")
+        window = conf.read("accounts").whole("move.alert_repeat_minutes")
         limit = review.user_send_seconds()
         command = push_texts.user_send_argv(push, key=key, timeout=limit)
         command.extend(("--repeat-minutes", str(window)))
@@ -5788,6 +5788,7 @@ class MoveHolderWatch:
     def __init__(self, batch: MoveBatch, settings: conf.ConfigRead, pool: ThreadPoolExecutor, *, local: bool) -> None:
         self.batch = batch
         self.settings = settings
+        self.account_config = conf.read("accounts")
         self.pool = pool
         self.local = local
         self.held: dict[str, RowHeld] = {}
@@ -5801,7 +5802,7 @@ class MoveHolderWatch:
 
     def set_deadline(self) -> None:
         if self.batch.deadline == math.inf:
-            self.batch.deadline = monotonic() + self.settings.number("move.stuck_seconds")
+            self.batch.deadline = monotonic() + self.account_config.number("move.stuck_seconds")
 
     def record(self, session: str, row: RowHeld) -> None:
         self.set_deadline()
@@ -5883,14 +5884,14 @@ class MoveHolderWatch:
                 else:
                     proved.setdefault(proof, []).append(row)
             if proved:
-                stuck_seconds = self.settings.number("move.stuck_seconds")
+                stuck_seconds = self.account_config.number("move.stuck_seconds")
 
                 def publish(proof: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
                     if outcome is lock_holder.HolderEnd.ENDED:
                         holder = proof.record
                         operation = "restart" if holder.restart else _holder_operation(holder.command)
                         names = ", ".join(row.member.name or row.session for row in proved[proof])
-                        limit_stops.record(limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"), stuck_seconds,
+                        limit_stops.record(limit_stops.ConfigLimit("accounts", "move.stuck_seconds"), stuck_seconds,
                                            f"account move ended a hung {operation} (pid {holder.pid}) that held {names}")
                     for row in proved[proof]:
                         checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))

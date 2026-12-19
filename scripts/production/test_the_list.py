@@ -4560,6 +4560,32 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                     source=list_records.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
                 self.assertEqual(the_list.original_question_link(list_records.load(MORTY.id, item.id)), key)
 
+    def test_link_keeps_a_closed_item_read_and_in_place(self) -> None:
+        review = investigation.write_record(OWNER.id, "Old review", "Read the result.",
+                                            waiting_why="The owner must complete the investigation.")
+        key = f"investigation/{OWNER.id}/{review.id}"
+        closed = the_list.close(MORTY.id, self.add().id, "The work is complete.", source="nate")
+        root = self.root / "reviews"
+
+        def sort_values() -> str:
+            rows = list_page.render_closed_rows(root).decode()
+            match, = re.finditer(r'data-sort-values="([^"]+)"', rows)
+            return match[1]
+
+        before = sort_values()
+        later = START + timedelta(days=1)
+        with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), patch.object(the_list, "now", return_value=later):
+            self.assertEqual(self.command("link", closed.id, "--review-key", key, "--source", "morty"), (0, "", ""))
+        linked = list_records.load(MORTY.id, closed.id)
+        self.assertEqual(linked.reviews, (key,))
+        self.assertIs(linked.state, list_records.ItemState.CLOSED)
+        self.assertIs(linked.unread_at, list_records.NoTimestamp.UNSET)
+        self.assertFalse(linked.marks)
+        self.assertEqual(the_list.order(linked), the_list.order(closed))
+        self.assertEqual(sort_values(), before)
+        event = list_records.ItemChange(later, list_records.ReviewLinksChanged("Linked reviews", (key,)), "morty")
+        self.assertEqual(linked, replace(closed, reviews=(key,), log=(*closed.log, event)))
+
     def test_review_links_keep_order_history_and_repeat_without_writes(self) -> None:
         first = investigation.write_record(OWNER.id, "First review", "Read the first result.", waiting_why='The owner must complete the investigation.')
         second = investigation.write_record(OWNER.id, "Second review", "Read the second result.", waiting_why='The owner must complete the investigation.')
@@ -4600,11 +4626,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         _ = the_list.close(MORTY.id, item.id, "Stop tracking", source="nate")
         before = path.read_bytes(), path.stat().st_mtime_ns
-        for command, hint in (("link", ""), ("unlink", ". Use --review-key to remove a review link.")):
-            with self.subTest(command=command):
-                self.assertEqual(self.command(command, item.id, "--review", identities[0], "--source", "morty"),
-                    (1, "", f"the_list: {item.id}: reopen the Closed item before changing it{hint}\n"))
-                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual(self.command("link", item.id, "--review", identities[0], "--source", "morty"), (0, "", ""))
+        self.assertEqual(self.command("unlink", item.id, "--review", identities[0], "--source", "morty"),
+                         (1, "", f"the_list: {item.id}: reopen the Closed item before changing it. "
+                          + "Use --review-key to remove a review link.\n"))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_closed_item_cannot_take_a_review_from_another_item(self) -> None:
+        key = "runner/C11"
+        owner = the_list.link(MORTY.id, self.add().id, (key,), source="morty")
+        closed = the_list.close(MORTY.id, self.add().id, "The work is complete.", source="nate")
+        with self.assertRaisesRegex(list_records.ListError, "another List item already holds runner/C11"):
+            _ = the_list.link(MORTY.id, closed.id, (key,), source="morty")
+        self.assertEqual(list_records.load(MORTY.id, closed.id), closed)
+        self.assertEqual(list_records.load(MORTY.id, owner.id), owner)
 
     def register_list_picture(self, title: str) -> image_store.ImageRecord:
         from scripts.review_links.test_images import PNG

@@ -2538,7 +2538,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             + "# whole: 1..\nrate.restart_report_delay_minutes=5\n"
             + "# whole: 1..\nusage_stale_minutes=10\n"
             + "# whole: 1..\nprofile_publication.peer_timeout_seconds=3\n"
-            + "# range: 0..100\nnext_move_percent=0\n"
+            + "# range: 0..100\nmove.next_percent=0\n"
             + "# whole: 1..\nfault_bug.after_minutes=15\n",
             settings=conf.settings, decimal=conf.decimal)
         _ = (config / "accounts.conf").write_text("\n".join(account_settings) + "\n", encoding="utf-8")

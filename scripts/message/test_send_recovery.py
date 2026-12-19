@@ -906,7 +906,7 @@ class SendTests(SendFixture):
               mock.patch.object(models_registry, "claude_model", return_value="fixture"),
               mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
               mock.patch.object(send, "_bound_relay", side_effect=refuse) as forwarded):
-            self.assertEqual(self.send_director(fallback).outcome, "failed")
+            self.assertEqual(self.send_director(fallback).outcome, "kept")
             forwarded.assert_called_once()
         result = send.release_director_batch("recipient", force=True)
         self.assertEqual(result.outcome, "sent", result.detail)

@@ -111,7 +111,7 @@ Read the status, next step, and done-when of every producer's items in each roun
 Correct text that nate cannot read in ten seconds, or ask the producer to correct it.
 
 `list` prints `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list`.
-After adding an item, give its number, owner and producer, and the link to the List page.
+After adding an item, give its number, title, owner and producer. Do not print the List page link.
 For managed follow-ups, State includes the next check time. Label overdue checks accurately and restore their schedule.
 Use `●` for an unread substantive update and `—` otherwise.
 A clear summary shown to nate marks that update read. A table badge alone does not.

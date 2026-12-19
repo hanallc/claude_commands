@@ -52,8 +52,8 @@ For a console page change, name `docs/console_pages.md` in the prompt.
    (pass or fail, exit code, log path, last lines) arrives as your next
    message, also after an account move or a stop. Never poll, sleep, call
    `wait`, loop on a status file, or post a waiting status.
-   Cleanup moves the log to `~/.local/state/buildlog/detached_runs/<run-id>.log` before it deletes the record.
-   Buildlog keeps the log and the gate result indefinitely. Find the result in `gate_runs` by commit.
+   The run's record and log stay until your pass ends; then they are deleted.
+   A gate result stays in buildlog `gate_runs`, found by the commit.
    Status 77 means cancelled because the tree changed: resubmit after your
    edits are done; it is not a test failure.
    Cancel your run in the same turn if a later edit or result makes it obsolete.
