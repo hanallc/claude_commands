@@ -1694,14 +1694,22 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
     if directory.name.startswith(EDIT_WORK_PREFIX) and _state_phase(state) == directory.name:
         return _adhoc_release_checkpoint(repo, found, reservation, released)
 
-    from scripts.direct import pass_record, plan_history
-
     phase = _state_phase(state)
     checkpoints = _finished_checkpoints(directory, phase)
     if checkpoints is None:
         raise StateRefused(f"No phase history proves closure for reservation {reservation}")
     if not checkpoints:
         raise StateRefused(f"Phase {phase} has no recorded checkpoint for reservation {reservation}")
+
+    for checkpoint, merged in _phase_receipts(phase):
+        if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
+                and _checkpoint_matches(repo, found, checkpoint, merged)):
+            return checkpoint
+    raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
+
+
+def _phase_receipts(phase: str) -> Generator[tuple[str, str]]:
+    from scripts.direct import pass_record, plan_history
 
     path = plan_history.history_root() / "merge_receipts.jsonl"
     try:
@@ -1710,14 +1718,17 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
                 receipt = pass_record.json_object(line)
                 if receipt is None or (receipt.get("event_type"), receipt.get("phase_id")) != ("merge_receipt", phase):
                     continue
-                checkpoint = _string(receipt.get("source_checkpoint"))
-                merged = _string(receipt.get("merge_commit"))
-                if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
-                        and _checkpoint_matches(repo, found, checkpoint, merged)):
-                    return checkpoint
+                yield _string(receipt.get("source_checkpoint")), _string(receipt.get("merge_commit"))
     except FileNotFoundError:
-        pass
-    raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
+        return
+
+
+def _checkpoint_on_main(repo: Path, checkpoint: str) -> bool:
+    """Keep the open phase claim unless origin/main contains the checkpoint."""
+    try:
+        return _is_ancestor(repo, checkpoint, "refs/remotes/origin/main")
+    except (OSError, ValueError):
+        return False
 
 
 def _adhoc_release_checkpoint(repo: Path, found: dict[str, object], reservation: str, released: str) -> str:
@@ -2084,7 +2095,7 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) ->
                     _ = clear(directory, repo=repository, checkout_claim=reservation, require_finished=True)
                 continue
             checkpoint = _recorded_checkpoint(directory, include_finished=True)
-            if not checkpoint or not checkout.is_dir():
+            if not checkpoint or (not checkout.is_dir() and _finished_checkpoints(directory, phase) is not None):
                 _ = clear(directory, checkpoint, repository, checkout_claim=reservation, require_finished=True)
                 continue
         if root == checkout and checkpoint:
@@ -2121,6 +2132,11 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         if root is None or (checkout is not None and root != checkout):
             return ""
         root = root.resolve()
+        if checkout is not None and _finished_checkpoints(directory, work.phase) is None:
+            if state.get("kind") == ACTIVE and _recorded_checkpoint(directory, include_finished=True) != checkpoint:
+                return ""
+            if not _checkpoint_on_main(root if root.is_dir() else repository or root, checkpoint):
+                return ""
         if state.get("kind") == ACTIVE and (checkout is not None or work.instance):
             # Keep the original record until Berth confirms the checkpoint.
             state = {"kind": PENDING, PENDING_FIELD: {
