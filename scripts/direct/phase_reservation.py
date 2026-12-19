@@ -2100,6 +2100,8 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
     if not (directory / STATE_FILE).is_file() and not (work.run / STATE_FILE).is_file():
         return ""
     with phase_lock(directory):
+        if checkout is not None and _finished_checkpoints(directory, work.phase) is None:
+            return ""
         if work.instance:
             active = _open_phase_instances(work.run).get(directory.name) or _last_phase_instance(directory)
             if active and active != work.instance:

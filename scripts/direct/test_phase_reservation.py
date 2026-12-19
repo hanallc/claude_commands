@@ -1020,6 +1020,32 @@ class WorktreeAttributionTests(unittest.TestCase):
             phase_reservation.release_checkout(owner, self.first, self.main)
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_checkout_removal_keeps_an_open_phase_with_a_checkpoint(self) -> None:
+        _ = self.phases({"1": self.first, "2": self.second})
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        directory = phase_reservation.phase_directory(self.session, "2")
+        _ = phase_reservation.enroll(directory, "2", "board_ready")
+        pair = ("01a25692-9bbe-7182-b112-729e2bd6d7a8", "01a25691-775a-7f52-aee9-e8e97224c0e0")
+        head = phase_reservation.commit_id(self.second, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(*pair, head)))
+        original = phase_reservation.read_state(directory)
+        fields = {"phase_id": "2", "phase_instance_id": "2"}
+        events = [{"event_type": "run_started"}, {"event_type": "phase_started", **fields},
+                  {"event_type": "checkpoint", "checkpoint_commit": head, **fields}]
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.session / "history")}):
+            path = plan_history.run_events_path(self.session)
+            path.parent.mkdir(parents=True)
+            _ = path.write_text("".join(json.dumps(event) + "\n" for event in events))
+            released = {"status": "released_after_checkpoint", "protected_tip": head}
+            with (mock.patch.object(phase_reservation, "_lifecycle", side_effect=[{"status": "active"}, released]),
+                  mock.patch.object(phase_reservation, "session_reservation", return_value=pair),
+                  mock.patch.object(phase_reservation, "_berth") as berth):
+                phase_reservation.release_checkout(owner, self.second, self.main)
+                berth.assert_not_called()
+        self.assertEqual(phase_reservation.read_state(directory), original)
+        self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
+
     def test_checkout_removal_keeps_an_open_phase_when_its_own_checkout_goes(self) -> None:
         directory, checkout = self.gone_checkout_phase()
         checkout.mkdir()
