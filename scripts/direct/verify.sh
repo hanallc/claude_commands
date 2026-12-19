@@ -2005,7 +2005,9 @@ run_step() {
         # The step and all of its children use the run output streams.
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         set +m
+        # Only the shell with the EXIT trap can use the completion pipe.
         if (
+            if [[ ${verify_completion_fd:-} =~ ^[0-9]+$ ]]; then eval "exec $verify_completion_fd<&-"; fi
             step_token_before=${TOKEN_HELD:-0}
             if (( LINT_REPAIR_REUSED_GRANT )) || [[ "${LINT_MEND_WAIT:-0}" == 1 ]]; then
                 BUILDLOG_PRELAUNCH_OUTCOME=abandon
@@ -2013,7 +2015,10 @@ run_step() {
             # The pipeline shell owns tokens taken during memory admission.
             trap 'status=$?; finish_step_token "$step_token_before" "$status"; exit $?' EXIT
             run_once "$@"
-        ) 2>&1 | tee "$step_log" ${CLIPPY_LOG:+"$CLIPPY_LOG"} ${MEND_LOG:+"$MEND_LOG"}; then
+        ) 2>&1 | (
+            if [[ ${verify_completion_fd:-} =~ ^[0-9]+$ ]]; then eval "exec $verify_completion_fd<&-"; fi
+            tee "$step_log" ${CLIPPY_LOG:+"$CLIPPY_LOG"} ${MEND_LOG:+"$MEND_LOG"}
+        ); then
             exit 0
         else
             exit "${PIPESTATUS[0]}"
