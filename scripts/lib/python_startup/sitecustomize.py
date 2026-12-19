@@ -11,6 +11,60 @@ The tmp sweep lists entries for vetted manual removal after `dataclass_code_days
 from __future__ import annotations
 
 import os
+# Use the same clock in the checkout, the fixture and the isolated guardian.
+L643_TIMER = r"""
+def _install_clock():
+    import os, sys, time, _thread
+    if hasattr(sys, "_l643_clock"):
+        return
+    path = os.environ.get("L643_IMPORT_LOG")
+    if not path:
+        return
+    sys._l643_clock = True
+    bootstrap = sys.modules["_frozen_importlib"]
+    original = bootstrap._find_and_load
+    local = _thread._local()
+
+    def emit(rows):
+        # Save each complete outer import before an exec or a signal can end this interpreter.
+        try:
+            prefix = f"{os.getpid()} {time.monotonic_ns()} "
+            data = "".join(f"{prefix}{ns} {name}\n" for name, ns in rows)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            try:
+                os.write(fd, data.encode())
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def load(name, import_):
+        pid = os.getpid()
+        if getattr(local, "pid", None) != pid:
+            local.pid = pid
+            local.stack = []
+            local.rows = []
+        stack = local.stack
+        stack.append(0)
+        start = time.thread_time_ns()
+        try:
+            return original(name, import_)
+        finally:
+            elapsed = time.thread_time_ns() - start
+            local.rows.append((name, elapsed - stack.pop()))
+            if stack:
+                stack[-1] += elapsed
+            else:
+                rows, local.rows = local.rows, []
+                emit(rows)
+    emit([("[start]", 0)])
+    bootstrap._find_and_load = load
+_install_clock()
+"""
+
+if os.environ.get("L643_IMPORT_LOG"):
+    exec(L643_TIMER, {})
+
 import stat
 import sys
 import time
