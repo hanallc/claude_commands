@@ -1471,8 +1471,8 @@ def holds_ticket_claim(phase_dir: Path, ticket: str, reservation: str) -> bool:
 
 
 def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *,
-          ticket_claim: tuple[str, str] | None = None, checkout_claim: str = "",
-          require_finished: bool = False) -> bool:
+          ticket_claim: tuple[str, str] | None = None, dropped_claim: tuple[str, str] | None = None,
+          checkout_claim: str = "", require_finished: bool = False) -> bool:
     """Delete the phase's state; True when deleted, False when there was none.
 
     A state that owns no reservation clears at once. The pending release state clears only with
@@ -1482,12 +1482,21 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
     For ad hoc edit work, which has no phase history, Berth confirms the release at `released` or a later tip.
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim.
+    Pass `dropped_claim` after Berth confirms release for a dropped ticket. Its phase can still have an active record.
     For checkout removal, verify the active claim ID and the Berth release under the phase lock."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
     with phase_lock(phase_dir):
         location, state = _read_located_phase_state(phase_dir)
         kind = _string(state.get("kind"))
+        if dropped_claim is not None:
+            if phase_dir.name in _open_phase_instances(phase_dir.parent.parent):
+                raise StateRefused(f"{phase_dir}: the phase is still open")
+            if kind == ACTIVE:
+                if _recorded(state) != dropped_claim[1]:
+                    return False
+            else:
+                ticket_claim = dropped_claim
         if checkout_claim and _recorded(state) != checkout_claim:
             return False
         if checkout_claim and require_finished:
@@ -1514,7 +1523,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
             if board.get("reservation_id") != checkout_claim or status not in RELEASED_LIFECYCLES:
                 return False
         elif kind == ACTIVE:
-            released = _active_release_checkpoint(phase_dir, repo, state, released)
+            if dropped_claim is None:
+                released = _active_release_checkpoint(phase_dir, repo, state, released)
         elif kind not in BOARD_STATES.values():
             raise StateRefused(f"the phase is {kind}; commit its checkpoint and confirm the release first")
         if location != phase_dir:
@@ -1849,12 +1859,26 @@ def saved_ticket_claim(phase_dir: Path, ticket: str, *, publishing: bool = False
     fields = _object(state)
     if publishing and fields.get("kind") == ACTIVE:
         return _active_claim(path, fields)
+    record = _ticket_checkpoint(path, state, ticket)
+    return record.reservation_id if record else ""
+
+
+def _ticket_checkpoint(path: Path, state: object, ticket: str) -> PendingPhaseRelease | None:
     record = _pending_release_record(path, state)
     if not isinstance(record, PendingPhaseRelease):
-        return ""
+        return None
     if record.ticket != ticket:
         raise StateRefused(f"{path}: the pending phase record does not name ticket {ticket}")
-    return record.reservation_id
+    return record
+
+
+def saved_ticket_checkpoint(phase_dir: Path, ticket: str) -> PendingPhaseRelease | None:
+    """Read the claim and its original worktree from the same checkpoint."""
+    path = phase_dir / STATE_FILE
+    try:
+        return _ticket_checkpoint(path, _read_release_state(path), ticket)
+    except FileNotFoundError:
+        return None
 
 
 def _holder_staff_rows() -> tuple[staff.StaffRow, ...]:
@@ -2032,6 +2056,65 @@ def phase_claim_holders(repo: Path, checked: set[Path], unit: str, reported: set
     if read_runs() != listed_runs:
         raise StateRefused("the run directory list changed during the release check")
     return claims
+
+
+def release_claim(root: Path, reservation: str, name: str, *, keep_work: bool) -> str:
+    """Require a release receipt for this claim."""
+    options = ["--keep-work", "--why", "The phase stopped. Keep its work on the branch."] if keep_work else []
+    environment = {**os.environ, SESSION_ENVIRONMENT: name} if name else None
+    result = subprocess.run(["cargo-berth", "release", "--json", *options, "--", reservation], cwd=root,
+                            env=environment, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                            timeout=CHECK_TIMEOUT_SECONDS)
+    try:
+        reply = _object(cast(object, json.loads(result.stdout))) if result.stdout else {}
+    except ValueError:
+        reply = {}
+    status = _string(reply.get("status"))
+    if result.returncode == 0 and reply.get("reservations") == [reservation] and status in ("integrated", "released"):
+        return status
+    raise StateRefused(_string(reply.get("message")) or result.stderr.strip() or "Berth did not confirm release")
+
+
+def finish_completed(directory: Path) -> None:
+    """Keep each claim until its checkpoint release succeeds."""
+    location, state = _read_located_phase_state(directory)
+    kind = _string(state.get("kind"))
+    if location == directory and kind in BOARD_STATES.values():
+        _ = clear(directory)
+    elif kind in HOLDS_RESERVATION:
+        if kind == ACTIVE:
+            reservation = _recorded(state)
+            reason = "the active claim needs a checkpoint"
+        else:
+            reservation = _string(_object(state.get(PENDING_FIELD)).get("reservation_id"))
+            reason = "the checkpoint release is pending"
+        print(f"Phase {directory.name} reservation {reservation} stays held because {reason}.", file=sys.stderr)
+
+
+def release_stopped(directory: Path) -> None:
+    """Keep the work on its branch when the recorder stops a phase."""
+    reservation = "unknown"
+    try:
+        _, state = _read_located_phase_state(directory)
+        if _string(state.get("kind")) not in HOLDS_RESERVATION:
+            return
+        pending = _object(state.get(PENDING_FIELD))
+        reservation = _recorded(state) or _string(pending.get("reservation_id"))
+        _ = berth_claim_id(reservation, directory)
+        if directory.name in _open_phase_instances(directory.parent.parent):
+            raise StateRefused("the phase is still open")
+        checkout = _string(pending.get(WORKTREE))
+        root = Path(checkout) if checkout else phase_worktree(directory).root
+        name = read_phase_work_name(directory, staff.caller_identity(), root=root)
+        try:
+            _ = release_claim(root, reservation, name, keep_work=True)
+        except (OSError, subprocess.TimeoutExpired, StateRefused):
+            if lifecycle(root, reservation) not in (
+                    "released_after_checkpoint", "released_without_checkpoint", "integration_verified_without_checkpoint"):
+                raise
+        _ = clear(directory, repo=root, dropped_claim=(_string(pending.get(HELD_FOR_TICKET)), reservation))
+    except (OSError, subprocess.TimeoutExpired, ValueError, staff.StaffRefused, recorder_state.OldRecorderState) as error:
+        print(f"Phase {directory.name} reservation {reservation}: {' '.join(str(error).split())}", file=sys.stderr)
 
 
 def release_held(phase_dir: Path, ticket: str, merged: str) -> str:

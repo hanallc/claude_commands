@@ -8142,23 +8142,31 @@ def _paused_seconds(waits: Iterable[dict[str, object]], instance_id: str,
     return total
 
 
-def _finish_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
-    session_dir = pass_recorder.argument_session_dir(args)
-    state = _read_state(session_dir)
-    # The run lock is held. Keep the wait lock through the scan and finish event.
-    with _external_wait_lock():
-        return _finish_phase_with_wait_lock(args, session_dir, state)
-
-
-def _finish_phase_with_wait_lock(
-    args: argparse.Namespace, session_dir: Path, state: dict[str, object],
-) -> InterruptedWorkerPasses:
-    """Close only the selected phase and its work."""
+def _finish_phase(args: argparse.Namespace, *, defer_release: bool = False) -> InterruptedWorkerPasses:
     from scripts.direct import phase_reservation
 
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
     phase = _selected_phase(state, args)
     if phase is None:
         return InterruptedWorkerPasses(session_dir)
+    # Keep the run lock during release. Free the wait lock before Berth runs.
+    with _external_wait_lock():
+        passes = _finish_phase_with_wait_lock(args, session_dir, state, phase)
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
+        if phase["status"] == "completed":
+            phase_reservation.finish_completed(phase_dir)
+        elif phase["status"] == "stopped" and not defer_release:
+            phase_reservation.release_stopped(phase_dir)
+    _refresh_phase_table(session_dir)
+    return passes
+
+
+def _finish_phase_with_wait_lock(
+    args: argparse.Namespace, session_dir: Path, state: dict[str, object], phase: dict[str, object],
+) -> InterruptedWorkerPasses:
+    """Close only the selected phase and its work."""
     now = pass_recorder.now_epoch()
     finished_at = _optional_epoch(args, "finished_at", "--finished-at", now)
     started_at = pass_recorder.number(phase.get("started_at"), finished_at)
@@ -8194,14 +8202,6 @@ def _finish_phase_with_wait_lock(
     state[OPEN_PHASES_KEY] = [record for record in recorder_state.open_phases(state) if record is not phase]
     state["phase"] = phase
     _write_state(session_dir, state)
-    # A completed phase's state that owns no reservation ends with it. Active and a pending
-    # release stay: only the checkpoint and its confirmed release clear them.
-    if status == "completed" and isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
-        phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
-        state_kind = pass_recorder.string(phase_reservation.read_state(phase_dir).get("kind"))
-        if state_kind in phase_reservation.BOARD_STATES.values():
-            _ = phase_reservation.clear(phase_dir)
-    _refresh_phase_table(session_dir)
     return InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys(interrupted)))
 
 
@@ -8215,7 +8215,8 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
     phase_id = pass_recorder.arg_string(args, "phase_id")
     passes = InterruptedWorkerPasses(session_dir)
     if pass_recorder.open_phase_named(state, phase_id) is not None:
-        passes = _finish_phase(argparse.Namespace(session_dir=str(session_dir), phase_id=phase_id, status="stopped"))
+        finish = argparse.Namespace(session_dir=str(session_dir), phase_id=phase_id, status="stopped")
+        passes = _finish_phase(finish, defer_release=True)
         args.interrupted_worker_passes = passes
         state = _read_state(session_dir)
     events = _run_events(state)
@@ -8229,12 +8230,17 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
                     None)
     if previous is not None and previous.get("reason") == reason:
         _checkpoint_file(state, previous)
-        return passes
-    event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(), phase_record=phase.phase_record())
-    event["reason"] = reason
-    _append_event(state, event)
-    _checkpoint_file(state, event)
-    _refresh_phase_table(session_dir)
+    else:
+        event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(),
+                                           phase_record=phase.phase_record())
+        event["reason"] = reason
+        _append_event(state, event)
+        _checkpoint_file(state, event)
+        _refresh_phase_table(session_dir)
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun) and not getattr(args, "ledger_release", False):
+        from scripts.direct import phase_reservation
+
+        phase_reservation.release_stopped(phase_reservation.phase_directory(session_dir, phase_id))
     return passes
 
 
@@ -8832,6 +8838,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = drop_phase.add_argument("--session-dir", required=True)
     _ = drop_phase.add_argument("--phase-id", "--phase", required=True)
     _ = drop_phase.add_argument("--reason", required=True)
+    _ = drop_phase.add_argument("--ledger-release", action="store_true", help=argparse.SUPPRESS)
     drop_phase.set_defaults(handler=_drop_phase)
 
     finish_run = subparsers.add_parser("finish-run")

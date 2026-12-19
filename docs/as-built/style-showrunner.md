@@ -205,6 +205,18 @@ Other sibling files remain separate.
 ### Tickets, hand-offs, processed tips, reconcile
 
 - **Ticket kinds:** `read`, `listed`, `structure`, `proposal`. **States:** `queued` → `assigned` → `checkpointed` → `merged`; any non-final → `dropped`. `merged` and `dropped` are final.
+- `ticket drop` closes the owner's open phases whose title matches the ticket ID.
+  The ledger saves the run in `pending_ticket_drops` when it drops the ticket.
+  It saves the phase ID before it calls `progress_history.py drop-phase`.
+  If the command stops after `phase_finished`, a retry records `phase_dropped` before release.
+  Batch recovery and rule cancellation also retry pending drops.
+  Rule cancellation reports each failed drop and continues with the other tickets.
+  If the ledger lacks a claim, the checkpoint supplies its ID and worktree even after the phase closes.
+  The ledger releases each claim by ID and uses the saved work name when available.
+  A drop uses `cargo-berth release --keep-work --why` so shared commits stay on the branch.
+  A merge still checks integration.
+  If Berth refuses release, the phase keeps its claim. Repeat `ticket drop` to retry.
+  `ticket merge` reports each saved holder release that it removes because only a phase can release the claim.
 - `ticket_add(id, unit, kind, family, crate, files, rules, ...)` accepts a positive decimal ticket id and a fixed staff id.
   It pins each rule's blob and bytes after the current content matches the pin.
   `next_ticket_id()` reserves one global decimal number across all units and ticket states.

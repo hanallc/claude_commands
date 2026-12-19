@@ -2349,10 +2349,11 @@ BERTH_CLAIMS = {
 
 @final
 class MergedBerthReservationTests(StylePlanFixture):
-    def assign_ticket(self, ticket: str, path: str, *, unit: str = "names") -> str:
+    def assign_ticket(self, ticket: str, path: str, *, unit: str = "names",
+                      batch: style_ledger.BatchOwner | style_ledger.UnbatchedTicket = style_ledger.UNBATCHED_TICKET) -> str:
         rule = self.rule(f"berth-claim-{ticket}")
         with self.ledger() as ledger:
-            ledger.ticket_add(ticket, ticket_owner_id(unit), "read", unit, "crates/alpha", [path], [rule])
+            ledger.ticket_add(ticket, ticket_owner_id(unit), "read", unit, "crates/alpha", [path], [rule], batch_owner=batch)
             ledger.ticket_assign(ticket, f"demo-style-{unit}")
             _ = ledger.ticket_base(ticket)
         return rule
@@ -2442,7 +2443,7 @@ print({json.dumps(answer)!r})
             ledger.set_tip(self.tip, "style/main")
 
     def fake_berth_release(self, settled: str = "", retry: str = "", *, directors: tuple[str, ...] = (),
-                           retry_attempts: int = 1, foreign_root: Path | None = None) -> Path:
+                           retry_attempts: int = 1, foreign_root: Path | None = None, shared: bool = False) -> Path:
         settled, retry = (BERTH_CLAIMS[label] if label else "" for label in (settled, retry))
         directors = tuple(BERTH_CLAIMS[label] for label in directors)
         calls = self.root / "berth-release-calls"
@@ -2488,7 +2489,14 @@ elif sys.argv[1] == 'board':
     print(json.dumps({{'payload': {{'data': {{'lifecycle': {{'status': status, 'protected_tip': tip}}}}}}}}))
 else:
     assert Path.cwd() == Path({str(self.unit)!r})
-    if len(sys.argv) == 4:
+    if '--keep-work' in sys.argv:
+        verb, output, keep, why, reason, separator, reservation = sys.argv[1:]
+        assert (verb, output, keep, why, separator) == ('release', '--json', '--keep-work', '--why', '--')
+        assert reason.strip()
+    elif {shared!r}:
+        print(json.dumps({{'message': 'Cannot prove a separate checkpoint. Shared unlanded commit.'}}))
+        sys.exit(5)
+    elif len(sys.argv) == 4:
         verb, reservation, output = sys.argv[1:]
         assert (verb, output) == ('release', '--json')
     else:
@@ -2504,7 +2512,7 @@ else:
     if reservation == {settled!r}:
         print(json.dumps({{'status': 'already_released'}}))
         sys.exit(2)
-    print(json.dumps({{'status': 'integrated', 'reservations': [reservation]}}))
+    print(json.dumps({{'status': 'released' if '--keep-work' in sys.argv else 'integrated', 'reservations': [reservation]}}))
 """)
         executable.chmod(0o755)
         return calls
@@ -2516,6 +2524,266 @@ else:
     def released(self, calls: Path) -> list[str]:
         labels = {claim: label for label, claim in BERTH_CLAIMS.items()}
         return [labels.get(claim, claim) for claim in calls.read_text().splitlines()] if calls.exists() else []
+
+    def test_ticket_drop_closes_the_phase_and_retries_only_its_claim(self) -> None:
+        self.check_ticket_drop()
+
+    def test_ticket_drop_recovers_a_claim_missing_from_the_ledger(self) -> None:
+        with mock.patch.object(style_ledger, "record_phase_berth_claim"):
+            self.check_ticket_drop()
+
+    def prepare_drop(self, batch: style_ledger.BatchOwner | style_ledger.UnbatchedTicket = style_ledger.UNBATCHED_TICKET
+                     ) -> tuple[Path, Path, Path]:
+        self.sync()
+        owner = self.style_director()
+        path = self.sources[0]
+        _ = self.assign_ticket("1583", path, batch=batch)
+        directory = self.phase_edit(owner, "1583", "phase-1583", path)
+        run = directory.parent.parent
+        record = staff.record_path()
+        document = cast(dict[str, object], json.loads(record.read_text()))
+        rows = cast(list[dict[str, object]], document["rows"])
+        next(row for row in rows if row["id"] == owner.id)["run"] = str(run)
+        _ = record.write_text(json.dumps(document))
+        history = self.root / "history"
+        events = history / "runs" / (run.name + ".jsonl")
+        events.parent.mkdir(parents=True)
+        _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
+            "owner_staff_id": owner.id, "run_id": run.name, "history_file": str(events),
+            "open_phases": [{"id": "7", "title": "1583", "instance_id": "instance", "status": "active"}]}))
+        calls = self.fake_berth_release(retry="phase-1583", directors=("director", "phase-1583"))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, UNIT_HISTORY_DIR=str(history),
+                                                            STALL_WATCH_STATE_DIR=str(self.root / "watch"))))
+        return directory, events, calls
+
+    def test_ticket_drop_keeps_shared_work_on_the_branch(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        calls = self.fake_berth_release(shared=True)
+        with self.ledger() as ledger:
+            ledger.ticket_drop("1583")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def close_claim_phase(self, directory: Path, command: str, *args: str) -> str:
+        result = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", command,
+                                 "--session-dir", str(directory.parent.parent), *args],
+                                capture_output=True, text=True, check=True)
+        return result.stderr
+
+    def test_direct_drop_keeps_shared_work(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        calls = self.fake_berth_release(shared=True)
+        _ = self.close_claim_phase(directory, "drop-phase", "--phase-id", "7", "--reason", "Stop work")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_direct_drop_retries_a_refused_release_once(self) -> None:
+        directory, events, calls = self.prepare_drop()
+        args = ("drop-phase", "--phase-id", "7", "--reason", "Stop work")
+        errors = self.close_claim_phase(directory, *args)
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("waiting for integration", errors)
+        self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
+        _ = self.close_claim_phase(directory, *args)
+        self.assertEqual(events.read_text().count('"phase_dropped"'), 1)
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_stopped_run_keeps_shared_work(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        calls = self.fake_berth_release(shared=True)
+        _ = self.close_claim_phase(directory, "finish-run", "--status", "stopped")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_completed_phase_reports_held_claim(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        errors = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "completed")
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("checkpoint", errors)
+        self.assertEqual(self.released(calls), [])
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
+    def test_stopped_phase_keeps_shared_work_on_the_branch(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        name = work_name.read_work_name(directory)
+        calls = self.fake_berth_release(shared=True)
+        _ = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "stopped")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertEqual(calls.with_suffix(".names").read_text().splitlines(),
+                         [json.dumps([BERTH_CLAIMS["phase-1583"], name])])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_stopped_phase_reports_a_refused_release(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        errors = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "stopped")
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("waiting for integration", errors)
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_drop_recovers_a_closed_checkpoint_without_a_claim_row(self) -> None:
+        with mock.patch.object(style_ledger, "record_phase_berth_claim"):
+            directory, _, calls = self.prepare_drop()
+        self.checkpoint_ticket("1583", self.sources[0], "global:rust/berth-claim-1583.md", directory)
+        errors = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "completed")
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("pending", errors)
+        self.assertEqual(self.released(calls), [])
+        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+            ledger.ticket_drop("1583")
+        self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            query = "SELECT ticket FROM pending_ticket_drops"
+            self.assertEqual(connection.execute(query).fetchall(), [("1583",)])
+            ledger.ticket_drop("1583")
+            self.assertEqual(connection.execute(query).fetchall(), [])
+            ledger.ticket_drop("1583")
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_retry_clears_the_ticket_reference_after_phase_state_deletion(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        _ = self.fake_berth_release()
+        self.checkpoint_ticket("1583", self.sources[0], "global:rust/berth-claim-1583.md", directory)
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            _ = connection.execute("CREATE TRIGGER interrupt_release BEFORE UPDATE OF released ON ticket_berth_claims "
+                                   + "BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted"):
+                ledger.ticket_drop("1583")
+            self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+            _ = connection.execute("DROP TRIGGER interrupt_release")
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            ledger.ticket_drop("1583")
+            self.assertEqual(connection.execute("SELECT ticket FROM pending_ticket_drops").fetchall(), [])
+            query = "SELECT reservation_session_dir,reservation_phase FROM tickets WHERE id='1583'"
+            self.assertEqual(connection.execute(query).fetchone(), ("", ""))
+
+    def test_old_recorder_state_does_not_block_another_unit(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        snapshot = directory.parent.parent / recorder_state.STATE_FILENAME
+        current = snapshot.read_text()
+        _ = snapshot.write_text('{"phase_last_percent": 50}')
+        with self.ledger() as ledger, self.assertRaises(recorder_state.OldRecorderState):
+            ledger.ticket_drop("1583")
+        _ = self.modules_unit()
+        _ = self.assign_ticket("1589", self.sources[1], unit="modules")
+        rule = self.rule_dir / "berth-claim-1589.md"
+        _ = rule.write_text(rule.read_text() + "Changed body.\n")
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        errors = io.StringIO()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection, redirect_stderr(errors):
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertIn("old shape", errors.getvalue())
+            self.assertEqual(ledger.ticket_get("1589")["state"], "dropped")
+            query = "SELECT ticket FROM pending_ticket_drops"
+            self.assertEqual(connection.execute(query).fetchall(), [("1583",)])
+            self.assertEqual(self.released(calls), [])
+            _ = snapshot.write_text(current)
+            _ = self.fake_berth_release()
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertEqual(connection.execute(query).fetchall(), [])
+            self.assertEqual(self.released(calls), ["phase-1583"])
+
+    def test_pending_drop_does_not_block_another_unit(self) -> None:
+        _ = self.prepare_drop()
+        calls = self.fake_berth_release(retry="phase-1583", retry_attempts=2)
+        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+            ledger.ticket_drop("1583")
+        _ = self.modules_unit()
+        _ = self.assign_ticket("1589", self.sources[1], unit="modules")
+        rule = self.rule_dir / "berth-claim-1589.md"
+        _ = rule.write_text(rule.read_text() + "Changed body.\n")
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        errors = io.StringIO()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection, redirect_stderr(errors):
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertIn("waiting for integration", errors.getvalue())
+            self.assertEqual(ledger.ticket_get("1589")["state"], "dropped")
+            query = "SELECT ticket FROM pending_ticket_drops"
+            self.assertEqual(connection.execute(query).fetchall(), [("1583",)])
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertEqual(connection.execute(query).fetchall(), [])
+        self.assertEqual(self.released(calls), ["phase-1583"] * 3)
+
+    def test_batch_recovery_retries_release_after_drop(self) -> None:
+        batch = style_ledger.BatchOwner("test-batch")
+        directory, _, calls = self.prepare_drop(batch)
+        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+            ledger.ticket_drop_batch("1583", batch)
+        with self.ledger() as ledger:
+            ledger.ticket_drop_batch("1583", batch)
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_rule_cancellation_retries_release_after_drop(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        rule = self.rule_dir / "berth-claim-1583.md"
+        _ = rule.write_text(rule.read_text() + "Changed body.\n")
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        errors = io.StringIO()
+        with self.ledger() as ledger, redirect_stderr(errors):
+            _ = ledger.withdraw_superseded(definitions)
+        self.assertIn("waiting for integration", errors.getvalue())
+        with self.ledger() as ledger:
+            _ = ledger.withdraw_superseded(definitions)
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_drop_retries_after_phase_finished(self) -> None:
+        _, events, _ = self.prepare_drop()
+        calls = self.fake_berth_release()
+        execute = subprocess.run
+
+        def interrupt(command: list[str], **_kwargs: object) -> object:
+            if "drop-phase" in command:
+                script = """
+from unittest.mock import patch
+from scripts.direct import progress_history
+with patch.object(progress_history, "_finished_phase", side_effect=SystemExit("interrupted")):
+    progress_history.main()
+"""
+                return execute([command[0], "-c", script, *command[2:]], capture_output=True, text=True)
+            return cast(object, mock.DEFAULT)
+
+        with self.ledger() as ledger, mock.patch.object(subprocess, "run", wraps=execute, side_effect=interrupt):
+            with self.assertRaisesRegex(style_ledger.LedgerError, "interrupted"):
+                ledger.ticket_drop("1583")
+        self.assertIn('"phase_finished"', events.read_text())
+        self.assertEqual(self.released(calls), [])
+        with self.ledger() as ledger:
+            ledger.ticket_drop("1583")
+        self.assertEqual(events.read_text().count('"phase_dropped"'), 1)
+        self.assertEqual(self.released(calls), ["phase-1583"])
+
+    def test_drop_releases_a_claim_without_a_work_row(self) -> None:
+        self.sync()
+        _ = self.assign_ticket("1583", self.sources[0])
+        calls = self.fake_berth_release()
+        with self.ledger() as ledger:
+            ledger.record_berth_claim("1583", BERTH_CLAIMS["previous-claim"], self.unit)
+            ledger.ticket_drop("1583")
+            ledger.ticket_drop("1583")
+        self.assertEqual(self.released(calls), ["previous-claim"])
+
+    def check_ticket_drop(self) -> None:
+        directory, events, calls = self.prepare_drop()
+        run = directory.parent.parent
+        with self.ledger() as ledger:
+            with self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+                ledger.ticket_drop("1583")
+            self.assertEqual(ledger.ticket_get("1583")["state"], "dropped")
+            self.assertEqual(recorder_state.read_open_phases(run), [])
+            self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+            ledger.ticket_drop("1583")
+            ledger.ticket_drop("1583")
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertEqual(events.read_text().count('"phase_dropped"'), 1)
 
     def test_ticket_merge_releases_phase_and_director_claims(self) -> None:
         self.sync()
@@ -2922,7 +3190,12 @@ else:
             self.assertEqual(saved, [(BERTH_CLAIMS["phase-1583"],)])
             checkpoint = ledger.ticket_get("1583")["checkpoint"]
             ledger.ticket_checkpoint("1583", checkpoint, str(directory.parent.parent), directory.name)
-            self.assertEqual(ledger.release_merged_reservations(), ())
+            output = io.StringIO()
+            with (mock.patch.object(sys, "argv", ["style_ledger.py", "ticket", "merge", "--repo", str(self.repo), "--id", "1589"]),
+                  redirect_stdout(output)):
+                style_ledger.main()
+                style_ledger.main()
+            self.assertEqual(output.getvalue().count(f"only a phase can release reservation {BERTH_CLAIMS['phase-1583']}"), 1)
         self.assertEqual(self.released(calls), [])
 
     def test_holder_retry_preserves_a_merged_tickets_phase_after_phase_release_refuses(self) -> None:
