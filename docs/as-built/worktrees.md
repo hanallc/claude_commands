@@ -75,6 +75,14 @@ It removes the checkout with `git worktree remove --force`, then the build outpu
 All other checks stay: staff use, processes, output locks and other worktrees on the branch.
 Only the producer and the showrunner decide to drop work.
 
+A clean checkout can be on a branch other than its recorded branch.
+Without `--discard`, `finish` adopts that branch only when its tips are on main.
+With `--discard`, `finish` adopts a branch named `<recorded branch>-<suffix>`.
+This checkout's HEAD reflog must show `checkout: moving from <recorded branch> to <branch>`.
+If the local tip does not hold the origin tip, the origin branch stays and the command says so.
+Open case: a direct switch in this checkout to another worker's published round branch passes these checks.
+The exact-path approval for each discard and the `discarded.log` line cover this case.
+
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
 An idle worktree is on the local `origin/main` history, clean and free of processes.
 The refusal prints one finish command for each idle worktree.
