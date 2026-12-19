@@ -11100,6 +11100,17 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if notice_key.startswith("missing-recipient:director:"):
             _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
                                 notice_key.removeprefix("missing-recipient:director:"), staff.authority_snapshot())
+        elif notice_key.startswith("missing-recipient:owner:") and not copies and result.outcome != "pending":
+            # Escalate a refused owner notice once. The alternate cannot start another escalation.
+            membership = staff.authority_snapshot()
+            try:
+                alternate = staff.require_duty_holder(membership, staff.Duty.UNROUTED_ALERTS)
+            except staff.StaffRefused:
+                return EXIT["failed"]
+            if reader_matches(alternate, owner):
+                return EXIT["failed"]
+            alternate_key = "missing-recipient:alternate:" + notice_key.removeprefix("missing-recipient:owner:")
+            _ = queue_reader_notice(alternate, membership, alternate_key, owner, entry["from"], result.detail, entry["text"])
         park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
         accepted = park
     elif not accepted and isinstance(result, (KeptLookupMiss, RecipientNotReached)) and bounded_socket_fault(result.detail):
