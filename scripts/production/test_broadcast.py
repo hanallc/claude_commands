@@ -849,6 +849,7 @@ class BroadcastTests(unittest.TestCase):
             _ = write_config_fixture(config_dir / f"{config}.conf")
         _ = write_config_fixture(config_dir / "staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
         _ = write_config_fixture(config_dir / "send_repeat_guard.conf", "# whole: 3..\nrepeat_count=10\n")
+        _ = fixture_member("test_showrunner", name="natedev")
         row = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=datetime.now(timezone.utc))
         ready = fixture_member("test_showrunner", name=f"{prefix}-ready")

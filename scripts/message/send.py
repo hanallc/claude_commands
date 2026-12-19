@@ -9272,6 +9272,9 @@ def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
 
 
 def program_sender(options: Options, membership: staff.StaffSnapshot) -> bool:
+    # The account move caller saves the prompt after it checks the transport evidence.
+    if isinstance(options.acceptance, MovePromptAcceptance):
+        return False
     if (options.to == USER or options.human or options.retains_body or options.review_delivery
             or not isinstance(options.selection, RosterLookup) or options.no_accounting):
         return False

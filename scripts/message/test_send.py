@@ -3969,7 +3969,8 @@ class SendTests(SendFixture):
 
         def advance(timeout: float) -> list[object]:
             self.assertLessEqual(select.call_count, 3)
-            clock.return_value = at + timedelta(seconds=timeout)
+            if select.call_count == 1:
+                clock.return_value = at + timedelta(seconds=timeout)
             return []
 
         def accept_notice(address: str, receiver: str, text: str, key: str) -> None:

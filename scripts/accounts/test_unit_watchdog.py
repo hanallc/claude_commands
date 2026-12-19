@@ -480,7 +480,7 @@ class QualifiedRecoveryTests(StaffTestCase):
             return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}\n", ""
 
         first_delivery = f"{prefix}-notice-1"
-        options = send.parse(["--announcement", "--from", prefix, "--to", f"staff:{director.id}",
+        options = send.parse(["--announcement", "--from", parent.name, "--to", f"staff:{director.id}",
                               "--delivery-id", first_delivery, "--text", "Fixture notice"])
         with (patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
