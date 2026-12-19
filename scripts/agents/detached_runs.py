@@ -335,9 +335,7 @@ def _private_run_root() -> PrivateRunRoot | None:
     if active := testing_marker.active_test_run_folder():
         return PrivateRunRoot(active, "the active test marker")
     source = Path(__file__).resolve().parents[2]
-    for variable in ("COPIES_COMMAND_LEASE_FDS", "NUMBERED_COPY_LOCK_FD"):
-        if os.environ.get(variable):
-            return PrivateRunRoot(source, variable)
+    # Verify can inherit a lease while it runs scripts outside the leased checkout.
     if _copy_source(source):
         return PrivateRunRoot(source, "a numbered copy source")
     return None
