@@ -43,7 +43,7 @@ from scripts.message import codex_daemon
 from scripts.message.codex_test_support import daemon_session_row
 from scripts.message import roster
 from scripts.message import sessions
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.whoami import usage_store
 from scripts.notify.user_action import ActionRequired, NoActionRequired
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1967,6 +1967,17 @@ class SendTests(SendFixture):
         self.assertIn("New report.", self.batch_text(delivery))
 
     def test_producer_timer_uses_the_showrunner_account_when_the_home_has_no_credit(self) -> None:
+        self.check_timer_account()
+
+    def test_producer_timer_uses_the_saved_map_without_ssh_on_the_mac(self) -> None:
+        write_text_atomic(role_map.role_map_cache_file(), json.dumps({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "map": {"groups": {"showrunners": "claude3"}, "workers": "codex1"}}))
+        with (mock.patch.object(role_map, "is_role_map_host", return_value=False),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
+            self.check_timer_account()
+
+    def check_timer_account(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Timer report.").outcome, "kept")
         notes = self.root / "notes"

@@ -320,7 +320,8 @@ For a unit, showrunner, producer, or worker, the relay reads the sender's staff 
 The relay uses the workers account while its Claude route is active.
 The relay uses the caller account when the role has no account.
 A sender without a staff role uses the caller account if `CLAUDE_CONFIG_DIR` names one.
-Otherwise, the relay uses the showrunners account from the current role map.
+Otherwise, the relay uses the showrunners account from the local role map.
+On the Mac, it reads the saved map without SSH.
 An announcement relay uses the staff snapshot from the send.
 If the staff read fails, a Claude announcement relay follows the rule for senders without a staff role.
 A verified Codex worker can receive the announcement through its native thread.

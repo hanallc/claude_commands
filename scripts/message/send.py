@@ -6869,17 +6869,22 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
     if membership is None and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
         membership = staff.StaffSnapshot(())
     member = _relay_sender_row(message.relay_sender_stamp or message.stamp, membership)
-    if isinstance(member, NoStaffSender) and os.environ.get("CLAUDE_CONFIG_DIR"):
-        return accounts.account_for_unscoped_launch(os.environ)
+    if isinstance(member, NoStaffSender):
+        if os.environ.get("CLAUDE_CONFIG_DIR"):
+            return accounts.account_for_unscoped_launch(os.environ)
+        with role_map.stored_role_map():
+            if "showrunners" not in accounts.read_role_map().groups:
+                return _staff_relay_fallback()
+            return accounts.account_for_group_launch("showrunner", resume=False)
 
     reading = accounts.read_role_map(fresh=True)
     if not isinstance(reading.provenance, role_map.CurrentRoleMap):
         raise accounts.AccountsError("accounts: the current role map is unavailable")
-    if not isinstance(member, NoStaffSender) and is_test_kind(member.kind):
+    if is_test_kind(member.kind):
         label = accounts.profile_preview_account(reading, "claude", "showrunners", test_role=True).label
         _ = accounts.prepare_claude_launch(label, resume=False)
         return accounts.NamedAccount(label, accounts.claude_account_dir(label))
-    role = "showrunner" if isinstance(member, NoStaffSender) else base_kind(member.kind)
+    role = base_kind(member.kind)
     with role_map.supplied_role_map(reading):
         if role == "worker":
             route = reading.workers_claude
