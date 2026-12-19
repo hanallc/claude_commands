@@ -39,7 +39,7 @@ from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_de
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import list_records
+from scripts.production import list_records, unrouted_alert
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
@@ -4916,6 +4916,34 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                           "--source", "morty"), (0, "", ""))
         self.assertEqual(list_records.load(MORTY.id, item.id).reviews, (f"investigation/{OWNER.id}/{report.id}",))
 
+    def test_review_link_reads_only_the_exact_key_and_sends_no_routing_alert(self) -> None:
+        listing = self.root / f"{change_review.PREFIX}{RUNNER.name}.md"
+        _ = listing.write_text(
+            "## To review\n\n| # | Change | How to check | Producer |\n| --- | --- | --- | --- |\n"
+            + "| C1 | Check the first result | Open the result | missing-producer |\n"
+            + "| C2 | Check the other result | Open the result | another-missing-producer |\n", encoding="utf-8")
+        key = f"{RUNNER.name}/C1"
+        members = replace(staff.snapshot(), production=True)
+        policy = change_routing.UnroutedAlertPolicy.SEND_WHEN_UNTRACKED
+        for option, value in (("--review-key", key), ("--review", "unrouted/C1")):
+            with self.subTest(option=option):
+                item = self.add()
+                with (patch.object(staff, "snapshot", return_value=members),
+                      patch.object(change_review, "lists_directory", return_value=self.root),
+                      patch.object(change_routing, "unrouted_alert_policy", policy),
+                      patch.object(change_routing, "_is_real_list", return_value=True),
+                      patch.object(change_routing, "waits_for_user", return_value=True),
+                      patch.object(unrouted_alert, "notify") as notify,
+                      patch.object(review_items, "read", wraps=review_items.read) as read):
+                    status, _, errors = self.command("link", item.id, option, value, "--source", "morty")
+                    self.assertIs(change_routing.unrouted_alert_policy, policy)
+                self.assertEqual(status, 0, errors)
+                self.assertIn(f"change {key}", errors)
+                self.assertEqual((read.call_count, notify.call_count), (int(option == "--review"), 0))
+                if option == "--review-key":
+                    self.assertNotIn(f"change {RUNNER.name}/C2", errors)
+                self.assertEqual(list_records.load(MORTY.id, item.id).reviews, (key,))
+
     def test_review_link_warns_and_skips_an_unreadable_change_list(self) -> None:
         unreadable = self.root / f"{change_review.PREFIX}broken.md"
         _ = unreadable.write_bytes(b"\xff")
@@ -5571,7 +5599,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     item = the_list.link(MORTY.id, item.id, linked, source="morty")
                 path = list_records.folder(MORTY.id) / f"{item.id}.md"
                 before = path.read_bytes(), path.stat().st_mtime_ns
-                with patch.object(review_items, "read", return_value=[first, second, third]):
+                reviews = [first, second, third]
+                with (patch.object(review_items, "read", return_value=reviews),
+                      patch.object(review_items, "records_by_key", return_value=[row for row in reviews if row.key == value])):
                     self.assertEqual(self.command(command, item.id, option, value, "--source", "morty"), expected)
                 self.assertEqual(list_records.load(MORTY.id, item.id).reviews, keys)
                 if expected[0]:
