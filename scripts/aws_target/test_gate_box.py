@@ -1693,6 +1693,7 @@ esac
             ('cpu MHz\t\t: 2800.500\ncpu MHz : 2600.250\n', 'min=2600.250 median=2700.375'),
             ('cpu MHz : 3100\ncpu MHz : 2500\ncpu MHz : 2700\n', 'min=2500.000 median=2700.000'),
             ('processor : 0\ncpu MHz : unknown\n', 'unavailable'),
+            ('cpu MHz : 2700 invalid\n', 'unavailable'),
         ):
             with self.subTest(cpuinfo=cpuinfo):
                 clock = subprocess.run(['awk', gate_box.CPU_MHZ_AWK], input=cpuinfo, capture_output=True, text=True, check=True)

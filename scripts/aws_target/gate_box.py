@@ -1300,7 +1300,7 @@ IO_WAIT_AWK = '/^some / {sub(/^avg10=/, "", $2); print $2; exit}'
 
 CPU_MHZ_AWK = '''/^cpu MHz[[:space:]]*:/ {
     sub(/^[^:]*:[[:space:]]*/, "")
-    if ($1 !~ /^[0-9]+([.][0-9]+)?$/) next
+    if (NF != 1 || $1 !~ /^[0-9]+([.][0-9]+)?$/) next
     value = $1 + 0
     for (i = ++n; i > 1 && mhz[i-1] > value; i--) mhz[i] = mhz[i-1]
     mhz[i] = value
