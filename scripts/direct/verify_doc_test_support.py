@@ -83,7 +83,16 @@ else:
 '''
 
 
+def install_verify_answers(home: Path, answers: str = "") -> None:
+    """Answer the unpinned query in the private shim. Send explicit pins to the queue."""
+    shim = home / ".claude/scripts/lib/py"
+    first, rest = shim.read_text().split("\n", 1)
+    unpinned = 'if [[ ${1:-} == */build_queue/machine_pin_client.py && -z ${FIXTURE_MACHINE_PIN:-} ]]; then exit 0; fi\n'
+    _ = shim.write_text(first + "\n" + unpinned + answers + rest)
+
+
 class VerifyDocFixture(unittest.TestCase):
+    verify_script: Path = VERIFY
     root: Path = Path()
     repo: Path = Path()
     records: Path = Path()
@@ -229,7 +238,7 @@ class VerifyDocFixture(unittest.TestCase):
 
     def verify(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         arguments, pin = machine_pin(arguments)
-        return subprocess.run(["bash", str(VERIFY), "doc", *arguments], cwd=self.repo,
+        return subprocess.run(["bash", str(self.verify_script), "doc", *arguments], cwd=self.repo,
                               env={**self.environment, **pin}, capture_output=True, text=True, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
