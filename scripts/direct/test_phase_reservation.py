@@ -1020,7 +1020,30 @@ class WorktreeAttributionTests(unittest.TestCase):
             phase_reservation.release_checkout(owner, self.first, self.main)
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_checkout_removal_releases_an_open_phase_on_main(self) -> None:
+        self.check_open_checkout("main", release=True)
+
+    def test_checkout_removal_accepts_a_merge_receipt_for_an_open_phase(self) -> None:
+        self.check_open_checkout("receipt", release=True)
+
     def test_checkout_removal_keeps_an_open_phase_with_a_checkpoint(self) -> None:
+        self.check_open_checkout("unmerged", release=False)
+
+    def test_checkout_removal_keeps_an_open_phase_without_a_main_ref(self) -> None:
+        self.check_open_checkout("missing", release=False)
+
+    def check_open_checkout(self, proof: str, *, release: bool) -> None:
+        def git(*args: str) -> None:
+            _ = subprocess.run(["git", "-C", str(self.second), *args], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+
+        if proof in ("main", "unmerged"):
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+        else:
+            git("update-ref", "-d", "refs/remotes/origin/main")
+        if proof == "unmerged":
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "-q", "--allow-empty", "-m", "phase work")
         _ = self.phases({"1": self.first, "2": self.second})
         owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
         owner = replace(owner, run=staff.OpenRun(self.session))
@@ -1037,11 +1060,20 @@ class WorktreeAttributionTests(unittest.TestCase):
             path = plan_history.run_events_path(self.session)
             path.parent.mkdir(parents=True)
             _ = path.write_text("".join(json.dumps(event) + "\n" for event in events))
+            if proof == "receipt":
+                receipt = {"target_branch": "main",
+                           "event_type": "merge_receipt", "phase_id": "2", "source_checkpoint": head, "merge_commit": head}
+                _ = (plan_history.history_root() / "merge_receipts.jsonl").write_text(json.dumps(receipt) + "\n")
             released = {"status": "released_after_checkpoint", "protected_tip": head}
             with (mock.patch.object(phase_reservation, "_lifecycle", side_effect=[{"status": "active"}, released]),
                   mock.patch.object(phase_reservation, "session_reservation", return_value=pair),
                   mock.patch.object(phase_reservation, "_berth") as berth):
                 phase_reservation.release_checkout(owner, self.second, self.main)
+                if release:
+                    berth.assert_called_once()
+                    self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+                    self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), head)
+                    return
                 berth.assert_not_called()
         self.assertEqual(phase_reservation.read_state(directory), original)
         self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
