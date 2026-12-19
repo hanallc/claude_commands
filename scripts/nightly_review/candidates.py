@@ -387,7 +387,9 @@ def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path,
         words = outcome_words(state, applied, now().astimezone(user_zone()).strftime("%Y-%m-%d"))
         unchanged = line.endswith(" — " + words)
         if not unchanged and open_candidate(line) is None:
-            raise OutcomeRefused(f"E{index + 1} is not an open candidate in {ledger}")
+            if not line:
+                raise OutcomeRefused(f"No candidate at that position in {ledger}")
+            raise OutcomeRefused(f"This candidate is no longer open: {line}")
         if reason:
             console_text.require(reason, "efficiency candidate", identity=key, refusal=OutcomeRefused)
             _ = efficiency_reviews.record(ledger, f"E{found['number']}", "Deferred: " + reason, review_events.KeepMark(),
@@ -416,7 +418,7 @@ def outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_wh
     except (ValueError, OSError) as error:
         print(f"candidates: {error}", file=sys.stderr)
         return 1
-    print(f"E{found['number']}: {line}" if changed else f"E{found['number']} unchanged: {line}")
+    print(line if changed else f"unchanged: {line}")
     return 0
 
 

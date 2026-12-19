@@ -11426,12 +11426,12 @@ def main(argv: list[str] | None = None) -> int:
                               if message.request == f"reply/{question}"), None)
                 key = console_text.key_for_identity("reply", f"list/{keeper}/{identity}/{question}")
                 if prior is not None and prior.sender == caller.id and prior.words == console_text.saved_form(text, key):
-                    print(f"answered {identity} {question}")
+                    print(f"answered {item.id}")
                     return 0
             result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
-            print(f"answered {identity} {question}")
+            print(f"answered {item.id}")
             return 0
         list_keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError)
         list_producer = keeper = list_keeper.id

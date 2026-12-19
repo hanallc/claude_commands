@@ -2510,9 +2510,12 @@ def main(arguments: list[str]) -> int:
             for older in replaced:
                 print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
-            answer_question(review_link.review_root().resolve(), cast(str, args.id), cast(str, args.question),
+            root = review_link.review_root().resolve()
+            identity = cast(str, args.id)
+            picture = image_store.read_record(ImageReplyStore(images_root(root)).folder(identity))
+            answer_question(root, identity, cast(str, args.question),
                             new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item)))
-            print(f"answered {cast(str, args.id)} {cast(str, args.question)}")
+            print(f"answered {picture.get('list_item', picture['title'])}")
         elif cast(str, args.action) == "clean-links":
             result = _clean_links(review_link.review_root().resolve(), write=cast(bool, args.write))
             count = sum(len(row.deleted_pictures) for row in result.changes)
