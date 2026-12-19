@@ -480,6 +480,34 @@ class MovesBoardTests(unittest.TestCase):
                 self.assertIn(f'<td class="left">{name}</td><td class="left"><strong>Moved and running on claude4.</strong>', view)
             self.assertEqual(view.count("Resume message delivery is unknown."), 4)
 
+    def test_late_resume_receipt_removes_only_the_delivery_warning(self) -> None:
+        start = datetime.fromisoformat("2026-12-19T08:52:55+07:00")
+        session = str(uuid4())
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture.jsonl"
+        _ = self.enterContext(patch("scripts.lib.transcripts.claude_transcript_candidates", return_value=(path,)))
+        message = '<system-reminder source="script">\nResume the move.\n</system-reminder>'
+        command = stop_resume._resume_send_command(session, message)  # pyright: ignore[reportPrivateUsage]
+        row = moves.MoveMemberProgress(moves.MoveMember("staff-id", "linus/builds/aws"),
+            moves.MemberMoved(start + timedelta(seconds=22), timedelta(seconds=20), target="claude4"),
+            resume_command=command, resume_message=moves.MoveResumeMessage.UNCONFIRMED)
+        move = replace(move_progress_fixture(), started=start, target="claude4", members=(row,))
+        now = start + timedelta(seconds=147)
+
+        def record(at: datetime, text: str) -> str:
+            return json.dumps({"type": "user", "isMeta": True, "sessionId": session, "timestamp": at.isoformat(),
+                               "message": {"content": text}}) + "\n"
+
+        _ = path.write_text(record(start - timedelta(minutes=1), message) + record(now, "Another message."))
+        self.assertIn("delivery is unknown", accounts_page.moves_board((move,), now, timezone.utc))
+        stamped = message.replace("\n", "\nSender native id: unavailable\nShown sender: shutdown\nSent: 08:54 +07\n", 1)
+        for text in (stamped, message):
+            _ = path.write_text(record(now, "From shutdown\n" + text))
+            for view in (accounts_page.moves_board((move,), now, timezone.utc), accounts_page.moves_dialog((move,), timezone.utc)):
+                self.assertIn("linus/builds/aws", view)
+                self.assertIn("Moved and running on claude4.", view)
+                self.assertNotIn("delivery is unknown", view)
+                self.assertNotIn("needs attention", view)
+
     def test_saved_unconfirmed_resume_message_keeps_the_member_in_the_running_count(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))

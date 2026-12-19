@@ -6,7 +6,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
-from functools import cache
+from functools import cache, lru_cache
 import html
 import json
 from math import ceil
@@ -14,6 +14,7 @@ import os
 import re
 from pathlib import Path
 from statistics import median
+import shlex
 import subprocess
 import sys
 import time
@@ -22,8 +23,9 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast
 from scripts.accounts import account_colors
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
+from scripts.herdr import herdr
 from scripts.hooks import context_usage
-from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
+from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows, transcripts
 from scripts.production import development_roles, staff
 from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
@@ -2084,8 +2086,60 @@ def _move_stage(move: moves.MoveProgress, zone: tzinfo) -> str:
     return "Moving"
 
 
+@lru_cache(maxsize=128)
+def _resume_receipt(path: Path, session: str, text: str, since: datetime, _revision: int) -> bool:
+    """Read complete turns back to the move. A new file revision invalidates the result."""
+    with path.open("rb") as stream:
+        for line in herdr.complete_transcript_lines_from_end(stream):
+            if b'"user"' not in line:
+                continue
+            entry = transcripts.transcript_fields(line)
+            if not entry or entry.get("type") != "user" or entry.get("sessionId") != session:
+                continue
+            stamp = entry.get("timestamp")
+            if not isinstance(stamp, str):
+                continue
+            try:
+                at = datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+            if at.tzinfo is None:
+                continue
+            if at < since:
+                break
+            message = entry.get("message")
+            content = cast(dict[str, object], message).get("content") if isinstance(message, dict) else None
+            if isinstance(content, str):
+                # The relay inserts the sender and time after the first line.
+                plain = re.sub(r"\nSender native id: [^\n]*\nShown sender: shutdown\nSent: [^\n]*", "", content)
+                if text in content or text in plain:
+                    return True
+    return False
+
+
+def _resume_delivered(command: str, target: moves.MoveDestination, since: datetime) -> bool:
+    if not command or not isinstance(target, str):
+        return False
+    try:
+        args = shlex.split(command)
+        session = args[args.index("--to") + 1].removeprefix("session:")
+        text = args[args.index("--text") + 1]
+        if not text or not re.fullmatch(r"[0-9a-f-]{36}", session):
+            return False
+        for path in transcripts.claude_transcript_candidates(accounts.account_dir(target), session):
+            try:
+                if _resume_receipt(path, session, text, since, path.stat().st_mtime_ns):
+                    return True
+            except OSError:
+                continue
+    except (IndexError, ValueError, OSError):
+        return False
+    return False
+
+
 def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]]) -> str:
     rows: list[str] = []
+    confirmed: list[str] = []
     active = move.active
     ended = move.ended_at is not None or move.writer_dead
     for row in move.members:
@@ -2101,7 +2155,11 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
             or (row.resume_message is moves.MoveResumeMessage.PENDING and (ended if row.writer_ended is None else row.writer_ended))
         ):
             account = f" on {html.escape(state.target)}" if isinstance(state.target, str) else ""
-            status = f'<strong>Moved and running{account}.</strong> Resume message delivery is unknown.'
+            status = f'<strong>Moved and running{account}.</strong>'
+            if _resume_delivered(row.resume_command, state.target, state.ended):
+                confirmed.append(f'<p class="mv-line">{html.escape(member.name)} {status}</p>')
+                continue
+            status += " Resume message delivery is unknown."
         elif isinstance(state, moves.MemberMoveFailed):
             detail = move_failure_text(state.failure_kind, member.name, source="move row")
             if state.failure_kind is moves.MoveFailureKind.ROW_HELD and row.waited_for:
@@ -2127,14 +2185,15 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
             continue
         at = state.ended.astimezone(zone).strftime("%H:%M:%S")
         rows.append("<tr>" + _cell(html.escape(member.name)) + _cell(status) + _cell(at) + _cell(action, "right") + "</tr>")
+    results = "".join(confirmed)
     if not rows:
-        return ""
+        return results
     count = len(rows)
     group = html.escape(move.group)
     singular = group.removesuffix("s")
     needs = f"1 {singular} needs" if count == 1 else f"{count} {group} need"
     batch = html.escape(move.batch_id, quote=True)
-    return (f'<details class="mv-attention" data-move-details="{batch}" open><summary>{needs} attention</summary>'
+    return results + (f'<details class="mv-attention" data-move-details="{batch}" open><summary>{needs} attention</summary>'
             f'<div class="scroll"><table aria-label="{group.capitalize()} that need attention"><thead><tr>'
             f'<th scope="col" class="left">{singular}</th><th scope="col" class="left">status</th>'
             '<th scope="col" class="left">time</th><th scope="col" aria-label="action"></th></tr></thead>'
