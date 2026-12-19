@@ -4499,7 +4499,9 @@ A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
 Each report keeps its original evidence key in storage.
-`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+`change_review.py backfill-items` reports the list owner, change title, verdict and proposed List item from both tables.
+The report writes no files.
+The `--dry-run` table keeps the row keys for `--plan`.
 `backfill-items --write` saves each row's List item in its Item cell, in one list write per list.
 A matched row, or a row that `--matches` names, gets its item. An unmatched row with a closed verdict gets `before the List`.
 An unmatched open row gets a new open item. `--owner` sets the owner of a list with no routed owner.
@@ -4661,7 +4663,7 @@ Malformed proposals, incompatible states, and SSH failures raise `FeatureLogErro
 The server makes no separate proposal lookup.
 A Hana list uses a bare review ID, such as `C27`.
 Other feature-log review IDs retain their filename's showrunner name, such as `natedev/C27`.
-These stored IDs stay valid when the displayed ID names another responsible showrunner.
+These stored IDs stay valid when the `--row` argument names another responsible showrunner.
 A landing answer calls `land_review`, which lands the proposal with the verb that the proposal records (`add` or `supersede`).
 A returning answer calls `drop_review` with the saved verdict.
 An operation failure keeps the row open and sends the showrunner the row ID and the `FeatureLogError.diagnostic` text.

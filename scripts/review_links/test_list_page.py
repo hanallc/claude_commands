@@ -4118,7 +4118,7 @@ window.fetch=()=>new Promise(resolve=>{
         def backfill_production() -> None:
             self.assertFalse(saved("C4").get("Production"))
             output = cli("backfill-production", "--list", str(listing), "--write")
-            self.assertIn(f"C4: {OWNER.id}\n", output)
+            self.assertIn(f"  List {item.number} — Capture the open page: {OWNER.id}\n", output)
             self.assertEqual(saved("C4")["Production"], OWNER.id)
             self.assertRegex(card("C4"), rb'<p class="review-source">Owner: <span[^>]*>sdlc</span>')
 
@@ -4200,12 +4200,12 @@ window.fetch=()=>new Promise(resolve=>{
         publish = (*production_args, "--list", str(listing), "--repo", str(repo))
         ready = (*publish, "--merge-branch", "main")
         cases = (
-            ("C15 withdraw", command(lambda: withdrawal("Use the new filter.", OWNER.name), "sdlc/C1 withdrawn\n",
+            ("C15 withdraw", command(lambda: withdrawal("Use the new filter.", OWNER.name), f"List {item.number} — Keep the List filters and scroll position withdrawn\n",
                 "withdraw", *target("C1"), "--reason", "Use the new filter.")),
             ("C17 correct-withdraw-who", command(lambda: withdrawal("Use the new filter.", "morty"),
-                "sdlc/C1 withdrawal author set to morty\n",
+                f"List {item.number} — Keep the List filters and scroll position withdrawal author set to morty\n",
                 "correct-withdraw-who", *target("C1"), "--at", NOW.isoformat(), "--who", "morty")),
-            ("C16 reopen", command(reopened, "sdlc/C1 reopened\n",
+            ("C16 reopen", command(reopened, f"List {item.number} — Keep the List filters and scroll position reopened\n",
                 "reopen", *target("C1"), "--reason", "Check the restored filter.")),
             ("C18 edit", command(edited, "Show the selected owner",
                 "edit", *target("C2"), "--change", "Show the selected owner", "--check", "Select the owner.",

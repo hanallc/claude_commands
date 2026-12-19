@@ -95,8 +95,8 @@ class NextItemTests(unittest.TestCase):
             _ = stack.enter_context(mock.patch.object(change_review, "lists_directory", return_value=self.root / "change-review"))
             self.addCleanup(stack.pop_all().close)
         self.queues = {
-            "change": Queue("change-natedev", [Entry("C1", "C1 Old change", since=at(1)),
-                                               Entry("C2", "C2 Later change", Urgency(urgency.LATER), since=at(2))]),
+            "change": Queue("change-natedev", [Entry("C1", "Old change\n  --row demo/C1", since=at(1)),
+                                               Entry("C2", "Later change\n  --row demo/C2", Urgency(urgency.LATER), since=at(2))]),
             "proposal": Queue("proposal-demo", [Entry("P1", "P1 A proposal", since=at(3), value=(9.0,))]),
             "efficiency": Queue("efficiency", []),
             "investigation": Queue("investigation", []),
@@ -127,18 +127,18 @@ class NextItemTests(unittest.TestCase):
         with self.patched():
             self.assertEqual(run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name), (0, "question\ndemo: Which port?\n", ""))
             # A more urgent item arrives: the shown one stays until its answer.
-            self.queues["change"].entries.append(Entry("C3", "C3 Marked", urgency.mark(at(6)), since=at(6)))
+            self.queues["change"].entries.append(Entry("C3", "Marked\n  --row demo/C3", urgency.mark(at(6)), since=at(6)))
             self.assertEqual(run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1], "question\ndemo: Which port?\n")
             # Answered, it leaves its list: the user's mark goes first.
             del self.queues["question"].entries[0]
-            self.assertEqual(run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1], "change\nC3 Marked\n")
+            self.assertEqual(run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1], "change\nMarked\n  --row demo/C3\n")
 
     def test_oldest_and_newest_order_by_age_alone_or_within_a_kind(self) -> None:
         with self.patched():
-            self.assertEqual(run("show", "--order", "oldest", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1], "change\nC1 Old change\n")
+            self.assertEqual(run("show", "--order", "oldest", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1], "change\nOld change\n  --row demo/C1\n")
             self.assertEqual(run("show", "--order", "newest", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1],
                              "question\ndemo: Newest question\n")
-            self.assertEqual(run("show", "--kind", "change", "--order", "newest")[1], "change\nC2 Later change\n")
+            self.assertEqual(run("show", "--kind", "change", "--order", "newest")[1], "change\nLater change\n  --row demo/C2\n")
             # The newest question stays current until its answer, also in the urgent order.
             self.assertEqual(run("show", "--kind", "question")[1], "question\ndemo: Newest question\n")
             del self.queues["question"].entries[1]
@@ -146,14 +146,14 @@ class NextItemTests(unittest.TestCase):
 
     def test_a_kind_shows_its_most_urgent_item_and_an_empty_list_says_so(self) -> None:
         with self.patched():
-            self.assertEqual(run("show", "--kind", "change"), (0, "change\nC1 Old change\n", ""))
+            self.assertEqual(run("show", "--kind", "change"), (0, "change\nOld change\n  --row demo/C1\n", ""))
             self.assertEqual(run("show", "--kind", "efficiency"), (0, "no efficiency is waiting for you\n", ""))
 
     def test_a_list_that_cannot_be_read_is_left_out_with_one_line(self) -> None:
         del self.queues["question"]
         with self.patched():
             self.assertEqual(run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name),
-                             (0, "change\nC1 Old change\n", "next_item: question: not readable\n"))
+                             (0, "change\nOld change\n  --row demo/C1\n", "next_item: question: not readable\n"))
             self.assertEqual(run("show", "--kind", "question"), (2, "", "next_item: question: not readable\n"))
 
     def test_move_to_end_takes_the_shown_item_and_shows_nothing_after_it(self) -> None:
@@ -161,9 +161,9 @@ class NextItemTests(unittest.TestCase):
             self.assertEqual(run("move-to-end", "--kind", "question"),
                              (2, "", "next_item: no question that /next showed is waiting; show one first\n"))
             _ = run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)
-            self.assertEqual(run("move-to-end", "--kind", "question"), (0, "question: moved Q1 to the end\n", ""))
+            self.assertEqual(run("move-to-end", "--kind", "question"), (0, "question: moved to the end\n", ""))
             # Normal and oldest: the change from day 1 goes before the proposal from day 3.
-            self.assertEqual(run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1], "change\nC1 Old change\n")
+            self.assertEqual(run("show", "--production", unit_lookup.doc_owner(PRODUCTION, staff.snapshot()).name)[1], "change\nOld change\n  --row demo/C1\n")
             self.assertEqual(run("show", "--kind", "question")[1], "question\ndemo: Newest question\n")
             self.assertEqual(run("show", "--kind", "question", "--order", "oldest")[1], "question\ndemo: Newest question\n")
 
@@ -172,7 +172,7 @@ class NextItemTests(unittest.TestCase):
         urgency.pin(queue.name, "C2")
         with self.patched():
             self.assertEqual(next_item.move_to_end("change", PRODUCTION, key="C1"),
-                             "change: moved C1 to the end")
+                             "change: moved Old change to the end")
             self.assertEqual([entry.key for entry in urgency.queue_order(queue.entries, queue.name)], ["C2", "C1"])
             self.assertEqual(set(urgency.ended(queue.name)), {"C1"})
             self.assertEqual(urgency.pinned(queue.name), "C2")
@@ -180,7 +180,7 @@ class NextItemTests(unittest.TestCase):
     def test_move_to_end_refuses_a_key_outside_the_queue_without_moving_the_pin(self) -> None:
         queue = self.queues["change"]
         urgency.pin(queue.name, "C1")
-        with self.patched(), self.assertRaisesRegex(NextError, "C999"):
+        with self.patched(), self.assertRaisesRegex(NextError, r"^The selected change is not waiting\.$"):
             _ = next_item.move_to_end("change", PRODUCTION, key="C999")
         self.assertEqual(urgency.pinned(queue.name), "C1")
         self.assertEqual(urgency.ended(queue.name), {})
@@ -194,9 +194,9 @@ class NextItemTests(unittest.TestCase):
                 mock.patch.object(next_item, "read_queue", side_effect=AssertionError("queue read")):
             queue = next_item.change_queue(PRODUCTION, prepared=prepared)
             self.assertEqual([entry.item for entry in queue.entries], [
-                "C1 First\n  How to check: \n  Merged: 2026-10-01", "C2 Second\n  How to check: \n  Merged: 2026-10-02"])
+                "First\n  How to check: \n  Merged: 2026-10-01", "Second\n  How to check: \n  Merged: 2026-10-02"])
             self.assertEqual(next_item.move_to_end("change", PRODUCTION, key="C1", prepared=prepared),
-                             "change: moved C1 to the end")
+                             "change: moved First to the end")
         self.assertEqual([entry.key for entry in urgency.queue_order(queue.entries, queue.name)], ["C2", "C1"])
 
     def test_the_efficiency_and_change_lists_read_their_real_files(self) -> None:
@@ -225,9 +225,9 @@ class NextItemTests(unittest.TestCase):
                                       date(2026, 10, 15), "", doc, record=staff.snapshot())
         _ = doc.write_text(doc.read_text() + f"- **Change review:** `{path.with_name('change-review - demo.md')}`\n")
         self.assertEqual(run("show", "--kind", "change", "--production", "demo"), (0, "\n".join([
-            "change", "demo/C1 Panels keep shields", "  How to check: Run `hana`. You see: Each panel has its shield",
+            "change", "Panels keep shields", "  How to check: Run `hana`. You see: Each panel has its shield",
             "  Merged: 2026-10-15", "  Production: demo",
-            f"  Image: {change_review.pending(path)[0][change_review.IMAGE]}", ""]), ""))
+            f"  Image: {change_review.pending(path)[0][change_review.IMAGE]}", "  --row demo/C1", ""]), ""))
 
     def test_each_kind_shows_its_own_production_and_with_all_below_each_lower_one_never_above(self) -> None:
         plans = self.root / "docs" / "plans"
@@ -369,8 +369,9 @@ class NextItemTests(unittest.TestCase):
                 mock.patch.object(showrunner_tree, "root_of", return_value="top"), \
                 mock.patch.object(showrunners, "timer_docs", return_value={"top": top, "kid": kid}), \
                 mock.patch.object(proposals_folder, "owner_docs", return_value=[kid]):
-            self.assertEqual([entry.item.splitlines()[0] for entry in next_item.change_queue(kid).entries],
-                         ["kid/C1 kid change"])
+            entries = next_item.change_queue(kid).entries
+            self.assertEqual([entry.item.splitlines()[0] for entry in entries], ["kid change"])
+            self.assertEqual([entry.key for entry in entries], ["C1"])
 
     def attached_changes(self) -> dict[str, Path]:
         docs = {name: self.root / f"{name}-production.md" for name in ("top", "kid", "grand")}
@@ -411,17 +412,19 @@ class NextItemTests(unittest.TestCase):
     def test_attached_earlier_rows_keep_list_names_in_show_move_and_count(self) -> None:
         doc = self.attached_changes()["kid"]
         lists = {path: path.read_bytes() for path in (self.root / "change-review").glob("*.md")}
-        for order, expected in (("urgent", "kid/C10 Urgent child change"),
-                                ("oldest", "kid/C9 Earlier child change"),
-                                ("newest", "kid/C434 Newest child change")):
+        for order, row, expected in (("urgent", "kid/C10", "Urgent child change"),
+                                ("oldest", "kid/C9", "Earlier child change"),
+                                ("newest", "kid/C434", "Newest child change")):
             code, output, error = run("show", "--kind", "change", "--order", order, "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
             self.assertEqual((code, error), (0, ""))
             self.assertEqual(output.splitlines()[:2], ["change", expected])
+            self.assertEqual(output.splitlines()[-1], f"  --row {row}")
         _ = run("show", "--kind", "change", "--order", "oldest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
         self.assertEqual(run("move-to-end", "--kind", "change", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name),
-                         (0, "change: moved kid/C9 to the end\n", ""))
-        self.assertEqual(run("show", "--kind", "change", "--order", "oldest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)[1].splitlines()[1],
-                         "kid/C10 Urgent child change")
+                         (0, "change: moved Earlier child change to the end\n", ""))
+        output = run("show", "--kind", "change", "--order", "oldest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)[1]
+        self.assertEqual(output.splitlines()[1], "Urgent child change")
+        self.assertIn("  --row kid/C10", output.splitlines())
         queue = next_item.change_queue(doc)
         self.assertEqual({entry.key for entry in queue.entries}, {"kid/C9", "kid/C10", "C9", "C434"})
         self.assertEqual(footer_counts.changes(doc), len(queue.entries))
@@ -446,7 +449,7 @@ class NextItemTests(unittest.TestCase):
         self.assertEqual(urgency.pinned(child_queue.name), "kid/C9")
         self.assertEqual(urgency.pinned(child_below.name), "C434")
         self.assertEqual(run("move-to-end", "--kind", "change", "--all-below", "--production", unit_lookup.doc_owner(docs["kid"], staff.snapshot()).name),
-                         (0, "change: moved C434 to the end\n", ""))
+                         (0, "change: moved Newest child change to the end\n", ""))
         self.assertEqual(urgency.pinned(child_queue.name), "kid/C9")
 
     def test_an_id_shows_that_change_row_or_one_line_for_a_verdict_or_no_list(self) -> None:
@@ -457,11 +460,14 @@ class NextItemTests(unittest.TestCase):
         queue = next_item.change_queue(doc)
         code, output, error = run("show", "--id", "kid/C10", "--production", "kid")
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(output.splitlines()[:3], ["change", "kid/C10 Urgent child change", "  How to check: Try urgent"])
-        self.assertEqual(run("show", "--id", "C1", "--production", "kid")[1].splitlines()[:2], ["change", "top/C1 Root-only change"])
-        self.assertEqual(run("show", "--id", "kid/C11", "--production", "kid"), (0, "kid/C11 has its verdict: works\n", ""))
-        self.assertEqual(run("show", "--id", "kid/C99", "--production", "kid"), (0, "kid/C99 is on no review list\n", ""))
-        self.assertEqual(run("show", "--id", "C99", "--production", "kid"), (0, "C99 is on no review list\n", ""))
+        self.assertEqual(output.splitlines()[:3], ["change", "Urgent child change", "  How to check: Try urgent"])
+        self.assertEqual(output.splitlines()[-1], "  --row kid/C10")
+        root = run("show", "--id", "C1", "--production", "kid")[1]
+        self.assertEqual(root.splitlines()[:2], ["change", "Root-only change"])
+        self.assertEqual(root.splitlines()[-1], "  --row top/C1")
+        self.assertEqual(run("show", "--id", "kid/C11", "--production", "kid"), (0, "Checked change has its verdict: works\n", ""))
+        self.assertEqual(run("show", "--id", "kid/C99", "--production", "kid"), (0, "The change is not on a review list.\n", ""))
+        self.assertEqual(run("show", "--id", "C99", "--production", "kid"), (0, "The change is not on a review list.\n", ""))
         # The row shown by its ID does not take the pin of the queue /next works through.
         self.assertEqual(urgency.pinned(queue.name), "")
 
@@ -470,7 +476,8 @@ class NextItemTests(unittest.TestCase):
         next_code, next_output, next_error = run("show", "--kind", "change", "--order", "oldest",
                                                   "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
         self.assertEqual((next_code, next_error), (0, ""))
-        self.assertEqual(next_output.splitlines()[1], "kid/C9 Earlier child change")
+        self.assertEqual(next_output.splitlines()[1], "Earlier child change")
+        self.assertIn("  --row kid/C9", next_output.splitlines())
         code, output, error = review_show(doc)
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(output.splitlines()[0], next_output.splitlines()[1])
@@ -478,14 +485,17 @@ class NextItemTests(unittest.TestCase):
         self.assertEqual(footer_counts.changes(doc), 4)
         self.assertNotIn("Root-only", output)
         self.assertEqual(run("move-to-end", "--kind", "change", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name),
-                         (0, "change: moved kid/C9 to the end\n", ""))
-        self.assertEqual(review_show(doc)[1].splitlines()[0], "kid/C10 Urgent child change")
+                         (0, "change: moved Earlier child change to the end\n", ""))
+        output = review_show(doc)[1]
+        self.assertEqual(output.splitlines()[0], "Urgent child change")
+        self.assertIn("  --row kid/C10", output.splitlines())
 
     def test_next_keeps_the_change_review_pin_after_another_row_ranks_first(self) -> None:
         doc = self.attached_changes()["kid"]
         code, output, error = review_show(doc)
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(output.splitlines()[0], "kid/C10 Urgent child change")
+        self.assertEqual(output.splitlines()[0], "Urgent child change")
+        self.assertIn("  --row kid/C10", output.splitlines())
         earlier = change_review.list_file("kid")
         _ = earlier.write_text(earlier.read_text().replace("| blocks |", "| |"))
         next_code, next_output, next_error = run("show", "--kind", "change", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
@@ -498,7 +508,8 @@ class NextItemTests(unittest.TestCase):
         _ = broken.write_bytes(b"\xff")
         code, output, error = review_show(doc)
         self.assertEqual(code, 0)
-        self.assertEqual(output.splitlines()[0], "kid/C9 Current child change")
+        self.assertEqual(output.splitlines()[0], "Current child change")
+        self.assertIn("  --row kid/C9", output.splitlines())
         self.assertEqual(output.splitlines()[-1], "1 more to review")
         self.assertEqual(len(error.splitlines()), 1)
         self.assertIn(str(broken), error)
@@ -513,7 +524,8 @@ class NextItemTests(unittest.TestCase):
         _ = broken.write_bytes(b"\xff")
         code, output, error = run("show", "--kind", "change", "--order", "oldest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
         self.assertEqual(code, 0)
-        self.assertEqual(output.splitlines()[1], "kid/C9 Current child change")
+        self.assertEqual(output.splitlines()[1], "Current child change")
+        self.assertIn("  --row kid/C9", output.splitlines())
         self.assertEqual(len(error.splitlines()), 1)
         self.assertIn(str(broken), error)
         errors = io.StringIO()
@@ -527,13 +539,14 @@ class NextItemTests(unittest.TestCase):
         earlier = change_review.list_file("kid")
         saved = earlier.read_bytes()
         earlier.unlink()
-        self.assertEqual(run("show", "--kind", "change", "--order", "newest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)[1].splitlines()[1],
-                         "kid/C434 Newest child change")
+        output = run("show", "--kind", "change", "--order", "newest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)[1]
+        self.assertEqual(output.splitlines()[1], "Newest child change")
+        self.assertIn("  --row kid/C434", output.splitlines())
         queue = next_item.change_queue(doc)
         self.assertEqual(urgency.pinned(queue.name), "C434")
         _ = earlier.write_bytes(saved)
         self.assertEqual(run("move-to-end", "--kind", "change", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name),
-                         (0, "change: moved C434 to the end\n", ""))
+                         (0, "change: moved Newest child change to the end\n", ""))
         self.assertIn("C434", urgency.ended(queue.name))
 
     def test_current_list_moved_row_stays_last_after_an_earlier_list_appears(self) -> None:
@@ -543,13 +556,14 @@ class NextItemTests(unittest.TestCase):
         earlier.unlink()
         _ = run("show", "--kind", "change", "--order", "newest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
         self.assertEqual(run("move-to-end", "--kind", "change", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name),
-                         (0, "change: moved C434 to the end\n", ""))
+                         (0, "change: moved Newest child change to the end\n", ""))
         queue = next_item.change_queue(doc)
         self.assertIn("C434", urgency.ended(queue.name))
         _ = earlier.write_bytes(saved)
         code, output, error = run("show", "--kind", "change", "--order", "newest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(output.splitlines()[1], "kid/C9 Current child change")
+        self.assertEqual(output.splitlines()[1], "Current child change")
+        self.assertIn("  --row kid/C9", output.splitlines())
         self.assertIn("C434", urgency.ended(queue.name))
         entries = urgency.queue_order(next_item.change_queue(doc).entries, queue.name)
         self.assertEqual(entries[-1].key, "C434")
@@ -565,7 +579,8 @@ class NextItemTests(unittest.TestCase):
             self.assertEqual(change_review.scope_list(doc), own)
             code, output, error = run("show", "--kind", "change", "--order", "oldest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
             self.assertEqual((code, error), (0, ""))
-            self.assertEqual(output.splitlines()[1], "kid/C9 Earlier child change")
+            self.assertEqual(output.splitlines()[1], "Earlier child change")
+            self.assertIn("  --row kid/C9", output.splitlines())
             self.assertEqual(footer_counts.changes(doc), 2)
             self.assertEqual(footer_counts.counts_line(footer_counts.read_counts(doc)), "Review: 2 changes")
 
@@ -575,7 +590,8 @@ class NextItemTests(unittest.TestCase):
         _ = broken.write_text(broken.read_text().replace("| blocks |", "| invalid |"))
         code, output, error = run("show", "--kind", "change", "--order", "oldest", "--production", unit_lookup.doc_owner(doc, staff.snapshot()).name)
         self.assertEqual(code, 0)
-        self.assertEqual(output.splitlines()[1], "kid/C9 Current child change")
+        self.assertEqual(output.splitlines()[1], "Current child change")
+        self.assertIn("  --row kid/C9", output.splitlines())
         self.assertEqual(len(error.splitlines()), 1)
         self.assertIn(str(broken), error)
         errors = io.StringIO()

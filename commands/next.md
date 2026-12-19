@@ -29,8 +29,10 @@ when the answer settles it or more items wait: the user asks for the next one
 when they want it (user, 2026-10-20). The user can also move the shown item to
 the end of its list (user, 2026-10-22).
 
-Show the user no I, C, Q, P or E number (List 2304). Name an item with a List
-item as `#2290`. Name any other item by its title. Commands keep their ids.
+Use the List number and title, such as `List 2290 — Panels keep shields` (List 2304).
+Use only the title when the item has no List number.
+Never show the user an I, C, Q, P or E number.
+Keep reply arguments for commands only.
 
 Every kind is scoped to one showrunner: the items of its own production
 only, from its own unit directors. It never shows the items of the showrunner
@@ -113,9 +115,10 @@ it follows a staff id in its Production cell. A unit id gives that unit's curren
 production, and a showrunner id gives that showrunner's production. A Producer id
 with no staff row is unrouted. Any other row belongs to its list's production.
 Mark: `change_review.py mark-important --row <id>`.
-Pass the displayed ID, such as `<list>/C9`.
+Copy the separate `--row` argument, such as `--row <list>/C9`, into the command.
 Its prefix names the responsible showrunner from the shared staff resolver.
-The list-based ID remains valid; use `--list <path>` when the displayed ID matches several lists.
+The list-based ID remains valid.
+Use `--list <path>` when the reply ID matches several lists.
 Say what changed, how to try it, and what the user sees.
 Record the verdict through `/change_review` → verdict.
 
