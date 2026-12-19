@@ -5441,6 +5441,7 @@ function bindForm(row){
    },{undoPressed(){
     pending.departing=false;
     view.applyAction();
+    return ()=>{pending.departing=departing;};
    }});
    const reopened=()=>view.openItem?.dataset.key===key && view.opened.has(key) &&
     !view.currentItemRequest(request);

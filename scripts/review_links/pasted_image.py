@@ -70,19 +70,25 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
 });
 // Keep the submitter so the normal form handler sends the same action after the upload.
 const uploads = new WeakMap();
-document.addEventListener('submit', async event => {
- const form = event.target;
+window.deferPasteSend = (form, send) => {
  const tiles = [...form.querySelectorAll('[data-upload]')].filter(tile => uploads.has(tile));
- if (!tiles.length) return;
+ if (!tiles.length) return false;
+ const card = form.closest('[data-list-item]') || form;
+ if (card.hasAttribute('data-paste-sending') || tiles.some(tile => tile.dataset.upload === 'failed')) return true;
+ card.setAttribute('data-paste-sending', '');
+ Promise.all(tiles.map(tile => uploads.get(tile))).then(() => {
+  card.removeAttribute('data-paste-sending');
+  if (form.isConnected && !window.deferPasteSend(form, send)) send();
+ });
+ return true;
+};
+document.addEventListener('submit', event => {
+ const form = event.target, button = event.submitter;
+ if (!window.deferPasteSend(form, () => {
+  if (!button || button.form === form) form.requestSubmit(button);
+ })) return;
  event.preventDefault();
  event.stopImmediatePropagation();
- const card = form.closest('[data-list-item]') || form;
- if (card.hasAttribute('data-paste-sending') || tiles.some(tile => tile.dataset.upload === 'failed')) return;
- card.setAttribute('data-paste-sending', '');
- await Promise.all(tiles.map(tile => uploads.get(tile)));
- card.removeAttribute('data-paste-sending');
- if (form.isConnected && (!event.submitter || event.submitter.form === form))
-  form.requestSubmit(event.submitter);
 }, true);
 // A form read takes the box value with its image lines.
 document.addEventListener('formdata', event => {

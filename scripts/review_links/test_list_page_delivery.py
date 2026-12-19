@@ -154,8 +154,25 @@ class ListPageDeliveryTests(ListPageFixture):
  const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The window closes too soon.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
+ const original=window.fetch,feedback=[];
+ let finishUpload,started;
+ const uploading=new Promise(resolve=>{started=resolve;});
+ window.fetch=(url,options)=>{
+  if(url==='/console/pasted-image') return new Promise(resolve=>{finishUpload=resolve;started();});
+  if(options?.body?.get?.('outcome')==='not works') feedback.push(options.body.get('feedback'));
+  return original(url,options);
+ };
+ const clipboard=new DataTransfer();
+ clipboard.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+ words.dispatchEvent(new ClipboardEvent('paste',{clipboardData:clipboard,bubbles:true,cancelable:true}));
+ await ready(()=>words.nextElementSibling.querySelector('[data-upload]'),'the local preview');
  thumb(1,'not works').click();
+ check(!feedback.length && !row(1).getClientRects().length,'The item leaves while the upload continues.');
+ await uploading;
+ const path='/srv/attachments/pasted/'+'a'.repeat(20)+'.png';
+ finishUpload(Response.json({path}));
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work');
+ check(feedback.length===1 && feedback[0].includes('Image: '+path),'The verdict includes the image once.');
 """)
             self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
             fault, = deliveries
