@@ -337,6 +337,26 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertIn("unchanged", self.rename(str(self.tree)).stdout)
         self.assertEqual(len((self.state / "renamed.log").read_text().splitlines()), 1)
 
+    def test_pending_preview_and_retry_refuse_a_divergent_origin_target(self) -> None:
+        _ = self.git(self.tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        old = self.commit(self.tree, "fix.txt", "local\n")
+        self.publish(self.tree, "demo-round")
+        hook = self.origin / "hooks/update"
+        hook.parent.mkdir(exist_ok=True)
+        _ = hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertIn("origin step is pending", self.rename(str(self.tree), code=1).stderr)
+        hook.unlink()
+        moved = self.commit(self.merge_tree, "other.txt", "other\n")
+        _ = self.git(self.merge_tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        preview = self.rename(str(self.tree), "--check", code=1)
+        self.assertIn("origin/demo-fix changed since the rename plan", preview.stderr)
+        self.assertNotIn("delete origin/demo-round", preview.stdout)
+        self.assertEqual(self.rename(str(self.tree), code=1).stderr, preview.stderr)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), moved)
+        self.assertTrue(self.record_path(self.tree).with_suffix(".rename").exists())
+
     def test_checkout_lock_and_gate_owner_refuse_the_rename(self) -> None:
         with self.tree.with_name(self.tree.name + ".lock").open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)

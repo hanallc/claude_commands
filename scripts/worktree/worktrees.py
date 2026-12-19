@@ -2138,9 +2138,21 @@ class _OriginRename:
         pending.unlink()
         return outcome
 
+    def check_target(self, path: Path, old_tip: str, new_tip: str) -> None:
+        if not new_tip or new_tip == self.tip:
+            return
+        if new_tip == self.remote_new and not git(
+            path, "--no-replace-objects", "merge-base", "--is-ancestor", new_tip, self.tip, check=False,
+        ).returncode:
+            return
+        kept = f"; kept origin/{self.old} ({old_tip})" if old_tip else ""
+        raise ValueError(f"{path}: local rename is done, origin step is pending{kept}: "
+                         + f"origin/{self.new} changed since the rename plan")
+
     def publish(self, path: Path, url: str, old_tip: str, new_tip: str) -> str:
         from scripts.lib import origin_deletion
 
+        self.check_target(path, old_tip, new_tip)
         run = partial(git, path, "--no-replace-objects", check=False)
         old_ref, new_ref = f"refs/heads/{self.old}", f"refs/heads/{self.new}"
         outcome = f"; kept origin/{self.old} ({old_tip})" if old_tip else ""
@@ -2150,8 +2162,6 @@ class _OriginRename:
                 if created.returncode:
                     raise OSError(failure_detail(created))
             elif new_tip != self.tip:
-                if new_tip != self.remote_new or run("merge-base", "--is-ancestor", new_tip, self.tip).returncode:
-                    raise OSError(f"origin/{self.new} changed since the rename plan")
                 destination = f"branch-tips-origin-{uuid4().hex}"
                 pushed = run(
                     "-c", f"remote.{destination}.url={url}", "-c", f"remote.{destination}.pushurl={url}",
@@ -2235,6 +2245,8 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
             with land_queue.edited(skip_unchanged=True) as items:
                 _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
                 if check:
+                    if plan.remote_old:
+                        plan.check_target(path, remote_old, remote_new)
                     action = plan.old_action(path, remote_old)
                     detail = f"; {action} origin/{old} ({remote_old})" if remote_old else ""
                     print(f"pending {kind} rename {path}: {old} -> {expected}{detail}")
