@@ -4347,6 +4347,28 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         read_moves.assert_called_once_with()
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
 
+    def test_rate_excludes_the_restart_cost_of_a_role_move(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        start = AT - timedelta(minutes=38)
+        move_id = "a" * 32
+        path = accounts.roles_history_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"group": "units", "label": "claude4", "at": start.isoformat(),
+                                        "move_id": move_id}), encoding="utf-8")
+        duration = timedelta(minutes=4)
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoved(start + duration, duration, target="claude4"))
+        move = moves.MoveProgress(move_id, "units", "claude4", "", moves.MoveInitiator.HAND, start, (progress,))
+        stored = [run_out.Reading(start + timedelta(minutes=minute), 100 - left) for minute, left in
+                  ((0, 42), (2, 41), (5, 40), (7, 40), (9, 39), (19, 39), (29, 39), (31, 38))]
+        history = run_out.AccountReadingHistory({"claude4": stored}, {})
+        row = replace(status_row("claude4"), weekly_left_percent=38, read_at=AT, selected_roles=("units",),
+                      resets_at=AT + timedelta(days=1), running_since=start)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(run_out, "read_page_history", return_value=history):
+            markup = accounts_page.board(reading, role_arrivals=accounts.read_role_arrivals((move,), AT))
+        self.assertIn(">2.1%</td>", markup.split('data-account-row="claude4"', 1)[1].split("</tr>", 1)[0])
+
     def test_rate_excludes_the_december_16_pair_across_a_departure(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         now = datetime.fromisoformat("2026-12-16T06:15:05.942237+00:00")
