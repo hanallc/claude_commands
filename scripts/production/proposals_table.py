@@ -273,12 +273,12 @@ def issue_urgency(issue: Issue, *, sources: list[Path] | None = None) -> urgency
 
 
 def issue_row(issue: Issue, record: staff.StaffSnapshot, *, sources: list[Path] | None = None) -> IssueRow:
-    """The issue's row, its title the P number and the file's name, with its progress read once."""
+    """Use the issue file name as the proposal title."""
     progress = proposal_progress(issue)
     level = issue_urgency(issue, sources=sources) if isinstance(progress, AwaitingApproval) else urgency.Urgency()
     shown = urgency.cell(level)
     proposer = proposal_proposer(issue, record)
-    row = Row(staff_name(proposer, record) if proposer else NONE, f"{issue.value('proposal_id')} {issue.path.stem}".lstrip(),
+    row = Row(staff_name(proposer, record) if proposer else NONE, issue.path.stem,
               issue.value("date_created") or NONE,
               issue_state(issue, progress) + (f" · {shown}" if shown else ""))
     waits = isinstance(progress, AwaitingApproval)

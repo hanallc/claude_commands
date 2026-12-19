@@ -2755,8 +2755,8 @@ function installCardTransport(view){
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
         self.assertEqual(output.getvalue().splitlines(),
                          ['3 efficiencies move: 2 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
-                          '0 List items of closed efficiencies close.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2',
-                          'page-owner/E3: List item 3',
+                          '0 List items of closed efficiencies close.', 'List 1 · tests: Faster checks',
+                          'List 2 · tests: An old change', 'List 3 · tests: Fewer builds',
                           '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
                           '0 List items of closed efficiencies close.'])
         opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
@@ -2834,6 +2834,8 @@ function installCardTransport(view){
             self.assertEqual(decision_items.move('proposal', write=True), 0)
         lines = output.getvalue().splitlines()
         self.assertEqual(lines[:2], ['4 proposals move: 3 open, 1 closed.', '0 List items of closed proposals close.'])
+        self.assertEqual(lines[2:], ['List 1 · Fewer checks', 'List 2 · Old idea',
+                                     'List 3 · Some later idea', 'List 4 · Tidy logs'])
         opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
                          [('Fewer checks', list_records.ItemState.NEW, ()),

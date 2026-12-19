@@ -5438,7 +5438,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          (1, "", "the_list: No List item L999.\n"))
         self.assertEqual(new_item_answer.answer_text("Open the New item window.", ""), "Open the New item window.")
         self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "It is a new item.",
-                                      "--new-item", made.id), (0, f"answered {source.id} Q1\n", ""))
+                                      "--new-item", made.id), (0, f"answered {source.id}\n", ""))
         answer = list_records.load(MORTY.id, source.id).questions[0].answer
         assert answer is not None
         self.assertEqual(answer.text, f"It is a new item.\n\nNew item: {made.id}")
@@ -5475,7 +5475,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = list_question_delivery.ask_question(MORTY.id, answered.id, list_records.PageRequest("ask", "question", "Ready?"), status)
         self.assertEqual(self.command("answer", answered.id, "--question", "Q1", "--text", "Ready."),
-                         (0, f"answered {answered.id} Q1\n", ""))
+                         (0, f"answered {answered.id}\n", ""))
         answered = go(list_records.load(MORTY.id, answered.id))
         self.assertEqual(the_list.open_asks(answered), ())
         self.assertIsInstance(answered.unread_since, datetime)
@@ -5824,7 +5824,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         args = ("answer", item.id, "--question", "Q1", "--text")
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               using_console_reviewer(runner, self.root)):
-            self.assertEqual(self.command(*args, "Read /tmp/report.txt."), (0, f"answered {item.id} Q1\n", ""))
+            self.assertEqual(self.command(*args, "Read /tmp/report.txt."), (0, f"answered {item.id}\n", ""))
         self.assertEqual(len(runner.prompts), 2)
         answer = list_records.load(MORTY.id, item.id).questions[0].answer
         assert answer is not None
@@ -5834,7 +5834,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         path = list_records.folder(MORTY.id) / f"{item.id}.md"
         before = path.read_bytes()
-        for identity, text, error in (("Q2", "The check passed.", "Unknown question id Q2. This item has no open question."),
+        for identity, text, error in (("Q2", "The check passed.", "This item has no open question."),
                                       ("Q1", " \t ", "Enter an answer first.")):
             with self.subTest(identity=identity, text=text):
                 self.assertEqual(self.command("answer", item.id, "--question", identity, "--text", text),
@@ -5844,7 +5844,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = list_question_delivery.ask_question(MORTY.id, item.id, list_records.PageRequest("request-1", "question", "Which check passed?"), status)
         opened = list_records.load(MORTY.id, item.id)
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The check passed."),
-                         (0, f"answered {item.id} Q1\n", ""))
+                         (0, f"answered {item.id}\n", ""))
         answered = list_records.load(MORTY.id, item.id)
         answer = answered.questions[0].answer
         assert isinstance(answer, question_record.Answer)
@@ -5892,7 +5892,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(list_records.load(keeper, assigned.id), reassigned)
                 morty_item = list_records.load(MORTY.id, assigned.id)
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
-                    self.assertEqual(self.command(*args), (0, f"answered {assigned.id} Q1\n", ""))
+                    self.assertEqual(self.command(*args), (0, f"answered {assigned.id}\n", ""))
                 saved = list_records.load(keeper, assigned.id)
                 self.assertEqual(saved.log[-1].source, answerer.name)
                 self.assertEqual(saved.questions[0].recipient_id(keeper), keeper if legacy_question else OTHER.id)
@@ -5915,7 +5915,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
                     self.assertEqual(self.command("answer", item.id, "--question", "Q1",
                                                   "--text", "The check passed.", *route),
-                                     (0, f"answered {item.id} Q1\n", ""))
+                                     (0, f"answered {item.id}\n", ""))
                 saved = list_records.load(BOB.id, item.id)
                 self.assertEqual(saved.questions[0].recipient_id(BOB.id), OTHER.id)
                 answer = saved.questions[0].answer
@@ -5930,7 +5930,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = list_question_delivery.ask_question(MORTY.id, item.id, list_records.PageRequest("ask", "question", "Which checks passed?"), status)
         text = "First result\u2028Second result\u2029Third result"
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", text),
-                         (0, f"answered {item.id} Q1\n", ""))
+                         (0, f"answered {item.id}\n", ""))
         saved = list_records.load(MORTY.id, item.id)
         answer = saved.questions[0].answer
         assert isinstance(answer, question_record.Answer)
@@ -5949,7 +5949,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         first_open = list_records.load(MORTY.id, first.id)
         self.assertEqual(self.command("answer", second.id, "--question", "Q1", "--text", "The second check.",
                                       "--keeper", OTHER.id),
-                         (0, f"answered {second.id} Q1\n", ""))
+                         (0, f"answered {second.id}\n", ""))
         self.assertEqual(list_records.load(MORTY.id, first.id), first_open)
         saved = list_records.load(OTHER.id, second.id)
         answer = saved.questions[0].answer
@@ -5990,7 +5990,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 request = list_records.PageRequest("ask", "question", "Which check passed?")
                 sent = list_question_delivery.ask_question(MORTY.id, item.id, request, status)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
-                                 (0, f"answered {item.id} Q1\n", ""))
+                                 (0, f"answered {item.id}\n", ""))
                 pending = list_records.PageRequest("next", "question", "Which file changed?")
                 claimed = list_question_delivery.ask_question(MORTY.id, item.id, pending, status)
                 asked = list_records.load(MORTY.id, item.id)
@@ -6019,7 +6019,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(closed.log[-2].what, archived)
                     self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                                 (1, "", "the_list: Unknown question id Q2. This item has no open question.\n"))
+                                 (1, "", "the_list: This item has no open question.\n"))
                 self.assertIsInstance(list_question_delivery.ask_question(MORTY.id, item.id, pending, status),
                                       change_page.NoMessageDelivery)
                 with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
@@ -6131,7 +6131,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         answered_at = START + timedelta(minutes=1)
         with patch.object(the_list, "now", return_value=answered_at):
             self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check passed."),
-                             (0, f"answered {item.id} Q1\n", ""))
+                             (0, f"answered {item.id}\n", ""))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual(saved.state, list_records.ItemState.CLOSED)
         self.assertEqual(saved.updated, answered_at)
@@ -6834,7 +6834,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         words = "The page check passed."
         with patch.object(the_list, "now", return_value=answered_at):
             self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", words),
-                             (0, f"answered {item.id} Q1\n", ""))
+                             (0, f"answered {item.id}\n", ""))
         saved = list_records.load(MORTY.id, item.id)
         self.assertIn(f'unread_since: {json.dumps(answered_at.isoformat())}\n', path.read_text())
         self.assertEqual(saved.log, (*closed.log, list_records.ItemChange(answered_at, list_records.QuestionAnswered("Q1"), "morty")))
@@ -6882,7 +6882,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((result, errors), (0, ""))
         self.assertIn(item.title, output)
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The browser check."),
-                         (0, f"answered {item.id} Q1\n", ""))
+                         (0, f"answered {item.id}\n", ""))
         answered = list_records.load(MORTY.id, item.id)
         returned = list_page.render(status.root, include_counts=False).decode()
         self.assertRegex(returned, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
@@ -7080,7 +7080,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = list_question_delivery.ask_question(MORTY.id, item.id, list_records.PageRequest("ask-again", "question", "Ready?"), status)
         check("receipt")
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Ready."),
-                         (0, "answered L1 Q1\n", ""))
+                         (0, "answered L1\n", ""))
         check("Answered", "Updated")
         _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("tell", "Read this."))
         check("feedback")

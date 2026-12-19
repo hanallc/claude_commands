@@ -1759,7 +1759,7 @@ def investigation_item(record: investigation.Investigation, members: staff.Staff
         ReviewTimes(filed, logs[-1].time), tuple(logs),
         ('read', 'feedback', 'question') if state != ReviewState.DONE else (), InvestigationSource(record, path),
         queue='investigation-'+owner, queue_key=key,
-        text=identity_text+' '+record.title+'\n'+record.question+'\n\nAnswer\n'+record.answer,
+        text=record.display_title+'\n'+record.question+'\n\nAnswer\n'+record.answer,
         waiting_why=review_events.waiting_why(record.waiting_why),
         answer_time=question_path.answer_time(answered_at, tuple(logs)))
 
