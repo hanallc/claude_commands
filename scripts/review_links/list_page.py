@@ -392,12 +392,12 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
         if open_ask and chip is ListChip.NEEDS_ME:
             chips = (chip, ListChip.QUESTION)
         elif chip is ListChip.ANSWERED and (open_ask or not parked):
-            chips = (chip, ListChip.NEEDS_ME, ListChip.QUESTION) if open_ask else (chip, ListChip.QUESTION)
+            chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
     if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
     if late:
         chips += (ListChip.LATE,)
-    effective = next((choice for choice in chips if choice == selected["show"]), chip)
+    effective = next((choice for choice in chips if choice == selected["show"]), chips[0])
     show_counts = counts["show"]
     before = show_counts["all"]
     item = entry.item
@@ -7145,8 +7145,11 @@ function listFilterChips(data){
  if(data.conversationChip || data.state==='Closed') return chips;
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(data.agentQuestion==='true'){
-  if(chip==='answered' && data.openAsk==='true') chips.push('needs-me','question');
-  else if((chip==='needs-me' && data.openAsk==='true') || (chip==='answered' && !parked)) chips.push('question');
+  if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
+  else if(chip==='answered' && (data.openAsk==='true' || !parked)){
+   chips[0]='question';
+   if(data.openAsk==='true') chips.push('needs-me');
+  }
  }
  if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
  return chips;
