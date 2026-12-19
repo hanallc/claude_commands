@@ -135,8 +135,21 @@ class ScreenRecordTests(unittest.TestCase):
 
     def run_script(self, *arguments: str, deadline: float = 20) -> subprocess.CompletedProcess[str]:
         _ = (self.root / "settings.json").write_text(json.dumps(self.settings))
+        command = [sys.executable, str(SCRIPT), *arguments]
+        if "xprop_hang_on" in self.settings:
+            # Start the hung query with one second left. Keep the real subprocess timeout and cleanup.
+            command = [sys.executable, "-c", """
+import sys, time
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv.pop(1))
+from scripts.screen_record import screen_record
+start = [time.monotonic() - 9]
+screen_record.time = SimpleNamespace(time=time.time, sleep=time.sleep,
+    monotonic=lambda: start.pop() if start else time.monotonic())
+sys.exit(screen_record.main())
+""", str(SCRIPT.parents[2]), *arguments]
         with launch_process(
-            [sys.executable, str(SCRIPT), *arguments],
+            command,
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
