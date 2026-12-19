@@ -5,10 +5,12 @@ import shutil
 import unittest
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import item_links, question_record, settings_page
+from scripts.review_links import item_links, list_page, question_record, settings_page
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW
 from scripts.review_links.settings_page import studio_shows_closed
 
@@ -31,13 +33,44 @@ class ClosedImportTests(ListPageFixture):
             item = replace(control, number=number, title=title, state=list_records.ItemState.CLOSED,
                            unread_since=list_records.NoTimestamp.UNSET, opened=opened, updated=closed, closed=closed,
                            closing_words=words, eta=eta,
-                           log=(list_records.ItemChange(opened, added, "morty"),
+                           log=(list_records.ItemChange(opened, added, the_list.CLOSED_IMPORT_SOURCE),
                                 list_records.ItemChange(closed, finished, "morty")))
             self.assertFalse(locked.records().path(item.id).exists())
             the_list.save_item(locked.records(), item)
+            the_list.index_closed_imports(MORTY.id, [item.id])
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual((saved.number, saved.opened, saved.closed), (2, opened, closed))
         return saved
+
+    def test_first_scan_skips_only_unchanged_closed_imports(self) -> None:
+        item = self.save_import()
+        normal = self.add("Normal work", number=3)
+        _ = the_list.close(MORTY.id, normal.id, "Done.", source="morty")
+        skipped: the_list.DeferredImports = {}
+        with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+            scan = the_list.list_projections(defer_imports=skipped)
+        self.assertEqual({row.number for row in scan.rows}, {1, 3})
+        self.assertEqual(skipped, {MORTY.id: ["L2"]})
+        self.assertFalse(any(str(cast(Path, call.args[0])).endswith("/L2.json.z") for call in opened.call_args_list))
+        self.assertEqual({row.number for row in the_list.list_projections().rows}, {1, 2, 3})
+        _ = the_list.reopen(MORTY.id, item.id, source="morty")
+        skipped.clear()
+        self.assertEqual({row.number for row in the_list.list_projections(defer_imports=skipped).rows}, {1, 2, 3})
+        self.assertFalse(skipped)
+
+    def test_published_page_defers_imports_except_for_closed_and_direct_links(self) -> None:
+        item = self.save_import()
+        root = self.root / "reviews"
+        with patch.object(settings_page, "studio_shows_closed", return_value=False):
+            page = list_page.render(root, rows_from=list_page.StudioRows.PUBLISHED, include_counts=False)
+            self.assertNotIn(item.title.encode(), page)
+            link = list_page.render(root, rows_from=list_page.StudioRows.PUBLISHED, include_counts=False,
+                                    query=f"item={MORTY.id}/{item.id}&reveal=1")
+            self.assertIn(item.title.encode(), link)
+        with patch.object(settings_page, "studio_shows_closed", return_value=True):
+            page = list_page.render(root, rows_from=list_page.StudioRows.PUBLISHED, include_counts=False)
+            self.assertIn(item.title.lower().encode(), page.lower())
+            self.assertIn(item.title.encode(), list_page.render_closed_rows(root))
 
     def test_closed_import_has_no_alerts_and_requires_include_closed(self) -> None:
         item = self.save_import()

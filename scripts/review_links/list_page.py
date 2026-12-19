@@ -5713,8 +5713,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
     folder_identity = cache(list_records.list_folder_identity)
+    show_closed = settings_page.studio_shows_closed(root)
+    imports: the_list.DeferredImports = {}
     if rows_from is StudioRows.PUBLISHED:
-        scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps)
+        fields = parse_qs(query)
+        scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
+                                         defer_imports=None if show_closed or fields.get("item") or fields.get("key") else imports)
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
@@ -5791,7 +5795,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     seconds = settings.number("page_refresh_seconds")
 
     owner_display = owner_displays(names)
-    show_closed = settings_page.studio_shows_closed(root)
 
     for index, (entry, parked, schedule) in enumerate(ordered_items):
         row_facts = facts[entry.key]
@@ -5877,7 +5880,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                    owner_display=owner_display,
                                    links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key]))
+    for keeper, identities in imports.items():
+        for alias in shared_folders.get(keeper, ()):
+            aliases.update({f"{alias}/{identity}": f"{keeper}/{identity}" for identity in identities})
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
+    import_keys = json.dumps(imports, separators=(",", ":"))
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
                        show_closed=show_closed)
@@ -5944,8 +5951,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' {card_motion.attributes()}'
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-show-closed="{str(show_closed).lower()}"'
+               + f' data-closed-imports="{html.escape(import_keys, quote=True)}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
-               + f' data-closed-version="{closed_version(closed_rows, today, pictures=pictures, closed=closed, facts=facts)}"'
+               + f' data-closed-version="{closed_version(closed_rows + import_keys, today, pictures=pictures, closed=closed, facts=facts)}"'
                + f' data-row-search-version="{search_version}"'
                + search_url
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
@@ -7306,12 +7314,19 @@ async function waitForStudioPointerHold(){
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
-const hasClosedRow=(list,key)=>closedFilterRows(list).some(row=>row.key===resolveListKey(list,key));
+// A fragment link needs only the key until the browser requests Closed rows.
+function closedRowKeys(list){
+ const keys=new Set(closedFilterRows(list).map(row=>row.key));
+ for(const [keeper,ids] of Object.entries(JSON.parse(list.dataset.closedImports || '{}')))
+  for(const id of ids) keys.add(keeper+'/'+id);
+ return keys;
+}
+const hasClosedRow=(list,key)=>closedRowKeys(list).has(resolveListKey(list,key));
 // The switch hides the Closed chip and its rows. Answered rows stay visible.
 const closedShown=()=>content.dataset.showClosed!=='false';
 const closedHidden=data=>!closedShown() && listRowChip(data)==='closed' &&
  data.key!==tableView.linkedItem && !tableView.opened.has(data.key);
-let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
+let closedKeys=closedRowKeys(content);
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
 let closedRowsRetry=null;
@@ -7344,7 +7359,7 @@ function loadClosedRows(){
  const readFrom=content,version=readFrom.dataset.closedVersion;
  if(!readFrom.dataset.closedRowsUrl || closedRowsRead || closedRowsRetry || version===closedRowsVersion) return closedRowsRead;
  // A List with no Closed items has no rows to read.
- if(!closedFilterRows(readFrom).length){
+ if(!closedKeys.size){
   closedRowsFailed=false;closedRowsVersion=version;
   return null;
  }
@@ -7398,7 +7413,7 @@ function loadClosedRows(){
 // A Closed row can show under the Closed chip, for a search or a link, when no open row matches,
 // or under All when the reader reaches the end of the open rows.
 function closedRowsShown(){
- if(!closedRowsSelection || !closedPending.length) return false;
+ if(!closedRowsSelection) return false;
  const {active,matches,count}=closedRowsSelection;
  if(closedKeys.has(tableView.linkedItem) || [...active.keys].some(key=>closedKeys.has(key))) return true;
  if(!closedShown() || !closedPending.some(entry=>matches(entry,active))) return false;
@@ -7428,7 +7443,7 @@ function watchClosedRowsEnd(){
 // A refresh keeps each Closed row it already has, also a row that just closed; a new version reads them again.
 function keepClosedRows(fresh){
  const table=fresh.querySelector('.list-table table');
- const closed=new Set(closedFilterRows(fresh).map(row=>row.key));
+ const closed=closedRowKeys(fresh);
  const present=new Set(Array.from(fresh.querySelectorAll('[data-list-item]'),row=>row.dataset.key));
  for(const row of content.querySelectorAll('[data-list-item]')){
   if(!closed.has(row.dataset.key) || present.has(resolveListKey(fresh,row.dataset.key))) continue;
@@ -10653,7 +10668,7 @@ function applyListSnapshot(fresh){
  nextTop.replaceWith(top);
  picker?.blur();
  content.replaceWith(fresh);content=fresh;
- closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
+ closedKeys=closedRowKeys(content);
  closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
  if(linkedArrives){
