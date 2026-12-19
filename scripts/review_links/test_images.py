@@ -696,19 +696,12 @@ class ImagesTests(ImagesFixture):
  const feedbackButton = departingForm.querySelector('button[value="feedback"]');
  submitFeedback('Routine feedback.');
  const departingCard = departingForm.closest('article');
- let fade;
- for (let step = 0; step < 100 && !fade; step++) {
-  fade = departingCard.getAnimations()[0];
-  if (!fade) await wait(5);
- }
- if (!fade) throw new Error('The card must fade after the server confirms feedback.');
- fade.pause();
- fade.currentTime = fade.effect.getTiming().duration / 2;
+ // List 3134: the card leaves at the press, and the send runs after it.
+ check(!departingCard.getClientRects().length, 'The card leaves at the press.');
  check([...departingForm.querySelectorAll('button')].every(button => button.disabled),
-       'The card disables all form buttons during the fade.');
+       'The card disables all form buttons while the send runs.');
  feedbackButton.click();
  departingForm.requestSubmit(feedbackButton);
- fade.finish();
  for (let step = 0; step < 100 && list() === previous; step++) await wait(20);
  check(list() !== previous, 'routine feedback refreshes the list');
  check(!list().querySelector('article'), 'routine feedback leaves the card absent');
@@ -1841,7 +1834,7 @@ window.fetch = async (url, options) => {
    form().elements.feedback.value = words;
    form().querySelector('[value=feedback]').click();
    await until('The first send starts.', () => release);
-   check(!!form()?.getClientRects().length, 'The card stays visible until the send is confirmed.');
+   check(!form()?.getClientRects().length, 'The card leaves at the press, before the send is confirmed.');
    release();
    const original = form();
    await until('The refresh keeps the removed picture form.',
@@ -2073,6 +2066,72 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("FIRST", first).replace("SECOND", second).replace("FRESH", json.dumps(page).replace("<", r"\u003c"))
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_each_picture_answer_leaves_at_the_press_and_returns_with_its_words_on_failure(self) -> None:
+        # List 3134: each console page action is async (docs/console_pages.md).
+        identities = [self.register(f"Picture {action}")["id"] for action in ("approved", "feedback", "question")]
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window), posts = [];
+ const form = id => document.getElementById('feedback-' + id).form;
+ const shown = id => Boolean(form(id).closest('article').getClientRects().length);
+ window.fetch = (url, options) => {
+   if (url !== location.pathname) return realFetch(url, options);
+   if (options?.method !== 'POST') return Promise.resolve(new Response(FRESH));
+   return new Promise(resolve => posts.push(resolve));
+ };
+ for (const [action, id] of Object.entries(IDS)) {
+   form(id).elements.feedback.value = 'Keep the title.';
+   const button = form(id).querySelector('button[value=' + action + ']');
+   button.form.dispatchEvent(new SubmitEvent('submit', {bubbles:true, cancelable:true, submitter:button}));
+   check(!shown(id), 'The ' + action + ' card leaves at the press.');
+ }
+ check(posts.length === 3, 'Each press sends its answer.');
+ for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:503}));
+ for (let step = 0; step < 80 && !Object.values(IDS).every(shown); step++) {
+   await new Promise(resolve => setTimeout(resolve, 25));
+ }
+ for (const [action, id] of Object.entries(IDS)) {
+   check(shown(id), 'The ' + action + ' card returns after the failure.');
+   check(form(id).elements.feedback.value === 'Keep the title.', 'The ' + action + ' card keeps its words.');
+   check(form(id).querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure'),
+         'The ' + action + ' card shows the failure.');
+ }
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>""".replace("IDS", json.dumps(dict(zip(("approved", "feedback", "question"), identities)))).replace(
+            "FRESH", json.dumps(page).replace("<", r"\u003c"))
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_retry_changes_at_the_press_and_shows_a_failed_read(self) -> None:
+        _ = self.register()
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window);
+ document.querySelector('[data-images]').insertAdjacentHTML('afterbegin',
+   '<p role="status">Unavailable sources · image x. <button type="button" data-retry-image-read>Retry</button></p>');
+ const retry = document.querySelector('[data-retry-image-read]');
+ let finish;
+ window.fetch = (url, options) => url === location.pathname && options?.method !== 'POST'
+   ? new Promise(resolve => { finish = resolve; }) : realFetch(url, options);
+ retry.click();
+ check(retry.disabled, 'Retry changes at the press.');
+ for (let step = 0; step < 80 && !finish; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ finish?.(new Response('', {status:503}));
+ for (let step = 0; step < 80 && retry.disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!retry.disabled, 'Retry is available again after the failed read.');
+ check(document.getElementById('image-action-failure').textContent.includes('Update failed: HTTP 503'),
+       'The failed read shows itself.');
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>"""
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
