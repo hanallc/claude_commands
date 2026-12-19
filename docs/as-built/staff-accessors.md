@@ -484,6 +484,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check each producer_map row that /tune saves; the row holds staff IDs and no name |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
+| `scripts/backup/state_backup_test_support.py` | read | The recovery fixture calls `authority_snapshot`, `by_id`, and `parent_of` to find the worker and its owner. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/checkpoint_run_test_support.py` | write | `showrunner_owner`, `snapshot`, and `caller_identity` read staff data. `fixture_member` calls `ensure` in the private staff file. |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
