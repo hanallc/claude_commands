@@ -99,7 +99,7 @@ class ListPageTests(ListPageFixture):
  words.value='Keep this note.';words.dispatchEvent(new Event('input',{bubbles:true}));
  for(const action of ['unpause','tell']){
   submit(action);
-  check(!row.getClientRects().length,action+' hides the item before the reply.');
+  check(action==='tell' ? !words.value : !row.getClientRects().length,action+' changes the item before the reply.');
   finishPost({reason:action+' failed.'});
   await changed(()=>row.getClientRects().length && row.textContent.includes(action+' failed.') && !form.dataset.sending);
   check(words.value==='Keep this note.' && !form.querySelector('[value="unpause"]').hidden,action+' keeps the paused draft.');
@@ -141,8 +141,8 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_overlay_actions_return_with_words_after_refusal(self) -> None:
-        _ = self.add("Check the result", number=2)
         source = self.add("Open the related item", number=1)
+        _ = self.add("Check the result", number=2)
         self.add_after(source, 2)
         self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
  recordDetails(row).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
@@ -198,8 +198,8 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_sequence_edits_show_the_choice_and_restore_the_controls_on_failure(self) -> None:
-        _ = self.add("Write the reader", number=2)
         source = self.add("Check the sequence", number=1)
+        _ = self.add("Write the reader", number=2)
         self.add_after(source, 2)
         self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
  const section=recordDetails(row).querySelector('[data-sequence]'),error=section.querySelector('[data-unlink-error]');

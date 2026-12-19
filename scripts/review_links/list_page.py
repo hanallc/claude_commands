@@ -9514,7 +9514,10 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(hidden || rejectsRepair) view.applyAction();
    },{releaseAtUndoEnd:rejectsRepair});
-   if(!changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
+   // Keep the inline Tell editor available for a new draft until the Undo hold starts.
+   const inlineTell=action==='tell' && view===tableView;
+   if(inlineTell) words.value='';
+   else if(!changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
       action==='unpause' || action==='works')) hold.hide();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
@@ -9772,6 +9775,7 @@ function bindFeedbackForm(form,view=tableView){
      }
     });
    }catch(error){
+    if(inlineTell && !saved && draftStamp===stampAtSubmit && !words.value) words.value=attempt.words;
     stale=!currentRequest();
     refreshListToken=refused && error.message===listTokenRefusal;
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
