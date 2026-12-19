@@ -6389,7 +6389,7 @@ def exit(reference: str, why: str) -> StaffRow:
     return _hold(reference, why, Exited)
 
 
-def _session_started_at(start: str) -> datetime:
+def session_started_at(start: str) -> datetime:
     """Convert the OS start identity to the time used by exit records."""
     if sys.platform == "darwin":
         return datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
@@ -6429,7 +6429,7 @@ def record_start(proof: ProvedSessionStart) -> None:
     with slot_operation(proof.staff_id, str(proof.staff_id)):
         process = proof.process_generation
         if process.start and sessions.process_start(process.pid) == process.start:
-            started_at = _session_started_at(process.start)
+            started_at = session_started_at(process.start)
             if proof.producer_family == "unproved":
                 _record_session_start(proof.staff_id, proof.native_id, started_at)
                 return

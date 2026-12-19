@@ -12,6 +12,7 @@ import os
 import unittest
 from contextlib import redirect_stderr
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -22,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff, staff_sources, session_staff
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import DEFAULT_SHOWRUNNER_LOG, StaffTestCase, unit_membership
@@ -338,8 +340,14 @@ class StaffSourcesTests(StaffTestCase):
         self.assertEqual(errors.getvalue().splitlines(), [
             "staff sources: Codex process 42401: process disappeared"])
 
+    def _fresh_codex_start(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=37\n")
+        _ = self.enterContext(mock.patch.object(staff, "session_started_at", return_value=datetime.now(timezone.utc)))
+
     def test_codex_worker_without_a_launch_record_is_staff(self) -> None:
         from scripts.message import process_table
+
+        self._fresh_codex_start()
 
         owner = unit_membership("show", "unit")
         worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
@@ -397,6 +405,8 @@ class StaffSourcesTests(StaffTestCase):
     def test_worker_removal_checks_only_matching_fresh_codex_launches(self) -> None:
         from scripts.message import process_table
 
+        self._fresh_codex_start()
+
         owner = unit_membership("show", "unit")
         worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
         record = staff.snapshot()
@@ -433,6 +443,8 @@ class StaffSourcesTests(StaffTestCase):
                            starting: bool = False, sources: MemberSources | None = None,
                            thread: str = "") -> str:
         from scripts.message import process_table
+
+        self._fresh_codex_start()
 
         proc = self.root / "proc"
         table: dict[int, process_table.Process] = {}
