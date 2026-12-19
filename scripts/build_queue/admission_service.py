@@ -2216,7 +2216,7 @@ class HostEvidenceWorker:
             # The count catches a reading with the same clock time as the probe start.
             superseded = (self._published_since(key, publications)
                           or (current is not None and current.observed_at > observed_at))
-            repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
+            repeated = not guest and not dispatches_read and repeated_answer(current, evidence)
             if not guest and not superseded:
                 self._publish_evidence(evidence, observed_monotonic)
             for attempt, probe, observed in dispatches_read:
@@ -2286,13 +2286,12 @@ class HostEvidenceWorker:
             call.done.set()
 
 
-def repeated_refusal(previous: placement.HostEvidence | None, evidence: placement.HostEvidence) -> bool:
-    """Return whether a reading repeats the refusal before it, with only a new observation time.
+def repeated_answer(previous: placement.HostEvidence | None, evidence: placement.HostEvidence) -> bool:
+    """Return whether a reading repeats the answer before it, with only a new observation time.
 
-    A repeated refusal needs no early pass. A changed answer or an allowed host still wakes the loop at once.
+    A repeated answer, an allowed host too, needs no early pass: the next due pass reads it. A changed answer wakes the loop at once.
     """
     return (isinstance(previous, placement.FreshHostEvidence) and isinstance(evidence, placement.FreshHostEvidence)
-            and not isinstance(evidence.eligibility, placement.AllowedHost)
             and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
