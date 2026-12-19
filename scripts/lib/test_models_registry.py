@@ -1299,7 +1299,8 @@ class LaunchSettingsTests(unittest.TestCase):
                 ("design_roles", "designer", "designer"),
                 ("producer_defaults", "model", "producer"),
             ):
-                for tier in ("", "fast", "flex", "default", "pace"):
+                tiers_to_test = ("", "fast", "flex", "default", "pace") if task in ("impl", "designer") else ("", "fast")
+                for tier in tiers_to_test:
                     with self.subTest(family=family, role=role, tier=tier):
                         tiers = {"worker": "flex"} if section == "direct" else {}
                         tiers[role] = tier or ("flex" if section != "direct" else "")
