@@ -9487,6 +9487,28 @@ def _pause_delivery(message: Message) -> PauseDelivery:
     return PauseDelivery.ORDINARY
 
 
+def log_batch_wait(key: review_hold.BatchRecipientKey, receipt: str, reason: str) -> None:
+    # The message lock itself can be busy. Use the log's nonblocking append lock.
+    at = now()
+    try:
+        repeat_guard.append_jsonl(STATE / "log.jsonl", {
+            "time": at.isoformat(), "machine": machine(), "from": "send.py", "to": key.value,
+            "key": None, "summary": "Deferred batch", "text": "", "outcome": "pending",
+            "batch_receipt": receipt, "detail": reason, "worker_pid": os.getpid(),
+            "next_retry": (at + timedelta(seconds=review_hold.batch_retry_seconds())).isoformat(),
+        })
+    except OSError as error:
+        repeat_guard.warn(f"batch wait for {receipt}: {error}")
+
+
+def log_busy_reservations(key: review_hold.BatchRecipientKey, reason: str) -> None:
+    try:
+        for receipt in review_hold.reservation_receipts(key):
+            log_batch_wait(key, receipt, reason)
+    except review_hold.BATCH_READ_ERRORS as error:
+        repeat_guard.warn(f"batch wait for {key.value}: {error}")
+
+
 def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                            urgent_id: str = "", timer_unit: str = "",
                            previous_session: str = "", worker: bool = False) -> Result:
@@ -9495,9 +9517,12 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         return release_due_director_batches(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), timer=True)
     if not urgent_id:
         try:
-            return try_producer_batch(key, timer_unit=timer_unit, previous_session=previous_session, worker=worker)
+            result = try_producer_batch(key, timer_unit=timer_unit, previous_session=previous_session, worker=worker)
         except review_hold.DirectorReleaseLockBusy as error:
-            return DirectorBatchLockBusy("kept", str(error))
+            result = DirectorBatchLockBusy("kept", str(error))
+        if isinstance(result, DirectorBatchLockBusy):
+            log_busy_reservations(key, result.detail)
+        return result
     deadline = time.monotonic() + min(1.0, delivery_timeout())
     while True:
         try:
@@ -11188,13 +11213,16 @@ def release_saved_batch(key: review_hold.BatchRecipientKey, selection: Recipient
         with review_hold.read_and_format_review(key.state_path):
             batch = review_hold.reserve_producer_batch(key, at, urgent_id=urgent_id, force=legacy,
                                                        schedule=not legacy, attempted=attempted)
-        if isinstance(batch, review_hold.NoReservedMessageBatch):
-            return result
+            if isinstance(batch, review_hold.NoReservedMessageBatch):
+                return result
+            if not legacy and review_hold.has_pending_urgent(key) and batch_can_merge_urgent(batch):
+                batch = review_hold.merge_pending_urgent(key, batch)
+        # Try each receipt once in file order. A blocked receipt keeps its timer.
+        attempted.add(batch.receipt)
         result = release_reserved_batch(key, selection, hold, batch, at, legacy=legacy)
-        if isinstance(result, ProducerRelayPending):
-            attempted.add(batch.receipt)
-        elif not isinstance(result, UncertainBatchDelivery):
+        if urgent_id or isinstance(result, DirectorBatchLockBusy):
             return result
+        at = now().timestamp()
 
 
 def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: review_hold.ReservedMessageBatch,
@@ -11238,8 +11266,6 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
                            hold: review_hold.DirectorPauseHold | review_hold.NoDirectorPause,
                            batch: review_hold.ReservedMessageBatch, at: float, *, legacy: bool) -> Result:
     with review_hold.read_and_format_review(key.state_path):
-        if not legacy and review_hold.has_pending_urgent(key) and batch_can_merge_urgent(batch):
-            batch = review_hold.merge_pending_urgent(key, batch)
         summary = "Saved review messages" if legacy else "Messages for the producer"
         body = (summary if batch.archived or isinstance(hold, review_hold.DirectorPauseHold)
                 else review_hold.file_release(key, batch, at))
@@ -11277,6 +11303,9 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
                 result.outcome == "pending" and not isinstance(result, CodexBatchPending)
                 and batch_submission_started(batch.receipt)):
             settlement = review_hold.BatchSettlement.UNCERTAIN
+        if (not confirmed and not exhausted and settlement is not review_hold.BatchSettlement.UNCERTAIN
+                and not isinstance(result, DirectorBatchLockBusy)):
+            log_batch_wait(key, batch.receipt, result.detail)
         return result
     finally:
         with review_hold.read_and_format_review(key.state_path):
@@ -12712,6 +12741,8 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
                 result = release_producer_batch(key, worker=True)
                 if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("sent", "queued", "skipped", "kept"):
                     continue
+            else:
+                log_busy_reservations(key, "The conversation lock is busy.")
             review_hold.renew_release_timer(key)
             report_overdue_messages(key)
         except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
@@ -12732,7 +12763,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 if len(args) < 2 or args[0] not in ("deliver-kept", "release-producer-batch"):
                     raise ValueError("invalid release request")
                 key = review_hold.BatchRecipientKey(args[1])
-            except (ValueError, RecursionError) as error:
+            except (OSError, ValueError, RecursionError) as error:
                 saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
                 print(f"invalid release request saved at {saved}: {error}", file=sys.stderr)
                 continue
@@ -12746,6 +12777,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             unit = args[2] if len(args) == 3 else ""
             try:
                 if not review_hold.wait_for_release_turn(key):
+                    log_busy_reservations(key, "The conversation lock is busy.")
                     report_overdue_messages(key)
                     if not unit:
                         review_hold.renew_release_timer(key)

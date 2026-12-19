@@ -2743,6 +2743,62 @@ class SendTests(SendFixture):
         self.assertEqual(batch.count("Report after the lost reply."), 1)
         self.assertNotIn("Report before the lost reply.", batch)
 
+    def test_ready_batches_leave_in_order_during_one_release(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Older report.").outcome, "kept")
+        _ = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), "Newer report."),
+                                              urgent=False)
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)):
+            self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        older, newer = self.relayed
+        self.assertIn("Older report.", self.batch_text(older))
+        self.assertIn("Newer report.", self.batch_text(newer))
+        self.assertEqual(review_hold.reservation_receipts(key), ())
+
+    def test_a_blocked_receipt_allows_the_next_ready_batch_in_the_same_release(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Blocked report.").outcome, "kept")
+        older = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(older, review_hold.ReservedMessageBatch)
+        _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), "Ready report."),
+                                              urgent=False)
+        due = at + timedelta(minutes=1)
+        retry = due + timedelta(seconds=review_hold.batch_retry_seconds())
+        with (mock.patch.object(send, "now", return_value=due),
+              mock.patch.object(send, "send", side_effect=[send.ProducerRelayPending("pending", "receipt incomplete"),
+                                                          send.Result("sent", "accepted")]) as deliver):
+            self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        first, second = deliver.call_args_list
+        self.assertEqual(first.args[0].key, older.receipt)
+        self.assertNotEqual(second.args[0].key, older.receipt)
+        self.assertEqual(review_hold.reservation_receipts(key), (older.receipt,))
+        row, = [entry for entry in self.log() if entry.get("batch_receipt") == older.receipt]
+        self.assertEqual(row["detail"], "receipt incomplete")
+        self.assertEqual(row["worker_pid"], os.getpid())
+        self.assertEqual(row["next_retry"], retry.isoformat())
+        with mock.patch.object(send, "now", return_value=retry):
+            self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        self.assertEqual(review_hold.reservation_receipts(key), ())
+
+    def test_busy_worker_logs_each_reservation_and_keeps_it_for_retry(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Busy report.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        folder = review_hold.release_inbox()
+        write_text_atomic(folder / "busy.json", json.dumps(["release-producer-batch", key.value]))
+        with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as held:
+            self.assertTrue(held)
+            _ = send.drain_release_requests(folder)
+        row, = [entry for entry in self.log() if entry.get("batch_receipt") == batch.receipt]
+        self.assertIn("lock", str(row["detail"]))
+        self.assertEqual(review_hold.reservation_receipts(key), (batch.receipt,))
+        self.assertEqual(self.relayed, [])
+
     def test_producer_timer_rearms_for_the_next_group_while_a_receipt_is_pending(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Report with a pending receipt.").outcome, "kept")

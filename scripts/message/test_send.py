@@ -4102,6 +4102,25 @@ class SendTests(SendFixture):
         self.assertEqual(saved.read_text(), '{"unfinished":')
         self.assertEqual(errors.getvalue().count(str(saved)), 1)
 
+    def test_release_worker_saves_an_unreadable_request_once(self) -> None:
+        folder = review_hold.release_inbox()
+        request = folder / "unreadable.json"
+        write_text_atomic(request, '["deliver-kept", "recipient"]')
+        read = Path.read_text
+
+        def read_request(path: Path, *, encoding: str = "utf-8") -> str:
+            if path == request:
+                raise PermissionError("cannot read the request")
+            return read(path, encoding=encoding)
+
+        with (mock.patch.object(Path, "read_text", new=read_request), redirect_stderr(io.StringIO()) as errors):
+            for _ in range(2):
+                self.assertEqual(send.drain_release_requests(folder), set())
+        saved, = folder.glob("unreadable.*.invalid")
+        self.assertEqual(saved.read_text(), '["deliver-kept", "recipient"]')
+        self.assertFalse(request.exists())
+        self.assertEqual(errors.getvalue().count(str(saved)), 1)
+
     def test_busy_timer_fires_and_sends_one_copy(self) -> None:
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
