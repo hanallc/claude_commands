@@ -1273,6 +1273,14 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
             image_api: AwsCli | None = None, force_image_read: bool = False,
             notice_sender: aws_reads.NoticeSender | None = None) -> Path:
     """Write the page with the tables of the local snapshot and run ledger."""
+    _ = _publish_page(directory, now, folder, settings_path=settings_path, image_api=image_api,
+                      force_image_read=force_image_read, notice_sender=notice_sender)
+    return folder / PAGE_NAME
+
+
+def _publish_page(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None,
+                  image_api: AwsCli | None, force_image_read: bool,
+                  notice_sender: aws_reads.NoticeSender | None) -> PageData:
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder / '.aws-page.lock'):
@@ -1280,11 +1288,11 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
         gate_configuration = cloud_gate.settings()
         journal = ledger.GateSpendingReader(directory).read_page_launch_history()
         with machines.use_configuration(gate_configuration), ledger.page_ledger_reads(directory):
-            page_path = _publish(directory, at, folder, configuration, gate_configuration, journal,
-                                 settings_path, image_api, force_image_read, private_notices=notice_sender is None)
+            data = _publish(directory, at, folder, configuration, gate_configuration, journal,
+                            settings_path, image_api, force_image_read, private_notices=notice_sender is None)
     if image_api is not None and not force_image_read:
         aws_reads.deliver(directory, configuration, notice_sender=notice_sender)
-    return page_path
+    return data
 
 
 def _read_spend(settings_path: Path, directory: Path, now: int, today: str, journal: ledger.GateLaunchHistory
@@ -1299,7 +1307,7 @@ def _read_spend(settings_path: Path, directory: Path, now: int, today: str, jour
 
 def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, gate_configuration: conf.ConfigRead,
              journal: ledger.GateLaunchHistory, settings_path: Path | None, image_api: AwsCli | None,
-             force_image_read: bool, *, private_notices: bool) -> Path:
+             force_image_read: bool, *, private_notices: bool) -> PageData:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
@@ -1357,20 +1365,32 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
     write_text_atomic(page_path, page, new_file_mode=0o644)
     if observed_reads is not None:
         aws_reads.record(directory, observed_reads, private=private_notices)
-    return page_path
+    return data
 
 
 def publish_configured(*, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None) -> int:
     """Publish the configured AWS page."""
+    _ = _publish_configured(force_image_read, notice_sender)
+    return 0
+
+
+def read_images_now() -> ImageStorageData:
+    """Return the inventory from this publication, even if another writer replaces the page."""
+    page = _publish_configured(True, aws_reads.send_notice)
+    if 'image_storage' not in page:
+        raise ValueError('The AWS page has no image inventory.')
+    return page['image_storage']
+
+
+def _publish_configured(force_image_read: bool, notice_sender: aws_reads.NoticeSender | None) -> PageData:
     from scripts.build_targets.target_config import ssh_target_state_directory
 
     folder = output_folder()
     settings_path = conf.path('aws_target')
     api = aws_target.scaler_snapshot_api(conf.read(settings_path), admin_secrets.credentials_file(),
                                          execute_command, single_attempt=True)
-    _ = publish(ssh_target_state_directory('aws'), None, folder, settings_path=settings_path,
-                image_api=api, force_image_read=force_image_read, notice_sender=notice_sender)
-    return 0
+    return _publish_page(ssh_target_state_directory('aws'), None, folder, settings_path=settings_path,
+                         image_api=api, force_image_read=force_image_read, notice_sender=notice_sender)
 
 
 def page_url() -> str:
