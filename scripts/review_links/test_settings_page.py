@@ -253,6 +253,35 @@ class TimeZoneMenuTests(TestCase):
 })();
 </script>""", current="Asia/Dubai")
 
+    def test_the_theme_changes_at_the_press_and_a_refused_save_puts_it_back(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  const realFetch=window.fetch;
+  let answer;
+  window.fetch=(url,options)=>{
+   if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
+   return new Promise(resolve=>{answer=resolve;});
+  };
+  const refuse=()=>answer({ok:false,status:400,json:async()=>({reason:'Refused by the fixture.'})});
+  const pressed=()=>document.querySelector('#theme button[aria-pressed=true]').value;
+  const before=pressed(), wanted=before==='dark' ? 'light' : 'dark';
+  document.querySelector('#theme button[value='+wanted+']').click();
+  if(pressed()!==wanted || document.documentElement.dataset.theme!==wanted){
+   failures.push('The theme did not change at the press.');
+  }
+  refuse();
+  for(let frame=0;frame<5;frame++) await new Promise(requestAnimationFrame);
+  if(pressed()!==before) failures.push('A refused theme save did not put the theme back.');
+  if(document.getElementById('theme-error').textContent!=='Not saved: Refused by the fixture.'){
+   failures.push('A refused theme save did not show itself.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
     def test_city_matches_rank_by_prefix_and_span(self) -> None:
         self.check_menu(b"""<script>
 (async()=>{
