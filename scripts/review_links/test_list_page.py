@@ -1376,6 +1376,28 @@ window.fetch=(path,options)=>{
         self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
         self.assertNotIn("data-linked-items", hub_sequence.attrib)
 
+    def test_detail_reuses_published_links_until_an_edit(self) -> None:
+        base = self.add("First step", number=71)
+        later = self.add("Next step", number=72)
+        other = self.add("Unrelated", number=73)
+        self.add_after(later, base.number)
+        tag = list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, other.id, tag, source="morty")
+        base = the_list.update(MORTY.id, base.id, {"description": "Read #gpuhana."}, source="morty")
+        _ = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail scanned the folder")):
+            markup = self.render_sequence_detail(base)
+        self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
+        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+
+        _ = the_list.remove_tag(MORTY.id, other.id, tag, source="morty")
+        self.add_after(later, other.number)
+        changed = self.render_sequence_detail(base)
+        self.assertNotIn(list_page.list_tag_fragment(tag.text), changed)
+        self.assertEqual(sequence_numbers(sequence_section(changed)), [[71]])
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail rescanned the folder")):
+            self.assertEqual(sequence_numbers(sequence_section(self.render_sequence_detail(other))), [[73], [72]])
+
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")
         linked = self.add("Check the second item")
