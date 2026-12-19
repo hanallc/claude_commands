@@ -11,12 +11,45 @@ import time
 from unittest.mock import patch
 
 from scripts.agents import detached_runs
-from scripts.lib import conf, process_start
+from scripts.lib import process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import launch
 
 
 _REAL_SLEEP = time.sleep
+
+
+# Two fixtures invoke the original two-argument waiter protocol directly.
+_LEGACY_FIXTURE_START = """if [ -z "${DETACHED_WAIT_REPORT:-}" ]; then
+    record=$1
+    python=${0%/*}/../lib/py
+    script=${0%/*}/detached_runs.py
+    run() {
+        "$python" "$script" launch-command "$record" "$@" &
+        child=$!
+        wait "$child"
+        code=$?
+        status=${record%.json}.exit
+        printf '%s\\n' "$code" > "$status.tmp" && mv -f "$status.tmp" "$status"
+    }
+    run || exit 1
+    "$python" "$script" finish "$record" --first-attempt
+    code=$?
+    if [ "$code" -eq 79 ]; then
+        run --unscoped || exit 1
+        exec "$python" "$script" finish "$record"
+    fi
+    exit "$code"
+fi
+"""
+
+
+def private_run_roots(root: Path) -> dict[str, str]:
+    """Give a test and its children private run roots."""
+    return {"DEVTOOLS_TEST_RUN_FOLDER": str(root), "HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
+            "SESSION_TEMP_ROOT": str(root / "session"), "UNIT_RUN_DIR": str(root / "run"),
+            "SHUTDOWN_STATE_DIR": str(root / "shutdown"), "CONF_DIR": str(root / "conf"),
+            "DETACHED_FINISH_SOURCE_ROOT": ""}
 
 
 def run_command(command: list[str], environment: dict[str, str], log: Path) -> int:
@@ -40,13 +73,13 @@ def run_command(command: list[str], environment: dict[str, str], log: Path) -> i
 
 
 def finish(path: Path, status: int, *, first: bool = False) -> int:
-    """Save a fixture command's exit status and run one finish attempt."""
+    """Save the exit and run one delivery attempt with the fixture mocks."""
     write_text_atomic(path.with_suffix(".exit"), f"{status}\n")
-    return detached_runs.command_finish(Namespace(record=str(path), first_attempt=first, signaled=False))
+    return detached_runs.main(["finish", str(path), *(["--first-attempt"] if first else [])])
 
 
-def run_and_finish(path: Path, *, retry: bool = True) -> int:
-    """Use the fixture's command, then run finish until it saves a final result."""
+def run_and_finish(path: Path) -> int:
+    """Run the fixture command and finish it once."""
     if detached_runs.PIN_READY_FD in os.environ:
         _ = detached_runs.command_accept_pin(Namespace())
     (path.parent / ".start.lock").touch()
@@ -71,15 +104,7 @@ def run_and_finish(path: Path, *, retry: bool = True) -> int:
     if status == detached_runs.FINISH_WITHOUT_SCOPE:
         command = detached_runs.command_to_exec(record, path, environment, [])
         status = finish(path, run_command(command, environment, log))
-    if not retry:
-        return status
-    for _ in range(32):
-        if status == detached_runs.FINISH_RETRY:
-            time.sleep(conf.read("detached_runs").number("result_push_retry_seconds"))
-        elif status != detached_runs.FINISH_RETRY_NOW:
-            return status
-        status = detached_runs.command_finish(Namespace(record=str(path), first_attempt=False, signaled=False))
-    raise AssertionError(f"{path}: finish did not settle")
+    return status
 
 
 def private_waiter(folder: Path, source: str) -> Path:
@@ -92,7 +117,15 @@ def private_waiter(folder: Path, source: str) -> Path:
     if not launcher.exists():
         launcher.symlink_to(Path(sys.executable))
     waiter = agents / "detached_wait.sh"
-    _ = shutil.copy2(Path(__file__).with_name(waiter.name), waiter)
+    original = Path(__file__).with_name(waiter.name)
+    _ = shutil.copy2(original, waiter)
+    shebang, body = original.read_text().split("\n", 1)
+    _ = waiter.write_text(f"{shebang}\n{_LEGACY_FIXTURE_START}{body}")
     root = Path(__file__).resolve().parents[2]
-    write_text_atomic(agents / "detached_runs.py", f"import sys\nsys.path.insert(0, {str(root)!r})\n" + source)
+    bootstrap = f"""import sys, types
+sys.path.insert(0, {str(root)!r})
+checkout = sys.modules.setdefault('_devtools_checkout', types.ModuleType('_devtools_checkout'))
+checkout.__path__ = [{str(root)!r}]
+"""
+    write_text_atomic(agents / "detached_runs.py", bootstrap + source)
     return waiter

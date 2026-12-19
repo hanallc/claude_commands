@@ -99,8 +99,10 @@ OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 def quota_test_role() -> str:
     """Return the test role only when HOME and the quota state are private."""
+    from scripts.production import staff
+
     name = os.environ.get(QUOTA_TEST_ROLE, "")
-    if not development_roles.is_test_role(name):
+    if not name:
         return ""
     try:
         login_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -110,6 +112,12 @@ def quota_test_role() -> str:
         if quota_state.state_path().resolve() == live_state.resolve():
             return ""
     except (KeyError, OSError, RuntimeError):
+        return ""
+    try:
+        member = staff.local_snapshot().resolve_member_reference(name)
+    except (OSError, RuntimeError):
+        return name
+    if isinstance(member, staff.StaffRow) and not development_roles.is_test_kind(member.kind):
         return ""
     return name
 
@@ -409,6 +417,7 @@ class UnresolvedWorkerCleanup(TypedDict):
 class PendingWorkerOwner(TypedDict):
     leader: PendingProcessExit
     session: NotRequired[str]
+    daemon_sessions: NotRequired[list[str]]
     candidates: NotRequired[list[codex_hard_stop.WorkerCleanupTarget]]
 
 
@@ -987,23 +996,19 @@ def close_recovered(state: State, notes: list[AgentNote], threshold: float,
 
 
 def registry_assignments(text: str | None = None) -> dict[str, str]:
-    """Read the family for each assignment and canonical role profile."""
+    """Read the active family for each role profile."""
     if text is None:
         text = models_registry.registry_text()
     rows = registry_rows.configuration_rows(text)
-    approved = registry_rows.approved_role_form(text)
-    assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
+    assignments: dict[str, str] = {}
     for row in rows:
         if row.section != "roles" or not row.key:
             continue
         role = registry_rows.parse_role_key(row.key)
         if role.setting != "model":
             continue
-        if approved:
-            _, name = registry_rows.role_write_address(role, role_first=True, approved=True)
-            assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
-        else:
-            assignments[role.encoded().removesuffix(".model")] = row.value.partition(":")[0]
+        _, name = registry_rows.role_write_address(role)
+        assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
     return assignments
 
 
@@ -1281,7 +1286,7 @@ def claude_next_move_push(note: AgentNote, now: datetime) -> QuotaNotice:
         if not {"units", "showrunners"}.intersection(_claude_move_groups(roles)):
             return QuotaStatusNote(note.label, "no units or showrunners use this account")
         description = _claude_reminder_roles(note, roles, now)
-    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, UnicodeError) as error:
+    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, registry_rows.ObsoleteRoleSection, UnicodeError) as error:
         return QuotaStatusNote(note.label, str(error))
     if description is None:
         return QuotaStatusNote(note.label, "what happens next is set up")
@@ -1594,15 +1599,15 @@ class ScheduledWorkersMove:
 type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorkersTarget | next_moves.WorkersToClaude
 
 
+def _worker_default_profiles() -> tuple[models_registry.RoleProfile, ...]:
+    text = models_registry.registry_text()
+    profiles = registry_rows.role_values(text).get(("roles", "worker.model"))
+    return models_registry.parse_role_profiles(profiles) if profiles is not None else ()
+
+
 def _worker_family() -> str:
-    path = models_registry.registry_path()
-    text = models_registry.registry_text(path)
-    if registry_rows.approved_role_form(text):
-        snapshot = models_registry.ConfigurationSources(path, text, registry_rows.configuration_rows(text))
-        setting = models_registry.role_setting(snapshot, "worker", "", "model")
-        return models_registry.parse_role_profiles(setting.value)[0].family if isinstance(setting, models_registry.RoleSettingValue) else ""
-    assignments = registry_assignments(text)
-    return assignments.get("direct", assignments.get("worker.implement", ""))
+    profiles = _worker_default_profiles()
+    return profiles[0].family if profiles else ""
 
 
 def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
@@ -1617,11 +1622,9 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 
 
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
-    text = models_registry.registry_text()
-    if registry_rows.approved_role_form(text) and (row := registry_rows.rows(text).get(("roles", "worker"))) is not None:
-        profiles = models_registry.parse_role_profiles(row.value)
-        if all(profile.family != family for profile in profiles):
-            return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
+    profiles = _worker_default_profiles()
+    if profiles and all(profile.family != family for profile in profiles):
+        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
     return None
 
 
@@ -2519,7 +2522,7 @@ def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
 
 
 def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dict[ProcessLifetime, str]:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
     from scripts.herdr.herdr_types import HerdrFailure
 
     owners = {leader: pending["session"] for leader, pending in leaders.items() if "session" in pending}
@@ -2532,7 +2535,7 @@ def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dic
             except TimeoutError:
                 break
             try:
-                native = herdr.native_process(leader.pid, "codex")
+                native = pane_reader.native_process(leader.pid, "codex")
                 operation_deadline.check()
                 if native.started == leader.start:
                     owners[leader] = native.current_identity
@@ -2631,6 +2634,25 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     with ExitStack() as locks:
         def save_request(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
             nonlocal state
+            exits: dict[ProcessLifetime, list[PendingProcessExit]] = {}
+            for process in processes:
+                lifetime = process.member.lifetime
+                selected[lifetime.pid] = lifetime
+                exits.setdefault(process.leader, []).append(PendingProcessExit(pid=lifetime.pid, start=lifetime.start))
+
+            sessions: dict[ProcessLifetime, codex_hard_stop.RecordedCodexSession | codex_hard_stop.CodexSessionUnreadable] = {
+                leader: codex_hard_stop.leader_session(owner.home, leader) for leader in exits}
+            # Find each owner while its leader runs and before any lock: after the exit no lookup can find it.
+            unread = {leader: PendingWorkerOwner(leader=PendingProcessExit(pid=leader.pid, start=leader.start))
+                      for leader, session in sessions.items() if isinstance(session, codex_hard_stop.CodexSessionUnreadable)}
+            sessions.update({leader: codex_hard_stop.RecordedCodexSession(session)
+                             for leader, session in _worker_processes(unread).items()})
+            daemons = {leader: threads for leader, session in sessions.items()
+                       if isinstance(session, codex_hard_stop.CodexSessionUnreadable)
+                       and isinstance(threads := codex_hard_stop.daemon_threads(owner.home, leader), codex_hard_stop.DaemonThreads)}
+            known_sessions = {session.session for session in sessions.values()
+                              if isinstance(session, codex_hard_stop.RecordedCodexSession)}
+            known_sessions.update(session for threads in daemons.values() for session in threads.sessions)
             if not recovery:
                 state = locks.enter_context(state_file(stop_on_mode_entry=False))
                 if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
@@ -2638,18 +2660,10 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                     raise AccountStopDeferred
                 if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
                     raise AccountStopDeferred
-            exits: dict[ProcessLifetime, list[PendingProcessExit]] = {}
-            for process in processes:
-                lifetime = process.member.lifetime
-                selected[lifetime.pid] = lifetime
-                exits.setdefault(process.leader, []).append(PendingProcessExit(pid=lifetime.pid, start=lifetime.start))
-
-            sessions = {leader: codex_hard_stop.leader_session(owner.home, leader) for leader in exits}
-            known_sessions = {session.session for session in sessions.values()
-                              if isinstance(session, codex_hard_stop.RecordedCodexSession)}
             try:
                 targets = _capture_account_workers(owner.home, known_sessions, include_unknown=any(
-                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) for session in sessions.values()),
+                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) and leader not in daemons
+                    for leader, session in sessions.items()),
                     locks=None if recovery else locks)
             except (OSError, ValueError) as error:
                 print(f"quota-alert: cannot capture workers for {owner.label}: {error}", flush=True)
@@ -2676,6 +2690,9 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                 if isinstance(session, codex_hard_stop.RecordedCodexSession):
                     pending["session"] = session.session
                     workers = [target for target in targets if target["session"] == session.session]
+                elif (threads := daemons.get(leader)) is not None:
+                    pending["daemon_sessions"] = sorted(threads.sessions)
+                    workers = [target for target in targets if target["session"] in threads.sessions]
                 else:
                     pending["candidates"] = targets
                 token = _matching_cleanup(cleanups, owner.home, identity)
@@ -2850,15 +2867,28 @@ def _resolve_worker_owners() -> None:
         with state_file(stop_on_mode_entry=False) as state:
             cleanups = state.get("weekly_zero_stop_cleanups", {})
             owned: dict[str, dict[str, PendingProcessExit]] = {}
+            closed: list[str] = []
             resolved = [request for request in cleanups.values() if request["home"] == str(home)
                         and "owner_session" in request and not request.get("completed")]
             for token, saved in cleanups.items():
                 if saved["home"] != str(home) or saved != pending.get(token):
                     continue
                 owner = _pending_worker_owner(saved)
-                session = owners.get(ProcessLifetime(**owner["leader"]))
+                if "daemon_sessions" in owner:
+                    # The daemon's threads named the stopped workers before the signal.
+                    _ = saved.pop("pending_owner", None)
+                    _ = saved.pop("unreadable_owner", None)
+                    _ = saved.setdefault("signalled_leaders", [owner["leader"]])
+                    continue
+                leader = ProcessLifetime(**owner["leader"])
+                session = owners.get(leader)
                 if session is None:
-                    saved["unreadable_owner"] = owner["leader"]
+                    if codex_hard_stop.unconfirmed_exits({leader}):
+                        saved["unreadable_owner"] = owner["leader"]
+                    else:
+                        print(f"quota-alert: closed stop cleanup {token}: leader pid {leader.pid} exited with no known owner.",
+                              flush=True)
+                        closed.append(token)
                     continue
                 _ = saved.pop("pending_owner", None)
                 _ = saved.pop("unreadable_owner", None)
@@ -2866,6 +2896,8 @@ def _resolve_worker_owners() -> None:
                 if "candidates" in owner:
                     saved["workers"] = [target for target in owner["candidates"] if target["session"] == session]
                 owned.setdefault(session, {})[token] = owner["leader"]
+            for token in closed:
+                del cleanups[token]
             for session, group in owned.items():
                 request = next((request for request in resolved if request.get("owner_session") == session
                                 and any(leader in request["awaiting_exit"] for leader in group.values())), None)
@@ -3354,6 +3386,8 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     roles = note.get_list("role")
     try:
         description = _claude_reminder_roles(note, roles, now)
+    except registry_rows.ObsoleteRoleSection as error:
+        return [f"quota Claude expiry {label}: {error}"]
     except (next_moves.NextMoveError, UnicodeError):
         return []
     if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):

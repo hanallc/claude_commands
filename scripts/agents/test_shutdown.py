@@ -10,6 +10,7 @@ import os
 import select
 import shlex
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,18 +22,22 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, override
 from unittest.mock import call, patch
 
+from scripts.production import list_records
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
 )
-from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, waiting_rows
+from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, module_budget, waiting_rows, waits
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import roster, send as message_send, send_budget, sessions
+from scripts.message import review_hold, roster, send as message_send, send_budget, sessions
 from scripts.production import (
-    change_review, production_admission, production_doc, record_store, showrunners, staff, the_list, unit_move, worker,
+    change_review, production_admission, production_doc, producer_map, record_store, showrunners, staff,
+    the_list, unit_move, worker,
 )
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
@@ -42,7 +47,66 @@ if TYPE_CHECKING:
     from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
 
-NATIVE_PROCESS = herdr.native_process
+NATIVE_PROCESS = pane_reader.native_process
+
+
+class DirectorGroupRecoveryShellTests(StaffTestCase):
+    def recovery_command(self) -> list[str]:
+        agents, lib = self.root / "agents", self.root / "lib"
+        agents.mkdir()
+        lib.mkdir()
+        launcher = agents / "director_group_recovery.sh"
+        _ = shutil.copy2(Path(shutdown.__file__).with_name(launcher.name), launcher)
+        python = lib / "py"
+        _ = python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(self.root / "calls")) + "\n")
+        python.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg")))
+        return [str(launcher), "director"]
+
+    def test_no_saved_group_starts_no_python(self) -> None:
+        result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
+                                check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_each_timer_tick_finds_new_groups_and_the_staff_mailbox(self) -> None:
+        command = self.recovery_command()
+        groups = self.root / ".local/state/adhoc_review/.batches"
+        groups.mkdir(parents=True)
+        damaged = groups / "director:damaged.json"
+        _ = damaged.write_text("{")
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        damaged.unlink()
+        saved = groups / "director:later.json"
+        saved.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        saved.unlink()
+        mailbox = self.root / "xdg/message/queue/staff_director.jsonl"
+        mailbox.parent.mkdir(parents=True)
+        mailbox.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"] * 3)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
+    def test_empty_recovery_tick_shell_memory_stays_below_the_limit(self) -> None:
+        command = self.recovery_command()
+        # Keep this shell open after the empty check so the test can measure it.
+        with subprocess.Popen(["/bin/sh", "-c", '. "$0"; printf "ready\\n"; read -r _', *command],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            assert process.stdout is not None
+            try:
+                ready, _, _ = select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)
+                self.assertTrue(ready)
+                self.assertEqual(process.stdout.readline(), "ready\n")
+                memory = module_budget.process_memory(process.pid)
+                limit = waits.wait_memory_limit_kb()
+                used = memory.pss_kb + memory.swap_kb
+                print(f"director recovery shell Pss plus swap {used} kB, limit {limit} kB", file=sys.__stdout__)
+                self.assertLessEqual(used, limit)
+                self.assertFalse((self.root / "calls").exists())
+            finally:
+                _ = process.communicate("\n", timeout=TEST_HANG_GUARD_SECS)
 
 
 def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
@@ -193,7 +257,7 @@ with build_folders.hold_publication_names((name,)):
             untouched = the_list.add(first.id, "Other item", owner=parent.id, source="fixture", changes={})
             _ = write_config_fixture(config / "console.conf", f"page.list.owner={second.id}\n")
             delivered = the_list.add(second.id, "Delivered item", owner=unit.id, source="fixture",
-                                     changes={"state": the_list.ItemState.DELIVERED})
+                                     changes={"state": list_records.ItemState.DELIVERED})
             closed = the_list.add(second.id, "Closed item", owner=unit.id, source="fixture", changes={})
             closed = the_list.close(second.id, closed.id, "Checked.", source="fixture")
         settings_path = config / "production.conf"
@@ -231,11 +295,11 @@ with build_folders.hold_publication_names((name,)):
             _ = shutdown.retire_local_unit(retiring, settings=settings, record=members, saved=saved)
         self.assertEqual(staff.by_id(unit.id), unit)
         review_time = review.stat().st_mtime_ns
-        moved: list[tuple[staff.StaffId, the_list.ListItem]] = []
+        moved: list[tuple[staff.StaffId, list_records.ListItem]] = []
         for keeper, before in ((first.id, opened), (second.id, delivered), (second.id, closed)):
-            item = the_list.load(keeper, before.id)
+            item = list_records.load(keeper, before.id)
             entry = item.log[-1]
-            self.assertEqual(entry.what, the_list.FieldChange("Updated", {"owner": parent.id}))
+            self.assertEqual(entry.what, list_records.FieldChange("Updated", {"owner": parent.id}))
             self.assertEqual(entry.source, "agents retire")
             self.assertEqual(item, replace(before, owner=parent.id, log=(*before.log, entry)))
             moved.append((keeper, item))
@@ -245,8 +309,8 @@ with build_folders.hold_publication_names((name,)):
         self.assertIs(result, shutdown.RetirementResult.COMPLETE)
         self.assertIsNone(staff.by_id(unit.id))
         for keeper, item in moved:
-            self.assertEqual(the_list.load(keeper, item.id), item)
-        self.assertEqual(the_list.load(first.id, untouched.id), untouched)
+            self.assertEqual(list_records.load(keeper, item.id), item)
+        self.assertEqual(list_records.load(first.id, untouched.id), untouched)
         self.assertEqual(review.read_text(encoding="utf-8"), expected)
         self.assertEqual(review.stat().st_mtime_ns, review_time)
 
@@ -263,7 +327,7 @@ with build_folders.hold_publication_names((name,)):
         parent = self.owner
         unit = local_unit("fixture-retires", parent.id)
         other = fixture_member("showrunner", name="other")
-        with (patch.object(the_list, "scan_list_records", return_value=()),
+        with (patch.object(list_records, "scan_list_records", return_value=()),
               patch.object(change_review, "move_producer", return_value=[]) as move):
             self.assertEqual(shutdown.main(["_retire-list-owner", unit.id, other.id]), 1)
             move.assert_not_called()
@@ -340,6 +404,7 @@ with build_folders.hold_publication_names((name,)):
         def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
             return staff.rename(row.id, name)
 
+        _ = write_config_fixture(config / "models.conf")
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
               patch.object(shutdown, "rename_owner", side_effect=rename_owner),
               patch.object(shutdown, "rename_repair_displays", return_value=False),
@@ -373,6 +438,69 @@ class PauseWorkersTests(StaffTestCase):
 
         super().setUp()
         _ = self.enterContext(private_publication_peer(self.root))
+
+    def test_producer_pause_leaves_the_split_showrunner_and_other_producer_running(self) -> None:
+        first = fixture_member("producer", name="first")
+        second = fixture_member("producer", name="second")
+        lead = fixture_member("showrunner", name="lead")
+        own = local_unit("own", lead.id)
+        other = local_unit("other", lead.id)
+        child = local_unit("child", lead.id)
+        mapping = producer_map.ProducerMapSnapshot({lead.id: first.id, other.id: second.id})
+        with (patch.object(producer_map, "read_rows", return_value=mapping),
+              patch.object(shutdown, "_message", return_value={"kind": "sent"}),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["pause", first.name, "--why", "fixture", "--progress"]), 0)
+        paused = {row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)}
+        self.assertEqual(paused, {first.id, own.id, child.id})
+        steps = [cast(dict[str, object], json.loads(line.removeprefix("pause-progress ")))
+                 for line in output.getvalue().splitlines()
+                 if line.startswith("pause-progress ")]
+        self.assertEqual([step["done"] for step in steps], [0, 1, 2, 3])
+        self.assertEqual({step["member"] for step in steps[1:]}, paused)
+
+    def test_named_resume_leaves_the_paused_parent_and_sibling(self) -> None:
+        lead = fixture_member("showrunner", name="lead")
+        child = local_unit("child", lead.id)
+        sibling = local_unit("sibling", lead.id)
+        for row in (lead, child, sibling):
+            _ = staff.pause(row.id, "fixture")
+        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(shutdown, "_paused_resume_needs_message", return_value=True),
+              patch.object(shutdown, "_deliver_pending_resume", return_value=0) as deliver,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(shutdown.main(["resume", child.name]), 0)
+        deliver.assert_called_once()
+        self.assertEqual(cast(staff.StaffRow, deliver.call_args.args[0]).id, child.id)
+        self.assertEqual({row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)},
+                         {lead.id, sibling.id})
+
+    def test_named_pause_and_resume_change_the_tree(self) -> None:
+        lead = fixture_member("showrunner", name="lead")
+        child = local_unit("child", lead.id)
+        nested = fixture_member("showrunner", name="nested", parent=lead.id)
+        descendant = local_unit("descendant", nested.id)
+
+        def deliver(row: staff.StaffRow, *, started: stop_resume.ClaudeUp | None = None) -> int:
+            self.assertIsNone(started)
+            pending = row.resume_pending
+            assert isinstance(pending, staff.ResumePending)
+            _ = staff.finish_resume(row.id, pending.key)
+            return 0
+
+        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(shutdown, "_message", return_value={"kind": "sent"}),
+              patch.object(shutdown, "_forward_resume", return_value=None),
+              patch.object(shutdown, "_paused_resume_needs_message", return_value=True),
+              patch.object(shutdown, "_deliver_pending_resume", side_effect=deliver), redirect_stdout(io.StringIO())):
+            self.assertEqual(shutdown.main(["pause", lead.name, "--why", "fixture"]), 0)
+            self.assertEqual({row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)},
+                             {lead.id, child.id, nested.id, descendant.id})
+            self.assertEqual(shutdown.main(["resume", nested.name]), 0)
+            self.assertEqual({row.id for row in staff.snapshot().rows if isinstance(row.paused, staff.Paused)},
+                             {lead.id, child.id, descendant.id})
+            self.assertEqual(shutdown.main(["resume", lead.name]), 0)
+        self.assertTrue(all(isinstance(row.paused, staff.Active) for row in staff.snapshot().rows))
 
     def test_named_pause_keeps_the_worker_and_resume_sends_one_continuation(self) -> None:
         owner = fixture_member("showrunner", name="production")
@@ -510,11 +638,13 @@ class PauseWorkersTests(StaffTestCase):
         world.setup(self)
         world.add(director, "w1:p0")
         world.add(child, "w1:p1")
-        with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+        with (patch.object(shutdown, "local_machine", return_value="natedev"),
+              patch.object(shutdown, "other_machine", return_value="mac"),
+              patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(restart, "stop_row", side_effect=world.stop),
               patch.object(shutdown, "_message", return_value={"kind": "sent"}),
-              redirect_stdout(io.StringIO())):
-            self.assertEqual(shutdown.main(["pause", director.name, "--why", "maintenance"]), 0)
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["pause", director.name, "--why", "maintenance"]), 0, errors.getvalue())
         paused = staff.by_id(director.id)
         assert paused is not None and isinstance(paused.paused, staff.Paused)
         self.assertFalse(paused.paused.keep_workers)
@@ -522,6 +652,12 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(set(world.foreground), {"w1:p0"})
 
     def test_pause_reports_success_when_the_offline_notice_is_queued(self) -> None:
+        self.check_offline_pause("")
+
+    def test_pause_keeps_the_offline_notice_with_an_agent_stamp(self) -> None:
+        self.check_offline_pause("fixture-agent")
+
+    def check_offline_pause(self, thread: str) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)
         queued = {"kind": "queued", "reason": "the director is offline"}
@@ -546,10 +682,14 @@ class PauseWorkersTests(StaffTestCase):
             with (patch.object(sys, "stdin", io.StringIO(input)),
                   redirect_stdout(sent), redirect_stderr(diagnostics)):
                 code = message_send.main(command[1:])
-            self.assertIn("FAILED: no live director answers to ", sent.getvalue())
+            self.assertIn(f"KEPT: Saved the message for staff:{owner.id}", sent.getvalue())
+            self.assertIn("no live director answers to ", sent.getvalue())
             return subprocess.CompletedProcess(command, code, sent.getvalue(), diagnostics.getvalue())
 
-        with (self.subTest(notice="offline refusal"),
+        with (self.subTest(notice="offline handoff"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": thread}),
+              patch.object(staff, "runtime_id", return_value=""),
+              patch.object(review_hold, "start_kept_delivery"),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(stop_resume, "stop_unit_workers", return_value=()),
               patch.object(restart_support, "_send_command", return_value=["send.py", "--here"]),
@@ -567,7 +707,11 @@ class PauseWorkersTests(StaffTestCase):
         self.assertIsInstance(paused.paused, staff.Paused)
         self.assertEqual(output.getvalue(), "offline: paused\n")
         self.assertIn("no live director answers to ", errors.getvalue())
-        self.assertFalse((state / "queue").exists())
+        path, = (state / "queue").glob("*.jsonl")
+        notice, = message_send.read_queue(path)
+        self.assertEqual(notice["to"], f"staff:{owner.id}")
+        self.assertIn(mailbox.address, notice["text"])
+        self.assertIn(review_hold.PAUSE_NOTICE, notice["text"])
 
     def test_live_kept_worker_resume_restores_the_pause_after_rejection(self) -> None:
         owner = fixture_member("showrunner", name="production")
@@ -775,8 +919,9 @@ class ProfileResumeTests(StaffTestCase):
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
         member_with_pause = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
+        _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
         self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_pin=True))
         scope = (moves.ProfileMoveScope("impl") if legacy_group else
                  moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
@@ -813,7 +958,7 @@ class ProfileResumeTests(StaffTestCase):
         other_registry = self.root / "other-models.conf"
         _ = other_registry.write_bytes(before)
         if remote_receipt:
-            groups = role_map.groups_file()
+            groups = fixture_groups_file(fixture.root / "home")
             data = cast(dict[str, object], json.loads(groups.read_text()))
             pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
             pins[member.id]["registry_host"] = "registry-fixture"
@@ -874,7 +1019,7 @@ class ProfileResumeTests(StaffTestCase):
         choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready", has_room=True)
         entry = next_moves.ProfileNextMove("queued-quota-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
             moves.ProfileMoveTarget("opus", "medium", "claude2"), "claude", next_moves.TargetReset(now), now)
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
         routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2",
                                   test=role_map.TestAccounts(claude="claude2"))
         refusal = accounts.MoveRefused("claude2 is out of usage", quota=True)
@@ -1060,7 +1205,7 @@ class ProducerCommandsTests(unittest.TestCase):
                     self.assertEqual((status, rejected.getvalue().strip(), case.kill.call_args_list),
                                      (2, "alpha: no session on this machine", []))
                 output = io.StringIO()
-                with patch.object(herdr, "native_process", NATIVE_PROCESS), redirect_stdout(output):
+                with patch.object(pane_reader, "native_process", NATIVE_PROCESS), redirect_stdout(output):
                     status = shutdown.main(["stop", identity if selection == "registry-only" else "alpha"])
                 self.assertEqual(status, 0, output.getvalue())
                 self.assertEqual(case.kill.call_args_list, [call(123, signal.SIGTERM)])
@@ -1094,7 +1239,7 @@ class ProducerCommandsTests(unittest.TestCase):
               patch.object(shutdown, "retirement_remove", return_value=[]) as remove,
               patch.object(copies, "remove_trees") as trees, redirect_stdout(io.StringIO()) as output):
             code = shutdown.retirement_clear_worktree(unit, settings=settings, record=record,
-                pane_workers=[], pane=herdr.NoPane("alpha"), cleanup_token=token)
+                pane_workers=[], pane=pane_reader.NoPane("alpha"), cleanup_token=token)
         self.assertIs(code, shutdown.RetirementResult.COMPLETE, output.getvalue())
         self.assertIn(["build_hold.py", "release", "--holder", member.id], case.calls)
         self.assertFalse(fixed_hold.exists())
@@ -1134,18 +1279,18 @@ class ProducerCommandsTests(unittest.TestCase):
         terminal = "w1:p2-terminal"
         receipt = world.root / "panes/.producer-admission-alpha"
         _ = receipt.write_text(json.dumps({"pane": pane, "terminal": terminal}))
-        native = {456: herdr.NativeAgentProcess(herdr.PaneSessionReport(codex), "start-codex", {}),
-                  457: herdr.NativeAgentProcess(herdr.EnvironmentThread(claude), "start-claude", {})}
+        native = {456: pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(codex), "start-codex", {}),
+                  457: pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(claude), "start-claude", {})}
         observed = {codex: herdr.LiveConversation("codex", (456,)),
                     claude: herdr.LiveConversation("claude", (457,))}
-        def read_native(pid: int, *_args: object) -> herdr.NativeAgentProcess:
+        def read_native(pid: int, *_args: object) -> pane_reader.NativeAgentProcess:
             return native[pid]
 
         read = client.result
         with (codex_foreground_cases(world.root) as cases,
               patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex", "claude"))),
               patch.object(herdr, "read_conversation", side_effect=observed.__getitem__),
-              patch.object(herdr, "native_process", side_effect=read_native),
+              patch.object(pane_reader, "native_process", side_effect=read_native),
               patch.object(stop_resume, "producer_conflicts", return_value=[(claude, "")]),
               patch.object(shutdown, "save_producer_cleanup")):
             for case in cases:
@@ -1211,7 +1356,7 @@ class ProducerCommandsTests(unittest.TestCase):
                     pane_record.save("agents", {})
                     receipt.unlink()
                 output = io.StringIO()
-                with patch.object(herdr, "native_process", NATIVE_PROCESS), redirect_stdout(output):
+                with patch.object(pane_reader, "native_process", NATIVE_PROCESS), redirect_stdout(output):
                     if failure_step:
                         unlink = Path.unlink
 
@@ -1234,7 +1379,7 @@ class ProducerCommandsTests(unittest.TestCase):
                                 _ = failure.enter_context(patch.object(case.client, "close_retained_pane", return_value=False))
                             failed = shutdown.main(["remove-stray", "alpha", identity])
                         self.assertNotEqual(failed, 0)
-                        pending = herdr.json_object(cast(object, json.loads(
+                        pending = pane_reader.json_object(cast(object, json.loads(
                             (receipt.parent / f".producer-cleanup-alpha-{identity}").read_text())), "pending cleanup")
                         self.assertEqual(pending["session"], identity)
                         self.assertEqual(pending["processes"], [{"pid": 123, "started": "generation-1", "kind": "claude"}])

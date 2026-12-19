@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, redirect_stderr
+from contextlib import chdir, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -32,7 +32,7 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 from scripts.production.test_production_doc import enrolled_document
 
 SETTINGS = "# whole: 1..\namount=2\n# whole: 1..\nlimit=5\n"
-REGISTRY = "[assignments]\ndirect=codex\nreview=gpt-a:high\n"
+REGISTRY = "[roles]\nworker=codex:gpt-a:high\nworker.review=codex:gpt-a:high\n"
 STATUSLINE = "account.claude1=brown\n"
 
 
@@ -221,6 +221,41 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual((self.checkout / relative).read_text(), SETTINGS)
         with waiting_rows.locked_journal(journal) as pending:
             self.assertEqual(pending.accepted["example"]["amount"], waiting_rows.AcceptedOrder(2))
+
+    def test_next_move_rename_keeps_the_save_order_and_rejects_an_older_mac_write(self) -> None:
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({
+            "last_order": 82, "register": {"accounts": {"next_move_percent": {"order": 82}}}, "changes": [],
+        }))
+        path = self.checkout / "config/accounts.conf"
+        _ = write_config_fixture(path, "move.next_percent=0\n")
+        before = path.read_text()
+        with mock.patch.dict(os.environ, {"LIVE_SETTINGS_SAVE_ORDER": "81"}):
+            self.assertEqual(live_settings.main(["accounts", "move.next_percent", "2.5"]), 0)
+        self.assertEqual(path.read_text(), before)
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.accepted["accounts"], {"move.next_percent": waiting_rows.AcceptedOrder(82)})
+
+    def test_restart_delay_rename_keeps_the_pending_value_and_host_order(self) -> None:
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        old = "rate.restart_report_delay_minutes"
+        current = "rate.restart_usage_report_delay_minutes"
+        _ = journal.write_text(json.dumps({
+            "last_order": 83,
+            "register": {"accounts": {old + ".mac": {"order": 82}, old: {"order": 83, "value": "12"}}},
+            "changes": [{"stem": "accounts", "key": old, "value": "12",
+                         "message": "Set the restart delay", "save_order": 83}],
+        }))
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.accepted["accounts"], {
+                current + ".mac": waiting_rows.AcceptedOrder(82),
+                current: waiting_rows.AcceptedSave(83, "12"),
+            })
+            self.assertEqual(pending.changes, [waiting_rows.WaitingChange(
+                "accounts", current, "12", "Set the restart delay", save_order=83)])
+        self.assertNotIn(old, journal.read_text())
 
     def test_journal_read_renames_the_aws_refresh_keys(self) -> None:
         journal = waiting_rows.journal_path()
@@ -626,8 +661,65 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual((self.checkout / relative).read_text(), SETTINGS.replace("amount=2", "amount=3"))
 
+    def test_a_move_keeps_filtered_settings_and_local_hook_groups(self) -> None:
+        path = self.checkout / "settings.json"
+        local = {"hooks": [{"command": "~/.claude/hooks/herdr-agent-state.sh"}]}
+        old = {"hooks": [{"command": "before"}]}
+        new = {"hooks": [{"command": "after"}]}
+        base = {"tui": "fullscreen", "hooks": {"PreToolUse": [old]}}
+        target = {"hooks": {"PreToolUse": [new]}, "tui": "fullscreen"}
+        _ = (self.peer / "settings.json").write_text(json.dumps(base, indent=2) + "\n")
+        self.run_git(self.peer, "add", "settings.json")
+        self.run_git(self.peer, "commit", "-qm", "start settings")
+        self.run_git(self.peer, "push", "origin", "main")
+        self.run_git(self.checkout, "fetch", "origin")
+        waiting_rows.move_to(self.checkout, "origin/main", fast_forward=True)
+        scripts = self.checkout / "scripts/settings"
+        scripts.mkdir(parents=True)
+        for name in ("clean_settings_json.sh", "settings_local_keys.sh"):
+            _ = shutil.copy(Path(__file__).parents[1] / "settings" / name, scripts)
+        _ = (self.checkout / ".gitattributes").write_text("settings.json filter=claude-settings\n")
+        self.run_git(self.checkout, "config", "filter.claude-settings.clean", "bash scripts/settings/clean_settings_json.sh")
+        self.run_git(self.checkout, "config", "filter.claude-settings.required", "true")
+        live = {"model": "local", "tui": "fullscreen", "hooks": {"PreToolUse": [old, local]}}
+        _ = path.write_text(json.dumps(live, indent=2) + "\n")
+        self.assertEqual(self.output("diff", "HEAD", "--", "settings.json"), "")
+        tip = self.peer_change("settings.json", json.dumps(base, indent=2), json.dumps(target, indent=2))
+        with redirect_stdout(io.StringIO()) as output:
+            waiting_rows.move_to(self.checkout, tip, fast_forward=True)
+        self.assertNotIn("settings: kept", output.getvalue())
+        expected = {"hooks": {"PreToolUse": [new, local]}, "tui": "fullscreen", "model": "local"}
+        self.assertEqual(path.read_text(), json.dumps(expected, indent=2) + "\n")
+        self.assertEqual(self.output("diff", "HEAD", "--", "settings.json"), "")
+
+    def test_a_move_keeps_invalid_live_settings_and_logs_a_notice(self) -> None:
+        path = self.checkout / "settings.json"
+        _ = path.write_text('{"enabled":false}\n')
+        self.run_git(self.checkout, "add", "settings.json")
+        self.run_git(self.checkout, "commit", "-qm", "add settings")
+        self.run_git(self.checkout, "push", "origin", "main")
+        self.run_git(self.peer, "pull", "--ff-only")
+        live = b'{"enabled":'
+        _ = path.write_bytes(live)
+        target = self.peer_change("settings.json", "false", "true")
+        with redirect_stdout(io.StringIO()) as output:
+            waiting_rows.move_to(self.checkout, target, fast_forward=True)
+        self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
+        self.assertEqual(path.read_bytes(), live)
+        self.assertIn("settings: kept settings.json because a version has invalid JSON", output.getvalue())
+
     def test_a_failed_ref_update_leaves_the_move_ready_to_retry(self) -> None:
         path = self.checkout / "config/example.conf"
+        settings = self.checkout / "settings.json"
+        _ = settings.write_text('{"tui":"fullscreen","enabled":false}\n')
+        self.run_git(self.checkout, "add", "settings.json")
+        self.run_git(self.checkout, "commit", "-qm", "add settings")
+        self.run_git(self.checkout, "push", "origin", "main")
+        self.run_git(self.peer, "pull", "--ff-only")
+        self.edit("settings.json", "fullscreen", "default")
+        self.edit("settings.json", "false", "true")
+        live = settings.read_bytes()
+        _ = (self.peer / "settings.json").write_text('{"tui":"fullscreen","enabled":true}\n')
         target = self.peer_change("config/example.conf", "amount=2", "amount=3")
         head = self.output("rev-parse", "HEAD").strip()
         git = waiting_rows.git
@@ -644,9 +736,12 @@ class WaitingRowsTests(unittest.TestCase):
                 waiting_rows.move_to(self.checkout, target, fast_forward=True)
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), head)
         self.assertEqual(path.read_text(), SETTINGS)
+        self.assertEqual(settings.read_bytes(), live)
+        self.assertEqual(self.output("diff", "--cached"), "")
         waiting_rows.move_to(self.checkout, target, fast_forward=True)
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual(path.read_text(), SETTINGS.replace("amount=2", "amount=3"))
+        self.assertEqual(json.loads(settings.read_text()), {"tui": "default", "enabled": True})
 
     def test_a_stopped_move_recovers_the_settings_and_order_file_before_the_next_pull(self) -> None:
         relative = "config/example.conf"
@@ -1056,20 +1151,20 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
                 self.assertEqual((self.checkout / path).read_text(), text)
 
     def test_a_waiting_registry_row_stays_live_through_a_main_change_to_the_registry(self) -> None:
-        self.edit("config/models.conf", "direct=codex", "direct=claude")
-        target = self.peer_change("config/models.conf", "review=gpt-a:high", "review=gpt-b:max")
+        self.edit("config/models.conf", "worker=codex:gpt-a:high", "worker=claude:opus:high")
+        target = self.peer_change("config/models.conf", "worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max")
         waiting_rows.move_to(self.checkout, "origin/main")
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual((self.checkout / "config/models.conf").read_text(),
-                         REGISTRY.replace("direct=codex", "direct=claude").replace("gpt-a:high", "gpt-b:max"))
+                         REGISTRY.replace("worker=codex:gpt-a:high", "worker=claude:opus:high").replace("worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max"))
         self.assertEqual(self.output("diff", "--cached", "--name-only", "HEAD"), "")
 
     def test_a_failed_models_restore_finishes_on_a_same_tip_pull(self) -> None:
         relative = "config/models.conf"
         path = self.checkout / relative
-        local = REGISTRY.replace("direct=codex", "direct=claude")
+        local = REGISTRY.replace("worker=codex:gpt-a:high", "worker=claude:opus:high")
         _ = path.write_text(local)
-        target = self.peer_change(relative, "gpt-a:high", "gpt-b:max")
+        target = self.peer_change(relative, "worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max")
 
         def fail_restore(file: Path, text: str, *, new_file_mode: int | None = None) -> None:
             if file == path:
@@ -1082,7 +1177,7 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual(path.read_text(), local)
         waiting_rows.move_to(self.checkout, target)
-        self.assertEqual(path.read_text(), local.replace("gpt-a:high", "gpt-b:max"))
+        self.assertEqual(path.read_text(), local.replace("worker.review=codex:gpt-a:high", "worker.review=codex:gpt-b:max"))
         self.assertFalse(waiting_rows.move_marker(self.checkout).exists())
 
     def test_a_local_edit_that_is_not_a_value_refuses_the_move_and_changes_nothing(self) -> None:

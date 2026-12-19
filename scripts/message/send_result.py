@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Literal
 
 Outcome = Literal["sent", "skipped", "queued", "failed", "refused", "held", "replaced", "kept", "pending", "retry", "closed", "absent"]
+ONE_COPY_WAITS = "one copy waits"
 SEND_RETRY_EXIT = 6
 SEND_CLOSED_EXIT = 7
 SEND_ABSENT_EXIT = 8
@@ -13,6 +14,7 @@ EXIT: dict[Outcome, int] = {"sent": 0, "skipped": 0, "queued": 1, "failed": 3, "
 OUTCOME_HEADERS: dict[str, Outcome] = {outcome.upper(): outcome for outcome in EXIT}
 HANDOFF_HEADER = "SEND_HANDOFF: "
 HANDOFF_UNREAD = "the earlier copy has durable acceptance but its handoff is unreadable"
+REPEAT_GUARD_DETAIL = "repeat guard: "
 
 
 class HandoffWait(StrEnum):
@@ -68,6 +70,11 @@ def handoff_wait(header: OutcomeHeader) -> HandoffWait | None:
     return None
 
 
+def repeat_guard_held(header: OutcomeHeader) -> bool:
+    """The repeat guard held this copy because the same text already went to the receiver."""
+    return header.outcome == "held" and header.detail.startswith(REPEAT_GUARD_DETAIL)
+
+
 @dataclass(frozen=True)
 class ConfirmedSendOutcome:
     """The first result header agrees with the command's exit code."""
@@ -94,4 +101,5 @@ def delivered_or_kept(returncode: int | None, stdout: str, *, accept_skipped: bo
     if isinstance(outcome, UnconfirmedSendOutcome):
         return False
     result = outcome.header.outcome
-    return result in ("sent", "kept") or (accept_skipped and result == "skipped")
+    return result in ("sent", "kept") or (
+        result == "skipped" and (accept_skipped or handoff_wait(outcome.header) is not None))

@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 
+from scripts.direct.verify_doc_test_support import install_verify_answers, use_private_lint_verify
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct import verify_lint_scope_test_support as support
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
@@ -142,7 +143,7 @@ for action in drop-copy return-copy; do
     status=0
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" place-step --once --wait-events --episode "$action" \
         --since "$EPOCHREALTIME" --pid "$$" --repo-root "$PWD" --package sample --kind lint \
-        --source-key "$source_key" --local-only --writes-tree --assignment-file "$HOME/$action.json" \
+        --source-key "$source_key" --writes-tree --assignment-file "$HOME/$action.json" \
         -- cargo mend --workspace --fix || status=$?
     test "$status" = 78
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$action" --pid "$$"
@@ -172,6 +173,7 @@ done
         self.assertEqual(self.text("src/lib.rs"), "pub(crate) fn value() -> u8 { 1 }\n")
 
     def test_held_fix_reaches_the_worktree_through_the_copy(self) -> None:
+        use_private_lint_verify(self)
         status, output = self.lint({"src/lib.rs": "pub(crate) fn value() -> u8 { 1 }\n"})
         self.assertEqual(status, 0, output)
         self.assertEqual(self.text("src/lib.rs"), "pub(crate) fn value() -> u8 { 1 }\n")
@@ -187,6 +189,7 @@ done
         self.assert_copy_removed(output)
 
     def test_foreign_fix_fails_lint_and_names_its_findings(self) -> None:
+        use_private_lint_verify(self)
         status, output = self.lint({"src/foreign.rs": "pub(crate) fn foreign() {}\n"})
         self.assertEqual(status, 1, output)
         self.assertEqual(self.text("src/foreign.rs"), "fn foreign() {}\n")
@@ -198,6 +201,7 @@ done
         self.assert_copy_removed(output)
 
     def test_free_fix_fails_lint_and_is_not_written(self) -> None:
+        use_private_lint_verify(self)
         status, output = self.lint({"src/lib.rs": "pub(crate) fn value() -> u8 { 1 }\n",
                                     "src/free.rs": "pub(crate) fn free() {}\n"})
         self.assertEqual(status, 1, output)
@@ -209,6 +213,7 @@ done
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Verify pins scripts on Linux.")
     def test_future_script_archive_timestamps_do_not_keep_the_lint_copy(self) -> None:
+        install_verify_answers(self.root / "home")
         installed = Path(self.environment["HOME"]) / ".claude"
         self.run_git("-C", str(installed), "init", "--quiet")
         self.run_git("-C", str(installed), "add", "--force", "--", "scripts")
@@ -232,6 +237,7 @@ done
         self.assert_copy_removed(output)
 
     def test_unheld_fix_failure_is_not_replayed_after_claim(self) -> None:
+        use_private_lint_verify(self)
         cache = self.enable_cache()
         fixed_text = "pub(crate) fn free() {}\n"
         self.environment["TEST_MEND_FIXES"] = json.dumps({"src/free.rs": fixed_text})

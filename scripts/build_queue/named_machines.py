@@ -1,5 +1,6 @@
-"""Only a producer session can ask the queue for a run on named machines (List 845, List 2602).
+"""Prove the staff row of a queue caller and the producer permissions it holds (List 845, List 2602).
 
+No caller word names a machine (L2602 part a). A producer's permission pins the next run of a staff row.
 The kernel names the peer process of each request. The service walks the parent
 chain from that process to the Claude session that started it, and the staff
 record gives the session's kind. A caller cannot change its parent chain, so a
@@ -35,7 +36,7 @@ CODEX_PROCESS_PREFIX = "codex"
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
-# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (bob 17:00).
+# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (producer 17:00).
 NIGHTLY_CGROUP = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{NIGHTLY_SERVICE}"
 # The full cgroup of the folder sweep: a system unit; its Mac command needs macOS by its job (List 2602).
 FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
@@ -54,17 +55,19 @@ class NotProducer:
 
     member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
     mac_job is true when the caller is in the full cgroup of a service with a Mac job: the nightly run or the folder sweep.
-    The full path is compared, so a unit of the same name in another tree is not a Mac job (bob 17:00).
+    The full path is compared, so a unit of the same name in another tree is not a Mac job (producer 17:00).
     Root sets the system cgroup of the folder sweep. The user can start a unit in its own tree, so the nightly proof
     holds against our tools' flags, arguments and fields, not against a process that forges its unit on purpose.
-    The Mac smoke has no such service, so it needs a producer's permission (bob, 16:20).
+    The Mac smoke has no such service, so it needs a producer's permission (producer, 16:20).
     session_id is the current session of that staff row, read from the staff record and not from the request.
+    member_id is the permission holder of the row (a worker's unit); staff_id is the row itself (L3152).
     """
 
     reason: str
     member_id: str = ""
     mac_job: bool = False
     session_id: str = ""
+    staff_id: str = ""
 
 
 def permission_holder(row: staff.StaffRow) -> str:
@@ -88,24 +91,17 @@ class _ProcessStat:
 # Each placement request sends its command kind (List 2760).
 NO_COMMAND_KIND = f"{wire.NAMED_MACHINES_RULE} The request sends no command kind, and the queue reads no kind from a step name."
 
-# A Mac copy that the queue cannot bind to a test step of the caller's own run (bob 00:54, point 5).
+# A Mac copy that the queue cannot bind to a test step of the caller's own run (producer 00:54, point 5).
 COPY_REFUSAL = (f"{wire.NAMED_MACHINES_RULE} The queue cannot prove this copy: it is not the nextest command of a live "
                 + "test step of the caller's own run.")
 
 
-def requested_machines(request: wire.Request) -> tuple[str, ...]:
-    """The machines that the caller chose, or none when the code and the configuration choose (List 2602, List 2760).
-
-    The asked field holds the caller's own word. A route, a selection or a candidate list never names a machine:
-    the queue makes them from the fields and its own configuration.
-    """
-    if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)) and isinstance(request.identity.asked, wire.AskedMachines):
-        return request.identity.asked.names
-    return ()
-
-
 def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | None:
-    """The step fact that the request's facts field claims, which the queue proves (List 2760)."""
+    """The step fact that the request's facts field claims (List 2760).
+
+    macos sends the step to the one macOS target, so the queue proves it. linux-only keeps the step on the Linux
+    machines and names none of them, so it needs no proof (L2602 part a, producer 11:22).
+    """
     facts = request.identity.facts
     if "macos" in facts:
         return target_config.StepFact.MACOS
@@ -115,32 +111,28 @@ def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | Non
 
 
 def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
-    """The route that the asked and facts fields give; the queue reads no route from the caller (List 2760).
+    """The route that the facts field gives; no caller names a machine (List 2760, L2602 part a).
 
     A gate's candidates hold its targets, so its route names no machine.
     """
     if request.identity.gate_targets is not None:
         return target_config.ANY_ELIGIBLE_TARGET
-    facts, asked = request.identity.facts, request.identity.asked
-    if "linux-only" in facts:
-        return target_config.LocalRequired(target_config.step_fact_local_reason(frozenset({target_config.StepFact.LINUX_ONLY})))
+    candidates = request.constraints.candidates
+    if ("linux-only" in request.identity.facts and candidates
+            and all(candidate.destination.provider == "local" for candidate in candidates)):
+        # The queue kept only the Linux machines; when the local machine is the only one, the step keeps the local
+        # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
+        return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
     if writes_tree(request):
         return target_config.WRITES_TREE
-    names = asked.names if isinstance(asked, wire.AskedMachines) else ()
-    if len(names) == 1 and names[0] in local_machines():
-        # The caller's own reason (a producer's pin) is the text the Builds page shows.
-        route = request.route
-        return route if isinstance(route, target_config.LocalRequired) else target_config.LOCAL_CALLER
-    if "macos" in facts:
+    if "macos" in request.identity.facts:
         return target_config.MAC_ONLY
-    if len(names) == 1:
-        return target_config.PinnedTarget(names[0])
     # The page shows the fixed local reason when the configuration excludes every other machine.
     return placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, request.constraints)
 
 
 def unreadable_step(request: wire.PlacementRequest) -> str:
-    """Why the queue cannot read the step's configuration from the request, or empty when it can (bob 22:29, K3).
+    """Why the queue cannot read the step's configuration from the request, or empty when it can (producer 22:29, K3).
 
     The queue reads the configuration from the step's repository and command kind. Without them the request keeps
     the caller's own exclusions, so a caller could leave out a machine. A read error of the queue's own files is not here.
@@ -168,11 +160,6 @@ def local_machine() -> str:
     return target_config.local_target().name
 
 
-def local_machines() -> tuple[str, ...]:
-    """The configured local targets; a configuration with none has no local machine to ask for."""
-    return tuple(target.name for target in target_config.read_targets() if isinstance(target, target_config.LocalTarget))
-
-
 def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermission
                    ) -> wire.PlacementRequest | wire.Refused:
     """The request of a permitted run that asks for nothing: only the permitted machine is a candidate (List 2602)."""
@@ -188,23 +175,19 @@ def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermi
 
 def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
     """The route of a step that a producer pinned: the local machine runs it on the local route; another is a pin."""
-    if permission.machine == local_machine():
+    try:
+        local = local_machine()
+    except target_config.ConfigError:
+        # A configuration with no local target has no local route, so the permitted machine is a pin.
+        local = ""
+    if permission.machine == local:
         return target_config.LocalRequired(f"producer {permission.producer} pinned this run to {permission.machine}")
     return target_config.PinnedTarget(permission.machine)
-
-
-def refusal(machines: tuple[str, ...], role: NotProducer) -> str:
-    return f"{wire.NAMED_MACHINES_RULE} This run asks for {', '.join(machines)}, and the caller is {role.reason}."
 
 
 def fact_refusal(fact: target_config.StepFact, why: str) -> str:
     """The refusal of a step fact that the queue cannot prove; a hand --needs gets this line (List 2602)."""
     return f"{wire.NAMED_MACHINES_RULE} This run asks for {fact}, and the queue cannot prove it: {why}."
-
-
-def fact_machine(fact: target_config.StepFact) -> str:
-    """The machine a step fact sends a step to; a producer's permission for that machine also allows the fact."""
-    return target_config.MAC_TARGET if fact == target_config.StepFact.MACOS else local_machine()
 
 
 def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:
@@ -217,7 +200,7 @@ def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:
 
 
 def run_on_chain(run: wire.RunIdentity, peer: int, *, proc: Path) -> bool:
-    """True when the run's process is the peer or a parent of it (bob 15:01, point 5).
+    """True when the run's process is the peer or a parent of it (producer 15:01, point 5).
 
     The run identity is a field the caller sends; a --run of another run proves nothing for this caller.
     """
@@ -264,7 +247,8 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session))
+        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session),
+                           staff_id=str(row.id))
     return ProducerCaller(row.name)
 
 
@@ -297,7 +281,7 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
 
 
 def _in_own_run_folder(path: Path, row: staff.StaffRow, owner: MemberReader) -> bool:
-    """True when the record is in the detached runs folder of the row's open run (bob 15:01, point 4).
+    """True when the record is in the detached runs folder of the row's open run (producer 15:01, point 4).
 
     The environment value is the caller's own; only a record that the row's run keeps names that row.
     A worker's detached run keeps its record in the run folder of its unit, the row it reports to (List 2762).

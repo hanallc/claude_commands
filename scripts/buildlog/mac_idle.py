@@ -361,25 +361,19 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
                 or isinstance(block, mac_test.PendingMacBlock)
                 and isinstance(block.waiting_on, mac_test.WaitingOnCiMacJob)):
             return NatedevJobOnMac()
-        try:
-            with (paths.mac_state / "unreachable_until").open() as backoff:
-                until = float(backoff.read())
-                backoff_written = os.fstat(backoff.fileno()).st_mtime
-        except FileNotFoundError:
-            until = backoff_written = 0.0
-        if not math.isfinite(until):
-            return MacStateUnreadable("unreachable_until is not finite")
-        if until > now and (isinstance(work, NoFreshMacWork) or backoff_written > work.probe_started_at):
-            return MacUnreachable(until)
-        try:
-            failed_at = (paths.mac_state / "failed_probe").stat().st_mtime
-        except FileNotFoundError:
-            failed_at = None
-        if isinstance(work, FreshMacWork) and (failed_at is None or failed_at <= work.probe_started_at):
+        retry = eligibility.read_retry_window(eligibility.retry_deadline_path(paths.mac_state), now)
+        if isinstance(retry, eligibility.UnreadableBackoff):
+            return MacStateUnreadable(retry.reason)
+        if isinstance(retry, eligibility.RetryWindow) and (
+                isinstance(work, NoFreshMacWork) or retry.written_at > work.probe_started_at):
+            return MacUnreachable(retry.until)
+        failure = eligibility.read_failed_probe(paths.mac_state, now)
+        if isinstance(work, FreshMacWork) and (
+                isinstance(failure, eligibility.NoFailedProbe) or failure.written_at <= work.probe_started_at):
             return NatedevJobOnMac()
-        if until > now:
-            return MacUnreachable(until)
-        if failed_at is None:
+        if isinstance(retry, eligibility.RetryWindow):
+            return MacUnreachable(retry.until)
+        if isinstance(failure, eligibility.NoFailedProbe):
             if not isinstance(block, mac_test.NoMacBlock):
                 return IdleReservation("blocked", block.holder, block.reason, block.delivery, live, words=block.words)
             if live:
@@ -391,8 +385,8 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
             config = mac_test.read_config()
             if config.ci_repo and isinstance(mac_test.ci_activity(config), mac_test.CiMacJobRunning):
                 return NatedevJobOnMac()
-        if failed_at is not None:
-            return MacUnreachable(until)
+        if isinstance(failure, eligibility.FailedProbe):
+            return MacUnreachable(failure.until)
         return FreeMac(sum(mac_test.run_is_kept(claim.record) for claim in claims))
     except (OSError, ValueError, UnicodeError) as error:
         return MacStateUnreadable(str(error))
@@ -423,8 +417,11 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
 def view_alert_line(now: float, zone: ZoneInfo,
                     *, block: mac_idle_alert.BlockText = mac_idle_alert.BlockText.SHOWN) -> str | None:
     """The saved alert line for a view; a Mac condition that the live state does not agree with is hidden."""
+    from scripts.build_targets import target_config
     from scripts.mac_test import eligibility
 
+    if target_config.live_machine_switched_off("mac"):
+        return None
     paths = watch_paths()
 
     def mirror_busy_agrees(saved: mac_idle_alert.SavedMirrorBusy) -> bool:
@@ -554,7 +551,13 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             since = float(cast(float, since)) if mac_idle_alert.nonnegative_time(since) else now
             if since > now:
                 since = now
-            if isinstance(reading, IdleReservation):
+            if isinstance(reading, IdleReservation) and reading.cause == "claim_idle":
+                since = max(
+                    mac_test.aware_timestamp(
+                        claim.record.get("work_idle_since"), claim.path, "work_idle_since").timestamp()
+                    for claim in reading.claims
+                )
+            elif isinstance(reading, IdleReservation):
                 latest_idle = since
                 for claim in reading.claims:
                     if mac_test.aware_timestamp(claim.record["since"], claim.path, "since").timestamp() < since:

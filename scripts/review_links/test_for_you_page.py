@@ -21,17 +21,22 @@ from urllib.request import urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production.question_test_support import legacy_question_store
+from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import (
-    answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions, send_hold,
+    answer_sources, change_page, for_you, for_you_page, item_links, list_page, page_frame, review_submissions,
+    send_hold, staff_names,
 )
-from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
+from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters
+from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
 from scripts.review_links.test_page_frame import window_probe_results
 from scripts.statusline import rebuild_row
 
@@ -69,7 +74,7 @@ class ForYouPageTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
               patch.object(for_you, "read_for_console", return_value=snapshot),
               patch.object(producer_map, "read_rows", wraps=producer_map.read_rows) as read_rows,
-              patch("scripts.accounts.accounts.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
+              patch("scripts.accounts.account_colors.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
             markup = for_you_page.render().decode()
         read_rows.assert_called_once_with()
         self.assertIn('data-count="2" data-count-confirmed', markup)
@@ -378,6 +383,56 @@ class ForYouStudioTests(ListPageFixture):
             "Release the merge hold?", tool="Bash")
         return update_registration.file_refusal_question(unit, NOW, draft)
 
+    def test_sender_and_item_on_each_card(self) -> None:
+        unit = replace(OTHER, kind="unit", name="Workshop", parent=staff.ReportsTo(OWNER.id))
+        names = staff_names.StaffNames(staff.StaffSnapshot((unit, OWNER, MORTY)), read_colors=False)
+        _ = write_config_fixture(conf.path("producer_map"), f"{OWNER.id}={MORTY.id}\n")
+        requesters = Requesters(names.members)
+        item = self.add("Check the report", number=3184)
+        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(MORTY.id, item.number, only_item=True)
+        question = for_you.ForYouRow("question/fixture/L3184.md", "action", "Check the report?", "", "", "",
+                                     unit.name, "Check the totals.", "", "", "open", "automatic", "", question_href=href)
+        refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
+        action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
+        target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
+        ask = list_records.Ask("A1", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
+        go = list_page.GoCard(list_page.ListRecord(MORTY.id, item), ask, False)
+        for kind, row in (
+            ("manual", action),
+            ("GitHub", replace(action, card_kind=for_you.GITHUB_ACCESS_CARD)),
+            ("word", replace(action, tab="Release", command="Go")),
+            ("legacy", question),
+            ("pending", replace(question, question_href="", refusal=refusal)),
+            ("refusal", replace(question, refusal=refusal)),
+            ("Go", list_page.go_request_row(go, requesters)),
+        ):
+            with self.subTest(kind=kind):
+                card = for_you_page.card(row, names=names, requesters=requesters, targets={3184: target})
+                for role, member in (("Unit", unit), ("Showrunner", OWNER), ("Producer", MORTY)):
+                    self.assertIn(f"<dt>{role}</dt><dd>{member.name}</dd>", card)
+                self.assertEqual(card.count("<dt>Item</dt>"), 1)
+                self.assertEqual(card.count('class="for-you-requesters"'), 1)
+                self.assertIn(">#3184</a>", card)
+                self.assertIn(href.replace("&", "&amp;"), card)
+        with self.subTest(kind="AWS"):
+            service = replace(action, card_kind=AWS_PRICE_CARD, requested_by="price-service")
+            self.assertIn("<dt>Requester</dt><dd>price-service</dd>", for_you_page.card(service, names=names))
+        with self.subTest(kind="rebuild"):
+            request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
+            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
+            rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
+                                       "", "open", "automatic", "", requests=(request, request, other))
+            comparison = replace(rebuild, requests=())
+            self.assertIn("<dt>Requester</dt><dd>Found by the system check</dd>", for_you_page.card(comparison))
+            card = for_you_page.card(rebuild, names=names, requesters=requesters)
+            self.assertEqual(card.count("<dt>Unit</dt><dd>Workshop</dd>"), 1)
+            self.assertIn(f"<dt>Showrunner</dt><dd>{OWNER.name}</dd>", card)
+            self.assertEqual(card.count(f"<dt>Producer</dt><dd>{MORTY.name}</dd>"), 2)
+        with self.subTest(kind="Studio Go"):
+            markup = list_page.go_box([go], "fixture", names, NOW)
+            self.assertIn(f"Producer {MORTY.name}", markup)
+            self.assertIn("Item 3184", markup)
+
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()
         saved = update_registration.read_question_record(record.path, record.owner).item.get("question", "")
@@ -487,8 +542,8 @@ class ForYouStudioTests(ListPageFixture):
                 route = the_list.exchange_reservation(update_registration.staff_question_source_key(record))
                 if filed:
                     assert isinstance(route, the_list.ExchangeDestination)
-                    row = the_list.load(route.destination.keeper, f"L{route.destination.number}")
-                    self.assertIs(row.state, the_list.ItemState.CLOSED)
+                    row = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+                    self.assertIs(row.state, list_records.ItemState.CLOSED)
                     self.assertEqual(row.closing_words, "Closed in For you.")
 
     def refusal_draft(self) -> tuple[staff.StaffRow, update_registration.RefusalQuestion]:
@@ -554,15 +609,57 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
             finally:
                 release.set()
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
-    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the answer test.")
+    def test_answer_hides_the_card_at_the_press_and_a_failure_shows_it_again(self) -> None:
         unit, draft = self.refusal_draft()
         _ = update_registration.file_refusal_question(unit, NOW, draft)
-        # Keep the automatic refresh outside the probe.
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=60\n")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                probe = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const card=cards.querySelector('.for-you-refusal'), fetchPage=window.fetch.bind(window);
+let release;
+const answer=new Promise(resolve=>release=resolve);
+window.fetch=async(url,options)=>{
+ if(typeof url==='string' && url.includes('view=studio-inline')){
+  await answer;
+  return new Response('',{status:404});
+ }
+ return fetchPage(url,options);
+};
+const choice=card.querySelector('[data-refusal-answer="Keep it"]');
+choice.focus();
+choice.click();
+const press={hidden:card.hidden,hiddenCount:cards.dataset.hiddenCount};
+const timer=setTimeout(finish,5000);
+const observer=new MutationObserver(()=>{if(!card.hidden) finish();});
+observer.observe(card,{attributeFilter:['hidden']});
+release();
+function finish(){
+ clearTimeout(timer);observer.disconnect();
+ const status=card.querySelector('[data-refusal-status]');
+ done({press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
+  enabled:!choice.disabled,title:card.querySelector('h2').textContent,hiddenCount:cards.dataset.hiddenCount});
+}
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {
+                    "press": {"hidden": True, "hiddenCount": "1"}, "hidden": False,
+                    "status": "This question is no longer available.", "enabled": True,
+                    "title": "Move the file?", "hiddenCount": "0",
+                })
+
+    def watch_answer_delivery(self) -> threading.Event:
         delivered = threading.Event()
         deliver = change_page.deliver_with_outcome
-        read_hold = send_hold.Holds.result
 
         def deliver_answer(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery,
                            status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
@@ -570,6 +667,18 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
             if isinstance(outcome, change_page.DeliveryConfirmed):
                 delivered.set()
             return outcome
+
+        _ = self.enterContext(patch.object(change_page, "deliver_with_outcome", deliver_answer))
+        return delivered
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        # Keep the automatic refresh outside the probe.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        delivered = self.watch_answer_delivery()
+        read_hold = send_hold.Holds.result
 
         def read_completed_hold(holds: send_hold.Holds, hold_id: str, *,
                                 wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
@@ -583,7 +692,6 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(change_page, "send_to_staff", return_value="sent") as send,
-              patch.object(change_page, "deliver_with_outcome", deliver_answer),
               patch.object(send_hold.Holds, "result", read_completed_hold),
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
@@ -646,7 +754,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
     def test_saved_answer_warning_stays_visible_until_delivery_retry_succeeds(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\npage_refresh_seconds=5\n")
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
@@ -685,7 +793,7 @@ check();
                 self.assertEqual(reloaded["value"], result["value"])
                 send.side_effect = None
                 send.return_value = "sent"
-                change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
+                change_page.recover_deferred_studio_notices(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
                 after_retry = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const removed=()=>!cards.querySelector('[data-action^="question/"]');
@@ -702,6 +810,7 @@ document.dispatchEvent(new Event('visibilitychange'));
         self.assertEqual(closed.status, "closed")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
+    @legacy_question_store()
     def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
         unit, draft = self.refusal_draft()
         notifier = self.root / "notifier/refused-actions"
@@ -711,11 +820,11 @@ document.dispatchEvent(new Event('visibilitychange'));
         path = self.root / "private-list.md"
         locked = BlockingIOError(EAGAIN, "The lock is busy", str(self.root / "question-numbers.lock"))
         permission = PermissionError(EACCES, "Permission denied", str(path))
-        unreadable = the_list.IncompleteListScan(str(permission))
+        unreadable = list_records.IncompleteListScan(str(permission))
         unreadable.__cause__ = permission
         for error, reason in ((locked, "Another process holds a lock."),
                               (unreadable, "The List file could not be read.")):
-            with (patch.object(the_list, "scan_list_records", side_effect=error),
+            with (patch.object(list_records, "scan_list_records", side_effect=error),
                   self.assertRaises(OSError) as raised):
                 _ = update_registration.file_refusal_question(unit, NOW, draft)
             self.assertIs(raised.exception, error)
@@ -750,7 +859,8 @@ return {
                 browser.wait_for_load(url)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": "", "links": [["Ask question", page_frame.STUDIO_PAGE_PATH],
-                                           ["Later", page_frame.STUDIO_PAGE_PATH]],
+                                           ["Later", page_frame.STUDIO_PAGE_PATH],
+                                           ["#1", page_frame.STUDIO_PAGE_PATH]],
                 })
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
@@ -761,6 +871,7 @@ return {
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)
+        delivered = self.watch_answer_delivery()
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
@@ -839,10 +950,17 @@ frame.contentWindow.fetch=async(url,options)=>{
 form.querySelector('[data-refusal-answer="Keep it"]').click();
 """
                 self.assertEqual(run(submit), 200)
+                # The server can confirm the save before it delivers the answer.
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
                 removed = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const observer=new MutationObserver(check);
-const timer=setTimeout(()=>{observer.disconnect();done(false);},10000);
+const timer=setTimeout(()=>{observer.disconnect();done(JSON.stringify({
+ count:cards.dataset.count, actions:[...cards.querySelectorAll('[data-action]')].map(card=>card.dataset.action),
+ requests:performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/console/')).slice(-8)
+  .map(entry=>({path:new URL(entry.name).pathname,status:entry.responseStatus,
+   start:Math.round(entry.startTime),ms:Math.round(entry.duration)})),
+ now:Math.round(performance.now())}));},10000);
 function check(){
  if(cards.querySelector('[data-action^="question/"]') || cards.dataset.count!=='0') return;
  clearTimeout(timer);observer.disconnect();done(true);
@@ -851,7 +969,9 @@ observer.observe(cards,{childList:true,attributes:true});
 document.dispatchEvent(new Event('visibilitychange'));
 check();
 """
-                self.assertIs(run(removed), True)
+                result = run(removed)
+                if result is not True:
+                    self.fail(f"For You card stays: {result}")
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
         self.assertIn("Keep it", closed.item.get("review_log", ""))

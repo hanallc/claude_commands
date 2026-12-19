@@ -66,6 +66,17 @@ class CopiesRunCommand:
 
 
 @dataclass(frozen=True)
+class FastTrackGateCommand:
+    """The gate command and its inputs on the fast-track placement owner."""
+
+    source: str
+    commit: str
+    owner: str
+    limit_seconds: str
+    arguments: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class CommandUnreadable:
     """The process command is unavailable for this lifetime."""
 
@@ -254,6 +265,18 @@ def copies_run_command(argv: Sequence[str]) -> CopiesRunCommand | OtherCommand:
     return CopiesRunCommand(source, tuple(arguments[separator + 1:])) if source else OTHER_COMMAND
 
 
+def fast_track_gate_command(argv: Sequence[str]) -> FastTrackGateCommand | OtherCommand:
+    """Read the gate command from the fast-track placement owner."""
+    program = parse_command_program(argv)
+    if isinstance(program, OtherCommand) or program[0] != "fast_track.py" or len(program[1]) < 9:
+        return OTHER_COMMAND
+    action, source, commit, owner, limit_seconds, separator, *arguments = program[1]
+    if action != "check-gate" or separator != "--" or arguments[:3] != [
+            "./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]:
+        return OTHER_COMMAND
+    return FastTrackGateCommand(source, commit, owner, limit_seconds, tuple(arguments))
+
+
 def build_call_arguments(argv: Sequence[str]) -> Sequence[str]:
     """Read the Cargo or gate command from recorded arguments."""
     program = parse_command_program(argv)
@@ -291,7 +314,7 @@ def live_process_arguments(process: Path, start_time: str) -> list[str] | Comman
 
 def gate_job_from_process(step: str, process: Path, *, start_time: str = "",
                           include_landing: bool = False) -> StepJob | OtherCommand | CommandUnreadable:
-    """Read the gate job from the gate process or its copies.py supervisor."""
+    """Read the gate job from the gate process or its supervisor."""
     if step not in GATE_STEPS:
         return OTHER_COMMAND
     try:
@@ -301,7 +324,8 @@ def gate_job_from_process(step: str, process: Path, *, start_time: str = "",
     if isinstance(argv, CommandUnreadable):
         return argv
     copied = copies_run_command(argv)
-    command = copied.arguments if isinstance(copied, CopiesRunCommand) else argv
+    supervisor = fast_track_gate_command(argv) if isinstance(copied, OtherCommand) else copied
+    command = supervisor.arguments if not isinstance(supervisor, OtherCommand) else argv
     if command_program(command) not in GATE_SCRIPTS:
         return OTHER_COMMAND
     return process_command_job(command, process, start_time=start_time) if include_landing else command_job(command)
@@ -323,7 +347,7 @@ def process_command_job(argv: Sequence[str], process: Path, *, start_time: str =
         return job
     from scripts.production import land_runs
 
-    if not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand):
+    if not isinstance(land_runs.merge_land(proc, lineage.processes), land_runs.NoMergeLand):
         return StepJob("pre-merge-test")
     return job
 

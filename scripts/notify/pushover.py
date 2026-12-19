@@ -62,6 +62,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import ClassVar, NotRequired, TypedDict, cast
 
+from scripts.production import list_records
 from scripts.alerts import registry, switch
 from scripts.lib import conf
 from scripts.message import session_send
@@ -282,28 +283,25 @@ def validate_needs_go_values(values: dict[str, str]) -> None:
         raise GoPushRefused(f"{NEEDS_GO_TEXT} takes session, item and optional ask. Missing {sorted(missing)}. Extra {sorted(extra)}.")
     if not re.fullmatch(r"[1-9][0-9]*", values["item"]):
         raise GoPushRefused(f"{NEEDS_GO_TEXT} needs a positive List item number in --value item")
-    if "ask" in values and not the_list.ASK_ID.fullmatch(values["ask"]):
+    if "ask" in values and not list_records.ASK_ID.fullmatch(values["ask"]):
         raise GoPushRefused(f"{NEEDS_GO_TEXT} needs a List ask ID such as A1 in --value ask")
     session = values["session"]
     if not session.strip() or session.splitlines() != [session]:
         raise GoPushRefused(f"{NEEDS_GO_TEXT} needs one nonempty line in --value session")
 
 
-def _answerable_go_asks(item: str) -> tuple[the_list.Ask, ...]:
+def _answerable_go_asks(item: str) -> tuple[list_records.Ask, ...]:
     try:
         members = staff.snapshot()
-        row = record_store.list_keeper(conf.read_or_repository("console"), members)
+        keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members).id
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot find the List record for L{item}: {error}") from error
-    if row is None:
-        raise GoListReadFailed(f"Cannot find the List record for L{item}: the List keeper is unavailable")
-    keeper = row.id
-    path = the_list.folder(keeper) / f"L{item}.md"
+    path = list_records.folder(keeper) / f"L{item}.md"
     try:
-        record = the_list.load(keeper, f"L{item}")
+        record = list_records.load(keeper, f"L{item}")
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot read List record {path}: {error}") from error
-    return tuple(ask for ask in the_list.answerable_asks(record, members) if ask.kind == the_list.AskKind.GO)
+    return the_list.go_requests(record, members)
 
 
 def _resolve_go_ask(values: dict[str, str]) -> tuple[GoAskReference, str]:

@@ -482,6 +482,52 @@ class QueuePlaceTests(unittest.TestCase):
                 queue.cleanup_queue_place_folders()
             self.assertFalse(place.exists())
 
+    def test_busy_target_and_excluded_target_keep_the_resource_wait(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.FixedExclusion("command"))
+            for reason in ("busy", placement.PLACEMENT_REASON_TEXT["busy"], "starting",
+                           placement.HANA_GPU_RUN_LIMIT_WAIT, "Hana GPU region us-east-1 is busy",
+                           "1 of 1 fixture runs on mac", "GPU test slot: fixture", "cloud slots full"):
+                with self.subTest(reason=reason):
+                    target = placement.CandidateEligibility(request.constraints.candidates[0].destination,
+                                                            placement.TemporaryExclusion(reason))
+                    self.assertIsNone(placement.all_targets_excluded((local, target)))
+            busy = wire.PlacementWait(request.episode, request.since, 1, (local, placement.CandidateEligibility(
+                request.constraints.candidates[0].destination, placement.TemporaryExclusion("busy"))),
+                wire.PlacementResourceWait("mac", "busy"))
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  mock.patch.object(client, "acquire_placement", side_effect=[busy, busy, client.LeftQueue()]),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            self.assertEqual(log.getvalue().splitlines(), ["waiting for mac: busy"])
+
+    def test_placement_logs_exclusions_once_per_change(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            mac = placement.CandidateEligibility(request.constraints.candidates[0].destination,
+                                                 placement.TemporaryExclusion(placement.LANE_CLOSED))
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.FixedExclusion("the fixture lane on natedev is 0"))
+            wait = wire.PlacementWait(request.episode, request.since, 1, (mac, local))
+            changed = replace(wait, eligibility=(replace(mac, eligibility=placement.TemporaryExclusion("off")), local))
+            pending = replace(wait, eligibility=(replace(mac, eligibility=placement.EvidenceNeeded("reading")), local))
+            answers = [wait, replace(wait, position=2), changed, changed, pending, wait, client.LeftQueue()]
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=answers),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            first = "queue: all targets excluded · mac: repository lane is closed · natedev: the fixture lane on natedev is 0"
+            self.assertEqual(log.getvalue().splitlines(), [first, first.replace(placement.LANE_CLOSED, "the target is off"), first])
+
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
 

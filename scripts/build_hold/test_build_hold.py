@@ -23,6 +23,7 @@ from typing import TypedDict, cast, override
 from unittest import mock
 
 
+from scripts.build_queue import admission_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
 from scripts.build_hold import owning_session as session_owner
@@ -36,7 +37,7 @@ from scripts.build_hold.build_hold_test_support import (
     hold_cli_arguments, invoke_hold, recorded_hold_events, write_holder,
 )
 from scripts.direct import step_record
-from scripts.build_queue import admission_protocol, admission_service
+from scripts.build_queue import admission_protocol
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.lib import test_hang_guard
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
@@ -1180,9 +1181,14 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
             (3, build_hold.ReleaseSendFailed("send.py: stderr: recipient refused")),
         ):
             with self.subTest(code=code):
-                result = subprocess.CompletedProcess([], code, "", "recipient refused")
+                result = subprocess.CompletedProcess([], code, "QUEUED: waiting" if code == 1 else "", "recipient refused")
                 with mock.patch.object(subprocess, "run", return_value=result):
                     self.assertEqual(build_hold.send_release(entry, "/test/socket", build_hold.RELEASE_NOTICE), expected)
+        for output in ("", "FAILED: error", "SENT: delivered"):
+            result = subprocess.CompletedProcess([], 1, output, "unexpected error")
+            with self.subTest(output=output), mock.patch.object(subprocess, "run", return_value=result):
+                self.assertIsInstance(build_hold.send_release(entry, "/test/socket", build_hold.RELEASE_NOTICE),
+                                      build_hold.ReleaseSendFailed)
         with mock.patch.object(subprocess, "run", side_effect=OSError("send unavailable")):
             self.assertEqual(build_hold.send_release(entry, "/test/socket", build_hold.RELEASE_NOTICE),
                              build_hold.ReleaseSendFailed("send unavailable"))
@@ -1203,7 +1209,7 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
                     with mock.patch.object(build_hold, "socket_for", return_value=build_hold.RecipientLive("/worker/socket")) as lookup, \
                          mock.patch.object(build_hold, "send_release_broadcast"), \
                          mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                             [], code, "", "recipient refused")) as send, redirect_stderr(io.StringIO()) as errors:
+                             [], code, "QUEUED: waiting" if code == 1 else "", "recipient refused")) as send, redirect_stderr(io.StringIO()) as errors:
                         _ = build_hold.release_cycle(folder, "holder")
                         cycle = build_hold.read_cycle()
                         assert not isinstance(cycle, build_hold.NoCycle)
@@ -3030,14 +3036,14 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         with self.admission_fixture.loop_turn():
             _ = self.process(20, "cargo", environment={"CLAUDE_CODE_SESSION_ID": "verified"})
             self.admission(20, "200")
-            read_state = admission_service.read_state
+            read_state = admission_state.read_state
 
-            def read(directory: Path) -> admission_service.ServiceState:
+            def read(directory: Path) -> admission_state.ServiceState:
                 state = read_state(directory)
                 _ = self.process(20, "cargo", start=201)
                 return state
 
-            with mock.patch.object(admission_service, "read_state", side_effect=read):
+            with mock.patch.object(admission_state, "read_state", side_effect=read):
                 self.assertEqual(self.builds(), ())
             self.assertEqual(build_hold.process_start_time(20, self.proc), "201")
 

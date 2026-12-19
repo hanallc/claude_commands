@@ -4,21 +4,22 @@ from __future__ import annotations
 import fcntl
 import os
 from collections.abc import Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import cached_property
 import io
 import json
 from pathlib import Path, PurePosixPath
+import platform
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import final, override
+from typing import cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.lib import land_main, live_settings, main_publish, main_sync, waiting_rows, zone
+from scripts.lib import land_main, live_settings, main_publish, main_sync, tune, waiting_rows, zone
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.main_push_lock_test_support import publish_after_contender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -109,10 +110,48 @@ class PublicationTestCase(unittest.TestCase):
 
 
 class MainPublishTests(PublicationTestCase):
+    def test_aws_page_reader_uses_the_private_notice_route(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (mock.patch.object(platform, 'system', return_value='Linux'),
+              mock.patch.dict(os.environ, {'HOME': str(home), 'XDG_STATE_HOME': str(home / 'state')}),
+              mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run):
+            main_publish.launch_reader('aws-page')
+        argv, = cast(tuple[list[str]], run.call_args.args)
+        self.assertEqual(argv[0], 'systemd-run')
+        self.assertIn(f'--setenv=XDG_STATE_HOME={home / "state"}', argv)
+        self.assertEqual(argv[-3:], ['publish', '--quiet', '--notice-route=private'])
+
 
     @override
     def setUp(self) -> None:
         self.enterContext(mock.patch.dict(os.environ, self.repository.env, clear=True))
+
+    def test_tune_starts_the_agent_scope_update_in_a_transient_service(self) -> None:
+        repo = self.repository
+        settings = repo.config.with_name("codex_daemon.conf")
+        _ = settings.write_text("# range: 0.5..\nagent_memory.high_gib=6\n")
+        scripts = Path(main_publish.__file__).resolve().parents[1]
+        _ = shutil.copyfile(scripts.parent / "config/live_settings.conf", repo.config.with_name("live_settings.conf"))
+        _ = repo.git(repo.checkout, "add", "config")
+        _ = repo.git(repo.checkout, "commit", "-qm", "Add the agent memory settings")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
+        launcher = repo.programs / "systemd-run"
+        record = repo.root / "systemd-run.log"
+        _ = launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$SYSTEMD_RUN_LOG"\n'
+                                + 'cat "$CONF_DIR/codex_daemon.conf" >> "$SYSTEMD_RUN_LOG"\n')
+        launcher.chmod(0o755)
+        with (mock.patch.dict(os.environ, {"SYSTEMD_RUN_LOG": str(record)}),
+              mock.patch.object(platform, "system", return_value="Linux"),
+              redirect_stdout(io.StringIO()) as output):
+            status = tune.main(["codex_daemon", "agent_memory.high_gib", "10",
+                                "--why", "Set the agent memory limit", "--user-words", "yes"])
+        self.assertEqual(status, 0, output.getvalue())
+        self.assertIn("started now: the agent scope update", output.getvalue())
+        lines = record.read_text().splitlines()
+        self.assertEqual(lines[:4], ["--user", "--collect", "--quiet", "--service-type=exec"])
+        self.assertEqual(lines[lines.index("--") + 1:],
+                         [str(scripts / "lib/py"), str(scripts / "lib/agent_scope.py"), "apply",
+                          "# range: 0.5..", "agent_memory.high_gib=10"])
 
     def test_publish_reports_only_completed_or_failed_hooks(self) -> None:
         repo = self.repository

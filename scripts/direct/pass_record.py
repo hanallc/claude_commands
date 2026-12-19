@@ -1392,7 +1392,6 @@ class CompletionActions:
     report_file: str = ""
     style_directory: str = ""
     end_worker: bool = False
-    held_role: str = ""
     resolve_fix: bool = False
     review_pass: int = 1
     finish_phase: str = ""
@@ -1410,17 +1409,23 @@ class DispatchDelivery:
     actions: CompletionActions = CompletionActions()
 
 
+def reply_file_text(value: object) -> str:
+    """A recorded reply file, or the empty string when it names no file (List 2966: "." from Path(""))."""
+    text = string(value)
+    return text if Path(text).name else ""
+
+
 def dispatch_delivery(passed: dict[str, object]) -> DispatchDelivery:
     fields = object_dict(passed.get("delivery")) or {}
     actions = object_dict(fields.get("actions")) or {}
     return DispatchDelivery(
         line=string(fields.get("line")), completion_id=string(fields.get("completion_id")),
-        reply_file=string(fields.get("reply_file")), early_ready=string(fields.get("early_ready")),
+        reply_file=reply_file_text(fields.get("reply_file")), early_ready=string(fields.get("early_ready")),
         actions=CompletionActions(
             summary_file=string(actions.get("summary_file")),
             status_file=string(passed.get("assign_status_file")) or string(actions.get("status_file")),
             report_file=string(actions.get("report_file")), style_directory=string(actions.get("style_directory")),
-            end_worker=actions.get("end_worker") is True, held_role=string(actions.get("held_role")),
+            end_worker=actions.get("end_worker") is True,
             resolve_fix=actions.get("resolve_fix") is True, review_pass=int(number(actions.get("review_pass"), 1)),
             finish_phase=string(actions.get("finish_phase")), finish_run=actions.get("finish_run") is True),
     )
@@ -1451,7 +1456,6 @@ class HookCompletion:
     details: tuple[str, ...] = ()
     actions_done: bool = False
     pane_closed: bool = False
-    role_released: bool = False
     finished: bool = False
     recording_done: bool = False
     sender_native_id: str = ""
@@ -1473,7 +1477,7 @@ def hook_completion(passed: dict[str, object]) -> HookCompletion | NoHookComplet
     return HookCompletion(string(fields.get("outcome")), string(fields.get("reply_file")),
         tuple(str(item) for item in cast(list[object], details)) if isinstance(details, list) else (),
         fields.get("actions_done") is True, fields.get("pane_closed") is True,
-        fields.get("role_released") is True, fields.get("finished") is True, fields.get("recording_done") is True,
+        fields.get("finished") is True, fields.get("recording_done") is True,
         string(fields.get("sender_native_id")), disposition, tuple(string_list(fields.get("pending_diagnostics"))))
 
 

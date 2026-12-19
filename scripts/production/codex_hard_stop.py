@@ -27,7 +27,8 @@ from uuid import UUID
 
 from scripts.accounts import refusals
 from scripts.herdr.herdr_types import HerdrFailure
-from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
+from scripts.herdr.pane_reader import proc_root
+from scripts.herdr.herdr import codex_managed_daemon, is_claude_process, is_codex_process
 from scripts.lib import agent_program, conf, operation_deadline, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
@@ -255,6 +256,28 @@ class RecordedCodexSession:
 
 class CodexSessionUnreadable(Enum):
     CURRENT = "the leader has no proved current session"
+
+
+@dataclass(frozen=True)
+class DaemonThreads:
+    sessions: frozenset[str]
+
+
+def daemon_threads(home: Path, leader: ProcessLifetime) -> DaemonThreads | CodexSessionUnreadable:
+    """Read the threads of the account's shared app-server daemon while it runs."""
+    from scripts.message import codex_daemon
+
+    root = proc_root()
+    try:
+        arguments = list(_process_arguments(root / str(leader.pid)))
+    except OSError:
+        return CodexSessionUnreadable.CURRENT
+    if not codex_managed_daemon(arguments) or _remaining_processes({leader}, root) != (leader,):
+        return CodexSessionUnreadable.CURRENT
+    read = codex_daemon.loaded_sessions(home / "app-server-control/app-server-control.sock")
+    if isinstance(read, codex_daemon.DaemonUnreadable):
+        return CodexSessionUnreadable.CURRENT
+    return DaemonThreads(frozenset(item.thread_id for item in read))
 
 
 def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession | CodexSessionUnreadable:
@@ -1136,22 +1159,22 @@ def _mac_codex_home(directory: Path | ProcessNotEligible, homes: dict[Path, Acco
     return homes[directory]
 
 
-def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shutdown: conf.ConfigRead
+def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, account_config: conf.ConfigRead
                              ) -> moves.ObservedAdmittedMoveClaim | moves.NoAdmittedMemberMove:
     """Read an admitted claim for this exact leader within its own deadline."""
     from scripts.accounts import moves
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.production import staff
 
     pid = leader.lifetime.pid
     try:
-        check_seconds = shutdown.number("mac.codex_claim_check_seconds")
+        check_seconds = account_config.number("move.mac_codex_claim_check_seconds")
         with operation_deadline.within(time.monotonic() + check_seconds):
             if not any(moves.member_move_claim_folder().glob("native-*")):
                 return moves.NoAdmittedMemberMove.NONE
             if reader.identity(pid) != leader:
                 return moves.NoAdmittedMemberMove.NONE
-            identity = herdr.native_process(pid, "codex").current_identity
+            identity = pane_reader.native_process(pid, "codex").current_identity
             operation_deadline.check()
             if not identity:
                 return moves.NoAdmittedMemberMove.NONE
@@ -1159,7 +1182,7 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
                 row = staff.local_snapshot().by_current_session(identity)
             except (OSError, ValueError, staff.StaffRefused, RecursionError):
                 row = None
-            lease_seconds = shutdown.number("moves.admitted_claim_lease_seconds")
+            lease_seconds = account_config.number("move.admitted_claim_lease_seconds")
             claim = (moves.observe_member_move_claim(row.id, identity, lease_seconds)
                      if row is not None else moves.NoAdmittedMemberMove.NONE)
             if isinstance(claim, moves.NoAdmittedMemberMove):
@@ -1236,7 +1259,7 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
         def check() -> None:
             from scripts.accounts import moves
 
-            claim = _observe_mac_codex_claim(reader, leader, shutdown)
+            claim = _observe_mac_codex_claim(reader, leader, account_config)
             if isinstance(claim, moves.ObservedAdmittedMoveClaim):
                 claim_checks[leader.lifetime] = claim
 
@@ -1249,6 +1272,7 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
     if agent == "claude":
         selection = _mac_claude_selection(reader, account, move_guard)
     elif isinstance(account, AccountDirectory):
+        account_config = conf.read("accounts")
         selection = _mac_codex_selection(reader, account, start_claim_check)
     else:
         raise ValueError("a Codex stop needs a Codex home")

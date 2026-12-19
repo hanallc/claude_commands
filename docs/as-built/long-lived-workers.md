@@ -1,4 +1,4 @@
-# Long-lived workers and held Astra roles
+# Long-lived workers and fresh document jobs
 
 ## Native workers and detached commands
 
@@ -21,17 +21,28 @@ Unit workers retain their native conversations across assignments.
 Staff records identify each worker independently of its current session, run or account.
 A later assignment resumes the same conversation when the worker remains available.
 Codex code review uses read-only review workers.
-Workers compact between assignments when their recorded context exceeds the configured limit.
+Codex workers compact before an assignment if their recorded token count exceeds `unit_compact_above_tokens`.
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
 `worker_compact_seconds` sets the deadline for `/compact --wait --timeout` and the following turn-end wait.
-Only a new compaction record in the transcript proves completion.
+The launcher checks the token count before it waits for the worker.
+If the first check requires no compaction, the launcher checks again when the worker can accept input.
+A missing transcript requires no compaction until a check finds a count above the limit.
+The first count above the limit sets the transcript position for the completion check.
+The launcher passes the transcript position to the detached helper.
+A later token count cannot cancel required compaction.
+Both direct dispatch and the helper refuse delivery if the required transcript disappears, becomes unreadable or becomes shorter.
+Only a new record of completed compaction in the transcript proves completion.
+For a nested `contextCompaction` item, only `item_completed` proves completion.
+An `item_started` event cannot reset the token count or permit prompt delivery.
 If the deadline expires, the worker checks for this record before it reports a timeout.
 A complete compaction record lets the worker send the assignment.
 The child then sends the prompt and confirms its transcript receipt within `worker_settle_seconds`.
 It writes its output to `compact-<dispatch id>.log` in the run folder.
-A compaction failure sends no prompt and clears only matching `/compact` composer text.
-A detached delivery failure ends the pass with `error` and reports through the existing completion hook.
+If compaction fails, the helper returns `REFUSED` (2) and reports the cause on one line.
+It sends no prompt and clears only matching `/compact` composer text.
+An incomplete worker launch returns `UNCERTAIN` (8) before compaction starts.
+A failed send of a detached result leaves the pass active.
 Unit pause, move, and end use staff membership.
 Usage reports compare checkpointed phases through the usage store.
 
@@ -124,8 +135,6 @@ Without a native turn ID, an unchanged status uses the current event.
 A transition back to an earlier status gets a new event.
 The pass keeps notices separately from the saved reply.
 Recovery can replace the saved reply after the notice settles.
-Waiting notices add `; runs <run ids>` to the first line.
-The run ids include received results that still await a worker reply.
 An empty turn reply writes no reply file and adds no `; reply <path>` text.
 
 A new Codex worker has no resume argument.
@@ -147,6 +156,8 @@ The unit pane selector returns exit 3 without an address when the owner is unkno
 The Claude SessionStart hook checks the nearest Claude ancestor against the foreground PID before either write.
 A worker roster needs a proved open pane before it uses a Claude registry entry for status and routing.
 A proved Codex PID can supply its account while its conversation address stays unknown.
+A Codex process with no thread proof blocks the stop proof of a conversation.
+The exception is a pane whose launch record names another staff row, because that pane runs the other row's thread.
 `process_placement` distinguishes a verified pane, a confirmed non-pane process, and unknown placement.
 The staff thread reader uses resume arguments only for a confirmed non-pane process.
 `pane_activity` checks whether the pane runs a program or sits at its shell.
@@ -182,67 +193,43 @@ The hook preserves the action error and notice record.
 A native Stop asks the hook to read the current worker transcript.
 The hook needs a matching DONE in the transcript to complete the pass.
 The hook verifies the worker, pass, and stage under the worker lock.
-The reply evidence file saves the transcript stream, record position, and prefix digest for the verified DONE.
+For Codex UUIDv7 threads, the reader selects the newest rollout across the active and archive folders.
+The reader and staff lookup check all existing date folders from the day before creation in UTC onward.
+The extra day covers local dates. Both searches include files at the top level.
+The reader scans Claude and Codex transcripts backward for the assignment prompt.
+The reader keeps the earliest exact prompt after the previous dispatch.
+A quote or a repeated prompt after DONE cannot hide the reply.
+For a two-stage review, the first prompt starts the search for results from both stages.
+It processes the retained replies and results in order without another read.
+It reads forward from the start if it cannot find the prompt or the stream cannot seek.
+Each cursor saves the stream, the byte offset after the record, and the SHA-256 digest of the line.
+Both values include the final newline, even before the writer adds it to a valid JSON record.
+Recovery retains the verified reply and received and pending runs from old files.
+A cursor with a prefix digest cannot match a byte offset.
+A matching DONE in the transcript replaces that old reply and its list of pending runs.
 Recovery keeps the greatest verified position for that pass stage.
-An older prefix or a different stream cannot replace the saved occurrence.
+An earlier record or a different stream cannot replace the saved occurrence.
 A later occurrence can replace it with the same text, the same timestamp, or no timestamp.
-Completion, result delivery, pane closure, and acknowledgement use that occurrence.
-The selected occurrence covers explicit result receipts that precede it.
-The transcript timestamp can prove additional run coverage.
-Acknowledgement selects the evidence once for all pending results.
 The exact prompt and pass marker checks use separate receipt states and consume the same transcript stream.
 Both checks identify a detached run delivery by its first line before they check for a dispatch prompt.
 The parser discards each decoded record after both states read it.
-The evidence file preserves outstanding results when the transcript becomes unavailable.
 A later reply updates an unfinished completion without repeating its actions or notice.
 
 A Stop with unresolved transcript evidence saves pending verification under the worker lock.
 The pending record identifies the pass and stage.
 The next turn event or a detached-run reap can retry the transcript read.
-Reap uses `result_push_retry_seconds` in `detached_runs.conf` as the minimum interval between attempts.
 Reap also checks pending verification for workers that have no detached runs.
-The hook can submit a finished result while verification remains pending.
+The sender can deliver a result while verification remains pending.
 Verification continues until completion or a pass or stage change.
 The `worker.py list` command shows `worker DONE` while the pass waits for the worker's DONE line.
 Recovery requires an occurrence cursor before it accepts a saved DONE.
-The hook checks command exits separately from result delivery.
-A live detached run holds DONE.
-A finished run with no delivery record can still hold DONE.
-A matching DONE covers a run that finished before DONE.
-A DONE at the next second covers a finish time that an old run record saved with seconds only.
-DONE also covers an ordinary run that started before DONE and names the exact pass.
-The hook waits for those live runs to finish.
-It adds their late results above the DONE line in the saved reply.
-It also adds there the result of a run that finished before DONE when its delivery to the worker is still deferred or failed.
-The result can arrive later without requiring a new DONE.
-The delivery command records coverage and sends no result if it finds a covering DONE.
-The delivery command defers the result when transcript evidence is uncertain.
-If the run has no usable finish time, the receipt can use a recorded delivery before DONE.
-The receipt reports an anomaly if that delivery is absent from the transcript.
-A result without proof of coverage requires another matching DONE.
-If an open pass has a DONE that does not cover the result, the worker's result message ends with this line.
-`End your final reply with this line alone: DONE <dispatch id>`
-The hook, restore, assign, and close keep the pane while that requirement remains on an active pass.
-A pending run reply keeps the pass active without another prompt.
-Run events preserve the last worker reply while a result awaits a reply.
-A live run reports `waiting on runs`, including when an earlier result awaits a reply.
-A finished run stays out of the live run list while its completion flag is pending.
-Completion clears the pending flags for settled results of the pass.
-A covering DONE leaves an unconfirmed delivery and its alert eligibility in the run record.
-Reap retries pending completion under the run's completion lock.
-The sender submits a detached result to an idle worker pane.
-The sender confirms delivery only when the transcript contains the run ID.
-The run record retains a result until the transcript confirms delivery or the holder receives it.
-The turn hook submits a retained result after the pane becomes idle.
-A run event uses the stable staff ID to find the worker's current session.
-A session change during the hook keeps the run event pending.
 A worker puts its question in its reply and ends the turn.
 The turn hook sends that reply to the director.
 A `no DONE` notice can reach the director while verification remains pending.
 The latest transcript turn after the prompt supplies the notice text and position.
 An unavailable transcript or a missing prompt defers the notice.
 The hook records the latest notice position that it accepts and the latest position that it delivers.
-Within the same stream, the transcript must preserve the accepted prefix.
+The same stream must retain the accepted record at its byte offset.
 A stream change requires a different session or transcript path and a verified prompt.
 The hook carries matching notice positions into the new stream.
 The hook starts a new notice order when the new stream has no matching notice positions.
@@ -264,6 +251,9 @@ A working pane or an uncertain pane state prevents input.
 A matching DONE blocks input when it covers every result of the pass.
 Use `assign.sh` for new work.
 A blocked Codex question receives only the supplied answer text.
+After a question box answer, `answer` waits up to `worker_settle_seconds` in `config/direct.conf` for transcript proof: the output of the question call or the answer text.
+Without that proof, `answer` exits uncertain with `answer delivery unknown` and does not report success.
+If the same question is still open, the pane is still blocked and the transcript shows no answer, a new answer replaces the pending one.
 Other answers include the saved completion ID in the DONE instruction.
 `answer` records the pending submission for the worker, pass, stage, and transcript position before it sends input.
 A retry for the same request sends no input.
@@ -278,18 +268,11 @@ If the report path resolves to the reply path, the hook keeps the raw reply ther
 If the caller requests a distinct report path, the hook writes the report there.
 The report includes the heading when the assignment has a summary.
 The completion hook saves the reply and records the pending notice for the exact pass.
-Live detached work delays normal and late DONE notices.
 Restart restores a selected live worker before it removes the worker from the restart record.
 This rule also applies when restart cannot confirm that a stop ended the live process.
 An incomplete restore keeps the worker in the restart record.
 The hook runs saved completion actions and records delivery before it closes the pane.
 A failed delivery keeps the notice pending and the pane open.
-`detached_runs.py finish` loads the completion handler from the code on disk after the command exits.
-A prompt launch failure permits another input attempt.
-If the prompt may have sent input, replay reads the transcript receipt before it continues.
-Unreadable completion evidence keeps the run completion pending.
-The result receipt alone does not clear the run completion flag.
-The next detached start in the run directory, worker restore, or the reap command retries a pending completion event.
 The hook, restore, and assignment use the same completion recovery under the worker lock.
 Recovery continues a saved completion or checks for matching DONE in the transcript.
 The restart prefilter sends each saved worker to restore, including workers with no active pass.
@@ -343,14 +326,11 @@ Named adversary and contract reviews use the same completion hook.
 Their DONE reply records `done` and sends one notice.
 The hook also saves an assigned style review result.
 A close anomaly retains the completed outcome and sends a separate diagnostic to the director.
-A held reviewer role remains held after submission. Completion ends that reviewer and releases the role.
 The close matches the pane's terminal identity and closes it without a foreground-process wait.
 Uncertain ownership or failed closure produces a retained-pane diagnostic.
 
-Event producers call `handle(WorkerEvent(thread_id, EventKind.RUN_FINISHED))` after a run record reaches `finished`.
 The final diff event uses `EventKind.STAGE_READY` for a review with two stages.
-The hook saves the first stage's DONE reply and any results it covers before the second stage starts.
-`detached_runs.py` calls the handler after supervisor completion and orphan completion.
+The hook saves the first stage's DONE reply before the second stage starts.
 The director sends the final-diff event with `turn_end.py stage-ready <worker>`.
 
 ### Hook input sources
@@ -376,7 +356,7 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 
 The installer reports the `turn-end` handler as trusted.
 The shared Stop hook needs no worker launch option.
-Private Codex accounts install and trust the additional `role-stop` handler with `install --private-role-home PATH`.
+Private Codex accounts install and trust the additional `role-stop` handler with `install --private-continuing-home PATH`.
 The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
@@ -409,6 +389,8 @@ A family change preserves the fixed staff id.
 The [staff design](staff-accessors.md#staff-identity-and-backends) defines the row fields and backend evidence.
 
 `worker_admission.admit(name, run, *, reference="")` returns `WorkerStartAllowed` before a backend starts.
+The launcher uses the stored kind for an existing worker.
+For a new worker, it uses the parent's kind to select the account route.
 Its slot is `NewWorkerSlot` or `ExistingWorkerSlot(row)`.
 `PublishedWorker(row, handoff)` means that staff publication succeeds.
 Only successful publication permits successful dispatch.
@@ -443,7 +425,6 @@ An existing slot takes the row lock.
 `worker_operation` locks the admitted row.
 For a new slot, it first checks membership under the parent/name lock.
 Admission and publication use the same fixed staff reference.
-The held `workers.resolve` loop continues candidate selection after `AdmissionRefused`.
 
 ### Family handoff and retry
 
@@ -610,9 +591,7 @@ The marker's run precedes the other runs under the run roots.
 `run_folders` excludes each root's `active` directory.
 A failed scan still retains the marker's run.
 
-`end_session.sh` first removes held design bindings without ending their workers.
-A failed unbind prevents the later steps.
-It then removes phase workers and tracked run scratch.
+`end_session.sh` removes phase workers and tracked run scratch.
 Scratch removal keeps a checkout that contains a live detached command's working directory.
 It does not follow directory links or remove run logs, histories or the run directory.
 The later steps continue after a failure.
@@ -639,84 +618,30 @@ The report compares before and after windows, or daily windows around `DEFAULT_T
 It reports usage per checkpointed phase and names incomplete source evidence.
 Missing readings, credits or checkpoints produce explicit unavailable results.
 
-## Lasting roles
+## Fresh document jobs
 
-A design has one designer slot and one reviewer slot.
-Open roles retain fixed staff ids across rounds, bindings, restarts and account moves.
-The worker row's parent supplies its holder.
-`worker_parent` resolves that parent from the supplied staff snapshot.
-A rename never selects a replacement through the worker's former name.
+Producers, showrunners and unit directors can start a designer or reviewer job with or without an open phase.
+Test callers use the same commands.
+Use `assign.sh --role designer` or `assign.sh --role reviewer` with a request ID, prompt and checkout.
+The caller supplies the allowed plan paths for a designer.
+A reviewer has read-only access.
+The staff authority reserves each plan path for one open designer job.
+The launcher checks the native permissions before it sends the brief.
 
-### Store and types
+The caller and request ID identify one job.
+An account move restarts the open job in the same pane on the new account with its saved brief.
+`astra_work.py` saves the brief, input revisions, selected profile and launch state.
+Repeat the command with the same inputs to recover the job after an uncertain result.
+The job stays pending while the launcher checks the evidence for the first launch.
+Use a new request ID for another assignment.
+For an explicit Astra review, use `/astra_review --retry <run folder>` to recover the result.
 
-`design_roles.py` stores each design under `DESIGN_ROLES_STATE`.
-The default is `~/.local/state/astra/design-roles/<design id>/`.
-`design.json` stores placement, checkout ownership, document, area, binding, role slots and assignment claims.
-The record has no `holder` field.
-`prompts/`, `replies/` and `pending/<role>/` retain work and queued messages.
-`transition.json` retains an incomplete lifecycle operation.
-The binding is `DesignUnbound` or `DesignBoundToPhase(run_directory, phase, repository, output_paths)`.
-`HeldDesign` and `DesignBoundToPhase` have a keyword-only `checkout` field.
-Its value is `UnitCheckout(owner)` or `IndependentCheckout()`, with the independent checkout as the default.
-An explicitly unit-owned checkout stores `repository_owner: <unit staff id>` in the design and binding.
-The saved owner supplies the checkout path; matching paths never establish ownership.
-An owned record stores no `repository` path.
-Its `document` is relative to the checkout.
-`design_repository` and `binding_repository` resolve the owner's current staff worktree.
-`read_design` returns the current absolute repository and document paths.
-A worktree move therefore changes the resolved document path without rewriting the record.
-An independent checkout stores its absolute `repository` and `document` paths.
+A staff handoff advances the live job binding. Job completion uses the native ID in the launch record.
+If a handoff changes the native ID before cleanup, the live job stays pending.
+Cleanup keeps the native transcript, saves a copy and a usage receipt, and retires the job worker.
 
-The lifecycle is `RoleNotOpened`, `RoleOpen`, `RolePausedForMove`, `RoleNeedsRecovery` or `RoleEnded`.
-Open, paused and recovery states retain the fixed staff id.
-Ending an opened role retains its staff id.
-Ending an uncertain creation can record an empty id when no worker exists.
-`HeldWorker.thread_id` derives the current thread from staff.
-A role with a worker staff id stores no `name`.
-`instance_name` reads the current worker name for prompts, dispatch, recovery, end, and role lists.
-A role without a worker id stores its `name` as the creation claim.
-The roster's `_durable_roles` and `worker_shown_name` use `instance_name` and `design_repository` for display.
-An absent checkout owner raises `RoleRefused`.
-The roster reports that record as a warning and continues with other records.
-`ReadOnlyReviewer` and `PhaseBoundDesigner` define the access policy.
-`_read_designs` reports each skipped damaged record once per operation.
-It refuses a matching active design that needs recovery.
-`list` returns damaged record problems alongside readable roles.
+## Worker listings
 
-`DamagedDesignRecord` identifies the record path and damaged field.
-Record scans decide whether matching damage prevents the requested operation.
-`held_document` resolves owned document paths before it matches damaged records.
-Writes validate the complete design before publication.
-An omitted binding repository uses the authority checkout; an empty repository refuses.
-`rebind --unbind` or a complete replacement binding can repair an empty repository under the generation lock.
-Unrelated damaged records produce one warning per operation and do not stop other designs.
-`unbind-run` refuses matching damage, including damage without a live role.
-Plain `list` keeps diagnostics on stderr; JSON retains `problems`.
-An identical `rebind` retry completes only after launch context and census publication agree.
-
-### Operations
-
-`open` reserves placement, checks the binding and records creation intent before launch.
-An uncertain start retains its claim.
-`resume` requires an open or paused role, a valid binding and no active assignment claim.
-It saves the headed prompt, checks the current lifecycle and generation, then records the claim before dispatch.
-`recover` proves the recorded worker idle and clears its uncertain claim without creating a replacement.
-`rebind` requires a reason and the expected generation.
-It records a transition and advances the authority generation before it publishes a new binding, checkout or document.
-Rebind and checkout moves preserve the recorded checkout owner for any caller.
-Both operations preserve the binding's checkout reference.
-Each operation refreshes the census and clears the transition.
-An interrupted checkout move resumes its saved transition before applying any destination shortcut.
-The retry uses the saved target and generation after the staff worktree moves.
-`end` confirms release before it records `RoleEnded`.
-A failed end retains its transition record for retry.
-`list` shows an active role with an incomplete transition as `RoleNeedsRecovery`.
-`unbind-run` removes the binding without ending the role.
-`list` reports roles and problems without a network request for a local read.
-An ended identity cannot reopen.
-`new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
-
-A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
 The staff row supplies `role` and `home`. The `home` folder name supplies the account label.
 `work` is `idle`, `busy` or `unknown`, from `worker_panes.worker_state`.
@@ -740,88 +665,49 @@ Older id formats have no creation bound.
 The reader skips invalid lines and keeps history events absent from the current pass slots.
 Stored account history resolves only the unit group and reads its history once.
 
-The authority host comes from the `ownership` group in `config/design_roles.conf`.
-The configured authority host owns placement.
-Both roles remain on the design's recorded host.
-Host transfer is unsupported.
-Repository registration requires each host's checkout mapping.
-Supply every host mapping on the first registration.
-Use `register_repository` for multiple mappings.
-Use `register --repository-owner <unit staff id>` for a unit-owned checkout.
-The library accepts `UnitCheckout(owner)` for the same mapping.
-Path-only registration stays independent, including when its path matches a unit's worktree.
-`ConfiguredCheckout(path)` also records an independent mapping.
-Repeated registration must keep the same mappings.
-Placement uses a hash of the repository id and relative document path.
-The authority supports registration, reservation, lookup, generation advance, checkout changes, and aliases.
-An authority error stops the local lifecycle operation without changing placement.
-Renames and transfers retain worker staff ids.
-Readers resolve the worker's current parent from staff.
+## Detached worker results
 
-### Dispatch and messages
-
-`assign.pane_policy` selects designer and reviewer settings through `worker_panes.launch_policy` and the shared registry.
-A designer requires a phase binding and authorized output paths.
-A reviewer uses read-only access.
-`resume` saves one assignment claim and includes pending message ids in the prompt.
-Before recording the claim, `resume` rechecks the binding generation and fixed staff lifecycle.
-A pending binding transition prevents dispatch.
-The claim permits one `dispatch_turn` call through `assign.sh --target durable-design-role`.
-Success removes only the included pending messages.
-Failure retains pending input and records recovery state.
-A role's `send` queues text for its next authorized assignment without waking the role.
-An unbound design opens `astra-review` only when that phase is closed.
-Each `dispatch_turn` records `finish-phase` after assign returns, with `completed` or `error`.
-A failed recording after refusal preserves the dispatch refusal text.
-Ending an active unbound design records `finish-run --status completed` under the lock.
-A phase-bound design uses the unit run and records no separate design phase.
-The one-shot managed review closes its phase and run in `assign.py` after worker cleanup.
-`worker.dispatch` owns successful pass completion; `assign.py` records pass failure only.
-Detached worker results use `detached_runs.deliver` and `send.deliver_worker_text`.
 `detached_runs.py start` reads the caller's worker role from staff.
 It refuses `review` and `astra-reviewer` before it creates a folder, takes a lock, or saves a run record.
 The command prints one line to stderr and exits 2.
 Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
 The run record saves the caller's staff ID. The waiter starts in a separate process session.
-After the waiter starts, `start` prints the start line and cleans up old runs.
-An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
-`send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
-No Python process waits for a detached command. `detached_wait.sh` waits.
-The launcher saves the command PID, group, and start identity before it executes the command.
-On TERM, INT, or HUP, the waiter sends TERM to the command group.
-A shell process waits for `stop_grace_seconds`. It then runs a short Python command to check the group and send KILL.
-The check uses the saved command identity even if the waiter has exited.
-If the identity read fails, the shell uses `result_push_retry_seconds` before it tries again.
-The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
-The waiter then starts `detached_runs.py finish <record>` from the saved source checkout.
-A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
-`finish` records the command exit before it starts delivery.
-A slice read error keeps the exit file and requests another attempt.
-Worker restore reports a saved exit status and its log path while completion is pending.
-After the first delivery attempt, `finish` marks the run finished and keeps the latest delivery outcome.
-A failed push saves the send error as pending delivery.
-The finished run leaves the live-run limit and keeps its record and log.
-Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
-The start lock serializes orphan scans.
-The reaper saves an ended orphan as finished before it makes one delivery attempt.
-Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
-The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
-Before the reaper alerts for an unconfirmed push, it checks for a receipt.
-After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
-The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-A live waiter retains control of retries and alerts.
-A deferred replay keeps a saved push failure.
-`finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
-The waiter uses `result_push_retry_seconds` between attempts.
-`finish` sends again only when the previous attempt sent nothing.
-If a pane or relay does not confirm delivery, `finish` checks for a receipt.
-After the last retry, `finish` sends the delivery state to the director.
-The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
-The next reap can recover an alert if the process exits before the record saves its outcome.
-A rare exit or a retirement can repeat the alert once. It never repeats the result.
-The alert for an unconfirmed push says that the result may have arrived.
-If an alert fails, the sender prints one anomaly and keeps the result pending.
+After the waiter starts, `start` saves its identity and prints the start line.
+When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
+The cleanup process removes old records by age. It does not read the worker transcript.
+The run log records cleanup errors (List 433).
+`detached_wait.sh` waits for the command. The waiter starts no Python process.
+`start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
+The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
+The waiter waits with `wait -n`. In bash 5.3, `wait` with a PID allocates a table of about 512 KiB.
+The command waits for `start` to save its PID, group, and start identity before it can run.
+For Verify, `start` also accepts the script pin before the command can run.
+If the scope fails before admission, the waiter starts the unscoped command once.
+The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
+`start` starts a shell to handle waiter signals.
+A signal makes the waiter write a note beside the run record.
+The shell starts the stop command, which sends TERM to the command group.
+The stop command checks the identity again before it sends KILL after the grace period.
+The waiter saves the exit status with an atomic rename.
+The launcher waits for the waiter to exit and starts `finish` from the saved source checkout.
+The command cleans the slice and marks the run finished under the record lock.
+The command sends the result once through `send.py`. The reaper does the same when it finishes a running orphan.
+A run that the worker canceled before receipt sends no result.
+The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
+The sender restores the pane if the worker parked for this run.
+The sender does not wait for idle or a transcript receipt.
+If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
+For a stopped or closed worker, `send.py` routes the message to the holder.
+The run record saves only the outcome line from `send.py`.
+If `send.py` raises an exception, the command writes one line to stderr. It saves no delivery outcome.
+The reaper never sends a result again.
+A closed, absent or refusing recipient causes one log entry.
+Reap removes old queue links and logs each old `completion_pending` flag that it clears without sending.
+Old delivery commands exit successfully without sending.
+The worker can complete its pass without a run result.
+The memory test samples the waiter and its descendants. It excludes the workload and stops when the waiter exits.
+Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The command runs in its own session.
 On natedev, the launcher starts the command scope in `builds-detached-<id>.slice`.
 The slice name uses the run ID without dashes.
@@ -886,7 +772,6 @@ On systems without pidfds, the stop checks the saved leader identity and sends T
 After a normal command exit, `finish` gives the slice members the stop grace to exit.
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
-The waiter stays alive through result delivery.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
@@ -896,11 +781,10 @@ A retry saves the same confirmation when Herdr's pane list proves the saved term
 A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
 A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
 The stop reads this confirmation under the worker lock.
-A confirmed park keeps the pass active for result delivery and its DONE reply.
-Restoring the pane for another result keeps the confirmation in the run record.
-A group stop with `self_stop: true` keeps the pass active and sends the result to the owning worker.
-Delivery stays pending if the worker cannot receive the result.
-If the worker's staff row is gone, the director receives the run result.
+A confirmed park keeps the pass active.
+The sender restores the pane for the result and keeps the park confirmation in the run record.
+The worker completes the pass with a DONE reply.
+A worker that stops its own command keeps its pass active.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.
 For older runs, the stop checks the fixed worker ID, run folder, and pass start time.
@@ -918,17 +802,15 @@ The recorder saves the canceled status, stopped outcome, reason, and notice in o
 After the stop or recorder cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
-An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
+A worker result uses the ordinary message path. The sender never repeats an uncertain submission.
 `end` can close an idle or stopped pane after an interrupted pass if no live run holds it.
-Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
+Restore accepts a sent worker message without a separate transcript receipt.
 The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
 `worker.py answer` reports `no active pass`.
 The turn hook sends the director one stopped notice with the worker name and phase.
 The recorder retains the notice for delivery after another pass replaces the stopped pass.
 The turn hook uses the shared receipt to save a late DONE reply and keep the stopped outcome.
-The receipt checks detached results that belong to the stopped pass.
-A fallback delivery keeps the pass waiting when its DONE precedes the confirmed run finish.
 The turn hook records the saved reply path when the stopped pass is still current.
 After the notice is recorded, the hook locks the worker and checks the pass again.
 It refreshes the saved file from the latest verified reply.
@@ -940,17 +822,13 @@ The recorder retains the original prompt and reply path after a replacement pass
 If the Stop event has no DONE marker, the hook uses each unsaved receipt to check the transcript for its DONE marker.
 The hook records an unreadable archived reply in `turn-end-ignored.jsonl` and continues with the current pass.
 A run without a pane pass uses the ordinary result delivery.
-A newer run of the same command suppresses the older orphan result for an ordinary run.
 A repeated request to stop a pass sends no additional signal or notice.
 If the supervisor dies, the orphan reaper finishes the record and delivers the result.
 The next start, worker restore, or explicit `detached_runs.py reap` invokes this recovery.
 The result carries `Detached run: <run_id>` as its stable marker.
-Under a per-run delivery lock, `detached_runs.deliver` checks the worker transcript for that marker.
-It skips delivery when a user entry already contains the marker.
-The sender submits to a proved worker pane or sends the result and cause to the current holder.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.
-It checks stdin for the other descendants before Herdr checks the composer for a draft.
+It checks stdin for the other descendants.
 A pipe permits input to Codex.
 If a descendant uses the pane terminal or its stdin is unreadable, Herdr rejects the prompt.
 The holder receives the result with one anomaly line that names the program.
@@ -971,22 +849,6 @@ The brief command creates the prompt exclusively and refuses an existing reply.
 An identical brief retry keeps the original file and assignment time.
 `astra_review.py` requires both phase flags or neither.
 An unresolved phase returns exit 2.
-
-### Census for cargo-handler
-
-`astra_roles.py` stores `staff_id` and `held_at` under `ASTRA_ROLES_STATE`.
-A process hold also stores `pid` and `pid_start` to identify its process lifetime.
-A durable hold stores `pid: null`, `design_id`, and `role_id`.
-The record stores no session directory, worker name, thread, account home, or manager.
-Staff supplies the current session, name, account, parent, and process-hold role.
-`hold` sets `astra-designer` or `astra-reviewer` through `staff.set_worker_role`.
-It separately records dated `impl` or `review` attribution when the agents log does not already show that assignment.
-Repeated holds with matching dated attribution append no duplicate assignment.
-`hold`, `release` and `live_roles` manage the census.
-Their record writes and removals share the exclusive `role_lock` under the state directory.
-A missing runtime does not erase a durable design identity.
-Cargo-handler reads staff names and parents from schema 2.
-The [session roster](session-roster.md) shows open roles through their current staff identity.
 
 ## Worker operation fencing
 
@@ -1055,6 +917,8 @@ Daemon sessions retain their `codex:<thread>` route.
 
 Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
+`select_worker` gives the next task to the first idle worker with no hold, in role-number order.
+`worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
 `remove_workers.py` resolves the selected staff member before it calls the worker command.
 Shutdown keeps saved Claude child launcher commands in `ClaudeChildResume`.
@@ -1081,17 +945,14 @@ The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
 An interrupted pass permits closure under the same conditions before the matching DONE arrives.
-Pruning checks the saved receipt and reply for results from the current pass.
+Pruning uses the age of the finished run.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.
 A failed close keeps the park marker while the pass waits only on live runs.
 A later event retries the close.
-A finished result restores the parked worker when the worker still needs the result.
-Restore uses the saved conversation and launch settings. It sends no new assignment.
-An account move also uses the saved conversation and launch settings for a parked worker.
-An explicit restore account applies when reap opens the pane during restore.
-The transcript receipt prevents repeated result input.
+When the run ends, the sender restores the parked pane with its saved launch settings and sends one ordinary message.
+If the pane cannot resume, the holder receives the result.
 A live detached run also keeps a stopped worker's pane at the shell, so the Codex capacity stop cannot close it.
 When that run ends, its run-end event checks whether the stopped pane can close.
 A run with a dead supervisor and a dead command stays live only if its saved group still has live members.
@@ -1105,21 +966,8 @@ If the slot is interrupted or empty, `worker.py end` can use a newer retained ca
 It uses the saved STOPPED receipt to recover that pass.
 An unfinished saved completion in the interrupted slot blocks the switch.
 `end` keeps the worker and names the interrupted pass and its run.
-It keeps the staff row if the notice or role release remains pending.
+It keeps the staff row while the STOPPED notice remains pending.
 `worker.py end` and `worker.py answer` read the same receipt, `dispatch_receipt`, for the active pass.
-A detached run result that arrives after the DONE needs a new matching DONE.
-Until that DONE, `end` keeps the worker and `answer` sends input with the DONE instruction.
-When the pass is open, the `end` refusal names the next step: `worker.py answer <name> --text TEXT` from the parent session.
-That command asks the worker for the DONE.
-When an ended pass still waits for DONE, `worker.py answer` checks the same receipt.
-This includes a canceled pass without a stopped hook outcome.
-If the idle worker still owes a reply, `answer` sends the director's text and names the results that need replies.
-If Codex aborts that turn after it accepts the prompt, the director can repeat `answer`.
-Each reply clears the results it names by run ID. A matching DONE follows the pass receipt rules.
-When no reply is due, `answer` queues undelivered results for the director before it releases the wait.
-The run ID identifies the notice across retries.
-The command keeps saved delivery records for results it releases.
-`end` gives no `answer` step while a detached run is live, while the pass waits only for reap, or after the pass is canceled.
 `worker.py end` also checks for a late reply after recorder cancellation, even when the pane is closed.
 If it finds a verified reply, it saves the reply and completes the hook before retirement.
 A canceled pass requires no future DONE.
@@ -1128,6 +976,13 @@ The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
 The next assign resumes that thread in a new pane.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
+When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
+The helper starts in `/` so the retirement check sees no helper in the unit worktree.
+The pane shell keeps its working directory.
+The helper waits for the worker lock, so a move or restart that starts the next agent in the pane keeps it.
+It keeps the pane for an account move claim, a planned restart, a live detached run, or unfinished test work outside no-worker mode.
+Otherwise it closes the pane. The pass record stays, and a later restore resumes the worker in a new pane.
+For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
 Restore reopens only workers with active dispatches.
 Idle workers stay closed until their next assign.
 Account moves preserve closed idle workers.
@@ -1161,8 +1016,10 @@ Open and closed filters use current pane evidence, including with `--all-parents
 
 Text output has aligned headers: `#`, `Name`, `Account`, `Activity`, `Pane`, `State`, and `Waiting on`.
 Activity uses the active dispatch kind, then the worker's role when no dispatch is active.
-Waiting on uses existing live detached run labels and shows `-` without a specific run.
-A parked worker shows `parked` with its live run labels.
+Waiting on shows live detached run labels.
+It shows `-` when the worker has nothing specific to wait for.
+JSON includes `waiting_on` for parked workers.
+A parked worker shows `parked` in State.
 Text rows place open panes first and retain the current order inside each group.
 `_worker_pane_state` maps each observed worker to its pane and state words.
 
@@ -1196,7 +1053,7 @@ Codex keeps its own full-window limit.
 | `scripts/production/worker_admission.py` | Admission, publication and family changes. |
 | `scripts/direct/claude_worker.py` | Claude launch and retry. |
 | `scripts/herdr/worker_panes.py` | Native worker observation and pane operations. |
-| `scripts/astra/design_roles.py` | Held design identities and assignments. |
+| `scripts/production/document_job.py` | Launch, recovery and cleanup for fresh document jobs. |
 | `scripts/agents/worker_lifecycle.py` | Lifecycle locks, watchers and event records. |
 | `scripts/whoami/worker_usage.py` | Usage store report. |
 

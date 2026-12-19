@@ -21,7 +21,7 @@ import time
 import traceback
 import types
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase
@@ -30,11 +30,13 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from types import CodeType
-from typing import Literal, TextIO, TypedDict, cast, override
+from typing import IO, Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import conf
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
 from scripts.accounts import worker_names
@@ -105,8 +107,7 @@ DEFAULT_SHOWRUNNER_LOG = Path("production.log")
 _PREVIOUS_MAIN_GUARD = '''GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows"))
 
 
-GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
-                                   "design_workers", "sealed_design_starts"))
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs"))
 
 
 def guard_member(fields: dict[str, object], session: str) -> MatchingShowrunner | GuardMembership:
@@ -141,10 +142,7 @@ _PREVIOUS_MAIN_WRITER = r'''def _store(rows: list[StaffRow], pending: set[StaffI
     retained = cast(dict[str, object], _decode(_file().read_text(encoding="utf-8"))) if _file().exists() else {}
     unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
     _validate(rows, unknown)
-    # Keep the design link when a staff transaction removes the worker row.
-    design_workers = _retain_design_workers(previous.design_workers, rows)
-    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
-                                   **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown}
     if pending:
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
@@ -204,7 +202,7 @@ def write_staff_launch_accounts(home: Path, *, claude: str = "claude2", codex: s
     """Supply numbered selections for a test with a private home."""
     legacy = worker_names.legacy_accounts_state(home).file
     accounts = worker_names.migrated_accounts_state(home).file
-    groups = accounts.with_name("groups.json")
+    groups = checked_groups_file(accounts.with_name("groups.json"))
     if home.resolve() == _LOGIN_HOME.resolve() or any(
         not path.resolve().is_relative_to(home.resolve()) for path in (legacy, accounts, groups)
     ):
@@ -479,6 +477,20 @@ def fixture_member(kind: staff.Kind, *, name: str,
                         worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
 
 
+def fixture_list_producer(name: str = "list-producer") -> staff.StaffRow:
+    """Publish a private List producer and name it in the private page.list.owner (List 3016).
+
+    A producer rename or retire needs this row: the List producer check refuses it otherwise.
+    """
+    folder = conf.directory().resolve()
+    shared = (Path("~/.claude/config").expanduser().resolve(), Path(__file__).resolve().parents[2] / "config")
+    if "CONF_DIR" not in os.environ or folder in shared:
+        raise AssertionError(f"a fixture List producer needs a private CONF_DIR, not {folder}")
+    row = fixture_member("producer", name=name)
+    _ = write_config_fixture(folder / "console.conf", f"{staff.LIST_KEEPER_KEY}={row.id}\n")
+    return row
+
+
 def use_test_tree(root: staff.StaffRow) -> staff.StaffRow:
     """Mark one private fixture tree with test kinds."""
     path = staff.record_path()
@@ -655,6 +667,9 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
                     os.environ, {"MODELS_CONFIG_FILE": str(folder / "models.conf")})))
             _ = config_environment(folder)
         configuration = Path(configured) / "staff.conf"
+        models = configuration.with_name("models.conf")
+        if not models.exists():
+            _ = write_registry(models)
         if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
             build_settings = configuration.with_name("build_folders.conf")
@@ -777,8 +792,7 @@ def source_environment(source: Path) -> dict[str, str]:
         ("HERDR_PANE_RECORD_DIR", "panes"), ("NOTIFIER_SESSIONS_DIR", "sessions"),
         ("XDG_CONFIG_HOME", "config"),
         ("UNIT_WORKERS_STATE", "unit-workers"), ("ROSTER_RUN_ROOT", "runs"),
-        ("ASTRA_ROLES_STATE", "astra-roles"), ("ASTRA_REVIEW_DIR", "astra-runs"),
-        ("DESIGN_ROLES_STATE", "design-roles"), ("DESIGN_OWNERSHIP_STATE", "design-ownership"),
+        ("ASTRA_REVIEW_DIR", "astra-runs"),
     )}
 
 
@@ -1122,8 +1136,25 @@ def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProc
     return route
 
 
+def use_direct_git_locks() -> None:
+    """Run short Git lock commands with the same timeout and publication descriptors."""
+    from scripts.lib import process_supervisor
+
+    supervised = process_supervisor.run
+
+    def run(command: Sequence[str], *, timeout: float, cwd: Path | None = None, env: Mapping[str, str] | None = None,
+            stdin: int | IO[bytes] | IO[str] | None = None, pass_fds: Sequence[int] = (),
+            ) -> subprocess.CompletedProcess[str]:
+        if command[:2] == ["git", "-C"] and command[3:5] in (["worktree", "lock"], ["worktree", "unlock"]):
+            return subprocess.run(command, timeout=timeout, cwd=cwd, env=env, stdin=stdin, pass_fds=pass_fds,
+                                  capture_output=True, text=True, check=False)
+        return supervised(command, timeout=timeout, cwd=cwd, env=env, stdin=stdin, pass_fds=pass_fds)
+
+    _ = unittest.enterModuleContext(mock.patch.object(process_supervisor, "run", run))
+
+
 class SharedStaffOwner:
-    """Own one lazy import cache and all request children for a test."""
+    """Keep one import cache and own all request children for the fixture."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root

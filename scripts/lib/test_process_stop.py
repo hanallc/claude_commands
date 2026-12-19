@@ -174,7 +174,7 @@ class ProcessStopTests(unittest.TestCase):
                            "INVOCATION_ID": invocation}
             with (patch.dict(os.environ, environment),
                   patch.object(process_stop, "CGROUP_ROOT", cgroups),
-                  patch("scripts.lib.process_stop._cgroup_path", return_value=Path(relative) / "step.scope"),
+                  patch("scripts.lib.process_stop.cgroup_path", return_value=Path(relative) / "step.scope"),
                   patch.object(subprocess, "run", side_effect=systemctl)):
                 registry = root / "claude-gate-controllers" / run_slice.name
                 registry.mkdir(parents=True)
@@ -362,7 +362,8 @@ class GateControllerLockTests(unittest.TestCase):
                     with self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as raised:
                         controller.stop()
                     self.assertEqual(str(raised.exception), "No cleanup receipt: the cleanup did not finish. "
-                                     + f"Its cause is in the cleanup log: {controller.unit}.")
+                                     + f"Its cause is in the cleanup log: {controller.unit}. "
+                                     + f"Read {controller.record.with_suffix('.log')}.")
                     self.assertTrue(controller.record.exists())
 
             process_stop.record_gate_controller_cleanup()

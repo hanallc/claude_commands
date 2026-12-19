@@ -1030,14 +1030,10 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(updated.get("sessions"), "1")
         self.assertFalse((self.root / "readings.jsonl").exists())
 
-    def test_unreached_or_pre_upgrade_peer_keeps_its_rows_while_local_rows_are_replaced(self) -> None:
+    def test_unreadable_local_roster_clears_the_note_count_and_keeps_the_body(self) -> None:
         note = self.note("claude1.md", "unit@example.invalid")
-        old = session_table.SessionRow("old local", "unit", "natedev", "~/old", "old-id")
-        remote = session_table.SessionRow("remote", "unit", "mac", "~/remote", "mac-id")
-        self.rows.return_value = session_table.ReadSessions({"claude1": (old, remote)}, frozenset())
-        _ = self.snapshot([])
         local = session_table.SessionRow("new local", "unit", "natedev", "~/new", "new-id")
-        self.rows.return_value = session_table.ReadSessions({"claude1": (local,)}, frozenset({"mac"}))
+        self.rows.return_value = session_table.ReadSessions({"claude1": (local,)}, frozenset())
         _ = self.snapshot([])
         updated = read_note(note.path)
         assert isinstance(updated, Note)
@@ -1051,53 +1047,6 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(current.get("sessions"), "0")
         self.assertEqual(current.text[current.end:], updated.text[updated.end:])
         self.assertTrue(any("sessions: anomaly: local registry unreadable" in line for line in result.messages))
-
-    def test_machine_observations_replace_once_for_all_notes_and_keep_unreached_times(self) -> None:
-        _ = self.note("claude1.md", "unit@example.invalid")
-        _ = self.note("claude2.md", "spare@example.invalid")
-        path = self.root / "seen.json"
-        previous = (self.now - timedelta(hours=2)).isoformat()
-        _ = path.write_text(json.dumps({"mac": previous}))
-        self.rows.return_value = session_table.ReadSessions({}, frozenset({"mac"}),
-                                                            machines_read=frozenset({"natedev"}))
-        with patch.object(agent_notes, "SESSIONS_SEEN", path), patch.object(os, "replace", wraps=os.replace) as replace:
-            started = datetime.now(timezone.utc).replace(microsecond=0)
-            _ = self.snapshot([])
-            state_replaces = [event for event in replace.call_args_list if event.args[1] == path]
-            self.assertEqual(len(state_replaces), 1)
-            source = Path(cast(str | Path, cast(object, state_replaces[0].args[0])))
-            self.assertEqual(source.parent, path.parent)
-            self.assertFalse(source.exists())
-            seen = agent_notes.read_sessions_seen()
-            self.assertEqual(seen["mac"], previous)
-            self.assertGreaterEqual(datetime.fromisoformat(seen["natedev"]), started)
-            self.assertLessEqual(datetime.fromisoformat(seen["natedev"]), datetime.now(timezone.utc))
-            self.rows.return_value = session_table.SessionsUnread("registry unavailable")
-            before = path.read_bytes()
-            _ = self.snapshot([])
-            self.assertEqual(path.read_bytes(), before)
-
-    def test_missing_or_damaged_machine_observations_do_not_block_refresh(self) -> None:
-        note = self.note("claude1.md", "unit@example.invalid")
-        path = self.root / "seen.json"
-        self.rows.return_value = session_table.ReadSessions({}, frozenset(), machines_read=frozenset({"natedev"}))
-        with patch.object(agent_notes, "SESSIONS_SEEN", path):
-            for data in (None, b"not json", b"\xff", b"[]", b'{"mac":"not a time"}',
-                         b'{"mac":"2026-10-14T12:00:00"}', b'{"mac":42}'):
-                with self.subTest(data=data):
-                    path.unlink(missing_ok=True)
-                    if data is not None:
-                        _ = path.write_bytes(data)
-                    messages = self.snapshot([]).messages
-                    self.assertFalse(any(message.startswith("sessions seen:") for message in messages))
-                    self.assertEqual(set(agent_notes.read_sessions_seen()), {"natedev"})
-                    self.assertNotIn("## Live sessions", note.path.read_text())
-            path.unlink()
-            path.mkdir()
-            messages = self.snapshot([]).messages
-            self.assertTrue(any(message.startswith("sessions seen:") for message in messages))
-            self.assertNotIn("## Live sessions", note.path.read_text())
-            self.assertEqual(list(self.root.glob(".sessions-seen-*")), [])
 
     def test_writer_replaces_role_blocks_and_owned_sections_without_disturbing_user_text(self) -> None:
         note = self.note("claude1.md", "unit@example.invalid", "return:\n  - \"[[agents.base]]\"\nrole:\n  - old\n  - orphan\nstate: active\n")
@@ -1145,7 +1094,7 @@ class AgentNotesTests(unittest.TestCase):
 
     def test_notes_pass_shares_process_scan_without_changing_outputs_or_decisions(self) -> None:
         from scripts.accounts import unit_watchdog
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         proc = self.root / "proc"
         proc.mkdir()
         home = self.root / ".codex"
@@ -1168,8 +1117,8 @@ class AgentNotesTests(unittest.TestCase):
             events.append("refusal")
             return ["fixture refusal decision", *unit_watchdog.run(self.now, dry_run=False)]
         with (patch.object(sys, "argv", ["agent_notes.py"]),
-              patch.object(herdr, "proc_root", return_value=proc),
-              patch.object(herdr, "_process_sessions", wraps=herdr._process_sessions) as scans,  # pyright: ignore[reportPrivateUsage]
+              patch.object(pane_reader, "proc_root", return_value=proc),
+              patch.object(pane_reader, "process_sessions", wraps=pane_reader.process_sessions) as scans,
               patch.object(agent_notes, "live_reports", return_value=[report]) as reports,
               patch.object(agent_notes, "resolve_workers_home", return_value=home),
               patch.object(five_hour, "watch", return_value=[]),

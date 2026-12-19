@@ -200,7 +200,8 @@ class AlertsPageTests(unittest.TestCase):
                          42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
                          44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES,
                          69: staff.Duty.AWS_NOTICES, 70: staff.Duty.AWS_NOTICES,
-                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES}
+                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES,
+                         77: staff.Duty.AWS_NOTICES}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
         configs = registry.Configs()
@@ -230,6 +231,7 @@ class AlertsPageTests(unittest.TestCase):
  const nativeFetch=fetch,requests=[];
  window.fetch=async(url,options)=>{
   if(options?.body instanceof URLSearchParams){
+   if(options.body.has('switch')) return new Response(JSON.stringify({reason:'The switch is held.'}),{status:400});
    requests.push(Object.fromEntries(options.body));
    if(requests.length===1) return new Response(JSON.stringify({reason:'bob: choose an active unit, showrunner, or producer'}),
     {status:400});
@@ -265,6 +267,8 @@ class AlertsPageTests(unittest.TestCase):
    'Put the error beside the receiver control.');
   const refusal=changed(status,()=>!status.hidden);
   q('[data-recipient="bob"]').click();
+  check(button.dataset.holder==='bob' && button.querySelector('[data-receiver-name]').textContent==='bob',
+   'Show the chosen receiver at the press.');
   await refusal;
   check(status.textContent.includes('bob: choose an active unit, showrunner, or producer'),'Show the refusal reason.');
   check(q('#alert-action-failure').hidden,'Keep the error at the receiver.');
@@ -276,6 +280,13 @@ class AlertsPageTests(unittest.TestCase):
   check(button.querySelector('[data-receiver-name]').textContent==='bob','Show the saved receiver.');
   check(status.hidden && requests.length===2 && requests.every(request=>
    request.alert==='21' && request.duty==='aws-notices' && request.recipient==='bob'),'Save only the selected duty move.');
+  const turn=q('[data-alert-switch]'),before=turn.getAttribute('aria-checked'),pageFailure=q('#alert-action-failure');
+  const held=changed(pageFailure,()=>!pageFailure.hidden);
+  turn.click();
+  check(turn.getAttribute('aria-checked')!==before && !turn.disabled,'Move the switch at the press.');
+  await held;
+  check(turn.getAttribute('aria-checked')===before && pageFailure.textContent==='Not saved: The switch is held.',
+   'Move a refused switch back and show the refusal.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
@@ -284,7 +295,7 @@ class AlertsPageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_filter_sort_fold_and_refresh_keep_what_the_user_chose(self) -> None:
-        active.record(21, SPEND)
+        active.record(21, replace(SPEND, happened="First <reading>\nSecond reading", notice="First notice\nSecond notice"))
         page = alerts_page.render(5_000.0).decode()
         probe = """<script>
 (async()=>{
@@ -316,6 +327,9 @@ class AlertsPageTests(unittest.TestCase):
   q('[data-open="21"]').click();
   const detail=q('[data-detail="21"]');
   check(!detail.hidden && detail.previousElementSibling.id==='alert-21','open the detail under its row');
+  check(detail.querySelector('dd.happened').innerText==='First <reading>\\nSecond reading' &&
+        detail.querySelector('dd.quote').innerText==='First notice\\nSecond notice',
+   'show each line in What happened and Notice');
   q('[data-filter="red"]').click();
   await refresh();
   check(q('[data-filter="red"]').getAttribute('aria-pressed')==='true' && shownRows().length===1,'keep the filter after a refresh');

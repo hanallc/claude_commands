@@ -97,6 +97,7 @@ from scripts.lib import recorder_snapshot  # noqa: E402
 from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
+from scripts.lib.session_folder import in_session_folder as in_session_folder
 
 from scripts.lib.build_folders import (  # noqa: E402
     BuildFolderSpec, FolderRemovalLease, HeldFolderRemovalLease, build_folder_path, collector_lease,
@@ -1061,11 +1062,6 @@ def free_name(folder: Path, name: str) -> Path:
         number += 1
 
 
-def in_session_folder(path: Path) -> bool:
-    root = session_folder.session_root()
-    return root is not None and path.parent.parent == root
-
-
 def held_in_session(path: Path, task: str) -> bool:
     """Whether a new folder is in a session folder and has a task that ends it there."""
     return in_session_folder(path) and checked_task(task)["kind"] != "until"
@@ -1336,7 +1332,7 @@ def is_throwaway(path: Path, *, intent: RemovalIntentAccess = RemovalIntentAcces
     return isinstance(record, copy_record.Registered) and record.fields.get("throwaway") is True
 
 
-def protected_build_path(path: Path) -> bool:
+def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> bool:
     """Keep managed build and source paths outside legacy scratch removal."""
     try:
         locations = (path.parent.resolve() / path.name, path.resolve())
@@ -1344,7 +1340,11 @@ def protected_build_path(path: Path) -> bool:
         return True
     build = copy_record.build_root()
     workspace = copy_record.worktree_root()
+    if isinstance(archive, UseConfiguredValue):
+        archive = build_folders.archive_root()
     for location in locations:
+        if build_folders.archive_path(location, build, archive):
+            return True
         if location.is_relative_to(build):
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)

@@ -11,11 +11,11 @@ The hierarchy connects the user's product choices to work in separate repository
 | Role | Responsibility | Contract |
 | --- | --- | --- |
 | User, the executive producer | Decides product direction, scope changes, and irreversible actions. | [Decision criteria](../decision_criteria.md) |
-| Producer | Runs its own named job through shared producer management. | `commands/producer/produce.md`; morty also loads `commands/producer/morty.md` |
+| Producer | Runs its own named job through shared producer management. | `commands/producer/produce.md`; morty also loads `docs/producer/list-producer.md` |
 | Showrunner | Coordinates units, resolves dependencies, integrates checkpoints, and presents user decisions. | `commands/showrunner/produce.md` |
 | Unit director | Defines assignments, dispatches workers, checks results, and prepares checkpoints. | `commands/unit/direct.md` |
 | Worker | Changes or inspects its assigned files through a native Claude or Codex conversation. | [Worker lifecycle](long-lived-workers.md) |
-| Held designer or reviewer | Serves one design through a fixed staff identity and an explicit binding. | `scripts/astra/design_roles.py` |
+| Designer or reviewer | Runs one fresh document job for a caller. | `scripts/production/document_job.py` |
 
 Morty, brain, and dwight have staff kind `producer` and no parent.
 They remain individual operators; their shared kind defines management.
@@ -99,7 +99,7 @@ A pending command result keeps the assignment active.
 Normal DONE closure retains the staff row and native conversation.
 The next assignment resumes that conversation in a new pane.
 An explicit worker end can retire the row.
-A managed design completion can end its worker and release its held role.
+Document job cleanup saves the result and retires the temporary worker.
 Closure uses pane and terminal identity. It does not wait for foreground process cleanup.
 Unknown pane ownership produces a retained-pane diagnostic.
 
@@ -257,8 +257,8 @@ Fixed remote paths such as `~/.cache` do not provide that lifetime.
 
 ## Calibration and gotchas
 
-1. Read detached-command limits from `config/detached_runs.conf`. The current per-worker limit is three, and a live twin takes precedence.
-2. The same config limits each result line to 300 characters and each result message to 2,000 characters.
+1. Each successful `start` creates a separate run for the worker.
+2. `config/detached_runs.conf` limits each result line to 300 characters and each result message to 2,000 characters.
 3. Keep the 48-hour answer replay separate from any long-term response-time measure.
 4. Keep `unit_runs.py` top-level imports within the standard library. The Mac usage collector ships this file without sibling modules.
 5. Retain the supported `delegate` run-root fallback until its removal condition holds. A calendar date alone does not prove that old runs ended.

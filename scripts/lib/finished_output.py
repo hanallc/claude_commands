@@ -592,6 +592,8 @@ class ConfirmedDeletion:
     failures: int
     removed: int = 0
     device_bytes: dict[int, int] = field(default_factory=dict)
+    # The error that stopped a part removal; the caller reports it once for its output (List 2901).
+    fault: OSError | removal_guard.Refused | None = None
 
 
 @dataclass(frozen=True)
@@ -656,6 +658,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
                              account=account)
 
     failures = 0
+    fault: OSError | removal_guard.Refused | None = None
     try:
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
@@ -664,12 +667,13 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
                                        reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
-        if isinstance(lease, LeasedCargoGroup):
+        if lease is LeasedCargoGroup.MAC_OUTPUT:
             print(display_field(f"{error} (kept {checked.path})"))
-        else:
+        elif not isinstance(lease, LeasedCargoGroup):
             print(f"kept {checked.path}: {removal_guard.single_line(error)}")
+        fault = error
         failures = 1
-    return ConfirmedDeletion(freed, failures, removed, device_bytes)
+    return ConfirmedDeletion(freed, failures, removed, device_bytes, fault)
 
 
 def record_sweep_removal(target: str,
@@ -707,6 +711,9 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
 
     with build_folders.folder_removal_lease(path, children=children, wait=False,
                                           parent=parent, transient_lock=reserve_name) as lease:
+        if isinstance(lease, build_folders.FixedFolderRemovalLeaseRefused):
+            yield lease.reason
+            return
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
             return
@@ -1463,7 +1470,8 @@ def ignore_kept_checkout(_path: Path, _reason: checkout_safety.WorktreeKeepReaso
 
 def scoped_build_units(root: Path, scope: RepositorySweep) -> Iterator[Path]:
     repository = root / scope.word
-    if (repository.name in build_folders.BUILD_ROOT_EXCEPTIONS or repository.name in removal_guard.PROTECTED_TOP
+    excluded = build_folders.BUILD_ROOT_EXCEPTIONS.for_scan(removal_guard.PROTECTED_TOP.fixed)
+    if (excluded(repository.name)
             or repository.name.startswith("old-") or not removal_guard.is_real_directory(repository)):
         return
     yield from (entry for entry in sorted(repository.iterdir()) if removal_guard.is_real_directory(entry))
@@ -1514,9 +1522,9 @@ def fixed_build_folders(root: Path) -> tuple[Path, ...]:
         print(f"no per-repository build folders read: {removal_guard.single_line(error)}", file=sys.stderr)
         return ()
     found: list[Path] = []
+    excluded = build_folders.BUILD_ROOT_EXCEPTIONS.for_scan(removal_guard.PROTECTED_TOP.fixed)
     for repo in sorted(_folder_children(root)):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
-                or repo.name.startswith("old-")):
+        if excluded(repo.name) or repo.name.startswith("old-"):
             continue
         found.extend(repo / machine for machine in sorted(machines) if removal_guard.is_real_directory(repo / machine))
     return tuple(found)

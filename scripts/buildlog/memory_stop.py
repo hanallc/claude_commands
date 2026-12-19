@@ -13,9 +13,9 @@ import sys
 
 from scripts.alerts import switch
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
-from scripts.build_queue import loan_starts
-from scripts.buildlog import memory, store
-from scripts.lib import agent_scope, conf
+from scripts.build_queue import admission_alerts, loan_starts
+from scripts.buildlog import cgroup_capture, memory, store
+from scripts.lib import agent_scope
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.display_text import display_field
 
@@ -175,17 +175,30 @@ def pane_owner(scope: Path, proc: Path | None = None) -> str:
     return ""
 
 
+def format_limit_bytes(size: int) -> str:
+    if size < memory.GIB:
+        return f"{size / (2**20):g} MiB"
+    return f"{size / memory.GIB:g} GiB"
+
+
+def pane_limit_text(scope: Path) -> str:
+    maximum = cgroup_capture.limit_file(scope / "memory.max")
+    swap = cgroup_capture.limit_file(scope / "memory.swap.max")
+    if maximum == cgroup_capture.UNAVAILABLE or swap == cgroup_capture.UNAVAILABLE:
+        return "not known"
+    memory_text = "no limit" if maximum == "max" else format_limit_bytes(maximum)
+    swap_text = "no swap limit" if swap == "max" else f"{format_limit_bytes(swap)} swap"
+    return f"{memory_text} plus {swap_text}"
+
+
 def send_pane_stop(host: str, stop: MemoryStop, scope: Path) -> bool:
     """Tell the pane owner what the pane limit stopped and why (List 890).
 
     A pane with no agent session left goes to the unrouted-alerts duty holder.
     """
-    from scripts.build_queue.admission_service import send_admission_alert
     from scripts.production import duty_alert, staff
 
-    settings = conf.read("codex_daemon")
-    limit = (f"{settings.number('agent_memory.max_gib'):g} GiB plus "
-             f"{settings.number('agent_memory.swap_max_gib'):g} GiB swap")
+    limit = pane_limit_text(scope)
     entry = stop.entry
     text = (f"Memory stop on {host} at {store.utc_iso(entry.at.timestamp())}.\n"
             f"The agent pane limit ({limit}) stopped {display_field(stop.command)} (pid {stop.pid}) in {scope.name}.\n"
@@ -195,12 +208,11 @@ def send_pane_stop(host: str, stop: MemoryStop, scope: Path) -> bool:
     if not recipient:
         duty = duty_alert.recipient(staff.Duty.UNROUTED_ALERTS)
         recipient, text = duty.address, duty.message(f"No agent session is left in the pane.\n{text}")
-    return send_admission_alert(recipient, text, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:pane")
+    return admission_alerts.send_admission_alert(recipient, text, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:pane")
 
 
 def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
     """Report one memory stop. A switched-off alert counts as sent."""
-    from scripts.build_queue.admission_service import send_admission_alert
     from scripts.production import duty_alert, staff
 
     if not switch.allowed(MEMORY_STOP_ALERT):
@@ -226,7 +238,7 @@ def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | 
     except (OSError, ValueError) as error:
         print(f"Memory stop: cannot route the alert: {error}", file=sys.stderr)
         return False
-    return send_admission_alert(recipient.address, recipient.message("\n".join(text)),
+    return admission_alerts.send_admission_alert(recipient.address, recipient.message("\n".join(text)),
                                 once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{duty}")
 
 

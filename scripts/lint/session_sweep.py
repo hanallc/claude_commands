@@ -1,4 +1,4 @@
-"""The session root in the one unused-folder sweep (List 2828, bob's rule set m2196).
+"""The session root in the one unused-folder sweep (List 2828, the producer's rule set m2196).
 
 A session folder is <session root>/<folder> (scripts/lib/session_folder.py). The sweep does not read a dot name,
 claude-<uid> (tmp_sweep) or run (unit_runs). An unreadable folder is skipped.
@@ -11,7 +11,14 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
 4. The recorded session does not run. Unknown counts as running.
 5. No process of this user uses a path in the folder. Session folders belong to this user. As on /build, the scan
    reads only this user's processes, and a process that it cannot read does not count (nate, Dec 14).
-6. Each Git repository in the folder has no work that is not on a remote. A bare repository keeps the folder.
+6. Each Git repository has a clean work tree, no stash, and all own commits on a main branch.
+   Use each remote's main, or master if that remote has no main. For a file remote, read the source branch.
+   A bare repository or a link at .git or HEAD keeps the folder.
+7. No loose regular file exists at any depth. Skip links. Exempt tracked files and listed Git metadata.
+   A folder with a valid CACHEDIR.TAG exempts its files. The first line must be the standard signature.
+   A cache exemption stops at a repository root. Git metadata directories ignore cache exemptions.
+   A bad tag keeps the folder. A Git ignored file also keeps the folder outside a valid cache.
+   An unreadable folder stays.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
 A clone is a folder one to removal_guard.SESSION_CLONE_DEPTH levels down that holds .git and Cargo.toml.
@@ -21,7 +28,7 @@ stamp (finished_output.form_last_used, as on /build). No rule reads ctime. Large
 
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS
 sandbox proof (scripts/lib/removal_proof.py). Run `removal_proof.py prove session <list> <list> <list>` after the
-tests are on main and testcut passed three report runs in a row. With the record and
+tests are on main and three report runs in a row passed. With the record and
 removal.mode=remove, removal holds the folder lock, checks each rule again, and removes through
 removal_guard.check_session.
 """
@@ -30,13 +37,13 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
-from collections.abc import Iterator
-from contextlib import ExitStack
+from collections.abc import Generator, Iterator
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from scripts.lib import conf, finished_output, removal_guard, removal_proof, session_folder
+from scripts.lib import conf, finished_output, git_files, removal_guard, removal_proof, scratch, session_folder
 from scripts.lint import tmp_sweep
 from scripts.message import session_records
 from scripts.production import staff
@@ -47,6 +54,11 @@ SESSION_RULE = removal_proof.RemovalProof("session", "session-removal-proof.json
 RECENT = "it was written within folders.unused_days"
 CARGO_TAG = "CACHEDIR.TAG"
 GIT = ".git"
+GIT_METADATA_FILES = frozenset({
+    "HEAD", "config", "description", "index", "packed-refs", "FETCH_HEAD",
+    "ORIG_HEAD", "COMMIT_EDITMSG", "shallow", "info/exclude", "info/refs",
+})
+GIT_METADATA_TREES = frozenset({"objects", "refs", "logs"})
 
 
 class SessionKeepReason(Enum):
@@ -57,7 +69,8 @@ class SessionKeepReason(Enum):
     STAFF_UNREADABLE = "the staff record cannot be read"
     SESSION_RUNS = "its session runs, or the session state cannot be read"
     IN_USE = "a process uses it"
-    GIT_WORK = "it holds Git work that is not on a remote, or Git cannot read it"
+    GIT_WORK = "it holds unsaved Git work, or Git cannot read it"
+    LOOSE_FILE = "it holds a loose file"
 
 
 @dataclass(frozen=True)
@@ -193,40 +206,142 @@ def target_age(path: Path, cutoff: float) -> str | int:
     return total
 
 
-def folder_git_work(folder: Path) -> str | int:
-    """The disk size of the folder, or why it stays by its Git repositories (rule 6). Links are not followed."""
-    total = 0
-    seen: set[tuple[int, int]] = set()
-    repositories: list[Path] = []
-    frontier = [str(folder)]
+def signed_cache(directory: int) -> bool:
+    """Read a regular tag without following a link. Require the exact first line."""
+    signature = scratch.CACHE_TAG_SIGNATURE.encode("ascii")
+    fd = os.open(CARGO_TAG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as tag:
+        return (stat.S_ISREG(os.fstat(tag.fileno()).st_mode)
+                and tag.readline(len(signature) + 1) in (signature, signature + b"\n"))
+
+
+@dataclass(frozen=True)
+class SavedRepoFiles:
+    tracked: set[Path]
+    checkout: git_files.Checkout
+
+
+def refuse_git_link(path: Path) -> None:
+    raise git_files.UnreadableGitFiles(path, "a link in a Git path")
+
+
+def saved_repo_files(repo: Path) -> SavedRepoFiles | tmp_sweep.GitWork:
+    """Give the tracked files and metadata paths of a saved repository."""
     try:
-        while frontier:
-            path = frontier.pop()
-            with os.scandir(path) as entries:
-                listed = list(entries)
-            names = {entry.name.casefold() for entry in listed}
-            in_git = GIT in Path(path).relative_to(folder).parts
-            if not in_git and GIT in names:
-                repositories.append(Path(path))
-            elif not in_git and {"head", "objects", "refs"} <= names:
-                return f"{SessionKeepReason.GIT_WORK.value} (a bare repository at {path})"
-            for entry in listed:
-                info = entry.stat(follow_symlinks=False)
-                if stat.S_ISDIR(info.st_mode):
-                    frontier.append(entry.path)
-                elif (info.st_dev, info.st_ino) not in seen:
-                    seen.add((info.st_dev, info.st_ino))
-                    total += info.st_blocks * 512
-    except OSError:
-        return tmp_sweep.UNREADABLE
-    for repository in repositories:
-        try:
-            work = tmp_sweep.repo_git_work(repository)
-        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
-            work = tmp_sweep.GitWork.UNREADABLE
+        checkout = git_files.at(repo, on_link=refuse_git_link)
+        work = tmp_sweep.repo_git_work(repo)
         if work is not tmp_sweep.GitWork.SAVED:
-            return f"{SessionKeepReason.GIT_WORK.value} ({repository})"
+            return work
+        names = tmp_sweep.checked_git(repo, "ls-files", "--cached", "-z")
+        return SavedRepoFiles({repo / name for name in names.split("\0") if name}, checkout)
+    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
+        return tmp_sweep.GitWork.UNREADABLE
+
+
+@dataclass(frozen=True)
+class SessionDirectory:
+    path: Path
+    descriptor: int
+    entries: dict[str, os.stat_result]
+
+
+def session_directories(path: Path, *, parent: int | None = None) -> Generator[SessionDirectory]:
+    """Read each directory through its open parent. Skip links."""
+    name = path if parent is None else path.name
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        with os.scandir(fd) as entries:
+            children = {entry.name: entry.stat(follow_symlinks=False) for entry in entries}
+        yield SessionDirectory(path, fd, children)
+        for child, info in children.items():
+            if stat.S_ISDIR(info.st_mode):
+                yield from session_directories(path / child, parent=fd)
+    finally:
+        os.close(fd)
+
+
+@dataclass
+class SavedSessionGit:
+    tracked: set[Path] = field(default_factory=set)
+    markers: set[Path] = field(default_factory=set)
+    metadata_dirs: set[Path] = field(default_factory=set)
+
+    def add(self, directory: Path, saved: SavedRepoFiles) -> None:
+        self.tracked.update(saved.tracked)
+        self.markers.add(directory / GIT)
+        self.metadata_dirs.update((saved.checkout.git_dir, saved.checkout.common_dir))
+
+    def exempts(self, path: Path, *, cached: bool) -> bool:
+        """Exempt only tracked files, Git markers and the listed Git metadata."""
+        for directory in path.parents:
+            if directory not in self.metadata_dirs:
+                continue
+            relative = path.relative_to(directory)
+            return (relative.as_posix() in GIT_METADATA_FILES
+                    or len(relative.parts) > 1 and relative.parts[0] in GIT_METADATA_TREES
+                    or relative.parent == Path("hooks") and relative.name.endswith(".sample"))
+        return cached or path in self.tracked or path in self.markers
+
+
+def loose_file_reason(path: Path) -> str:
+    return f"{SessionKeepReason.LOOSE_FILE.value} ({removal_guard.single_line(str(path))})"
+
+
+def folder_size_or_loose_file(folder: Path, git: SavedSessionGit) -> str | int:
+    seen: set[tuple[int, int]] = set()
+    caches: set[Path] = set()
+    total = 0
+    with closing(session_directories(folder)) as directories:
+        for directory in directories:
+            path = directory.path
+            repository = path / GIT in git.markers
+            cached = not repository and path.parent in caches
+            tag = directory.entries.get(CARGO_TAG)
+            if tag is not None and stat.S_ISREG(tag.st_mode):
+                if not signed_cache(directory.descriptor):
+                    return loose_file_reason(path / CARGO_TAG)
+                cached = not repository
+            if cached:
+                caches.add(path)
+            for name, info in directory.entries.items():
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                if stat.S_ISREG(info.st_mode) and not git.exempts(path / name, cached=cached):
+                    return loose_file_reason(path / name)
+                identity = info.st_dev, info.st_ino
+                if identity not in seen:
+                    seen.add(identity)
+                    total += info.st_blocks * 512
     return total
+
+
+def ended_folder_contents(folder: Path) -> str | int:
+    """Give the folder size or the reason that rule 6 or 7 keeps it."""
+    git = SavedSessionGit()
+    possible_bare: list[Path] = []
+    has_entries = False
+    try:
+        # Find each Git directory before checking any file in it. A .git file can name a sibling.
+        with closing(session_directories(folder)) as directories:
+            for directory in directories:
+                here, entries = directory.path, directory.entries
+                has_entries |= any(not stat.S_ISDIR(entry.st_mode) for entry in entries.values())
+                if GIT in entries:
+                    mode = entries[GIT].st_mode
+                    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                        return f"{SessionKeepReason.GIT_WORK.value} ({here})"
+                    saved = saved_repo_files(here)
+                    if isinstance(saved, tmp_sweep.GitWork):
+                        return f"{SessionKeepReason.GIT_WORK.value} ({here})"
+                    git.add(here, saved)
+                if {"head", "objects", "refs"} <= {name.casefold() for name in entries}:
+                    possible_bare.append(here)
+        for here in possible_bare:
+            if here not in git.metadata_dirs:
+                return f"{SessionKeepReason.GIT_WORK.value} (a bare repository at {here})"
+        return folder_size_or_loose_file(folder, git) if has_entries else 0
+    except (OSError, RecursionError):
+        return tmp_sweep.UNREADABLE
 
 
 def ended_folder(folder: Path, owners: SessionOwners, uses: tmp_sweep.ProcessUsesKnown, cutoff: float) -> str | int:
@@ -240,7 +355,7 @@ def ended_folder(folder: Path, owners: SessionOwners, uses: tmp_sweep.ProcessUse
         return reason.value
     if use := finished_output.path_use(uses, folder):
         return f"{SessionKeepReason.IN_USE.value} ({use})"
-    return folder_git_work(folder)
+    return ended_folder_contents(folder)
 
 
 def old_target(row: SessionTarget, cutoff: float, use: str) -> str | int:
@@ -309,7 +424,7 @@ def remove_ended_folder(folder: Path, cutoff: float) -> Removed | str:
             return reason.value
         if use := finished_output.live_use(folder):
             return f"{SessionKeepReason.IN_USE.value} ({use})"
-        size = folder_git_work(folder)
+        size = ended_folder_contents(folder)
         if isinstance(size, str):
             return size
         with guard.check_session(folder, removal_guard.SessionForm.FOLDER) as checked:

@@ -6,6 +6,7 @@ from scripts.lint.memory_test_support import copy_config_fixture, write_config_f
 import argparse
 import unittest
 import fcntl
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import io
@@ -27,17 +28,78 @@ from scripts.copies import copies
 from scripts.direct import progress_history
 from scripts.lib import build_folders
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, TYPE_CHECK_BRANCH
+from scripts.production.nightly_test_support import nightly_gate
 from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.gate_test_support import (
-    gate_suites, nightly_child_checkout, nightly_child_process, prepared_gate_main, wait_for_file,
+    fixture_type_folders, gate_suites, nightly_child_checkout, nightly_child_process, prepared_gate_main,
 )
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+@final
+class TypeCheckGroupingTests(unittest.TestCase):
+    def test_group_inputs_by_top_level_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            for name in ("scripts/a/nested/a.py", "scripts/a/other/a.py", "scripts/z/b.py", "scripts/empty/readme"):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.touch()
+            cases = (
+                (("scripts",), [("scripts/a",), ("scripts/z",)]),
+                (("scripts/a/nested",), [("scripts/a/nested",)]),
+                (("scripts/z", "scripts/a/other", "scripts/a/nested"),
+                 [("scripts/a/nested", "scripts/a/other"), ("scripts/z",)]),
+            )
+            for directories, expected in cases:
+                with self.subTest(directories=directories):
+                    self.assertEqual([group.directories for group in gate.type_check_groups(repo, directories)], expected)
+
+            _ = (repo / "scripts/z/b.py").write_text("value = 1")
+            groups = {group.module: group for group in gate.type_check_groups(repo, ("scripts",))}
+            a, z = "basedpyright/scripts/a", "basedpyright/scripts/z"
+            for timings, order in (({}, [z, a]), ({"types/" + a: 8.0}, [a, z]),
+                                   ({"types/" + a: 5.0, "types/" + z: 8.0}, [z, a])):
+                with self.subTest(timings=timings):
+                    self.assertEqual(gate.type_group_order(repo, groups, timings), order)
+
+    def test_whole_machine_type_groups_share_available_memory(self) -> None:
+        kind = gate.GateJobKind.TYPE_CHECK
+        path = Path("scripts")
+        request = gate.GateJobRequest("types", path, "c", kind)
+        running = [gate.RunningGateJob("types", path, mock.Mock(), 0, 0, io.StringIO(), path, name, kind=kind)
+                   for name in ("a", "b")]
+        for available, count, fits in ((12800, 1, True), (12800, 2, False), (19200, 2, True)):
+            with self.subTest(available=available, count=count):
+                budget = gate.TypeCheckReservations(available, dict.fromkeys(("a", "b", "c"), 6400.0))
+                self.assertEqual(budget.admits(request, running[:count]), fits)
+                pending = deque([replace(request, module="large"), request])
+                mixed = gate.TypeCheckReservations(available, {**budget.groups_mib, "large": 20000.0})
+                self.assertEqual(mixed.next_index(pending, running[:count]), 1 if fits else None)
+
+        test = gate.GateJobRequest("lib", path, "test_x.py")
+        module = replace(running[1], kind=test.kind, suite=test.suite, module=test.module)
+        sampled = gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8))
+        cases = (
+            (sampled, 14000.0, 0),
+            (gate.WholeMachine(), 14000.0, 1),
+            (gate.SHARED_MACHINE, 6400.0, 1),
+        )
+        for machine, queue_mib, expected in cases:
+            with self.subTest(machine=machine), mock.patch.object(gate, "whole_machine_type_budget_mib", return_value=14000):
+                policy = gate.type_admission(machine, queue_mib, {"a": 6400.0, "c": 6400.0})
+                active = [running[0], module]
+                self.assertEqual(policy.next_index(deque([request, test]), active), expected)
+                self.assertEqual(policy.next_index(deque([test]), active), 0)
+                if machine is sampled:
+                    measured = [running[0], replace(module, peak_memory_mib=3000)]
+                    self.assertFalse(policy.admits(request, measured))
 
 
 @final
@@ -62,10 +124,12 @@ class MergeGateTypesTests(GateSuitesFixture):
         result = self.run_nightly()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        type_call, = [call for call in self.calls() if call["tool"] == "basedpyright"]
+        type_calls = [call for call in self.calls() if call["tool"] == "basedpyright"]
         python = self.state / "runner/typecheck-venv/bin/python"
-        self.assertEqual(type_call["args"], ["--pythonpath", str(python), "scripts"])
-        checkout = Path(type_call["cwd"])
+        self.assertCountEqual([call["args"] for call in type_calls],
+                              [["--pythonpath", str(python), name] for name in fixture_type_folders(self.suites)])
+        checkouts = {Path(call["cwd"]) for call in type_calls}
+        checkout, = checkouts
         self.assertNotEqual(checkout, self.checkout)
         self.assertTrue(checkout.is_dir())
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
@@ -221,6 +285,8 @@ class MergeGateTypesTests(GateSuitesFixture):
                         continue
                     shown = first_text.splitlines()[1:-1]
                     recheck = first_text.splitlines()[-1]
+                    if case == "wide files":
+                        _ = shown.pop()
                     expected = routed_lines[:limit]
                     if case in ("long report", "wide files"):
                         self.assertLessEqual(len(shown[2].encode()), byte_limit)
@@ -232,9 +298,10 @@ class MergeGateTypesTests(GateSuitesFixture):
                         self.assertEqual(recheck, "Run `basedpyright 'scripts/receipt detail.py' scripts/receipt.py` "
                                          + "to see every diagnostic in these files.")
                     elif case == "wide files":
-                        self.assertLessEqual(len(recheck.encode()), byte_limit + 80)
-                        self.assertTrue(recheck.startswith("Files include scripts/long"))
-                        self.assertIn("Run `basedpyright scripts` to see every diagnostic.", recheck)
+                        files_shown = first_text.splitlines()[-2]
+                        self.assertLessEqual(len(files_shown.encode()), byte_limit + 80)
+                        self.assertTrue(files_shown.startswith("Files include scripts/long"))
+                        self.assertEqual(recheck, "Run `basedpyright` on these files to see every diagnostic.")
                     else:
                         self.assertEqual(recheck, f"Run `basedpyright {source}` to see every diagnostic in these files.")
                     self.assertEqual(shown, expected)
@@ -329,9 +396,18 @@ class MergeGateTypesTests(GateSuitesFixture):
             with self.subTest(status=status, summary=summary):
                 self.write(self.bin / "basedpyright",
                            f"#!{sys.executable}\nprint({summary!r})\nraise SystemExit({status})\n")
-                result = self.run_nightly()
-                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                self.assertIn("basedpyright: " + ("OK" if expected == 0 else "RED"), result.stdout)
+                # Exit 3 tests the nightly result when only the exit status indicates failure.
+                if status == 1:
+                    checker = self.bin / "basedpyright"
+                    job = gate.start_gate_job("types", checker, [str(checker)], self.checkout,
+                                              self.environment, self.root / "types.log", kind=gate.GateJobKind.TYPE_CHECK)
+                    finished = gate.finish_gate_job(job, job.process.wait(timeout=TEST_HANG_GUARD_SECS))
+                    self.assertEqual(finished.returncode, expected, finished.output)
+                    self.assertIn(summary, finished.output)
+                else:
+                    result = self.run_nightly()
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertIn("basedpyright: " + ("OK" if expected == 0 else "RED"), result.stdout)
 
     @gate_suites("hooks")
     def test_types_owns_a_shared_slot_until_it_finishes(self) -> None:
@@ -347,13 +423,12 @@ class MergeGateTypesTests(GateSuitesFixture):
             job = start(suite, path, argv, repo, environment, log, kind=kind)
             if suite == "types":
                 types_pids.append(job.process.pid)
-                wait_for_file(self.state / "types-ran")
             return job
 
         with mock.patch.object(gate, "start_gate_job", side_effect=observed):
             result = self.run_nightly()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(types_pids), 1)
+        self.assertEqual(len(types_pids), len(fixture_type_folders(self.suites)))
         self.assertEqual(self.jobserver_tokens(), b"T")
 
     def test_the_type_check_venv_is_built_once_with_the_pinned_stubs(self) -> None:
@@ -437,15 +512,33 @@ class MergeGateTypesTests(GateSuitesFixture):
         result = self.run_types_only()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        type_call, = [call for call in self.calls() if call["tool"] == "basedpyright"]
+        type_calls = [call for call in self.calls() if call["tool"] == "basedpyright"]
         python = self.state / "runner/typecheck-venv/bin/python"
-        self.assertEqual(type_call["args"], ["--pythonpath", str(python), "scripts"])
+        self.assertCountEqual([call["args"] for call in type_calls],
+                              [["--pythonpath", str(python), name] for name in fixture_type_folders(self.suites)])
         self.assertEqual(self.module_events(), [])
         self.assertIn("basedpyright: OK", result.stdout)
         push = cast(mock.MagicMock, gate.push_nightly_result)
         push.assert_not_called()
         self.assertFalse((self.state / "runner/nightly-red").exists())
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
+
+    def test_types_only_fails_on_one_group_and_prints_shared_diagnostic_once(self) -> None:
+        self.write(self.bin / "basedpyright", "#!" + sys.executable + '''
+import sys
+print("scripts/shared.py:1:1 - warning: shared diagnostic")
+if sys.argv[-1] == "scripts/hooks":
+    print("scripts/hooks/test_first.py:1:1 - error: bad override")
+    print("1 error, 1 warning, 0 notes")
+    raise SystemExit(1)
+print("0 errors, 0 warnings, 0 notes")
+''')
+        result = self.run_types_only()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("basedpyright: RED"), 1)
+        self.assertEqual(result.stdout.count("shared diagnostic"), 1)
+        self.assertIn("bad override", result.stdout)
+        self.assertEqual(self.module_events(), [])
 
     def test_types_only_red_tells_the_owner_and_keeps_the_full_required_marker(self) -> None:
         failing_file = "scripts/fixture.py"
@@ -524,7 +617,8 @@ class NightlyPushTests(unittest.TestCase):
                                 side_effect=run if isinstance(run, Exception) else None),
               mock.patch.object(showrunners, "tell", return_value="told sdlc"),
               mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
-                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock", zone="", doc="")])),
+                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock",
+                                         address="session:sdlc", zone="", doc="")])),
               mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery(("told sdlc",))),
               mock.patch.object(nightly_run, "log_place", return_value="journalctl --user -u claude-nightly.service"),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
@@ -843,7 +937,7 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
                 self.assertEqual(sent.call_count, min(1, expected), f"minute {minutes}")
             address, key, text = cast(tuple[str, str, str], alerts.call_args.args)
-            self.assertEqual(address, "uds:/fixture.sock")
+            self.assertEqual(address, "session:sdlc")
             self.assertEqual(alerts.call_args.kwargs["recipient"], "sdlc")
             self.assertEqual(key, f"gate-nightly-unassigned:{record_path.stem}")
             self.assertIn(f"nightly-assigned --result {record_path.stem} --unit UNIT", text)
@@ -1164,7 +1258,7 @@ class NightlyPushTests(unittest.TestCase):
     def test_hand_type_check_on_main_sends_no_notices_or_result(self) -> None:
         run, _ = self.type_failure()
         with (self.execution(run) as sent, mock.patch.object(showrunners, "send_to_address") as author,
-              redirect_stdout(io.StringIO())):
+              nightly_gate(), redirect_stdout(io.StringIO())):
             self.assertEqual(gate.main(["--types-only", "--repo", str(self.root),
                                         "--merge-branch", TYPE_CHECK_BRANCH, "--production", "sdlc"]), 1)
             cast(mock.MagicMock, gate.run_gate_suites).assert_called_once()
@@ -1346,6 +1440,31 @@ class NightlyPushTests(unittest.TestCase):
         sent.assert_not_called()
         self.assertFalse((self.root / "state/nightly-red").exists())
 
+    def test_types_only_requires_a_live_nightly_process_even_with_reporting(self) -> None:
+        from scripts.lib import process_stop
+
+        for pid in ("", "invalid", "999999999", str(os.getpid())):
+            with (self.subTest(pid=pid), mock.patch.object(gate, "is_gate_guest", return_value=False),
+                  mock.patch.dict(os.environ, COPIES_RUN_PID=pid, GATE_GUEST_PARENT_PID=str(os.getpid())),
+                  mock.patch.object(process_stop, "cgroup_path", return_value=Path("/claude-nightly.service/other")
+                                    if pid == str(os.getpid()) else Path("/fixture/claude-nightly.service")),
+                  redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop):
+                _ = gate.main(["--types-only", "--nightly-report", "--merge-branch", "main"])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn(nightly_run.TYPE_CHECK_REFUSAL, errors.getvalue())
+
+    def test_guest_type_check_needs_no_controller_process(self) -> None:
+        from scripts.lib import process_stop
+
+        with (mock.patch.dict(os.environ, BUILDLOG_PLACEMENT_FILE="fixture"),
+              mock.patch.object(gate, "is_gate_guest", return_value=True),
+              mock.patch.object(process_stop, "cgroup_path") as cgroup,
+              mock.patch.object(gate, "type_check", return_value=0) as check):
+            _ = os.environ.pop("COPIES_RUN_PID", None)
+            self.assertEqual(gate.main(["--types-only", "--merge-branch", "main"]), 0)
+            check.assert_called_once()
+            cgroup.assert_not_called()
+
     def test_types_only_refuses_test_options_and_nightly_reporting_needs_a_branch(self) -> None:
         for arguments, error in (
                 (["--types-only", "--nightly", "--merge-branch", "main", "--unit", "fixture"],
@@ -1525,7 +1644,8 @@ class MainRedTests(unittest.TestCase):
         with (mock.patch.object(gate, "datetime", NightlyClock), mock.patch.object(nightly_run, "send_push") as push,
               mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
               mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
-                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock", zone="", doc="")])),
+                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock",
+                                         address="session:sdlc", zone="", doc="")])),
               mock.patch.object(showrunners, "send_to_address",
                                 return_value=showrunners.NoticeDelivery(("told sdlc",))) as alerts,
               redirect_stdout(io.StringIO())):
@@ -1539,7 +1659,7 @@ class MainRedTests(unittest.TestCase):
                 NightlyClock.current = finished + timedelta(minutes=minutes)
                 self.assertEqual(gate.main(["nightly-check"]), 0)
                 self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
-            self.assertEqual(alerts.call_args.args[0:2], ("uds:/fixture.sock", f"main-red-unassigned:{identity}"))
+            self.assertEqual(alerts.call_args.args[0:2], ("session:sdlc", f"main-red-unassigned:{identity}"))
             self.assertEqual(alerts.call_args.kwargs["recipient"], "sdlc")
             self.assertEqual(gate.main(["nightly-assigned", "--result", identity, "--unit", str(self.fixer.id)]), 0)
             assignment = gate.read_main_red(self.saved()).assignment

@@ -28,7 +28,7 @@ class VerifyTokenWaitTests(VerifyTokenWaitFixture):
 import os
 from pathlib import Path
 import sys
-from scripts.build_queue.admission_service import read_state
+from scripts.build_queue.admission_state import read_state
 
 phase = sys.argv[1]
 state = read_state(Path(os.environ["BUILDLOG_DIR"]) / "admission")

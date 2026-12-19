@@ -67,6 +67,8 @@ Joined sessions apply the count after `join`, `next`, and `record`.
 
 `send.py` saves normal messages to staff members with the producer role.
 `KEPT` confirms storage.
+A refusal during release keeps the group in its reservation.
+The log records `kept` and the refusal reason. The release still returns the refusal.
 The stable staff ID identifies the batch when the producer's session changes.
 The release delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
 The delay starts at the first saved message or nate's last typed input in the producer's tab, whichever is later.
@@ -77,7 +79,8 @@ A message to a showrunner that does not join a director group follows the typing
 It waits in a staff-ID group only while nate types in the showrunner's tab.
 It waits when nate's last typed input there is less than `producer_batch_minutes` old.
 The group goes out `producer_batch_minutes` after that input. A saved message does not move the time.
-An urgent message goes at once with any saved group.
+An urgent message joins a group that can go at once.
+Send delivers it separately if a saved receipt still needs a check.
 `review_hold.batch_wait()` names the rule for each role: `GROUP` for a producer, `WHILE_TYPING` for a showrunner.
 
 A showrunner, unit director, or producer can send a message to a director group.
@@ -94,6 +97,62 @@ A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
 A recipient without a confirmed Claude socket uses normal delivery.
+The release marks the group before its first attempt to take the conversation lock.
+The next lock holder checks the marks and releases due groups before it sends a message or changes state.
+Standalone commands that set a hold or migrate a session pass the locked file to `send.py release-director-batch --under-lock`.
+They wait for the release attempt and keep the lock throughout the state change.
+This rule also applies to `deliver-kept` and `send.py pending` without a recipient.
+If no sender takes the lock, the unlock callback starts a release for each waiting group.
+The release removes the mark when it takes the lock.
+If the sender cannot verify the director’s process lifetime, the release returns `retry`.
+The parent continues its state change. Each group keeps its saved messages and receipt.
+The timer retries these groups after `director_batch_retry_seconds`.
+An ordinary send that joins a group for the same director also retries the group immediately.
+The unlock alone starts no retry after the release takes the lock.
+The callback and sender check the same saved group and receipt to prevent duplicate delivery.
+Each message retains the “release by” time that the sender saw.
+Send saves `notice_at` in each new group message.
+The deadline is one interval after the release time.
+Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
+At or after the deadline, the worker records one notice attempt per late message before it sends the notice.
+A refusal or hold ends the notice attempt. The worker continues to retry the original message.
+The worker delivers older messages without a deadline and sends no late notice for them.
+Each producer timer retry checks for late messages.
+One release worker serves the timers and kept messages on each machine.
+A timer saves a request and checks the worker lock before it starts Python.
+If the worker already runs, the timer wakes it through a pipe.
+At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
+It processes one mailbox at a time in the same process, even without a release request.
+It then tries each saved group without an active timer.
+It waits for each conversation in turn for up to `director_batch_retry_seconds`.
+The worker replaces old timers with timers that check the worker lock.
+If the timer that started the worker still has work, the worker sets a separate retry timer.
+A busy producer without a timer gets a new timer after the first bounded wait.
+The worker exits after two idle retry intervals if no notice is due later.
+The director release waits for the shared message lock before it takes the conversation locks.
+Director and producer releases try the shared lock without a wait while they hold a conversation lock.
+An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
+If shared state is busy, Send releases the conversation lock before it waits.
+Send checks the group again if the shared lock becomes available within the remaining delivery timeout.
+If the wait expires before acceptance, Send checks the key again and saves the urgent message in the normal producer group.
+Send reports `KEPT` after the save. The group timer controls delivery.
+Send never repeats a relay that can already have accepted the message.
+Send copies each key record on first access to detect changes, including changes to nested fields.
+If a record changes, Send replaces the key file atomically and preserves all other records.
+After Send saves an urgent producer message, it releases the conversation lock.
+It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
+If the wait expires, the producer keeps the group for retry.
+The producer release holds the conversation lock during the relay.
+A slow relay can delay other sends to that producer until the relay returns.
+Send checks staff records and relay transcripts outside the shared lock.
+The relay excludes descriptors for the shared lock when it passes the session folder descriptor.
+A standalone release receives only the conversation lock on standard input.
+Send explicitly unlocks shared state before it closes the file.
+The group saves the sender’s staff ID so the notice follows the sender to a new session.
+The notice names the receiver and includes the first words of the message.
+The message ID prevents duplicate notices. The group stays available for delivery when the lock becomes free.
+A crash after delivery acceptance can leave a reservation open.
+If the process crashes before it records acceptance, a retry can send a false failure notice.
 A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.
@@ -173,6 +232,17 @@ A retry checks the current conversation and sends the saved group after a confir
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
+After an unconfirmed Claude relay, Send checks the producer transcript from each saved offset for the corresponding batch receipt.
+A match for any copy confirms the group.
+Send skips malformed complete lines. It waits for a final line without a newline.
+A complete scan with no receipt permits another copy until `delivery_copy_limit` in `config/send.conf` (default 3).
+A failed or refused release keeps the group for another attempt. Send delivers new urgent messages separately.
+Neither refusals nor incomplete scans count as stalls.
+Send counts a stall only when it completes the check for every pending attempt and finds no receipt.
+A new copy resets the stall count.
+Send checks again after `director_batch_retry_seconds` (default 30). Other groups can proceed.
+Send archives the group after the final complete miss or when the stall count reaches `delivery_copy_limit`.
+
 The Codex daemon does not drop a second queue request with the same `clientUserMessageId`.
 So a new copy of a group goes only after a complete read finds no copy.
 After an uncertain Codex submission, the release reads the saved daemon queue and every turn page of the saved thread.
@@ -182,24 +252,100 @@ A failed read or a deadline during the read keeps the group pending for the next
 A complete read with no copy lets the release send the group again at once with the same ID.
 When no daemon listens on the saved socket, the release reads the thread transcript instead.
 A submission whose owner process is still alive stays pending.
-An urgent message joins a saved group only when the group can go at once.
-Otherwise the urgent message goes alone at once, and the group stays for its next release.
+For immediate delivery, an urgent message joins a saved group only when the group can go at once.
+Otherwise Send tries to deliver the urgent message alone.
+If the shared lock wait expires before acceptance, Send saves the message for the next group release.
+Send checks the key for earlier delivery before it waits for the conversation lock.
+For an ordinary keyed relay, Send reports failure at the attempt limit and blocks further sends for that key.
+Send matches the exact relay body inside the Claude peer notice in the recipient transcript.
+The transcript record must have a timestamp later than the start of the relay attempt.
+For older receipts without a relay timestamp, Send uses the claim start time.
+For a kept message, Send checks the original key to confirm an uncertain relay.
+The staff receipt identifies the kept copy separately from the initial queue acceptance.
+Send checks the transcript outside the message state lock and confirms only the same saved relay attempt.
 The conversation lock for a staff recipient waits at most the delivery timeout.
-Then the message goes to the queue of the recipient's address as a kept message, with the result "queued". The kept message names the recipient's staff ID.
+If the wait expires, Send checks the key again before it queues a kept message.
+The kept message names the recipient's staff ID and retains its key.
+Send checks the key, recipient and text of a saved copy in a queue or batch.
+During a pause, Send checks only the latest saved text for that key and recipient in the current pause.
+For a match, even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
+The first sender still owns an active send. A retry returns `PENDING` with exit 5.
+For a regular key, Send skips changed text inside the repeat window and keeps the first queued text.
+After the window expires or without a window, the latest text replaces the queued text.
+A producer batch skips changed text for a saved key.
+During a pause, Send skips changed text inside the repeat window and keeps both messages outside the window.
+Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
+Send retries a valid native address after a temporary lookup or socket error.
+A known staff member keeps the timer while offline.
+Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
+Each check requires complete staff data, both machine rosters and no live session.
+An incomplete read or an unreachable peer resets the observation window.
+Send checks the original peer address after SSH recovers. The peer reports socket errors separately from absence.
+An incomplete staff read cannot consume a notice attempt for a missing row.
+When a complete read shows no staff row and an older message has no session ID, Send stops the timer.
+Send queues one notice and keeps the body for the next start.
+When SSH stays unavailable for the observation window, Send also stops retries for a removed staff row.
+It reports the missing staff record without claiming that the session ended.
+Send checks each message in a removed staff mailbox in turn.
+Send queues each notice once and retries it up to `delivery_copy_limit` times.
+A missing socket or EACCES also limits attempts to `delivery_copy_limit`.
+After that limit, the recipient can read the original message from the queue. Send queues one notice about the socket.
+When a staff row disappears, Send forwards the message to the saved director of a worker or unit.
+Otherwise, Send notifies the sender once with the summary or first line.
+Send keeps the body for a native session that resumes with the same ID after the observation window.
+A staff member can also read the saved body after a change of session.
+The retry timer transfers each parked peer message within the delivery timeout.
+Normal remote sends do not wait for these transfers. The peer saves each message for its normal queue reader.
+The sender removes the local copy only after the peer confirms storage.
+The peer removes the counter after acceptance or the last permitted copy. It removes the lock after each attempt.
+The peer retains up to `send_repeat_guard.max_keys` recent results to answer retries after a lost SSH reply.
+Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
+Send retries a kept message when the conversation lock opens or the recipient ends a turn.
+If Send misses the event, a timer retries after 1, 2 and 4 minutes, up to the batch interval.
+An idle Codex thread needs no new turn for the timer to submit the queued message.
+Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
+Send forwards a stopped or closed worker's message to its director on the first retry.
+At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
+Send records a director group as possibly delivered at the limit.
+A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
-Each holder of the conversation lock reads the mark after it frees the lock, and starts `deliver-kept` when the mark is there.
-The mark is written before the try for the lock, so one of the two starts finds the lock free. No polling timer runs.
-`deliver-kept` takes the lock without a wait. With the lock, it removes the mark first, then claims each kept message for that staff ID, in each queue, with a receipt.
-It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
-The second send keeps the urgent mark and has one sender header. The once key is removed with the message.
-After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
-When the director's session is not live, `deliver-kept` sends nothing and writes the mark again after it frees the lock. The next holder's unlock starts the next run.
-A send that only queues the message again keeps the queued copy as a kept message.
-A busy lock ends the run; the holder starts the next run when it frees the lock.
-An idle or busy Claude session gets the message as a normal message at once.
-A paused director gets it with the pause continuation, which takes the queue.
-After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
-After a crash after the send, the once key stops a second send, and `send.py pending` drops the message.
+Each holder checks the mark after it releases the conversation lock.
+If the mark exists, the holder starts `deliver-kept`.
+Only one `deliver-kept` process can claim a staff mailbox at a time.
+It tries the conversation lock without a wait.
+If the lock is busy, the holder starts the next run.
+A paused director receives the queue with the pause continuation.
+
+The process clears the mark and claims the staff member’s rows across all queues.
+It releases the conversation lock before it waits for the shared message lock.
+It checks the original keys and saves one receipt for the group.
+The claim in `message/kept-claims` lists each row ID and the group receipt.
+For old rows, Send derives the ID from the file name, row contents and occurrence number.
+The relay runs outside both locks.
+Send normally rewrites each affected queue once when it removes the group.
+Crash recovery can require two rewrites if new rows arrive after delivery but before cleanup.
+The first rewrite removes the rows with delivery receipts.
+The second removes the new rows after delivery.
+A single message keeps its sender, key and urgency.
+A group lists each sender and message in time order.
+The repeat guard treats a group retry like a single queued message retry.
+A refusal before relay submission costs no copies. The delivery limit still applies to submitted copies.
+If any message is urgent, the group is urgent.
+
+After delivery, the process settles the original keys and removes the rows.
+After a failure, the rows stay in the queue for the next attempt or `send.py pending`.
+The process sets the mark again for the next unlock.
+Send sets `kept_notice_at` in each new kept row to the send time plus `session_batch_minutes`.
+A new worker reads the earliest deadline for each recipient from the queue, even when the previous worker removed the release request.
+The worker delivers older rows without `kept_notice_at` but sends no late notices for them.
+The worker checks the notice deadline even if the conversation lock stays busy.
+At each saved deadline, the worker attempts one notice to the sender if the row is still late.
+The same rule for late group messages prevents repeated attempts.
+The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
+It releases the conversation lock before it waits for shared state.
+It releases both locks before it prints the messages.
+After output succeeds, it removes only the selected rows and keeps new arrivals.
+After a crash before delivery, the next attempt or `send.py pending` can deliver the rows.
 A pause message has its own store, so its send fails with the reason.
 A director group that goes to the staff mailbox is a kept message. The next unlock for that director sends it as one plain message.
 An early timer schedules the current release time when necessary.
@@ -209,6 +355,11 @@ Typed input and session start update batches by staff ID. Director groups use se
 Session start arms a recurring timer for the director's staff ID before it tries delivery.
 Session start also arms one scan timer, but only when a file read finds a saved director group.
 The scan arms the timer of each owner. When no group or retirement journal waits, the scan stops its own timer.
+The scan timer starts Python through the same shell as the retry timer.
+The retry timer passes only the staff ID to its shell command.
+The shell checks the current group directory and staff mailbox on each tick.
+Registration replaces older timer commands after their recovery service exits.
+The scan retries replacement when the service is still active.
 The timer checks saved conversations for that staff ID in sent order.
 The release checks current staff ownership and the live process before it sends.
 An earlier pending group delays a later group.
@@ -217,11 +368,14 @@ A busy lock, a pending receipt or an unreadable receipt keeps the timer active.
 After a failed try, the timer tries again after `director_batch_retry_seconds`.
 The first try that finds a busy lock prints one line to stderr. Later busy tries print nothing.
 The delivery after the wait prints one line with the wait time.
-The staff recovery timer (`shutdown.py _recover-director-groups`) prints the same two lines.
+The staff recovery timer runs `director_group_recovery.sh` with the staff ID and the saved group and mailbox paths.
+It also checks paths for groups with unknown owners or unreadable state.
+If a supplied path exists, the shell starts `shutdown.py _recover-director-groups` once.
+That command prints the same two lines.
 A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 
-An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
+Send tries immediate delivery to an active producer for messages with `--urgent` or the prefix `URGENT:`.
 The delivery includes any saved group that can go at once.
 A paused producer receives the messages with the pause continuation.
 The pause lock protects the transfer.
@@ -229,7 +383,14 @@ The pause lock protects the transfer.
 A producer release files the saved messages in `~/.local/state/adhoc_review/.holds/<staff-id>.held.md` with mode `0600`.
 The delivery notice names the file and the release section.
 Each section lists the messages in sent order with the sender, sent time, and native ID.
-The urgent text appears in the delivery.
+The delivery includes the urgent text.
+At the producer retry limit, Send saves all bodies, including urgent text, in `~/.local/state/adhoc_review/.batches/<staff-id>.uncertain.jsonl`.
+Send logs `kept` and queues one notice per distinct sender before it removes the reservation.
+Each notice includes the group ID, archive path and summaries of that sender’s messages.
+Send uses the saved staff ID or, if absent, the saved Claude session or Codex thread address.
+After an interruption during notification, Send resumes the notices without another producer delivery or archive entry.
+Only a group without a known sender sends a notice to the holder of `MESSAGE_OWNER_NOTICES`.
+Send stops the timer when no work remains.
 A delivery retry uses the same release section and receipt.
 A changed reservation gets a new section built from its saved entries.
 A normal send with a key already in the batch reports `SKIPPED`.
@@ -246,17 +407,29 @@ The hook works only after its `PreToolUse` entry is in `settings.json`.
 
 ### Replies to relay sockets
 
-The headless Claude relay uses the session name `relay/<sender>`. Before Claude starts, the launcher records the sender and process start in `message/relay_senders/<pid>.identity`.
-On Linux, it also records the boot ID. The launcher saves the sender name in `message/relay_senders/<pid>`.
-Claude runs with the same PID and owns `cc-socks/<pid>.sock`.
+The headless Claude relay uses the session name `relay/<sender>`.
+Before Claude starts, the launcher saves the sender name in `message/relay_senders/<pid>`.
+The companion `.identity` file records the native sender address, publication time, process start and Linux boot ID.
+Claude keeps the launcher PID and owns `cc-socks/<pid>.sock`.
+The sender removes the identity file when the relay exits and retains the name.
 
-A native session or registered socket selects one conversation from the routing registry read.
+A native session or registered socket selects one conversation from the routing registry.
+A staff name or `staff:<id>` selects a staff member.
 The sender uses the same owner check as the unit report.
-A staff name or `staff:<id>` selects a staff recipient.
-Only a staff recipient can select a successor when the sender prepares another attempt.
-A reply to an active relay selects its process generation.
-After confirmed absence, the relay's saved sender can supply a fallback conversation.
-A retry to a native conversation can use a new process generation for that conversation.
+A reply goes first to the verified live relay.
+If the relay socket is unavailable, the sender checks the current staff session for the saved name.
+Only then can a verified native sender address supply a destination.
+For a group, use the native address in the selected item.
+
+An unreadable registry delays the reply. The sender retains a known conversation address.
+The release timer retries each unresolved reply separately. Recovery checks the verified live relay first.
+At the first check after 15 minutes, the worker archives the unresolved reply in `message/undelivered-replies`.
+It sends the replier one notice with the reply text and instructions to send it again.
+An interruption during timer setup uses the same notice and archive.
+The release worker checks replies without a timer at startup.
+A failed replacement check keeps the reply. Each definite delivery failure counts toward the copy limit.
+At the limit, the worker archives the reply and sends the replier one notice with its text.
+The legacy socket drain uses the same limit and counts attempts across runs.
 
 The sender checks the owner before connecting.
 The private proxy checks the peer PID, process start, registry conversation, and socket immediately before forwarding on the same connection.
@@ -363,7 +536,7 @@ The gate permits only an exact match. A missing template id or failed gate check
 - Each review runs `claude -p` once, through `_review()`:
   - **Binary:** `reviewer_binary()` runs `agent_program.resolve_program("claude")` over PATH, then `~/.local/bin/claude`, `/etc/profiles/per-user/$USER/bin/claude` and `/run/current-system/sw/bin/claude`. It never returns a launcher from `scripts/accounts/bin`. If none is found, the result is `Unreviewed("no claude binary: <paths tried>")`. The `review.jsonl` line records the resolved path or the paths tried.
   - **Account:** `reviewer_environment()` removes the caller's `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `CLAUDE_CONFIG_DIR`, then applies `accounts.prepared_account(accounts.role_account("unit").label)`.
-  - **Model**. The reviewer has 2 seconds to resolve the Claude profile in `message_review.reviewer`. An empty effort uses the Claude client default. Without a Claude profile, the reviewer uses Opus at medium effort.
+  - **Model.** The reviewer has 2 seconds to resolve the Claude profile at `message_review.reviewer` in `[roles]`. An empty effort uses the Claude client default. If the Claude profile is absent, the reviewer uses Opus at medium effort.
   - **System prompt:** the guide filtered by tag, followed by an instruction. Pushes use `push,all` and `reviewer_prompt.md`. Replies use `reply,all` and an inline prompt. Questions use `question,all` and an inline prompt.
   - **Zone:** the draft prompt of each review (push, reply and question) starts with `zone_line()`: `User zone: AST (America/Curacao). Today: 2026-10-25.`, from `scripts/lib/user_zone.py`. Each system prompt says times are in that zone. The reviewer never assumes a zone (2026-10-25: a reviewer refused AST times as not EDT).
   - **Flags:** `--json-schema SCHEMA --output-format json --tools "" --no-session-persistence --setting-sources ""`.
@@ -407,7 +580,7 @@ The gate permits only an exact match. A missing template id or failed gate check
   ```
   <message>
 
-  Sent by: hana · Template: auto_mode.refused
+  Sent by: hana · Template: session.needs_go
   ```
 
   - `Sent by` shows the source on one line. `notify.pushover.max_source_chars` limits the sender name and the parent command to 80 characters. The parent command is the source when the command has no `--source` option. A source of the form `send.py in <session>` shows the session name.
@@ -458,7 +631,7 @@ The gate permits only an exact match. A missing template id or failed gate check
 | `SENT: to the user, sent despite failed review: [rules]` | 0 | pushover 0 with `sent_despite_failed_review` |
 | `HELD: not sent, failed review: <why> This push was not sent because it failed review. Revise it and resend it with send.py; no fallback is allowed.` | 4 | pushover 6 |
 | `HELD: <pushover message>` | 4 | pushover 4 (no marker) |
-| `HELD: not sent: this push reports an auto-mode refusal. Send it with the auto_mode.refused template: <call>` | 4 | `send()`, before the claim and pushover (no marker) |
+| `HELD: not sent: an auto-mode refusal sends no push. Record it with <call>. If the refused step stops work, ask for a Go.` followed by the ask and send commands | 4 | `send()`, before the claim and pushover (no marker) |
 | `HELD: not sent: this push reports paid credit use. Send it with the quota.paid_credits template: <call>` | 4 | `send()`, before the claim and pushover (no marker) |
 | `HELD: not sent: this push asks for a Go.` followed by the ask and send commands | 4 | Before the claim and pushover |
 | `REFUSED: <reason>. Open the ask first with <command>` | 2 | `pushover.py` finds no Go box on the List item |
@@ -471,42 +644,29 @@ The gate permits only an exact match. A missing template id or failed gate check
 A failed phone send permits no other phone path.
 Legacy failure records remain readable by the existing tools.
 
-- An auto-mode refusal uses `--text-id auto_mode.refused`. A free-text refusal push is held before the claim.
+- An auto-mode refusal sends no push (List 659). `--text-id auto_mode.refused` records it:
+  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the Go steps (exit 0).
+  A session that continues its work sends the user nothing.
+  When the refused step stops work, the item's producer opens the Go ask and the session sends `session.needs_go`, which names what waits.
+  A free-text refusal push is held before the claim.
   The check matches `auto mode` or `auto-mode`, plus `refused`, `denied` or `stopped`, in its title or text.
-  A resend with the template is not skipped by `--repeat-minutes`.
+  A record after a hold is not skipped by `--repeat-minutes`.
 - For a paid credit decision, use `--text-id quota.paid_credits` or `--text-id quota.paid_credits_queued`.
   `wrong_template()` holds a free-text or `nate.adhoc` push whose title, text, or action reports paid credit use.
 - The ordinary decision accepts `account`, `machine`, `credits`, `refill`, `next_reset`, and `credit_accounts`.
   The queued decision omits `next_reset`. Older callers can omit `credit_accounts` to use the live config.
   `paid_credits_values()` uses the session name as the sender. Without a session record, it uses `--value sender`, then `--from`.
   It refuses the call if it has no sender.
-- Use `--text-id auto_mode.refused` for an auto-mode refusal.
-  Give `session`, `machine` and one `command` for each refused command.
-  Give `waits` and `rule` when applicable.
-  For this template, `parse()` accepts repeated `command` values in the order given.
+- `--text-id auto_mode.refused` takes `session`, `machine` and one `command` for each refused command, and optional `waits` and `rule`.
+  `parse()` accepts repeated `command` values in the order given.
   Give at least one command and make each command nonempty.
   Describe only the work that waits in `waits`.
-  Put the user's instruction in the Action line.
-  `parse()` rejects `waits` values that tell the user what to type.
-  It also rejects `waits` values that name a pane or session.
-  It also rejects `--value sender`, `--from`, `--machine` and a send without a session record.
+  `parse()` rejects `waits` values that tell the user what to type or that name a pane or session.
+  It also rejects `--value sender`, `--from`, `--machine`, `--need`, `--clears-when` and a send without a session record.
   `auto_mode_values()` uses the sending session's name as the sender.
   It counts the commands, selects the singular or plural noun and removes final periods from `waits`.
-  The template shows the count in the title and the target session on the Session line.
-  It adds `waits` to the title if the result fits within 44 characters.
   `Options.commands` keeps each original command for the RCA case.
-  If the caller omits `--key`, `auto_mode_key()` uses the session and a hash of the commands.
-  It collapses whitespace, removes duplicates and sorts the commands before computing the SHA-256 hash.
-  The key uses `auto-mode:<session>:<first 12 hex digits>`.
-  `rca.py fixed` uses this key to retire the alert.
-  `reviewed_waits()` reviews the clause with the alert title and action.
-  The `waits_review_seconds` setting gives the review 30 seconds by default.
-  The send keeps the clause if the review approves it or flags only the fixed title or header.
-  Otherwise, the send omits the clause and prints the reason to stderr.
-  If review is off, the send uses the clause as given.
   `send.py --help` lists the templates in `SESSION_TEMPLATES`.
-  The help for `auto_mode.refused` gives the send rule.
-  Apply that rule before sending.
 - After `parse()` renders a registered text, it refuses the run when `action_conflicts()` gives a reason: `<id> gives a second action: <reasons>`. A template value cannot add a second action. Registered texts other than agent-written ids are sent as rendered and skip live review when approved (2026-10-23: a `waits` value told the user to type `! kill …` in a second session).
 - For a Go request, the item's producer first runs
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
@@ -587,6 +747,9 @@ New escalate holds retain their registered template and values.
   - `render(id, **values)` and `render_entry(entry, values) -> RenderedPush`. An unknown id, a missing value or an extra value raises `ValueError`.
   - `user_send_argv(rendered, *, sender, machine, priority, timeout)` builds the `send.py --to user --from … --need … --text-id … --value …` argv. User-send wrappers take a rendered push, never a string.
   - `fingerprint(entry)` is the sha256 over the templates and every example's values and filled text.
+  - An example stores no agent name (List 3021). Each value that names an agent (session, unit, producer, owner, agent, holder, an agent sender, a tab name) holds the marker `push_texts.SAMPLE_AGENT`. The fingerprint covers the marker, so a new duty holder or a rename ends no approval.
+    `push_samples.example_values(example)` puts in the current name of the `sample-alert-message-agent` duty holder. `review.py texts`, `texts --ask` and `show` use it.
+    With no holder, `show`, `texts` and `texts --ask` exit 2 before any review with: "No showrunner holds sample-alert-message-agent, so the examples have no agent name. Run: agents duty move sample-alert-message-agent --to <showrunner>".
   - `listing(entries)` gives one line per entry, sorted by id: the id in one column, then its purpose. `shown(entry)` gives the entry's purpose, its template with the `{placeholders}` (Title, Session, Action, body, as the phone lays them out) and its first example filled through `render_entry`. `review.py list` and `review.py show <id>` print them with no network and no reviewer; an unknown id prints `No template named <id>.` and the list, and exits 1. `/nate`, `/nate help` and `/nate usage` print the `adhoc`, `silence` and `show` lines and then `review.py list`; `/nate show <id>` prints `review.py show <id>` (user request, 2026-10-21).
   - `REVIEWED_FILE` and `catalog()`, which loads `push_catalog.ENTRIES` and checks for unique ids and named examples.
 - `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{disk_low,gpu_stopped,ups_battery,ups_shutdown}`.
@@ -616,13 +779,6 @@ New escalate holds retain their registered template and values.
   The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
   Both push texts use sender `nightly` and need `note`.
   The gate reads `nightly_result_push` from `gate.conf` before it sends either push. Use `off` to disable the gate's pushes.
-- `auto_mode.refused` has need `decision`. Auto mode refuses commands; the session continues its other work.
-  Title: `{sender}: {session} {noun} refused`. The first body line is `Session: {session}`.
-  Action: `On {machine}, in the {session} pane, type: Go: run the refused {noun}`.
-  The body starts `Auto mode refused {action} in the {session} session.{waits_line}`.
-  Each refused command has its own line. Two paragraphs follow:
-  `Go: the session runs {this} {noun} now, and auto mode can refuse {this} {noun} again.`
-  `Allow rule: auto mode lets {this} {noun} run from then on.{rule_line}`.
 - The user approved `session.needs_go` on 2026-11-24. Its need is `decision`.
   The title is `{session} waits for your go`.
   The text shows `Session: {session}` and `Action: Press Go on List item {item}: {what}` above the standard footer.
@@ -678,7 +834,9 @@ Each receiver-rate flood also has one owner notice.
 The guard sends no phone push.
 Reading saved state drops old phone notices, regardless of their delivery status.
 Completed owner notices stay through the active episode.
-Exit 0 with `SENT:` proves delivery; durable `QUEUED:` or `KEPT:` owns its queued copy.
+Exit 0 with `SENT:` proves delivery. `QUEUED:` means the queue holds a copy.
+`KEPT:` means Send saved a copy for a batch, a pause, a retry or a reader notice.
+This does not confirm delivery to the original recipient.
 Abnormal termination, empty success and `SKIPPED:` remain unknown and retry until confirmed or the configured age limit.
 `notice_max_age_seconds` sets that limit to 86400 seconds after notice creation.
 Unfinished entries survive episode expiry and keep an inactive sender record alive.
@@ -744,7 +902,7 @@ The `start` and `fixed` commands send no follow-up push.
   `tell_owner()` waits for `send(argv)` and records the UTC time, key and outcome in `owner.log`.
   A new case starts with `owner_told=false`.
   It sets `owner_told=true` only after successful delivery.
-  The watcher and the auto-mode refusal send defer owner delivery to the next concurrent RCA batch.
+  The watcher and the auto-mode refusal record defer owner delivery to the next concurrent RCA batch.
   The batch shares the time that remains in the 110-second tick budget.
   The outer watchdog allows 120 seconds.
   Failed and timed-out owner notices remain pending for the next pass.
@@ -771,7 +929,7 @@ The `start` and `fixed` commands send no follow-up push.
     The action tells the user to open the unit's herdr tab and answer its prompt.
     The body shows the request in one line.
   - `stall_watch.py`: after a 60-second prompt wait, its owner receives the unit, machine and request first. The saved `told` mark stops repeated owner notices. The prompt start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf` determines user escalation, even if owner delivery keeps failing. Missing or invalid grace is reported and uses zero grace. A prompt that clears before that deadline sends no push. A prompt alert's `Delivery` carries an `rca.Report` (`prompt_report()`: the unit, the machine, kind `prompt`, the pending Bash call's command or else the pending tool's name, the session's transcript, the showrunner staff name, `stopped` (the wait's start), source `stall-watch` and key `stall-watch:prompt:<showrunner name>:<unit>`). `send_all()` immediately saves a successful alert's `alerted` flag and its report as `case_pending` in the prompt state. After the batch, `retry_cases()` attempts each pending case and clears its report only when the case opened or joined. A failed case retries on later ticks without another alert. When the prompt clears, its alert is retired as usual; successful retirement atomically moves a prompt with a pending case to `<report hash>.case.json` in the same stall-watch state directory. This saved snapshot is solely a case obligation, so a new prompt starts its own wait and can alert while the old case still fails. `retry_cases()` also reads these case files and removes each only after its case opened or joined. With no pending case, retirement deletes the prompt state. Failed alerts still retry with the same alert key.
-  - `send.py`: when a local `auto_mode.refused` push ends `sent` or `kept` (silence on), `send()` opens a case with `refusal_report()`: the `session` value (the session with refused commands, not the sender), the `machine` value, kind `auto_mode`, each `--value command=` as given (`Options.commands`, not cut), the waits sentence the alert showed (`""` when the review dropped it), and the alert's sender and key. It defers owner delivery to the next `rca.remind()` pass, so completing the refusal send does not wait for the owner. It gives no transcript, so rca.py finds that session's transcript by the `session` value. A held, replaced, refused or failed push opens no case. `auto_mode.refused` takes no `--machine`, so no remote send opens one.
+  - `send.py`: for each local `auto_mode.refused` record, `send()` opens a case with `refusal_report()` before the alert switch and any push: the `session` value (the session with refused commands, not the sender), the `machine` value, kind `auto_mode`, each `--value command=` as given (`Options.commands`, not cut), the `waits` sentence, and the sender. No alert went out, so the case has no alert key and `rca.py fixed` retires nothing. It defers owner delivery to the next `rca.remind()` pass, so the record does not wait for the owner. It gives no transcript, so rca.py finds that session's transcript by the `session` value. `auto_mode.refused` takes no `--machine`, so no remote send opens one.
 
 ### Question review in showrunner replies
 

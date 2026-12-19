@@ -16,7 +16,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from typing import BinaryIO, cast, override
+from typing import BinaryIO, Literal, cast, override
 import unittest
 from unittest import mock
 
@@ -32,6 +32,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.lib import conf, conf_reads
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
+from scripts.production import duty_alert
 from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
 
 
@@ -339,6 +340,14 @@ class AwsImageStorageTests(PageCostFixture):
         _ = self.enterContext(mock.patch.object(aws_reads, 'send_notice', return_value=True))
         _ = self.enterContext(mock.patch.object(aws_reads, '_live_state_directory', return_value=self.state))
 
+    def test_cli_selects_the_notice_sender(self) -> None:
+        for options, sender in (([], None), (['--notice-route=private'], None),
+                                (['--notice-route=live'], aws_reads.send_notice)):
+            with (self.subTest(options=options),
+                  mock.patch.object(aws_page, 'publish_configured', return_value=0) as publish):
+                _ = aws_page.main(['publish', '--quiet', *options])
+            publish.assert_called_once_with(notice_sender=sender)
+
     def fixture_images(self, *, failing_regions: set[str] | None = None,
                        denied_snapshots: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
         now = ledger_test_support.instant('2026-02-02T12:00:00Z')
@@ -500,30 +509,57 @@ class AwsImageStorageTests(PageCostFixture):
         page_folder = self.root / 'page'
         notices: list[tuple[str, str]] = []
 
-        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> aws_reads.NoticeResult:
             notices.append((key, message))
-            return True
+            return "sent"
 
         with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
-            page = aws_page.publish(self.state, now, page_folder, settings_path=self.settings, image_api=api).read_text()
+            page = aws_page.publish(self.state, now, page_folder, settings_path=self.settings, image_api=api,
+                                    notice_sender=send).read_text()
             self.assertIn('Image storage read failed: missing permission (ec2:DescribeSnapshots).', page)
             self.assertNotIn('Private diagnostic', page)
             self.assertEqual(len(notices), 1)
             key, message = notices[0]
             self.assertEqual(message,
-                'Image storage read in us-east-2 failed: missing permission (ec2:DescribeSnapshots).')
-            _ = aws_page.publish(self.state, now + 1, page_folder, settings_path=self.settings, image_api=api)
+                'Image storage read in us-east-2 failed: missing permission (UnauthorizedOperation, ec2:DescribeSnapshots).')
+            _ = aws_page.publish(self.state, now + 1, page_folder, settings_path=self.settings, image_api=api, notice_sender=send)
         self.assertEqual(len(notices), 1)
 
         # A new publisher uses the same saved outage.
         restarted = AwsCli(api.profile, api.region, api.timeout_s, api.execute)
         with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
-            _ = aws_page.publish(self.state, now + 2, self.root / 'restart', settings_path=self.settings, image_api=restarted)
+            _ = aws_page.publish(self.state, now + 2, self.root / 'restart', settings_path=self.settings, image_api=restarted,
+                                 notice_sender=send)
             self.assertEqual(len(notices), 1)
             denied.clear()
-            _ = aws_page.publish(self.state, now + 3, page_folder, settings_path=self.settings, image_api=restarted)
-            _ = aws_page.publish(self.state, now + 4, page_folder, settings_path=self.settings, image_api=restarted)
+            _ = aws_page.publish(self.state, now + 3, page_folder, settings_path=self.settings, image_api=restarted,
+                                 notice_sender=send)
+            _ = aws_page.publish(self.state, now + 4, page_folder, settings_path=self.settings, image_api=restarted,
+                                 notice_sender=send)
         self.assertEqual(notices[1:], [(key + ':clear', 'Image storage read in us-east-2 works again.')])
+
+    def test_default_publication_records_safe_failures_at_the_apparent_live_path(self) -> None:
+        now, api, _ = self.fixture_images(failing_regions=set(), denied_snapshots={'us-east-2'})
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            if arguments[4] == 'eu-west-1':
+                raise ValueError('Private fixture text')
+            return api.execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+
+        with (mock.patch.object(aws_reads, 'send_notice', side_effect=AssertionError('Live sender called')) as send,
+              mock.patch.object(duty_alert, 'configured', side_effect=AssertionError('Live duty read')) as route):
+            _ = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings,
+                                 image_api=AwsCli(api.profile, api.region, api.timeout_s, execute))
+        send.assert_not_called()
+        route.assert_not_called()
+        saved = (self.state / aws_reads.STATE_NAME).read_text()
+        self.assertNotIn('Private fixture text', saved)
+        self.assertNotIn('Private diagnostic', saved)
+        self.assertIn('missing permission (UnauthorizedOperation, ec2:DescribeSnapshots)', saved)
+        self.assertIn('other (ValueError)', saved)
+        state = ledger.mapping(cast(object, json.loads(saved)))
+        self.assertEqual(state['notices'], {})
 
     def test_an_outage_in_all_eleven_regions_sends_one_notice_and_one_recovery(self) -> None:
         regions = ('us-east-2', 'us-west-2', 'eu-north-1', 'eu-south-2', 'us-east-1', 'us-west-1',
@@ -534,15 +570,15 @@ class AwsImageStorageTests(PageCostFixture):
         folder = self.root / 'page'
         notices: list[str] = []
 
-        def send(_key: str, message: str, _settings: conf.ConfigRead) -> bool:
+        def send(_key: str, message: str, _settings: conf.ConfigRead) -> aws_reads.NoticeResult:
             with exclusive(folder / '.aws-page.lock', wait=False) as access:
                 self.assertIs(access, LockResult.ACQUIRED)
             notices.append(message)
-            return True
+            return "sent"
 
         def publish(at: int, *, force: bool = False) -> None:
             _ = aws_page.publish(self.state, at, folder, settings_path=self.settings,
-                                 image_api=api, force_image_read=force)
+                                 image_api=api, force_image_read=force, notice_sender=send)
 
         with mock.patch.object(aws_reads, 'send_notice', side_effect=send):
             publish(now)
@@ -556,7 +592,7 @@ class AwsImageStorageTests(PageCostFixture):
 
         failure, recovery = (notice.splitlines() for notice in notices)
         self.assertEqual(failure[0], '11 AWS page reads failed.')
-        self.assertCountEqual(failure[1:], [f'Image storage read in {region} failed: other.' for region in regions])
+        self.assertCountEqual(failure[1:], [f'Image storage read in {region} failed: other (AwsUnavailable).' for region in regions])
         self.assertEqual(recovery[0], '11 AWS page reads work again.')
         self.assertCountEqual(recovery[1:], [f'Image storage read in {region} works again.' for region in regions])
 
@@ -628,16 +664,23 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
     observer.observe(button, {attributes: true, attributeFilter: ["disabled"]});
     button.focus();
     button.click();
-    require(button.disabled && !status.hidden, "The read must show its progress.");
+    require(button.disabled && button.textContent === "Reading", "The read must show its progress.");
     button.click();
   });
   const calls = [];
-  let fail = true;
+  let fail = true, partial = true;
   window.fetch = async (path, options) => {
     calls.push([path, options.method || "GET"]);
     if (options.method === "POST") {
       require(String(options.body) === "read_images=now", "The request must name the read action.");
-      return fail ? Response.json({reason: "Fixture read failure"}, {status: 503}) : Response.json({state: "read"});
+      return fail ? Response.json({reason: "Fixture read failure"}, {status: 503}) : Response.json({state: "reading"}, {status: 202});
+    }
+    if (path === "/console/aws/image-read?status=1") {
+      require(button.disabled && button.textContent === "Reading", "Keep Reading until publication.");
+      if (!partial) return Response.json({state: "done", last_read_at: "2026-02-02T12:02:00Z"});
+      require(card.querySelector(".replaced") && stamp.textContent === "Feb 02, 2026, 07:00 EST",
+              "Keep the old rows and time while reading.");
+      return Response.json({state: "failed", last_read_at: "2026-02-02T12:02:00Z", failed_regions: ["eu-west-1"]});
     }
     return new Response(refreshed);
   };
@@ -649,7 +692,10 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
   require(stamp.textContent === "Feb 02, 2026, 07:00 EST", "Keep the saved time on failure.");
   fail = false;
   await click();
-  require(status.hidden && !button.disabled, "Clear the error and enable Read now.");
+  require(!status.hidden && status.textContent === "Read failed in eu-west-1.", "Name the failed region.");
+  partial = false;
+  await click();
+  require(status.hidden && !button.disabled && button.textContent === "Read now", "Clear the error and enable Read now.");
   require(document.activeElement === button, "Keep focus on Read now.");
   require(stamp.textContent === "Feb 02, 2026, 07:02 EST", "Show the new read time.");
   require(!card.querySelector(".replaced"), "Show the new image rows.");
@@ -660,7 +706,10 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
                                                        'returnByValue': True}, session)
         self.assertNotIn('exceptionDetails', result, result)
         self.assertEqual(cast(dict[str, object], result['result'])['value'],
-                         [['/console/aws/image-read', 'POST'], ['/console/aws/image-read', 'POST'], [page.as_posix(), 'GET']])
+                         [['/console/aws/image-read', 'POST'], ['/console/aws/image-read', 'POST'],
+                          ['/console/aws/image-read?status=1', 'GET'], [page.as_posix(), 'GET'],
+                          ['/console/aws/image-read', 'POST'], ['/console/aws/image-read?status=1', 'GET'],
+                          [page.as_posix(), 'GET']])
 
 
 class AwsGpuQuotaSummaryTests(PageCostFixture):
@@ -678,7 +727,8 @@ class AwsGpuQuotaSummaryTests(PageCostFixture):
         reads: dict[str, str | None] = {}
         lines, status = aws_page.snapshot_notices(tables, {region}, reads)
         detail = 'missing permission (servicequotas:GetServiceQuota)'
-        self.assertEqual(reads, {f'Spot price read in {region}': None, f'Standard quota read in {region}': detail})
+        notice_detail = 'missing permission (AccessDeniedException, servicequotas:GetServiceQuota)'
+        self.assertEqual(reads, {f'Spot price read in {region}': None, f'Standard quota read in {region}': notice_detail})
         self.assertEqual(status, {region: f'read failed: {detail}'})
         line, = lines
         self.assertIn(f'Standard quota read failed: {detail}.', line['text'])
@@ -2146,18 +2196,17 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
         recovered = ledger.SpotPlacementSample(replace(request, regions=regions[::-1]), 102, ())
         notices: list[tuple[str, str]] = []
 
-        def send(key: str, message: str, _settings: conf.ConfigRead) -> bool:
+        def send(key: str, message: str, _settings: conf.ConfigRead) -> Literal['sent']:
             notices.append((key, message))
-            return True
+            return 'sent'
 
         def publish_reads(readings: tuple[ledger.SpotPlacementReading, ...]) -> None:
             observed_reads: dict[str, str | None] = {}
             _ = aws_page.placement_score_table(regions, readings, 102, observed_reads=observed_reads)
             aws_reads.record(self.state, observed_reads)
-            aws_reads.deliver(self.state, conf.read(self.settings))
+            aws_reads.deliver(self.state, conf.read(self.settings), notice_sender=send)
 
-        with (mock.patch.object(aws_reads, '_live_state_directory', return_value=self.state),
-              mock.patch.object(aws_reads, 'send_notice', side_effect=send)):
+        with mock.patch.object(aws_reads, '_live_state_directory', return_value=self.state):
             publish_reads((failed,))
             publish_reads((failed, other_sample))
             self.assertEqual(len(notices), 1)
@@ -2165,7 +2214,7 @@ class AwsPagePlacementScoresTests(ledger_test_support.CostFixture):
             publish_reads((failed, other_sample, recovered))
         failure, recovery = notices
         name = 'Spot placement score read (region, all_gate_types, 8 boxes, m7a.8xlarge) in eu-north-1, us-east-2, us-west-2'
-        self.assertEqual(failure[1], f'{name} failed: no credentials.')
+        self.assertEqual(failure[1], f'{name} failed: no credentials (AwsUnavailable).')
         self.assertEqual(recovery, (f'{failure[0]}:clear', f'{name} works again.'))
 
     def test_page_shows_latest_median_count_and_missing_or_stale_scores(self) -> None:

@@ -9,13 +9,27 @@ from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
-from scripts.lib import conf
+from scripts.build_queue.scheduled_runs import NIGHTLY
+from scripts.lib import conf, process_stop
 from scripts.lib.build_steps import TYPE_CHECK_BRANCH, read_step_names
 from scripts.production import nightly_schedule, showrunners
 from scripts.production.gate_modules import GateRefused
 
 
-def git(repo: Path, *arguments: str) -> str:
+TYPE_CHECK_REFUSAL = (
+    f"a full type check runs only in the nightly check ({NIGHTLY}). Run basedpyright on your changed files."
+)
+
+
+def started_by_nightly(pid: int) -> bool:
+    """Read the service name from the process cgroup."""
+    try:
+        return pid > 0 and process_stop.cgroup_path(pid).name == NIGHTLY
+    except OSError:
+        return False
+
+
+def git(repo: Path, *arguments: str, strip_output: bool = True) -> str:
     """Run git with no prompt, so a cold credential fails at once."""
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
                    "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh") + " -oBatchMode=yes"}
@@ -23,7 +37,7 @@ def git(repo: Path, *arguments: str) -> str:
                             capture_output=True, text=True, timeout=300, check=False)
     if result.returncode:
         raise GateRefused(f"nightly git {' '.join(arguments)}: {result.stderr.strip()}")
-    return result.stdout.strip()
+    return result.stdout.strip() if strip_output else result.stdout
 
 
 def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]], *, result_id: str = "") -> bool:

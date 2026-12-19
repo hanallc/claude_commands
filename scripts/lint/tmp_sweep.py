@@ -8,21 +8,20 @@ them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
 which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) or more ago.
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
 It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
-A list with rows from the nightly call goes to the staff row that holds the
-scratch-folder-cleaner duty, at most once in NOTICE_INTERVAL_SECONDS (20 hours). That unit removes the folders of ended sessions by
-docs/as-built/removal-by-hand.md. Folders of a running session stay.
+The published list goes into nate's approval of each kind (List 2858). sweep.row_kind gives
+its rows the kind `scratch`, and the dataclass code rows the kind `dataclass-code`.
+The sweep sends no notice and asks nobody. Nobody removes a listed entry by hand.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
 For hand cleanup use `tmp_sweep.py --plan <new-plan.json>` first; it lists every
 candidate with keep/remove and a reason, writes the plan, and removes nothing.
 This diagnostic plan requires evidence that the work ended.
-Review the removal_guard.py list before manual removal.
 The timed sweep keeps top-level /tmp/claude entries and direct unit/delegate run
 folders without that end evidence until nothing in them changed for 7 days.
 Files and links at the top level also wait 7 days. Tempfile-named entries and
 invoke/verify logs keep their existing rules. Every process and ownership check
 still applies; the log distinguishes an ended owner from the 7-day fallback.
 The timed sweep checks the startup hook's dataclass code cache (scripts/lib/python_startup/sitecustomize.py).
-It lists an entry for vetted manual removal after lint.conf `dataclass_code_days` days without a change.
+It lists an entry after lint.conf `dataclass_code_days` days without a change.
 
 An entry is one top-level file, folder or link under a root: /tmp/claude,
 /tmp/claude/delegate, /tmp/claude/unit, or a -<project>/ folder of each /tmp/claude-<uid>
@@ -63,8 +62,9 @@ detached_runs/*.json records. Empty detached_runs files are not records. Pending
 A live or paused worker thread keeps its session temp parent. The sweep checks old temp entries inside it.
 An unreadable worker record keeps scratch entries and top-level /tmp/claude entries, and names
 the record in the log. Before the sweep lists an idle entry, a git check searches
-three folder levels without following links. Uncommitted work, a stash, commits absent from remote
-and clone-source refs, or a failed git check keep it. Git commands have a timeout and never fetch.
+three folder levels without following links. A dirty work tree, a stash, or a failed Git check keeps the entry.
+Every own commit must be reachable from the main branch of a named remote, or master if that remote has no main.
+For a file remote, use the source branch. Git commands have a timeout and never fetch.
 Timed and manual cleanup use the same checks. The roots stay.
 Staff records each director's open run.
 A run also stays when its ownership record identifies a running director.
@@ -74,7 +74,7 @@ The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in it
 A live session keeps smaller entries there. Reads do not change mtime.
 A listed session folder entry idle for tmp_sweep.task_idle_seconds names its List 748 tier and session id
 in its row: tier A is the folder of an ended session, tier B is an entry in a live session's scratchpad,
-and a clone row has Git inside (the git check already found all its work on a remote).
+and a clone row has Git inside (the Git check found all its work on a main branch).
 Tier B rows need nate's separate yes. The rows stay review only.
 The sweep keeps entries when it cannot read the session record or the entry.
 A change review verdict ends the scratch task and keeps its folder for vetted manual removal.
@@ -114,7 +114,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
-from scripts.lib import build_folders, conf, copy_record, removal_guard, scratch, unit_runs
+from scripts.lib import build_folders, conf, copy_record, git_files, removal_guard, scratch, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
 from scripts.lib.scratch import delete_sweep_tree
@@ -134,10 +134,6 @@ GIB = 1 << 30
 HOUR_SECONDS = 3600
 IDLE_SECONDS = 4 * HOUR_SECONDS
 RUN_INTERVAL_SECONDS = HOUR_SECONDS
-# Daily cleaner notice (List 749). A daily timer can start a little early, so the wait is less than a full day.
-NOTICE_INTERVAL_SECONDS = 20 * HOUR_SECONDS
-SCRATCH_CLEANER = "scratch-folder-cleaner"
-CLEANER_SENDER = "scratch sweep"
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
@@ -212,7 +208,6 @@ DELETED_SUFFIX = " (deleted)"
 STATE_ENV = SWEEP_STATE_ENV
 LOG_NAME = "tmp-sweep.jsonl"
 STAMP_NAME = "tmp-sweep.stamp"
-NOTICE_STAMP_NAME = "tmp-sweep-notice.stamp"
 TARGET_DELETES_NAME = "target-deletes.json"
 DRY_RUN_FLAG = "--dry-run"
 
@@ -246,7 +241,7 @@ TASK_REREAD_SECONDS = 0.01
 DESCRIPTOR_READS = 3
 
 
-class DeletedEntry(TypedDict):
+class ReviewEntry(TypedDict):
     path: str
     gib: float
     last_change: str
@@ -261,8 +256,8 @@ class FailedEntry(TypedDict):
 class RunRecord(TypedDict):
     at: str
     dry_run: bool
-    freed_gib: float
-    deleted: list[DeletedEntry]
+    review_gib: float
+    review: list[ReviewEntry]
     failed: list[FailedEntry]
     kept: dict[str, int]
     kept_paths: dict[str, list[str]]
@@ -308,6 +303,11 @@ class Roots:
         unreadable_copies: Callable[[Path, OSError], None] = report_unreadable_copy_folder,
     ) -> Iterator[os.DirEntry[str]]:
         """The entries of root the sweep judges, without retaining the directory."""
+        build = copy_record.build_root()
+        resolved = Path(root).resolve()
+        archive = build_folders.archive_root()
+        if build_folders.archive_path(resolved, build, archive):
+            return
         if root in self.copies:
             for pair in scratch.legacy_copy_pairs(Path(root), unreadable=unreadable_copies):
                 for entry in listing(str(pair), unreadable=unreadable_copies):
@@ -318,12 +318,12 @@ class Roots:
                         if isinstance(removal, (copy_record.Registered, scratch.StaleRemoval)) or (
                                 isinstance(removal, copy_record.NotRegistered) and not os.path.lexists(entry.path)):
                             continue
-                    if not scratch.protected_build_path(path):
+                    if not scratch.protected_build_path(path, archive):
                         yield entry
             return
-        in_build_root = Path(root).resolve().is_relative_to(copy_record.build_root())
+        in_build_root = resolved.is_relative_to(build)
         for entry in listing(root):
-            if in_build_root and scratch.protected_build_path(Path(entry.path)):
+            if in_build_root and scratch.protected_build_path(Path(entry.path), archive):
                 continue
             if root in self.memory and not judged_memory(entry):
                 continue
@@ -405,11 +405,10 @@ class Roots:
 
 @dataclass
 class Sweep:
-    deleted: list[DeletedEntry] = field(default_factory=list)
+    review: list[ReviewEntry] = field(default_factory=list)
     failed: list[FailedEntry] = field(default_factory=list)
     kept: dict[str, list[str]] = field(default_factory=dict)
-    freed: int = 0
-    dataclass_code_removed: int = 0
+    review_bytes: int = 0
 
     def keep(self, path: str, reason: str) -> None:
         self.kept.setdefault(reason, []).append(path)
@@ -1491,54 +1490,108 @@ class GitWork(Enum):
     UNREADABLE = UNREADABLE
 
 
-def checked_git(repo: Path, *arguments: str) -> str:
+def checked_git(repo: Path, *arguments: str, source_objects: tuple[str, ...] = ()) -> str:
     """Read git state without optional locks or a network request."""
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True,
-                            check=False, timeout=GIT_TIMEOUT_SECONDS,
-                            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"})
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+    if source_objects:
+        # Git accepts quoted paths in the alternate object directory list.
+        paths = ['"' + path.replace('\\', '\\\\').replace('"', '\\"') + '"' for path in source_objects]
+        if existing := environment.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+            paths.append(existing)
+        environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(paths)
+    result = subprocess.run(["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "-C", str(repo), *arguments],
+                            capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS, env=environment)
     if result.returncode:
         raise ValueError(f"{repo}: git {arguments[0]} failed")
-    return result.stdout
+    return os.fsdecode(result.stdout)
+
+
+def git_refs(repo: Path, *prefixes: str) -> dict[str, str]:
+    rows = checked_git(repo, "for-each-ref", "--format=%(refname) %(objectname)", *prefixes)
+    refs: dict[str, str] = {}
+    for row in rows.split("\n")[:-1]:
+        ref, oid = row.split(" ", 1)
+        refs[ref] = oid
+    return refs
+
+
+class RemoteHistory(Enum):
+    TRACKING_REFS = "use remote tracking refs"
+
+
+def local_git_source(repo: Path, url: str) -> Path | RemoteHistory:
+    """Resolve a file remote or use tracking refs for a network remote."""
+    if url.startswith("file://"):
+        parsed = urlparse(url)
+        if parsed.netloc not in ("", "localhost"):
+            return RemoteHistory.TRACKING_REFS
+        url = unquote(parsed.path)
+    elif ":" in url and not os.path.isabs(url):
+        return RemoteHistory.TRACKING_REFS
+    return repo / url
+
+
+def main_tip(refs: dict[str, str], prefix: str) -> str:
+    """Give the main tip, or the master tip when main is absent."""
+    return refs.get(prefix + "main", refs.get(prefix + "master", ""))
 
 
 def repo_git_work(repo: Path) -> GitWork:
-    if checked_git(repo, "status", "--porcelain", "--untracked-files=all").strip():
+    """Check for a clean work tree, no stash, and all own commits on a remote main branch."""
+    head_path = git_files.at(repo).git_dir / "HEAD"
+    try:
+        fd = os.open(head_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return GitWork.UNREADABLE
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return GitWork.UNREADABLE
+        head = stream.read().strip()
+    if checked_git(repo, "rev-parse", "--show-prefix").strip():
+        return GitWork.UNREADABLE
+    if checked_git(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").strip():
         return GitWork.UNSAVED
-    refs = checked_git(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
-    linked = (repo / ".git").is_file()
-    if not linked and any(line.split(" ", 1)[0] == "refs/stash" for line in refs):
+    # Git status can omit changes to paths with these index flags.
+    indexed = checked_git(repo, "ls-files", "-v", "-z")
+    if any(entry and (entry[0].islower() or entry.startswith("S ")) for entry in indexed.split("\0")):
         return GitWork.UNSAVED
-    # An empty repository has no commit to lose. A broken HEAD fails closed below.
-    head = checked_git(repo, "rev-parse", "--git-path", "HEAD").strip()
-    head_path = Path(head) if os.path.isabs(head) else repo / head
-    head_text = head_path.read_text(encoding="utf-8").strip()
-    if not refs and head_text.startswith("ref: "):
-        return GitWork.SAVED
-    sources: list[str] = []
-    source_tags: set[str] = set()
-    for remote in checked_git(repo, "remote").splitlines():
-        url = checked_git(repo, "remote", "get-url", remote).strip()
-        if url.startswith("file://"):
-            parsed = urlparse(url)
-            if parsed.netloc not in ("", "localhost"):
-                continue
-            url = unquote(parsed.path)
-        elif ":" in url and not os.path.isabs(url):
+    refs = git_refs(repo)
+    if "refs/stash" in refs:
+        return GitWork.UNSAVED
+    # Git cannot list an unborn HEAD. An empty branch has no commit to check.
+    unborn = head.startswith("ref: refs/heads/") and head.removeprefix("ref: ") not in refs
+    tips = [] if unborn else ["HEAD"]
+    tips.extend(ref for ref in refs if ref.startswith("refs/heads/"))
+    own_tags = {ref: oid for ref, oid in refs.items() if ref.startswith("refs/tags/")}
+    source_objects: list[str] = []
+    main: list[str] = []
+    for remote in checked_git(repo, "remote").split("\n")[:-1]:
+        url = checked_git(repo, "remote", "get-url", remote).rstrip("\n")
+        source = local_git_source(repo, url)
+        if isinstance(source, RemoteHistory):
+            if tip := main_tip(refs, f"refs/remotes/{remote}/"):
+                main.append(tip)
             continue
-        source = Path(url) if os.path.isabs(url) else repo / url
-        sources.extend(checked_git(source, "for-each-ref", "--format=%(objectname)", "refs/heads/").splitlines())
-        source_tags.update(checked_git(source, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags/").splitlines())
-    # A tag that a local source holds with the same object is the source's copy, not work of the clone.
-    own_tags = [line.split(" ", 1)[0] for line in refs
-                if line.startswith("refs/tags/") and line not in source_tags]
-    tips = ["HEAD"] if linked else ["HEAD", "--branches", *own_tags]
-    remaining = checked_git(repo, "-c", "core.alternateRefsPrefixes=refs/heads/", "rev-list", "-n1",
-                            *tips, "--not", "--remotes", "--alternate-refs", *sources)
+        if checked_git(source, "rev-parse", "--show-prefix").strip():
+            return GitWork.UNREADABLE
+        source_refs = git_refs(source, "refs/heads/main", "refs/heads/master", "refs/tags/")
+        if tip := main_tip(source_refs, "refs/heads/"):
+            main.append(tip)
+            # The source can have commits that the clone has not fetched.
+            source_objects.append(checked_git(source, "rev-parse", "--path-format=absolute", "--git-path",
+                                              "objects").rstrip("\n"))
+        for ref, oid in source_refs.items():
+            if ref in own_tags and own_tags[ref] == oid:
+                del own_tags[ref]
+    tips.extend(own_tags)
+    if not tips:
+        return GitWork.SAVED
+    remaining = checked_git(repo, "rev-list", "-n1", *tips, "--not", *main, source_objects=tuple(source_objects))
     return GitWork.UNSAVED if remaining.strip() else GitWork.SAVED
 
 
 def git_work(path: Path, depth: int = GIT_DEPTH, *, verified_repos: tuple[Path, ...] = ()) -> GitWork:
-    """Check all worktrees down to a fixed depth. Never follow links."""
+    """Check that each worktree down to a fixed depth has its work on a main branch. Skip links."""
     try:
         if path.is_symlink() or not path.is_dir():
             return GitWork.SAVED
@@ -1884,8 +1937,8 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
         except OSError as error:
             result.failed.append(FailedEntry(path=entry.path, error=str(error)))
             continue
-        result.freed += entry.size
-        result.deleted.append(DeletedEntry(path=entry.path, gib=round(entry.size / GIB, 3),
+        result.review_bytes += entry.size
+        result.review.append(ReviewEntry(path=entry.path, gib=round(entry.size / GIB, 3),
                                            last_change=when(entry.newest), reason=entry.reason))
     return result
 
@@ -1895,6 +1948,15 @@ def prune_dataclass_code(root: str, now: float, days: int, result: Sweep, *,
     """List expired dataclass code entries."""
     if not dataclass_code_usable(root, os.getuid()):
         return 0
+    archive = build_folders.archive_root()
+    cache = Path(root).resolve()
+    if build_folders.archive_path(cache, archive.parent, archive):
+        return 0
+    # Only a matching component can name the archive under a different build root.
+    if any(part.casefold() == archive.name.casefold() for part in cache.parts):
+        settings = conf.read_or_repository("build_folders", missing_keys_from_repository=True)
+        if build_folders.archive_path(cache, build_folders.build_root(settings=settings).resolve(), archive):
+            return 0
     count = 0
     for tag in listing(root):
         if not tag.is_dir(follow_symlinks=False) or not re.fullmatch(r"cpython-[0-9]+[a-z]*", tag.name):
@@ -2109,8 +2171,8 @@ def record(result: Sweep, dry_run: bool, now: float, *,
     return RunRecord(
         at=datetime.fromtimestamp(now, user_zone()).isoformat(timespec="seconds"),
         dry_run=dry_run,
-        freed_gib=round(result.freed / GIB, 3),
-        deleted=result.deleted,
+        review_gib=round(result.review_bytes / GIB, 3),
+        review=result.review,
         failed=result.failed,
         kept={reason: len(paths) for reason, paths in sorted(result.kept.items())},
         kept_paths={reason: sorted(paths)[:sample] for reason, paths in sorted(result.kept.items())
@@ -2167,10 +2229,10 @@ def logged_at(line: str) -> float:
         return 0.0
 
 
-def summary(result: Sweep, dry_run: bool) -> str:
-    verb = "review" if dry_run else "deleted"
+def summary(result: Sweep) -> str:
+    """The sweep removes nothing. It lists entries for review."""
     kept = "; ".join(f"{reason} {len(paths)}" for reason, paths in sorted(result.kept.items()))
-    return (f"tmp sweep: {verb} {len(result.deleted)} entries ({result.freed / GIB:.1f} GiB),"
+    return (f"tmp sweep: review {len(result.review)} entries ({result.review_bytes / GIB:.1f} GiB),"
             + f" kept {sum(len(paths) for paths in result.kept.values())}: {kept or 'none'}")
 
 
@@ -2235,8 +2297,8 @@ def remove_expired_nextest_logs(root: Path, now: float, dry_run: bool, result: S
                 result.failed.append(FailedEntry(path=path, error=str(error)))
                 continue
             size = info.st_blocks * 512
-            result.freed += size
-            result.deleted.append(DeletedEntry(path=path, gib=round(size / GIB, 3),
+            result.review_bytes += size
+            result.review.append(ReviewEntry(path=path, gib=round(size / GIB, 3),
                 last_change=when(info.st_mtime), reason="expired Mac nextest log"))
     except (OSError, conf.Unusable) as error:
         result.failed.append(FailedEntry(path=str(root), error=str(error)))
@@ -2244,48 +2306,11 @@ def remove_expired_nextest_logs(root: Path, now: float, dry_run: bool, result: S
         os.close(folder)
 
 
-def scratch_cleaners() -> tuple[tuple[str, ...], list[FailedEntry]]:
-    """Name the staff row that holds the scratch-folder-cleaner duty."""
-    from scripts.production import staff
-
-    try:
-        holder = staff.duty_holder(staff.local_snapshot(), staff.Duty.SCRATCH_FOLDER_CLEANER)
-    except staff.StaffRefused as error:
-        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error=str(error))]
-    if isinstance(holder, staff.NoDutyHolder):
-        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error="no staff row holds the duty")]
-    return (holder.name,), []
-
-
-def notify_scratch_cleaners(listing: Path, count: int, lint_settings: conf.ConfigRead) -> list[FailedEntry]:
-    """Send the daily removal list to each scratch-folder-cleaner holder (List 749)."""
-    from scripts.message import send_budget, session_send
-
-    try:
-        holders, failed = scratch_cleaners()
-    except OSError as error:
-        return [FailedEntry(path=f"{SCRATCH_CLEANER} holders", error=str(error))]
-    text = (f"The daily scratch sweep listed {count} entries for review: {listing}. "
-            "Remove the folders of ended sessions by docs/as-built/removal-by-hand.md. "
-            "Folders of a running session stay.")
-    for name in holders:
-        try:
-            _ = subprocess.run(session_send.session_send_argv(name, sender=CLEANER_SENDER, lint_settings=lint_settings, urgent=False),
-                               input=text, check=True, capture_output=True, text=True, timeout=send_budget.seconds())
-        except (OSError, subprocess.SubprocessError) as error:
-            failed.append(FailedEntry(path=f"{SCRATCH_CLEANER} notice to {name}", error=" ".join(str(error).splitlines())))
-    return failed
-
-
 def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, proc: str = PROC_DIR, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    notify_cleaners: bool = False,
 ) -> int:
-    """Print the assessment and publish the removal list.
-
-    With notify_cleaners, a list with rows goes to each scratch-folder-cleaner holder.
-    """
+    """Print the assessment and publish the removal list. Send no notice."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     moment = time.time() if now is None else now
@@ -2307,15 +2332,13 @@ def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, pro
         try:
             listing = plan.publish()
             print(f"removal list: {listing}")
-            if notify_cleaners and plan.rows:
-                result.failed.extend(notify_scratch_cleaners(listing, len(plan.rows), lint_settings))
         except OSError as error:
             result.failed.append(FailedEntry(path="removal list", error=str(error)))
-    for entry in result.deleted:
+    for entry in result.review:
         print(f"tmp sweep: review {entry['path']} ({entry['gib']:.1f} GiB), last changed {entry['last_change']}")
     for failure in result.failed:
         print(f"tmp sweep: could not assess {failure['path']}: {failure['error']}", file=sys.stderr)
-    print(summary(result, True))
+    print(summary(result))
     return int(bool(result.failed))
 
 
@@ -2341,26 +2364,17 @@ SweepAssessment = CompletedSweepAssessment | SkippedSweepAssessment
 def run_if_due(dry_run: bool, now: float | None = None, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    notify_cleaners: bool = False,
 ) -> SweepAssessment:
-    """Assess only a due sweep. Move the stamps before the attempt.
-
-    The sweep is due each RUN_INTERVAL_SECONDS. A cleaner notice is due each NOTICE_INTERVAL_SECONDS,
-    and a due notice runs the sweep even when the sweep stamp is new.
-    """
+    """Assess only a due sweep: one each RUN_INTERVAL_SECONDS. Move the stamp before the attempt."""
     moment = time.time() if now is None else now
     stamp = state_dir() / STAMP_NAME
-    notice_stamp = state_dir() / NOTICE_STAMP_NAME
-    notify = notify_cleaners and not stamp_is_recent(notice_stamp, moment, NOTICE_INTERVAL_SECONDS)
-    if not notify and stamp_is_recent(stamp, moment, RUN_INTERVAL_SECONDS):
+    if stamp_is_recent(stamp, moment, RUN_INTERVAL_SECONDS):
         return SkippedSweepAssessment()
     if not dry_run:
-        for path in (stamp, notice_stamp) if notify else (stamp,):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
-            os.utime(path, (moment, moment))
-    return CompletedSweepAssessment(run(dry_run, moment, lint_settings=lint_settings, scratch_settings=scratch_settings,
-                                        notify_cleaners=notify))
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        os.utime(stamp, (moment, moment))
+    return CompletedSweepAssessment(run(dry_run, moment, lint_settings=lint_settings, scratch_settings=scratch_settings))
 
 
 def stamp_is_recent(stamp: Path, moment: float, interval: float) -> bool:

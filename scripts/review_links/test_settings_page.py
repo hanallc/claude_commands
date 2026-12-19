@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.agents import remote
-from scripts.lib import conf
+from scripts.lib import conf, zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import console_theme, console_tune, settings_page
+from scripts.review_links import console_theme, console_tune, send_hold, settings_page
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
 from scripts.whoami import github_unlock
@@ -40,11 +43,25 @@ UNLOCK_REFRESH_PROBE = b"""<script>
    }
    return {ok:true,json:async()=>({token:'fixture-token'})};
   };
-  card.querySelector('input[type=range]').value='5';
+  const input=card.querySelector('input[type=range]'), caption=card.querySelector('.setting-slider-now');
+  const tick=card.querySelector('.setting-slider-tick');
+  for(const [value,hidden] of [['12',true],['5',false],['12',true],['5',false]]){
+   input.value=value;
+   input.dispatchEvent(new Event('input',{bubbles:true}));
+   if(caption.hidden!==hidden || !input.getAttribute('aria-describedby').split(' ').includes(caption.id)){
+    failures.push('Show the saved value when it differs from the choice.');
+   }
+   if([tick,caption].some(mark=>(mark.getClientRects().length===0)!==hidden)){
+    failures.push('Hide the tick and caption when the values match.');
+   }
+  }
   go.querySelector('[data-setting-go]').click();
   const saved=new Promise(resolve=>go.addEventListener('setting-saved',resolve,{once:true}));
   go.querySelector('[data-setting-save]').click();
   await saved;
+  if(!tick.hidden || !caption.hidden || caption.textContent!=='Now 5'){
+   failures.push('Hide the tick and caption after Go saves the value.');
+  }
   await new Promise(requestAnimationFrame);
   const date=card.querySelector('.unlock-machines time').dateTime;
   if(requested!=='no-store' || date===originalDate || date!=='2026-12-06'){
@@ -78,6 +95,15 @@ class UndoTimeTests(TestCase):
 
 
 class StudioClosedSwitchTests(TestCase):
+    def test_the_help_only_describes_links_to_closed_items(self) -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        with TemporaryDirectory() as folder, patch.object(settings_page, "unlock_card", return_value=""):
+            page = settings_page.render(Path(folder), config, "token")
+        self.assertNotIn(b"When off, the Studio hides closed items.", page)
+        self.assertIn(b'aria-describedby="studio-closed-help"', page)
+        self.assertIn(b'<span id="studio-closed-help">A link to a closed item in an open item still opens it.</span>',
+                      page)
+
     def test_the_switch_is_off_until_saved_and_a_damaged_file_reads_off(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -131,6 +157,290 @@ class ThemeTests(TestCase):
         self.assertIn(':root[data-theme="contrast"] a{color:var(--accent);text-decoration:underline}', console_theme.TOKENS)
 
 
+class TimeZoneUndoTests(TestCase):
+    def test_a_new_process_reads_the_receipt_and_enforces_its_deadline(self) -> None:
+        before, chosen = "America/New_York", "America/Los_Angeles"
+        saved_at = 10_000_000_000
+        seconds = 10
+        expires = saved_at + int((seconds + send_hold.RELEASE_GRACE_SECONDS) * 1_000_000_000)
+        command = """
+import sys
+import time
+from pathlib import Path
+from unittest.mock import ANY, patch
+from scripts.lib import zone
+from scripts.review_links import send_hold, settings_page
+
+folder, hold, now, before, chosen = sys.argv[1:]
+with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', return_value=int(now)):
+    result = settings_page.undo_zone(Path(folder), hold)
+    if result is send_hold.UndoResult.UNDONE:
+        change.assert_called_once_with(before, report=ANY, expected=chosen, defer=None)
+    else:
+        change.assert_not_called()
+    print(result.value)
+"""
+        for now, expected in ((expires - 1, send_hold.UndoResult.UNDONE),
+                              (expires, send_hold.UndoResult.ALREADY_SENT)):
+            with self.subTest(now=now), TemporaryDirectory() as folder:
+                root = Path(folder)
+                with (patch.object(zone, "change_zone", return_value=zone.ZoneChange(chosen, before, True)),
+                      patch.object(time, "time_ns", return_value=saved_at)):
+                    saved = settings_page.save_zone(root, chosen, seconds)
+                self.assertTrue(saved["hold"])
+                result = subprocess.run([sys.executable, "-c", command, folder, saved["hold"], str(now), before, chosen],
+                                        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected.value)
+
+
+class TimeZoneMenuTests(TestCase):
+    def check_menu(self, probe: bytes, *, current: str = "America/New_York") -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        instant = datetime(2026, 12, 7, 22, 46, tzinfo=timezone.utc)
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"USER_ZONE": current}),
+              patch("scripts.review_links.settings_zone.datetime", new=Mock(now=Mock(return_value=instant))),
+              patch.object(settings_page, "unlock_card", return_value="")):
+            page = settings_page.render(Path(folder), config, "fixture-token")
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+    def test_the_menu_shows_utc_and_one_city_per_old_name(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[];
+ const picker=document.getElementById('time-zone-picker'), clock=picker.querySelector('time');
+ const dubai=/^\d{2}:\d{2} UTC\+04:00$/;
+ if(!dubai.test(clock.textContent)) failures.push('The first clock has the wrong format.');
+ picker.click();
+ if(!dubai.test(clock.textContent)) failures.push('The refreshed clock has the wrong format.');
+ const rows=Array.from(document.querySelectorAll('#time-zone-cities button'));
+ const shown=rows.map(row=>row.dataset.city);
+ for(const name of ['UTC','Kyiv','Kolkata','Buenos Aires','Louisville']){
+  if(shown.filter(city=>city===name).length!==1) failures.push('Expected one row for '+name+'.');
+ }
+ if(shown.includes('Kiev') || shown.includes('Calcutta')) failures.push('The menu has an old city name.');
+ const utc=rows.find(row=>row.dataset.zone==='UTC');
+ const utcTime=utc?.querySelector('time').textContent;
+ if(!/^\d{2}:\d{2} UTC$/.test(utcTime)){
+  failures.push('The UTC clock has the wrong format: '+utcTime);
+ }
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""", current="Asia/Dubai")
+
+    def test_the_row_and_menu_refresh_the_time_with_the_server_labels(self) -> None:
+        self.check_menu(b"""<script>
+(async()=>{
+ const failures=[];
+ const picker=document.getElementById('time-zone-picker');
+ const clocks=[picker,...['America/New_York','America/Los_Angeles'].map(zone=>
+  document.querySelector('#time-zone-cities button[data-zone="'+zone+'"]'))];
+ function check(expected){
+  for(const [index,button] of clocks.entries()){
+   const actual=button.querySelector('time').textContent;
+   if(actual!==expected[index]) failures.push('Expected '+expected[index]+', got '+actual+'.');
+  }
+ }
+ check(['02:46 UTC+04:00','17:46 EST','14:46 PST']);
+ const RealDate=window.Date;
+ window.Date=class extends RealDate{
+  constructor(...values){super(...(values.length ? values : ['2026-12-07T22:49:00Z']));}
+ };
+ picker.click();
+ window.Date=RealDate;
+ check(['02:49 UTC+04:00','17:49 EST','14:49 PST']);
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""", current="Asia/Dubai")
+
+    def test_the_theme_changes_at_the_press_and_a_refused_save_puts_it_back(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  const realFetch=window.fetch;
+  let answer;
+  window.fetch=(url,options)=>{
+   if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
+   return new Promise(resolve=>{answer=resolve;});
+  };
+  const refuse=()=>answer({ok:false,status:400,json:async()=>({reason:'Refused by the fixture.'})});
+  const pressed=()=>document.querySelector('#theme button[aria-pressed=true]').value;
+  const before=pressed(), wanted=before==='dark' ? 'light' : 'dark';
+  document.querySelector('#theme button[value='+wanted+']').click();
+  if(pressed()!==wanted || document.documentElement.dataset.theme!==wanted){
+   failures.push('The theme did not change at the press.');
+  }
+  refuse();
+  for(let frame=0;frame<5;frame++) await new Promise(requestAnimationFrame);
+  if(pressed()!==before) failures.push('A refused theme save did not put the theme back.');
+  if(document.getElementById('theme-error').textContent!=='Not saved: Refused by the fixture.'){
+   failures.push('A refused theme save did not show itself.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
+    def test_city_matches_rank_by_prefix_and_span(self) -> None:
+        self.check_menu(b"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  document.getElementById('time-zone-picker').click();
+  const search=document.getElementById('time-zone-search');
+  function results(query){
+   search.value=query;
+   search.dispatchEvent(new Event('input'));
+   const rows=Array.from(document.querySelectorAll('#time-zone-cities button:not([hidden])'));
+   if(search.getAttribute('aria-activedescendant')!==rows[0]?.id){
+    failures.push('The first match is not active for '+query+'.');
+   }
+   return rows.map(row=>row.dataset.zone);
+  }
+  function before(zones,first,second){
+   if(!zones.includes(first) || zones.indexOf(first)>=zones.indexOf(second)){
+    failures.push(first+' did not rank before '+second+'.');
+   }
+  }
+  const lo=results('lo');
+  before(lo,'Europe/London','America/Los_Angeles');
+  before(lo,'America/Los_Angeles','America/Blanc-Sablon');
+  before(results('yo'),'America/New_York','Asia/Tokyo');
+  before(results('slo'),'Europe/Oslo','America/Blanc-Sablon');
+  if(results('ny')[0]!=='America/New_York') failures.push('New York did not rank first for ny.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
+    def test_undo_does_not_replace_a_queued_slider_change(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[],input=document.querySelector('#undo-time input[type=range]');
+ const realFetch=window.fetch,posts=[];
+ let release;
+ window.fetch=async(url,options)=>{
+  if(String(url).endsWith('/undo')) return {ok:true,json:async()=>({outcome:'undone'})};
+  if(!String(url).endsWith('/console/settings.html')) return realFetch(url,options);
+  const seconds=Number(options.body.get('seconds'));
+  posts.push(seconds);
+  if(posts.length===2) await new Promise(resolve=>{release=resolve;});
+  return {ok:true,json:async()=>({seconds,previous:10,hold:'9'.repeat(24),remaining_seconds:8,processing_seconds:0})};
+ };
+ const move=value=>{
+  input.value=value;
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  input.dispatchEvent(new Event('change',{bubbles:true}));
+ };
+ try{
+  move(4);
+  await new Promise(requestAnimationFrame);
+  const undo=window.top.document.querySelector('[data-send-undo] button');
+  move(6);
+  move(8);
+  undo.click();
+  if(input.value!=='8') failures.push('Undo replaced the queued time.');
+  await new Promise(requestAnimationFrame);
+  release();
+  await new Promise(requestAnimationFrame);
+  if(posts.join()!=='4,6,8' || input.value!=='8') failures.push('The last save lost the queued time.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
+    def test_ordered_city_letters_filter_the_menu_and_enter_chooses_the_first_match(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[], picker=document.getElementById('time-zone-picker');
+ try{
+  let selected=picker.dataset.zone, release, refuse=false;
+  const realFetch=window.fetch;
+  const hold='9'.repeat(24);
+  const label=zone=>zone==='America/Los_Angeles' ? 'PST' : 'EST';
+  window.fetch=async(url,options)=>{
+   if(url==='/send-hold/'+hold+'/undo') return new Promise(resolve=>{release=resolve;});
+   if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
+   if(refuse) return Response.json({reason:'City refused.'},{status:400});
+   const previous=selected;
+   await new Promise(resolve=>{release=resolve;});
+   selected=new URLSearchParams(options.body).get('zone');
+   return {ok:true,json:async()=>({zone:selected,label:label(selected),previous,previous_label:label(previous),
+    hold,remaining_seconds:5,processing_seconds:0})};
+  };
+  picker.click();
+  const search=document.getElementById('time-zone-search');
+  const visible=()=>Array.from(document.querySelectorAll('#time-zone-cities button:not([hidden])'));
+  const filter=value=>{search.value=value; search.dispatchEvent(new Event('input'));};
+  if(document.activeElement!==search) failures.push('The search did not receive focus.');
+  filter('Ls ngls');
+  const first=visible()[0];
+  if(first?.dataset.zone!=='America/Los_Angeles') failures.push('The ordered letters did not match Los Angeles.');
+  if(!/^\d{2}:\d{2}\s+\S+/.test(first?.querySelector('time').textContent)) failures.push('The result has no local time.');
+  filter('zzzzzz');
+  if(visible().length || document.getElementById('time-zone-empty').hidden) failures.push('The list did not clear.');
+  filter('Ls ngls');
+  search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  if(picker.dataset.zone!=='America/Los_Angeles') failures.push('Enter waited for the save.');
+  release();
+  await new Promise(requestAnimationFrame);
+  if(selected!=='America/Los_Angeles' || picker.dataset.zone!==selected) failures.push('Enter did not choose the first city.');
+  if(picker.querySelector('time span:last-child').textContent!=='PST') failures.push('The row did not show PST.');
+  picker.click();
+  filter('nw yrk');
+  visible()[0]?.click();
+  if(picker.dataset.zone!=='America/New_York') failures.push('The city waited for the save.');
+  release();
+  await new Promise(requestAnimationFrame);
+  if(selected!=='America/New_York' || picker.dataset.zone!==selected) failures.push('The city button did not choose its zone.');
+  if(picker.querySelector('time span:last-child').textContent!=='EST') failures.push('The row did not show EST.');
+  const undo=()=>window.top.document.querySelector('[data-send-undo] button[aria-label="Undo time zone change"]');
+  undo().click();
+  if(undo() || picker.dataset.zone!=='America/Los_Angeles') failures.push('Undo waited for the reply.');
+  release(Response.json({reason:'Undo refused.'},{status:409}));
+  await new Promise(requestAnimationFrame);
+  const error=document.getElementById('time-zone-error');
+  if(picker.dataset.zone!=='America/New_York' || error.hidden || !error.textContent.includes('Undo refused.'))
+   failures.push('A failed Undo did not restore the city and show the reason.');
+  refuse=true;
+  picker.click();filter('Ls ngls');visible()[0].click();
+  await new Promise(requestAnimationFrame);
+  if(picker.dataset.zone!=='America/New_York' || error.hidden || !error.textContent.includes('City refused.'))
+   failures.push('A failed save did not restore the city and show the reason.');
+  refuse=false;
+  picker.click();filter('Ls ngls');visible()[0].click();
+  release();
+  await new Promise(requestAnimationFrame);
+  picker.click();filter('nw yrk');visible()[0].click();
+  release();
+  await new Promise(requestAnimationFrame);
+  undo().click();
+  const finishUndo=release;
+  refuse=true;
+  picker.click();filter('Tokyo');visible()[0].click();
+  finishUndo(Response.json({reason:'Undo refused.'},{status:409}));
+  await new Promise(requestAnimationFrame);
+  if(picker.dataset.zone!=='America/New_York') failures.push('Two refusals must keep the saved city.');
+  refuse=false;
+  picker.click();filter('Ls ngls');visible()[0].click();
+  release();
+  await new Promise(requestAnimationFrame);
+  picker.click();filter('nw yrk');visible()[0].click();
+  release();
+  await new Promise(requestAnimationFrame);
+  undo().click();
+  release(Response.json({outcome:'undone'}));
+  await new Promise(requestAnimationFrame);
+  if(picker.dataset.zone!=='America/Los_Angeles' || picker.querySelector('time span:last-child').textContent!=='PST'){
+   failures.push('Undo did not restore Los Angeles and PST.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
+
 class GitHubUnlockCardTests(TestCase):
     def test_the_card_shows_the_days_slider_and_each_machine(self) -> None:
         home = Path(self.enterContext(TemporaryDirectory()))
@@ -155,6 +465,8 @@ class GitHubUnlockCardTests(TestCase):
         assert_shared_switches(self, page)
         card = page.decode()
         self.assertIn('min="1" max="90" step="1" value="12"', card)
+        self.assertIn('class="setting-slider-tick" aria-hidden="true" hidden>', card)
+        self.assertIn('id="github-unlock-days-now" hidden>Now 12</span>', card)
         self.assertIn('data-page="settings" data-key="github_unlock_days"', card)
         self.assertIn(f"({UNLOCK_DAYS} days left)", card)
         self.assertIn("<b>mac</b><span>locked: run <code>github-warmup</code> in a terminal on mac</span>", card)

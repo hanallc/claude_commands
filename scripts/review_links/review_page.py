@@ -6,7 +6,7 @@ import hashlib
 import gzip
 import threading
 import logging
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 import json
 import re
@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from enum import Enum
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -24,6 +24,8 @@ from typing import Literal, NamedTuple, NewType, NotRequired, TypedDict, cast, o
 from urllib.parse import parse_qs, parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
+from scripts.production.list_destination import ListDestination
+from scripts.production import list_records
 from scripts.lib import conf
 from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
@@ -40,6 +42,7 @@ from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
+from scripts.review_links.studio_cache import SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
 from scripts.statusline import rebuild_row
@@ -120,11 +123,11 @@ def review_key(key: ListReviewKey) -> str:
     return key if isinstance(key, str) else key.key
 
 
-def report_review_source(item: ReviewItem) -> ListReportReview | the_list.NoReportScope:
+def report_review_source(item: ReviewItem) -> ListReportReview | list_records.NoReportScope:
     source = item.source
     if isinstance(source, review_items.InvestigationSource) and source.record.submission_scope:
         return ListReportReview(item.key, source.record.submission_scope)
-    return the_list.NoReportScope.NATIVE_RECORD
+    return list_records.NoReportScope.NATIVE_RECORD
 
 
 @dataclass(frozen=True)
@@ -134,18 +137,18 @@ class ListReviewKeys:
     closed: frozenset[ListReviewKey]
 
     @classmethod
-    def for_items(cls, items: Iterable[the_list.ListItem], *, original_question: str | None = None) -> ListReviewKeys:
+    def for_items(cls, items: Iterable[list_records.ListItem], *, original_question: str | None = None) -> ListReviewKeys:
         return cls.for_list_links((item, original_question) for item in items)
 
     @classmethod
-    def for_list_links(cls, rows: Iterable[tuple[the_list.ListItem, str | None]]) -> ListReviewKeys:
+    def for_list_links(cls, rows: Iterable[tuple[list_records.ListItem, str | None]]) -> ListReviewKeys:
         open_keys: set[ListReviewKey] = set()
         closed_keys: set[ListReviewKey] = set()
         for item, original_question in rows:
-            keys = closed_keys if item.state is the_list.ItemState.CLOSED else open_keys
+            keys = closed_keys if item.state is list_records.ItemState.CLOSED else open_keys
             report = item.report
             for key in review_detail_keys(item, original_question=original_question):
-                if (isinstance(report, the_list.ListReport) and report.evidence_key == key
+                if (isinstance(report, list_records.ListReport) and report.evidence_key == key
                         and report.submission_scope and key.startswith('investigation/')):
                     keys.add(ListReportReview(key, report.submission_scope))
                 else:
@@ -484,6 +487,48 @@ def resolve_list_review_rows(records: Mapping[str, ReviewItem], requests: Iterab
 
 
 @dataclass(frozen=True)
+class ReviewSourceWatch:
+    """Keep the stamp checks and the missing sources that share a missing ancestor."""
+    paths: Mapping[Path, FileStamp]
+    below_missing: Mapping[Path, list[Path]]
+
+    @classmethod
+    def from_stamps(cls, stamps: Mapping[Path, FileStamp]) -> ReviewSourceWatch:
+        missing = sorted((path.parts, path) for path, stamp in stamps.items() if stamp == record_store.MISSING_STAMP)
+        paths = dict(stamps)
+        below_missing: dict[Path, list[Path]] = {}
+        if missing:
+            ancestor_parts, ancestor = missing[0]
+            # Sorting path parts keeps every descendant after its ancestor.
+            for parts, path in missing[1:]:
+                if parts[:len(ancestor_parts)] == ancestor_parts:
+                    below_missing.setdefault(ancestor, []).append(path)
+                    del paths[path]
+                else:
+                    ancestor_parts, ancestor = parts, path
+            for ancestor in below_missing:
+                del paths[ancestor]
+        return cls(paths, below_missing)
+
+    def moved(self) -> dict[Path, FileStamp]:
+        moved = {path: now for path, stamp in self.paths.items() if (now := source_stamp(path)) != stamp}
+        for ancestor, descendants in self.below_missing.items():
+            try:
+                now = record_store.file_stamp(ancestor)
+            except OSError:
+                # A failed ancestor check cannot confirm that its descendants are missing.
+                pass
+            else:
+                if now == record_store.MISSING_STAMP:
+                    continue
+                moved[ancestor] = now
+            for path in descendants:
+                if (now := source_stamp(path)) != record_store.MISSING_STAMP:
+                    moved[path] = now
+        return moved
+
+
+@dataclass(frozen=True)
 class ReviewSnapshot:
     """Own the current records, compact index and shell until the next complete update."""
     version: str
@@ -523,6 +568,27 @@ class ReviewSnapshot:
     list_detail_sources: frozenset[Path] = frozenset()
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
+    saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
+
+    def stored_question(self, key: str) -> ReviewItem | None:
+        """Read only the requested closed question. Prefer a current open copy."""
+        if not key.startswith('question/'):
+            return None
+        item = pick_list_review((row for row in self.numbered_reviews if row.key == key), self.members)
+        if item is None or item.state is not ReviewState.DONE:
+            return None
+        return review_items.read_cold_question(item, self.members, self.zone)
+
+    def saved_item_url(self, key: str) -> str:
+        if url := self.saved_links.get(key):
+            return url
+        if record := self.stored_question(key):
+            origin = review_items.submission_origin(record)
+            if isinstance(origin, new_item_dialog.ReviewSubmission):
+                if url := self.saved_links.get('submission/question/' + origin.request_id):
+                    return url
+            return page_frame.STUDIO_PAGE_PATH + '#' + urlencode({'stored-question': key})
+        return ''
 
     def __post_init__(self) -> None:
         # The console passes records to List detail. Keep its lookup on the same publication.
@@ -532,6 +598,10 @@ class ReviewSnapshot:
                 return
             records = records.cards
         object.__setattr__(self, 'records', ReviewCardRecords(records, self.list_detail_records, self.item_targets))
+
+    @cached_property
+    def source_watch(self) -> ReviewSourceWatch:
+        return ReviewSourceWatch.from_stamps(self.source_stamps)
 
     def facts(self) -> dict[str, float | str]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
@@ -619,13 +689,13 @@ class ReviewSnapshot:
         if not keeper or not identity:
             raise LookupError(message)
         try:
-            item = the_list.load(staff.StaffId(keeper), identity)
-        except (FileNotFoundError, the_list.ListError) as error:
+            item = list_records.load(staff.StaffId(keeper), identity)
+        except (FileNotFoundError, list_records.ListError) as error:
             raise LookupError(message) from error
         request = ListReviewKeys.for_items((item,))
         opened = frozenset(k for k in request.open if review_key(k) == key)
         closed = frozenset(k for k in request.closed if review_key(k) == key)
-        if (key.startswith('question/') and item.state is not the_list.ItemState.CLOSED
+        if (key.startswith('question/') and item.state is not list_records.ItemState.CLOSED
                 and any(exchange.source_key == key and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
                         and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
                         for exchange in item.filed_exchanges)):
@@ -658,7 +728,7 @@ class ReviewSnapshot:
         return resolve_list_reviews(
             self.records, request, members=self.members, mode=ListReviewReadMode.FILL_MISSING,
             read=lambda keys: read_requested_list_reviews(
-                root, keys, self.members, self.zone, ReviewSourceStamps(review_save_bug.file_source_failure),
+                root, keys, self.members, self.zone, ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True),
                 record_store.HistoryScope.ALL))
 
     def studio_list_review(self, root: Path, link: ListReviewLink, address: str) -> ReviewItem:
@@ -732,7 +802,7 @@ class ReviewSnapshot:
         if item is card and not list_action and surface is CardSurface.REVIEW:
             return self.body(key, view=view, list_copy=list_copy)
         if card is not None or list_action:
-            sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+            sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
             assets, _ = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
         body = self.render_body(item, assets, view=view, list_copy=list_copy,
                                 list_action=list_action, list_item=list_item)
@@ -754,7 +824,7 @@ class ReviewSnapshot:
             assets, _ = retain_record_assets(item, change_page.DeliveryStatus(root), ReviewSourceStamps())
         if shows_on_review(item):
             raise LookupError('The report is unavailable.')
-        if isinstance(destination := studio_report_destination(item), investigation.ListDestination):
+        if isinstance(destination := studio_report_destination(item), ListDestination):
             raise OpenStudioReport(filed_item_target(destination, self.item_targets).studio_url())
         body = self.render_body(item, assets, view=ReviewBodyView.CARD)
         entry = card_entry(item, self.members, self.names, self.zone)
@@ -777,7 +847,7 @@ class ReviewSnapshot:
             copies = self.read_numbered_list_copy(link, kind, value)
         elif kind in ('proposal', 'efficiency'):
             copies = read_linked_project_records(root, kind, link.key, value, self.members, self.zone,
-                                                 ReviewSourceStamps(review_save_bug.file_source_failure))
+                                                 ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True))
         else:
             copies = read_linked_change_candidates(root, frozenset((link.key,)), self.members, zone=self.zone)
         for item in copies:
@@ -836,7 +906,7 @@ class ReviewSnapshot:
         path = review_items.source_path(item)
         if self.source_stamps.get(path) == source_stamp(path):
             return item
-        sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+        sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
         try:
             current = review_items.read_current(root, item, self.members, sources=sources)
         except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
@@ -851,12 +921,22 @@ class ReviewSnapshot:
         entry = card_entry(item, self.members, self.names, self.zone)
         return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
 
+    @property
+    def body_sources(self) -> ReviewSourceStamps:
+        return ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
                     list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY,
                     list_action: str = '', list_item: str = '',
                     question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                         change_browser.QuestionRouteReading.RESOLVE) -> bytes:
+        if view in (ReviewBodyView.STUDIO_INLINE, ReviewBodyView.STUDIO_QUESTION) or not shows_on_review(item):
+            stage = "Studio details"
+        elif view is ReviewBodyView.LIST_HISTORY or item.state is ReviewState.DONE or item.key not in self.records:
+            stage = "history details"
+        else:
+            stage = "details"
         body = CARD_ERROR
         if view is ReviewBodyView.LIST_HISTORY or item.key not in self.unavailable_cards:
             try:
@@ -865,11 +945,16 @@ class ReviewSnapshot:
                     question_route=question_route, list_copy=list_copy,
                     list_action=list_action, list_item=list_item).encode()
             except Exception as error:
-                review_items.ReviewSourceStamps(review_save_bug.file_source_failure).skipped(review_items.source_path(item), item.id, error)
+                sources = self.body_sources
+                if stage == "details":
+                    sources.failure_reporter = partial(review_save_bug.file_source_failure, snapshot=True)
+                sources.skipped(review_items.source_path(item), item.id, error, stage=stage)
+            else:
+                self.body_sources.loaded(review_items.source_path(item), item.id, stage=stage)
         return body
 
 
-def list_destination(item: ReviewItem) -> investigation.ListDestination | investigation.NoListDestination:
+def list_destination(item: ReviewItem) -> ListDestination | investigation.NoListDestination:
     return item.moved_report
 
 
@@ -905,7 +990,7 @@ def refresh_card_owner(root: Path, snapshot: ReviewSnapshot, key: str) -> Review
     return replace(snapshot, records=records, entries=entries, members=members, names=names, assets=assets)
 
 
-def report_url(destination: investigation.ListDestination) -> str:
+def report_url(destination: ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
 
 
@@ -914,12 +999,12 @@ def studio_report_url(item: ReviewItem, *, view: StudioReportView = StudioReport
     if view is StudioReportView.LINKED_CARD:
         return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key, 'view': view.value})
     destination = studio_report_destination(item)
-    if isinstance(destination, investigation.ListDestination):
+    if isinstance(destination, ListDestination):
         return filed_item_target(destination, targets).studio_url()
     return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key})
 
 
-def studio_report_destination(item: ReviewItem) -> investigation.ListDestination | investigation.NoListDestination:
+def studio_report_destination(item: ReviewItem) -> ListDestination | investigation.NoListDestination:
     destination = list_destination(item)
     if isinstance(destination, investigation.NoListDestination):
         handoff = item.exchange_handoff
@@ -928,7 +1013,7 @@ def studio_report_destination(item: ReviewItem) -> investigation.ListDestination
     return destination
 
 
-def filed_item_target(destination: investigation.ListDestination,
+def filed_item_target(destination: ListDestination,
                       targets: Mapping[int, item_links.ItemLinkTarget]) -> item_links.ItemLinkTarget:
     """Keep the filed keeper even when another List has the same number."""
     keeper, number = destination.keeper, destination.number
@@ -937,7 +1022,7 @@ def filed_item_target(destination: investigation.ListDestination,
     return item_links.ItemLinkTarget(keeper, number, '', closed)
 
 
-def list_report_evidence(report: the_list.ListReport, reviews: Mapping[str, ReviewItem]) -> str:
+def list_report_evidence(report: list_records.ListReport, reviews: Mapping[str, ReviewItem]) -> str:
     """Render the answer and attachments from the selected Investigation."""
     if not report.evidence_key.startswith('investigation/'):
         return ''
@@ -1208,7 +1293,7 @@ def track_list_folders(sources: ReviewSourceStamps) -> None:
     for name, _ in sorted(sources.entries.get(root, ())):
         owner = root / name
         if owner.is_dir() and not owner.is_symlink():
-            folder = the_list.folder(staff.StaffId(name))
+            folder = list_records.folder(staff.StaffId(name))
             if name != 'counts' or folder.exists():
                 sources.append(folder)
 
@@ -1229,7 +1314,7 @@ class ListReviewPublicationInputs:
         rows = the_list.display_list_review_rows(sources=sources, aliases=aliases,
                                                  on_read_error=lambda path, error: sources.skipped(path, '', error))
         request = ListReviewKeys.for_list_links((row.item, row.original_question) for row in rows
-                                                if row.item.state is not the_list.ItemState.CLOSED)
+                                                if row.item.state is not list_records.ItemState.CLOSED)
         return cls(request, sources, rows, aliases)
 
     @property
@@ -1242,12 +1327,6 @@ class SnapshotReviewRecords(NamedTuple):
     cards: list[ReviewItem]
     numbered_reviews: tuple[ReviewItem, ...]
     list_publication: ListReviewPublicationInputs
-
-
-def moved_question(item: ReviewItem) -> bool:
-    source = item.source
-    return isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)) and any(
-        review_items.list_move_event(event) for event in review_events.decode(source.record.item.get('review_log', '')))
 
 
 def numbered_review_key(key: str) -> bool:
@@ -1273,11 +1352,11 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources,
                                                  prepared_ledgers=efficiency_ledgers)
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
-    cards = review_items.ordered([item for item in items if item.state in active or moved_question(item)], sources, zone)
+    cards = review_items.ordered([item for item in items if item.state in active or review_items.question_moved(item)], sources, zone)
     for item in reports:
         if (item.state == ReviewState.DONE
                 and isinstance(source := item.source, review_items.InvestigationSource)
-                and (isinstance(source.record.list_destination, investigation.ListDestination)
+                and (isinstance(source.record.list_destination, ListDestination)
                      or isinstance(source.record.list_move, investigation.PendingListMove))):
             cards.append(item)
     open_keys = {item.key for item in cards if numbered_review(item) and item.state is not ReviewState.DONE}
@@ -1287,27 +1366,27 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     return SnapshotReviewRecords(cards, tuple(numbered), list_publication)
 
 
-def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
+def linked_review_keys(item: list_records.ListItem) -> tuple[str, ...]:
     """Name the linked Review records that the List item displays."""
-    if item.question_kind is not the_list.NoQuestionItem.ORDINARY:
+    if item.question_kind is not list_records.NoQuestionItem.ORDINARY:
         return ()
     origin = item.native_question
-    if isinstance(origin, the_list.NativeQuestionItem) and origin.kind is the_list.QuestionItemKind.TO_NATE:
+    if isinstance(origin, list_records.NativeQuestionItem) and origin.kind is list_records.QuestionItemKind.TO_NATE:
         return tuple(key for key in item.reviews if key != origin.source_key)
     return item.reviews
 
 
-def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS,
+def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS,
                        original_question: str | None = None) -> tuple[str, ...]:
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
     native = item.native_question
-    if isinstance(native, the_list.NativeQuestionItem):
-        question_key = (native.source_key if native.kind is the_list.QuestionItemKind.TO_NATE
+    if isinstance(native, list_records.NativeQuestionItem):
+        question_key = (native.source_key if native.kind is list_records.QuestionItemKind.TO_NATE
                         else the_list.original_question_link(item) if original_question is None else original_question)
         if question_key and question_key not in change_keys and question_key not in keys:
             keys = (*keys, question_key)
     report = item.report
-    if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
+    if isinstance(report, list_records.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
         return (*keys, report.evidence_key)
     return keys
 
@@ -1376,8 +1455,57 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                                             sources=sources, members=members)
 
 
+def saved_item_links(rows: list[the_list.ListReviewRow], numbered: tuple[ReviewItem, ...]) -> dict[str, str]:
+    """Prefer a direct Review link. Use the highest List number to break ties."""
+    targets: dict[str, tuple[bool, int, str]] = {}
+    destinations: dict[ListDestination, str] = {}
+    aliases: list[tuple[str, str]] = []
+
+    def add(key: str, destination: ListDestination, direct: bool = False) -> None:
+        if key and (url := destinations.get(destination)):
+            candidate = (direct, destination.number, url)
+            if key not in targets or candidate > targets[key]:
+                targets[key] = candidate
+
+    for row in rows:
+        item = row.item
+        destination = row.destination
+        destinations[destination] = item_links.ItemLinkTarget(
+            row.keeper, item.number, '', item.state is list_records.ItemState.CLOSED).studio_url()
+        for key in item.reviews:
+            add(key, destination, True)
+        if isinstance(question := item.native_question, list_records.NativeQuestionItem):
+            add(question.source_key, destination)
+        if isinstance(report := item.report, list_records.ListReport):
+            add(report.evidence_key, destination)
+            add(report.original_evidence_key, destination)
+            if report.submission_scope:
+                add(report.submission_scope, destination)
+                aliases.append((report.submission_scope, report.evidence_key))
+
+    for review in numbered:
+        if isinstance(review.source, review_items.InvestigationSource):
+            record = review.source.record
+            if isinstance(record.list_destination, ListDestination):
+                add(review.key, record.list_destination)
+            if record.submission_scope:
+                aliases.append((record.submission_scope, review.key))
+        elif isinstance(origin := review_items.submission_origin(review), new_item_dialog.ReviewSubmission):
+            source = 'submission/question/' + origin.request_id
+            aliases.append((source, review.key))
+            identity = review.id.rpartition('/')[2]
+            aliases.append((new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
+                                                           review.owner, identity, origin.request_id), source))
+    for alias, key in aliases:
+        if key in targets or alias in targets:
+            best = max(targets.get(key, (False, 0, '')), targets.get(alias, (False, 0, '')))
+            targets[alias] = targets[key] = best
+    return {key: value[2] for key, value in targets.items()}
+
+
 @dataclass(frozen=True)
 class PublishedListRecords:
+    saved_links: Mapping[str, str]
     details: dict[ListReviewKey, ReviewItem]
     sources: frozenset[Path]
     item_targets: Mapping[int, item_links.ItemLinkTarget]
@@ -1412,9 +1540,10 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     for key, item in links.items():
         card = records.get(review_key(key))
         if card is not None and card.source is item.source:
-            published[key] = replace(item, exchange_handoff=card.exchange_handoff, moved_report=card.moved_report)
+            projected = replace(item, exchange_handoff=card.exchange_handoff, moved_report=card.moved_report)
+            published[key] = card if projected == card else projected
         else:
-            pending[key] = item
+            pending[key] = review_items.read_cold_question(item, members, zone)
     items = answer_sources.apply_review_handoffs(
         list(pending.values()), zone, sources=inputs, members=members, index=handoff_index)
     root_path = state_root()
@@ -1426,7 +1555,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
         _ = sources.entries.setdefault(path, entries)
     sources.notices.update(inputs.notices)
     published.update(zip(pending, items, strict=True))
-    return PublishedListRecords(published, frozenset(inputs.before_read.keys() - inputs.entries.keys()),
+    return PublishedListRecords(saved_item_links(publication.rows, numbered_reviews), published,
+                                frozenset(inputs.before_read.keys() - inputs.entries.keys()),
                                 item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases))
 
 
@@ -1465,7 +1595,7 @@ def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[L
         if path in paths:
             continue
         paths.add(path)
-        with guard_source(path, sources, skip=(FileNotFoundError, review_items.ReviewRecordMissing)):
+        with guard_source(path, sources, skip=(FileNotFoundError, review_items.ReviewRecordMissing), reports_load=True):
             fresh = review_items.read_current(root, candidate, members, sources=sources)
             if fresh.state is not ReviewState.DONE:
                 copies.append(fresh)
@@ -1498,7 +1628,7 @@ def prepare_review_questions(root: Path, *,
     """Read the Question history and prepare indexes before assembly."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
-    sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+    sources = ReviewSourceStamps(partial(review_save_bug.file_source_failure, snapshot=True), recover_failures=True)
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
                     conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
@@ -1507,6 +1637,12 @@ def prepare_review_questions(root: Path, *,
     sources.extend(for_you.source_paths())
     actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error),
                           question_headers_only=True)
+    if sources.pending_loads and not any(entry.source == "actions" for entry in actions.unavailable):
+        folder = ActionStore().folder
+        for label in tuple(sources.pending_loads):
+            path = Path(label)
+            if path.parent == folder and path.suffix == ".json" and (path, "") not in sources.notices:
+                sources.loaded(path)
     documents = review_items.local_review_documents(actions.members)
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)
@@ -1569,7 +1705,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
     keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
-    handoff_index = the_list.ReviewHandoffIndex()
+    handoff_index = the_list.ReviewHandoffIndex(zone)
     handoff_rows = keys.read(sources, zone, handoff_index)
     items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
     handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history)
@@ -1579,22 +1715,23 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     native_keys = {item.key for item in items}
     for row in actions.rows:
         if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
-            with guard_source(action_folder, sources, entry=row.key):
+            with guard_source(action_folder, sources, entry=row.key, stage="action"):
                 items.append(for_you.review_item(row, members, zone=zone))
     for item in items:
         path = review_items.source_path(item)
-        with guard_source(path, sources, entry=item.id):
+        with guard_source(path, sources, entry=item.id, stage="snapshot"):
             item = review_items.normalize_times(item, zone)
             try:
                 record_assets, origin = retain_record_assets(item, status, sources, image_root=image_root)
                 validate_body_inputs(item, record_assets)
                 summary = card_entry(item, members, names, zone)
             except (UnicodeError, TypeError, ValueError, OSError, RuntimeError) as error:
-                sources.skipped(path, item.id, error)
+                sources.skipped(path, item.id, error, stage="summary")
                 unavailable_cards.add(item.key)
                 summary = card_entry(replace(item, title='Card unavailable', log=(),
                                              answer_time=question_path.NO_ANSWER_TIME), members, names, zone)
             else:
+                sources.loaded(path, item.id, stage="summary")
                 assets.update(record_assets)
                 if isinstance(origin, new_item_dialog.ReviewSubmission):
                     submission_keys[origin.request_id] = item.key
@@ -1625,8 +1762,17 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         submission_keys=submission_keys, source_checks=sources.checks(), list_handoffs=handoffs,
         numbered_reviews=numbered_reviews,
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
-        item_targets=list_records.item_targets)
-    return pack_complete_snapshot(snapshot, prepared.started)
+        item_targets=list_records.item_targets, saved_links=list_records.saved_links)
+    complete = pack_complete_snapshot(snapshot, prepared.started)
+    if sources.pending_loads and not actions.unavailable:
+        # Review reads card details only when the user opens the card.
+        retained = sources.failed_reads | {
+            review_items.stage_label(review_items.source_path(item), item.id, "details") for item in items}
+        try:
+            review_save_bug.finish_snapshot(retained, read_at)
+        except (OSError, ValueError, RuntimeError):
+            logging.getLogger(__name__).warning("Could not clear unused Review sources.")
+    return complete
 
 
 def list_handoff_path(path: Path, root: Path, index: Path) -> bool:
@@ -1677,7 +1823,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                 review_items.with_later([*current, *added], sources, zone=snapshot.zone), sources, snapshot.zone)
             numbered = (*retained, *ordered)
         history = review_items.LinkedInvestigationHistory(history.keys | new_links)
-    handoff_index = the_list.ReviewHandoffIndex()
+    handoff_index = the_list.ReviewHandoffIndex(snapshot.zone)
     rows = previous.keys.read(sources, snapshot.zone, handoff_index)
     replaced_list_folder = any(path != root and path.name == 'list' and stamp[:3] != snapshot.source_stamps[path][:3]
                                for path, stamp in moved.items())
@@ -1686,17 +1832,17 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
         source = item.source
         explicit = (source.record.list_destination if isinstance(source, review_items.InvestigationSource)
                     else investigation.NoListDestination.ABSENT)
-        direct_row_moved = (isinstance(explicit, investigation.ListDestination)
-                            and the_list.folder(explicit.keeper) / f'L{explicit.number}.md' in moved)
+        direct_row_moved = (isinstance(explicit, ListDestination)
+                            and list_records.folder(explicit.keeper) / f'L{explicit.number}.md' in moved)
         if (rows.get(key) == previous.rows.get(key) and not direct_row_moved
-                and not (replaced_list_folder and (key in rows or isinstance(explicit, investigation.ListDestination)))):
+                and not (replaced_list_folder and (key in rows or isinstance(explicit, ListDestination)))):
             continue
         fresh = answer_sources.apply_review_handoff(item, previous.keys.exchanges.get(key, ''),
             rows.get(key, answer_sources.ReviewHandoffRows()), snapshot.zone, snapshot.members, sources, strict=True)
         if fresh is not item:
             updated[key] = fresh
     records = {**snapshot.records, **updated} if updated else snapshot.records
-    list_records = publish_list_records(
+    published = publish_list_records(
         review_root, records, snapshot.members, snapshot.zone, sources, numbered, publication, handoff_index)
     if sources.notices:
         raise ValueError('A List handoff source could not be read.')
@@ -1707,8 +1853,8 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
         _ = folders.pop(path, None)
     fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
                     list_handoffs=replace(previous, rows=rows, investigation_history=history), numbered_reviews=numbered,
-                    list_detail_records=list_records.details, list_detail_sources=list_records.sources,
-                    item_targets=list_records.item_targets, saved_list_records={})
+                    list_detail_records=published.details, list_detail_sources=published.sources,
+                    item_targets=published.item_targets, saved_links=published.saved_links, saved_list_records={})
     if not updated:
         return (fresh if fresh.item_targets == snapshot.item_targets
                 else pack_complete_snapshot(replace(fresh, read_at=read_at), started))
@@ -1814,6 +1960,8 @@ class ReviewSnapshotCache:
     staff_scope: Callable[[], AbstractContextManager[None]] = field(default=nullcontext, kw_only=True)
     # The live console writes one line for each worker build: its count, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
+    watch: SourceWatch | StampPolling = field(default=StampPolling.ACTIVE, kw_only=True)
+    on_review_version: Callable[[], None] = field(default=lambda: None, kw_only=True)
     question_queue: review_items.QuestionQueueCache = field(default_factory=review_items.QuestionQueueCache, init=False)
     _builds: int = field(default=0, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
@@ -1848,15 +1996,20 @@ class ReviewSnapshotCache:
     def start(self) -> None:
         if self.initialize_on_start and isinstance(self._snapshot, SnapshotUnavailable):
             self._initialization_requested = True
-            self._wake.set()
+            self._request_check()
         self._thread.start()
+
+    def _request_check(self) -> None:
+        self._wake.set()
+        if isinstance(self.watch, SourceWatch):
+            self.watch.notify()
 
     def get(self) -> ReviewSnapshot:
         with self._condition:
             if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive():
                 if not self._busy and not self.initialize_on_start:
                     self._initialization_requested = True
-                    self._wake.set()
+                    self._request_check()
                 _ = self._condition.wait_for(
                     lambda: not isinstance(self._snapshot, SnapshotUnavailable) or
                     (not self._busy and not self._wake.is_set()), timeout=15)
@@ -1869,7 +2022,7 @@ class ReviewSnapshotCache:
         with self._condition:
             self._initialization_requested = True
             self._generation += 1
-            self._wake.set()
+            self._request_check()
 
     def studio_inline_body(self, snapshot: ReviewSnapshot, key: str, studio_item: str) -> tuple[bytes, str]:
         """Read a filed refusal if the background snapshot still shows it as unfiled."""
@@ -1885,7 +2038,7 @@ class ReviewSnapshotCache:
             with self._save_lock, self.staff_scope():
                 current = self.get()
                 members = staff.snapshot()
-                sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                 try:
                     retained = current.records.get(key) or review_items.read_reply_target(self.root, key, members)
                     source = retained.source
@@ -1910,7 +2063,7 @@ class ReviewSnapshotCache:
             return f'{key} · {item.title}'
         return key
 
-    def save(self, body: str, status: change_page.DeliveryStatus, *,
+    def save(self, body: str, status: change_page.DeliveryStatus, *, request: str = "",
              reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED) -> ReviewSave:
         """Serialize Review writes and publish the saved record before returning."""
         _ = self.get()
@@ -1918,10 +2071,12 @@ class ReviewSnapshotCache:
         key = fields['row'][0]
         with self._save_lock:
             current = self.get()
+            selected: ReviewItem | None = None
             try:
-                selected = studio_action_review(self.root, current, fields)
+                with suppress(review_items.ReviewRecordChanged):
+                    selected = studio_action_review(self.root, current, fields)
                 action = submit_snapshot(self.root, current, fields, status, selected=selected,
-                                         reserve_response_delivery=reserve_response_delivery)
+                                         reserve_response_delivery=reserve_response_delivery, request=request)
             except review_items.ReviewRecordChanged:
                 try:
                     if key in current.records:
@@ -1951,7 +2106,7 @@ class ReviewSnapshotCache:
                     updated, item = self.publish_record(current, key)
                 else:
                     members = staff.snapshot()
-                    sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                    sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                     item = review_items.read_current(self.root, selected, members, sources=sources)
                     updated = self.publish_item(current, key, item, members, stamps=sources.before_read,
                                                 selected=selected)
@@ -2009,7 +2164,7 @@ class ReviewSnapshotCache:
         """Replace or remove one record while serving the previous version to readers."""
         if members is None:
             members = staff.snapshot()
-        sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+        sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
         try:
             item: ReviewItem | ReviewRecordNotPublished = review_items.read_current(
                 self.root, current.records[key], members, sources=sources)
@@ -2079,7 +2234,7 @@ class ReviewSnapshotCache:
                 previous = current.records.get(previous_key)
                 if isinstance(projected.source, review_items.ProposalSource) and previous is not None:
                     projected = replace(projected, queue_after=previous.queue_after)
-                sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                 item = review_items.read_current(self.root, projected, members, sources=sources)
                 origin = review_items.submission_origin(item)
                 if not isinstance(origin, new_item_dialog.ReviewSubmission) or origin.request_id != saved.request_id:
@@ -2142,7 +2297,7 @@ class ReviewSnapshotCache:
             if isinstance(previous_origin, new_item_dialog.ReviewSubmission):
                 _ = submission_keys.pop(previous_origin.request_id, None)
         names = staff_names.StaffNames(members)
-        sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+        sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
         prior_list_records = current.list_detail_records
         if selected is not None:
             prior_list_records = {key: selected, **prior_list_records}
@@ -2161,7 +2316,7 @@ class ReviewSnapshotCache:
                 item.state == ReviewState.DONE and (item.type == ReviewType.FOR_YOU or (
                     not review_items.on_list(item) and review_items.pending_list_move(item) is investigation.NoListMove.ABSENT
                     and not (isinstance(item.source, review_items.InvestigationSource)
-                             and isinstance(item.source.record.list_destination, investigation.ListDestination))
+                             and isinstance(item.source.record.list_destination, ListDestination))
                     and not (item.type in review_items.QUESTION_TYPES
                              and any(review_items.list_move_event(event) for event in item.log))))):
             _ = records.pop(key, None)
@@ -2199,6 +2354,10 @@ class ReviewSnapshotCache:
                               index_json(entries), started)
         with self._condition:
             self._snapshot = fresh
+            if isinstance(self.watch, SourceWatch):
+                self.watch.notify()
+            if fresh.version != current.version:
+                self.on_review_version()
         return fresh
 
     def synchronize(self) -> None:
@@ -2208,7 +2367,7 @@ class ReviewSnapshotCache:
 
     def close(self) -> None:
         self._stop.set()
-        self._wake.set()
+        self._request_check()
         if self._thread.ident is not None:
             self._thread.join(5)
 
@@ -2243,8 +2402,26 @@ class ReviewSnapshotCache:
 
     def _update(self) -> None:
         last_failure: str | None = None
+        retry_build = False
+        full_build_requested = False
+        watched: Mapping[Path, FileStamp] = {}
         while not self._stop.is_set():
-            _ = self._wake.wait(self.interval)
+            if isinstance(self.watch, SourceWatch):
+                with self._condition:
+                    current = self._snapshot
+                sources = current.source_stamps if isinstance(current, ReviewSnapshot) else watched
+                if sources is not watched:
+                    _ = self.watch.follow(sources)
+                    watched = sources
+                else:
+                    if retry_build:
+                        self.watch.pause(self.interval, limit=self.interval)
+                    else:
+                        self.watch.pause(self.interval)
+                    if self.watch.needs_rearm():
+                        _ = self.watch.follow(watched)
+            else:
+                _ = self._wake.wait(self.interval)
             if self._stop.is_set():
                 return
             try:
@@ -2253,10 +2430,10 @@ class ReviewSnapshotCache:
                     generation = self._generation
                 moved: dict[Path, FileStamp] = {}
                 if isinstance(snapshot, ReviewSnapshot):
-                    moved = {path: now for path, stamp in snapshot.source_stamps.items()
-                             if (now := source_stamp(path)) != stamp}
+                    moved = snapshot.source_watch.moved()
                     # A moved stamp that leaves every read the same takes the new stamp and keeps the snapshot.
-                    if moved and moved.keys().isdisjoint(snapshot.list_detail_sources) and snapshot.source_checks.same_read(moved):
+                    if (moved and not retry_build and moved.keys().isdisjoint(snapshot.list_detail_sources)
+                            and snapshot.source_checks.same_read(moved)):
                         with self._condition:
                             if (self._snapshot is snapshot and self._generation == generation
                                     and not self._wake.is_set()):
@@ -2264,22 +2441,27 @@ class ReviewSnapshotCache:
                                 self._condition.notify_all()
                                 continue
                 with self._condition:
-                    requested = self._wake.is_set()
+                    full_build_requested = full_build_requested or self._wake.is_set()
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
-                    if isinstance(snapshot, ReviewSnapshot) and not moved and not requested:
+                    if isinstance(snapshot, ReviewSnapshot) and not (moved or full_build_requested or retry_build):
                         continue
                     self._wake.clear()
                     self._busy = True
+                retry_build = True
                 if not (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
                     _ = change_page.console_folder(self.root)
                 with self.staff_scope():
-                    fresh = self._rebuild(snapshot, moved, requested=requested)
+                    fresh = self._rebuild(snapshot, moved, requested=full_build_requested)
                 with self._save_lock, self._condition:
                     if self._snapshot is not snapshot or self._generation != generation:
-                        self._wake.set()
+                        self._request_check()
                         continue
                     self._snapshot = fresh
+                    retry_build = False
+                    full_build_requested = False
+                    if not isinstance(snapshot, ReviewSnapshot) or fresh.version != snapshot.version:
+                        self.on_review_version()
                     self._condition.notify_all()
                 last_failure = None
             except Exception as error:
@@ -2492,7 +2674,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             closes.append(assignment)
     later = ''
     if (linked is None and (inline or not studio_answer) and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
-            and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item)
+            and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item) and not item.retry_change_ask()
             and not (item.type == ReviewType.QUESTION and (closes or returns))):
         # List 2412: a question has no Later; nate answers it at once. An unowned question keeps its only action.
         later = record_table.park_control('Later', field='later', action='outcome', value='later')
@@ -2666,7 +2848,6 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
     )
     metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
     reason = section('Reason', row.reason) if row.reason else ''
-    evidence = section('Withdrawal reason' if row.status == 'withdrawn' else 'Evidence', row.evidence) if row.evidence else ''
     link = '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>' if rebuild else ''
     if rebuild:
         why: list[str] = []
@@ -2685,7 +2866,7 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
             reason += '<p class="rebuild-secondary">The running revision is unknown.</p>'
     form_item = replace(item, actions=('done',)) if row.kind == 'action' and row.status == 'open' else item
     return ('<div class="list-panel review-panel for-you"><div data-review-body>'
-            +page_frame.copy_code_block(row.command)+reason+evidence+link+'</div><div>'+metadata+'</div>'
+            +page_frame.copy_code_block(row.command)+reason+link+'</div><div>'+metadata+'</div>'
             +form(form_item, inputs.browser, inputs.words_rows, record_revision(item, inputs.assets, inputs.members),
                   receivers={"done": page_frame.SendWithoutName.SAVE_ONLY})+'</div>')
 
@@ -3011,6 +3192,15 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
                                     staff.StaffId(feedback_reply.who)))
         else:
             body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
+    if (target := inputs.linked_change) is not None:
+        authors = dict(target.answerers)
+        for saved in target.questions:
+            body.append('<h3>Question from nate</h3>' + time(datetime.fromisoformat(saved.asked_at))
+                        + change_browser.answer_html(saved.words))
+            if saved.answer is not None:
+                body.append(answer_html(saved.answer.text, datetime.fromisoformat(saved.answer.answered_at),
+                                        authors.get(saved.question_id, saved.recipient_id(target.keeper)),
+                                        unread=saved.question_id in target.unread_questions))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 
@@ -3021,7 +3211,7 @@ def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[i
 
 
 def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
-                  heading: str = "Question",
+                  heading: str = "Question", read_only: bool = False,
                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
     """Render the question with its List links when targets are available."""
@@ -3049,6 +3239,8 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     if 'parts' in question:
         body_question['text'] = ask
     content, choices = change_browser.question_parts(body_question, targets=targets, location=location)
+    if read_only:
+        choices = choices.replace('<input type="radio"', '<input type="radio" disabled')
     lead = change_page.review_text_html(ask, inline=True)
     if targets:
         lead = item_links.link_html(lead, targets.get, location)
@@ -3095,6 +3287,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         heading = change_page.filing_words_heading("Question", filing, names)
         body = question_body(source.record.item, filed_followups, heading=heading,
+                             read_only=inputs.view is ReviewBodyView.LIST_HISTORY,
                              targets=inputs.item_targets, location=question_location)
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
@@ -3136,7 +3329,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                     +html.escape(path,quote=True)+'" alt="'+alt+'"></a>')
     elif isinstance(source, review_items.InvestigationSource):
         body = section(change_page.filing_words_heading('You asked', filing, names), source.record.question)
-        if isinstance(destination, investigation.ListDestination):
+        if isinstance(destination, ListDestination):
             body = f'<p><a href="{report_url(destination)}">Open List item {destination.number}</a></p>' + body
         if source.record.answer and not (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                                          and item.exchange_handoff.filed_investigation_answer):
@@ -3233,11 +3426,16 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                            'requestTimeoutSeconds': snapshot.request_timeout_seconds,
                            'typingQuietSeconds': page_frame.typing_quiet_seconds()})
     studio_card = surface is not CardSurface.REVIEW
+    overlay = ('<template data-record-overlay><article class="review-box list-table">'
+               + '<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0">'
+               + '<table aria-label="Review">' + CARD_COLUMNS + '</table></div></article>'
+               + icon(ReviewType(entry['type'])) + '</template>' + record_table.render_inline_detail()
+               + '<style>' + record_table.ITEM_VIEW_STYLE + '</style>')
     action_path = f' data-action-path="{PAGE_PATH}"' if studio_card else ''
     report = ' data-studio-report' if surface is CardSurface.STUDIO_REPORT else ''
     content = (f'<div data-review-card {snapshot.card_motion.attributes()}{action_path}{report}></div>'
                + record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
-               + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
+               + overlay + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
                + '<script>' + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
@@ -3322,7 +3520,8 @@ def repeats_response_followup(item: ReviewItem, outcome: str, words: str, status
 
 def submit_response(item: ReviewItem, outcome: str, words: str, status: change_page.DeliveryStatus,
                     verify_revision: Callable[[], ReviewItem],
-                    reserve_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED
+                    reserve_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED, *,
+                    request: str = "",
                     ) -> ReviewActionSave:
     source = item.source
     if outcome not in item.actions or not isinstance(source, review_items.QuestionSource):
@@ -3350,6 +3549,12 @@ def submit_response(item: ReviewItem, outcome: str, words: str, status: change_p
         delivery, answer = review_actions.sent_question_action(item, source.record, scope, 'feedback', words, status,
                                                                verify_revision=verify_feedback)
         return ReviewActionSave(delivery, answer, words_saved=True)
+    with status.locked(), update_registration.wrap_question_locks(source.record.owner):
+        _ = verify_revision()
+        saved = review_actions.list_question_action(source.record, 'question', words, status, source.record.owner,
+                                                   request=request, verify_revision=verify_revision)
+    if saved is not None:
+        return ReviewActionSave(saved[0], 'follow-up sent', words_saved=True)
     delivery, _ = review_actions.sent_question_action(item, source.record, scope, 'question', words, status,
                                                       verify_revision=verify_revision)
     return ReviewActionSave(delivery, 'follow-up sent', words_saved=True)
@@ -3428,10 +3633,12 @@ def studio_action_review(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
 def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
                     status: change_page.DeliveryStatus, *,
                     reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED,
-                    selected: ReviewItem | None = None) -> ReviewActionSave:
+                    selected: ReviewItem | None = None, request: str = "") -> ReviewActionSave:
     key, token, outcome, words = (fields[field][0] for field in ('row', 'token', 'outcome', 'feedback'))
     if not secrets.compare_digest(token, change_browser.row_token(snapshot.browser, key)):
         raise question_record.AnswerRefused('row or page token does not match this page')
+    if request and (delivered := review_actions.replay_list_question_action(root, key, outcome, words, request, status)) is not None:
+        return ReviewActionSave(delivered, 'question sent' if outcome == 'question' else words, words_saved=True)
     if 'studio_item' in fields:
         return submit_linked_change(root, snapshot.browser, fields, status)
     revision = fields.get('revision', [''])[0]
@@ -3562,8 +3769,20 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 raise question_record.AnswerRefused('enter an answer')
             action = cast(change_page.QuestionOutcome, outcome)
             if isinstance(studio_target, review_actions.StudioQuestionTarget) and outcome in ('answer', 'question'):
-                delivery, answer = review_actions.studio_question_action(
-                    item, source.record, outcome, words, status, route, studio_target, verify_revision=validate_question)
+                delivery, answer = review_actions.save_studio_question_action(
+                    item, source.record, outcome, words, status, route, studio_target, verify_revision=validate_question,
+                    request=request)
+                if isinstance(delivery, (review_actions.ListFeedbackDelivery, change_page.PageQuestionSend,
+                                         change_page.NoMessageDelivery)):
+                    return ReviewActionSave(delivery, 'question sent' if outcome == 'question' else answer,
+                                            words_saved=True)
+            elif outcome in ('answer', 'question') and (saved := review_actions.list_question_action(
+                    source.record, outcome, words, status,
+                    change_browser.question_receiver(route.owner, outcome, route.relay), request=request,
+                    verify_revision=validate_question, answer_notice=change_browser.question_message(
+                        outcome, route.production.name, item.title, route.relay.unit, words, item.key)
+                    if outcome == 'answer' else "")) is not None:
+                return ReviewActionSave(saved[0], 'question sent' if outcome == 'question' else saved[1], words_saved=True)
             elif 'review_submission' in source.record.item:
                 delivery, answer = review_actions.sent_question_action(
                     item, source.record, route.production, action, words, status, verify_revision=validate_question)
@@ -3598,8 +3817,14 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     if outcome == 'read' and can_acknowledge_answer(item):
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
-        return submit_response(item, outcome, words, status, validate, reserve_response_delivery)
-    if waiting_change(item) or (item.state == ReviewState.VALIDATING and outcome != 'question'):
+        return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
+    if waiting_change(item):
+        if outcome not in item.actions:
+            raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
+        if outcome == 'feedback':
+            delivery, answer = review_actions.linked_change_feedback(item, words, status, revision=revision, check=validate)
+            return ReviewActionSave(delivery, answer, words_saved=True)
+    if (item.state == ReviewState.VALIDATING or item.retry_change_ask()) and outcome != 'question':
         raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
     if outcome == 'later':
         until = fields.get('later', [''])[0]
@@ -3619,10 +3844,11 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     if isinstance(source, review_items.InvestigationSource):
         delivery, answer = review_actions.investigation_action(
             item, outcome, words, status, verify_revision=validate, feedback_revision=revision,
-            exact_copy=selected is not None)
+            question_request=request, exact_copy=selected is not None)
     else:
         delivery, answer = review_actions.decision_action(
-            item, outcome, words, status, assignee=assignee, verify_revision=validate, feedback_revision=revision)
+            item, outcome, words, status, assignee=assignee, verify_revision=validate, feedback_revision=revision,
+            question_request=request)
     return ReviewActionSave(delivery, 'feedback sent' if outcome == 'feedback' else answer,
                             words_saved=bool(words.strip()))
 
@@ -3796,6 +4022,7 @@ max-height:max(0px,calc(100dvh - var(--draft-bottom) - 8px));overflow:hidden}
 .review-drafts button,.review-drafts ul{background:var(--card);color:var(--ink);border:1px solid var(--line);
 border-radius:8px;font:inherit}
 .review-drafts button{flex:none;min-height:36px;margin:0;padding:5px 12px;font-weight:600}
+.question-choices label:has(input:disabled){opacity:.45;cursor:default}
 .review-drafts button:not(:disabled):hover,.review-drafts [aria-expanded=true]{border-color:var(--accent)}
 .review-drafts ul{box-sizing:border-box;min-height:0;width:min(26rem,calc(100vw - 2 * var(--draft-gutter)));overflow:auto;overscroll-behavior:contain;
 list-style:none;padding:0;margin:0}
@@ -3839,7 +4066,13 @@ CARD_VIEW_STYLE = '''<style>
 .review-box{position:relative;box-sizing:border-box;display:flex;flex-direction:column;max-height:calc(100dvh - var(--send-undo-space,0px));padding:24px;background:var(--card)}
 .review-box-header{flex:none}
 .review-box-header h1{margin:0 0 8px;padding-right:84px;font-size:24px;white-space:pre-line;overflow-wrap:anywhere}
-:root[data-list-review-frame] .review-box-header h1{padding-right:0}
+.review-box.list-table{padding:0;border:0;border-radius:0;background:var(--hover)}
+.review-box.list-table .review-box-footer{margin:0;padding:12px 20px 16px;box-shadow:inset 3px 0 0 var(--accent)}
+.review-box.list-table tbody{margin:0;overflow:visible;border:0}
+.review-box.list-table .review-title{white-space:pre-line}
+.review-box.list-table:not([data-whole-scroll]) .list-row.open{position:sticky;top:0;z-index:1;background:var(--hover)}
+.review-box.list-table .review-source{padding-bottom:16px}
+@media(max-width:960px){.review-box.list-table .list-row td:last-child::before{content:'Age: '}}
 .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;color:var(--ink-3);font-size:13px}
 .review-box-scroll{min-height:var(--review-body-min,0px);overflow:auto;scrollbar-gutter:stable}
 :is(.review-box,.review-box-scroll){scrollbar-width:thin;
@@ -3881,17 +4114,6 @@ const reviewUnreadableSave='The server response is unreadable.';
 const saveFailureMessage='Not saved.';
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
-function showSaveBug(status,bug){
- const existing=status.querySelector('[data-review-bug-link]');
- if(existing?.getAttribute('href')===bug?.href && existing?.textContent===bug?.label) return;
- existing?.parentElement.remove();
- if(!bug) return;
- const filed=status.ownerDocument.createElement('span'),link=status.ownerDocument.createElement('a');
- link.dataset.reviewBugLink='';
- link.href=bug.href;link.textContent=bug.label;
- filed.append(' ',link,' is filed.');
- status.append(filed);
-}
 function rememberReviewDeliveryRetry(draft,body){
  const attempt=body.get('failure_attempt');
  if(draft.deliveryRetry?.get('failure_attempt')===attempt) return;
@@ -3933,7 +4155,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   const failure=reviewReplyDeliveryFailure(result);
   if(failure){
    draft.message=failure;
-   delete draft.filedBug;
+   delete draft.saveFault;
   }
   presentOutcome(key,draft,result);
   if(result.outcome==='pending' || failure){
@@ -3960,10 +4182,8 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    if(!response.ok) return;
    const result=await response.json().catch(()=>null);
    if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) return;
-   const bug=result.bug;
-   const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
-   const needsBug=result.bug_pending===true && !filedBug;
-   if(!needsBug) removeReport(attempt);
+   const alertPending=result.alert_pending===true;
+   if(!alertPending) removeReport(attempt);
    if(report.confirmItemWords){
     if(result.outcome==='saved' && typeof result.words_saved==='boolean' && !reviewReplyDeliveryFailure(result))
      report.confirmItemWords();
@@ -3972,7 +4192,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
    if(!reviewReceiptSavedWords(result)){
-    draft.filedBug=filedBug;
+    draft.saveFault=typeof result.save_fault==='string' ? result.save_fault : '';
     if(report.outcomeUnknown && typeof result.reason==='string') draft.message='Not saved: '+result.reason;
     if(result.outcome==='undone') draft.message='This send was undone.';
     if(result.outcome==='saved'){
@@ -3980,7 +4200,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
      draft.message=failure || reviewWordsUnsent;
      if(!failure) delete draft.retry;
      if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
-     if(!needsBug) delete draft.failureAttempt;
+     if(!alertPending) delete draft.failureAttempt;
     }
    }
    presentOutcome(key,draft,result);
@@ -4032,7 +4252,7 @@ function reviewCardSummary(entry,titleLimit,icon){
   owner:entry.owner,sourceOwner:entry.sourceOwner,sourceName:entry.sourceName,state:entry.state,type:entry.type,
   order:entry.order,updated:entry.updated,unreadAnswer:entry.unreadAnswer,parked:'false',
   sortValues:JSON.stringify(entrySortValues(entry))});
- const first=entry.title.split(/\r?\n/)[0],short=first.slice(0,titleLimit);
+ const short=titleLimit===null ? entry.title : entry.title.split(/\r?\n/)[0].slice(0,titleLimit);
  const stamp=entry.filed ? reviewAge(entry.filed*1000) : '';
  const typeLabel=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
  const stateLabel=reviewShownState(entry);
@@ -4195,7 +4415,7 @@ function rememberReviewDraft(form,edited=false){
   delete record.retry;
   delete record.deliveryRetry;
   delete record.failureAttempt;
-  delete record.filedBug;
+  delete record.saveFault;
  }
  record.edit=edit;
  reviewDrafts.set(key,record);
@@ -4369,7 +4589,7 @@ async function saveReviewAction(data,{
    reason,failure_attempt:failedAttempt});
   if(draft && reviewDrafts.get(key)===draft && draft.edit===edit){
    draft.failureAttempt=failedAttempt;
-   delete draft.filedBug;
+   delete draft.saveFault;
    if(retryDelivery) rememberReviewDeliveryRetry(draft,body);
    reviewDraftsChanged();
   }
@@ -4475,19 +4695,21 @@ function report(text){
 }
 const motion=createCardMotion(()=>card);
 const boxFrame=frame?.closest('[data-list-review-dialog]') ? frame : null;
-document.documentElement.toggleAttribute('data-list-review-frame',Boolean(boxFrame));
 function fitReviewBox(){
  const box=card.firstElementChild;
  const header=box.querySelector('.review-box-header'),footer=box.querySelector('.review-box-footer');
- const detail=box.querySelector('[data-review-detail]'),menu=footer?.querySelector('[data-later-menu]');
+ const menu=footer?.querySelector('[data-later-menu]');
  const style=getComputedStyle(box),oldMin=box.style.getPropertyValue('--review-body-min');
- const minBody=footer ? Math.max(96,menu?.offsetHeight || 0) : 0;
- const fixedHeight=parseFloat(style.paddingTop)+header.getBoundingClientRect().height+parseFloat(style.paddingBottom)
+ const summary=box.querySelector('.list-row.open')?.getBoundingClientRect().height ?? 0;
+ const minBody=footer ? Math.max(summary+96,(menu?.offsetHeight || 0)+6) : 0;
+ const fixedHeight=parseFloat(style.paddingTop)+(header?.getBoundingClientRect().height ?? 0)+parseFloat(style.paddingBottom)
   +(footer ? parseFloat(getComputedStyle(footer).marginTop)+footer.getBoundingClientRect().height : 0);
  const min=minBody+'px';
  box.style.setProperty('--review-body-min',min);
- const height=Math.ceil(fixedHeight+Math.max(minBody,detail.getBoundingClientRect().height));
- boxFrame?.style.setProperty('--review-card-height',height+'px');
+ if(boxFrame){
+  const height=box.querySelector('table').getBoundingClientRect().height;
+  boxFrame.style.setProperty('--review-card-height',Math.ceil(fixedHeight+Math.max(minBody,height))+'px');
+ }
  const whole=fixedHeight+minBody>parseFloat(style.maxHeight);
  box.toggleAttribute('data-whole-scroll',whole);
  if(whole && min!==oldMin && menu?.contains(document.activeElement))
@@ -4496,11 +4718,12 @@ function fitReviewBox(){
 const resizeBox=new ResizeObserver(fitReviewBox);
 window.addEventListener('resize',fitReviewBox);
 function showCard(row){
- row.querySelector('.review-box-header').append(updates);
+ if(boxFrame) row.querySelector('[data-record-inline-view]').prepend(updates);
+ else row.querySelector('.review-box-header').append(updates);
  card.replaceChildren(row);
  resizeBox.disconnect();
  resizeBox.observe(row,{box:'border-box'});
- for(const element of row.querySelectorAll('.review-box-header,[data-review-detail],.review-box-footer,[data-later-menu]'))
+ for(const element of row.querySelectorAll('table,.review-box-header,[data-review-detail],.review-box-footer,[data-later-menu]'))
   resizeBox.observe(element,{box:'border-box'});
  fitReviewBox();
 }
@@ -4518,6 +4741,40 @@ async function readCard(){
 }
 function mountCard(page,replaceCard=false){
  const {entry,titleText,zone,later:settings}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
+ const row=boxFrame ? linkedRecord(page,entry) : standaloneRecord(entry);
+ installReviewBody(row,page.querySelector('[data-card-body]').innerHTML);
+ if(boxFrame) recordDetails(row).querySelector('.list-panel')?.classList.add('list-panel-column');
+ const title=plainReviewText(titleText);
+ for(const section of row.querySelectorAll('[data-review-body] > section,[data-review-body] > .change-text > section')){
+  if(!section.querySelector('a[href]') && reviewBodyText(section,true)===title) section.dataset.emptyReviewSection='';
+ }
+ const form=row.querySelector('[data-review-form]');
+ if(!form?.elements.feedback) form?.remove();
+ else{
+  const footer=document.createElement('footer');
+  footer.className='review-box-footer';footer.append(form);row.append(footer);
+ }
+ if(replaceCard){
+  if(form?.elements.feedback) setCardSubmitting(form,true);
+  return motion.switchCard(card.firstElementChild,row,()=>showCard(row)).then(()=>{
+   if(form?.elements.feedback) setCardSubmitting(form,false);
+   return bindCard(row,zone,settings);
+  });
+ }
+ showCard(row);
+ return bindCard(row,zone,settings);
+}
+function linkedRecord(page,entry){
+ const template=page.querySelector('[data-record-overlay]').content;
+ const box=template.firstElementChild.cloneNode(true);
+ const item=reviewCardSummary(entry,null,template.querySelector('.review-icon').outerHTML);
+ box.querySelector('table').append(item);
+ openRecordOverlay(item,()=>boxFrame.closest('dialog').querySelector('[data-close]').click());
+ Object.assign(box.dataset,{listItem:'',key:entry.key,type:entry.type,state:entry.state});
+ box.openDetails=recordDetails(item);
+ return box;
+}
+function standaloneRecord(entry){
  const row=document.createElement('article');
  row.className='review-box';
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
@@ -4535,25 +4792,7 @@ function mountCard(page,replaceCard=false){
  heading.textContent=entry.title;
  header.prepend(heading);
  row.openDetails=row.querySelector('[data-review-detail]');
- installReviewBody(row,page.querySelector('[data-card-body]').innerHTML);
- const title=plainReviewText(titleText);
- for(const section of row.querySelectorAll('[data-review-body] > section,[data-review-body] > .change-text > section')){
-  if(!section.querySelector('a[href]') && reviewBodyText(section,true)===title) section.dataset.emptyReviewSection='';
- }
- const form=row.querySelector('[data-review-form]');
- if(form?.elements.feedback){
-  const footer=document.createElement('footer');
-  footer.className='review-box-footer';footer.append(form);row.append(footer);
- }else form?.remove();
- if(replaceCard){
-  if(form?.elements.feedback) setCardSubmitting(form,true);
-  return motion.switchCard(card.firstElementChild,row,()=>showCard(row)).then(()=>{
-   if(form?.elements.feedback) setCardSubmitting(form,false);
-   return bindCard(row,zone,settings);
-  });
- }
- showCard(row);
- return bindCard(row,zone,settings);
+ return row;
 }
 function bindCard(row,zone,settings){
  const form=row.querySelector('[data-review-form]'),key=row.dataset.key;
@@ -4564,7 +4803,7 @@ function bindCard(row,zone,settings){
    form.elements.feedback.value='';
    reviewFormEdits.delete(form);
   }
-  report(wordsSaved ? '' : draft.message);
+  report(wordsSaved ? '' : draft.saveFault || draft.message);
  };
  presentReviewSaveOutcome=settled;
  const revealDraft=()=>{
@@ -4633,9 +4872,15 @@ function bindCard(row,zone,settings){
   }
   report('');
   let saved=false;
-  const hideForSend=()=>boxFrame?.dispatchEvent(new Event('review-card-sending'));
-  const responseFollowup=row.dataset.type==='response' && outcome==='question';
-  const hold=holdCard(row,responseFollowup ? held=>{if(held) hideForSend();} : undefined);
+  const hold=holdCard(row,undefined,{undoPressed(){
+   if(!boxFrame) return;
+   boxFrame.dispatchEvent(new Event('review-card-undo'));
+   return hideForSend;
+  }});
+  const hideForSend=()=>{
+   if(boxFrame) boxFrame.dispatchEvent(new Event('review-card-sending'));
+   else hold.hide();
+  };
   const finishSave=(message='')=>{
    if(reviewDraftWords(key)){
     hold.restore();
@@ -4656,7 +4901,7 @@ function bindCard(row,zone,settings){
    form,hold,url:card.dataset.actionPath || location.pathname,
    saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
    receiver:sendActionReceiver(form,data,button),button,
-   sending:responseFollowup || data.has('feedback_retry') ? undefined : hideForSend,
+   sending:hideForSend,
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
    saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
    failed:reason=>report('Not saved: '+reason),
@@ -4664,7 +4909,7 @@ function bindCard(row,zone,settings){
    deliveryFailed:report,
    undone:message=>{
     report(message);
-    if(boxFrame) boxFrame.dataset.focusReviewDraft='';
+    if(boxFrame?.hidden) boxFrame.dataset.focusReviewDraft='';
     else form.elements.feedback.focus();
    },
    displayFailed:()=>finishSave('Saved; the item could not refresh.'),
@@ -4979,10 +5224,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   }
  },
  focusKey:()=>focusAfterLoad?.key,
- pinOpenRow:key=>{
-  const pending=pendingSaves.get(key);
-  return (!pending || !pending.toast && pending.keepOpen) && !awaitsHandoff(key);
- },
+ pinOpenRow:key=>!pendingSaves.has(key) && !awaitsHandoff(key),
  unmount:rememberItem,
  rememberItem,
  place:params=>{
@@ -5247,10 +5489,9 @@ function bindForm(row){
  if(!form.elements.feedback) return;
  const send=async(outcome,data,label,button)=>{
    const retrying=data.has('feedback_retry');
-   if(retrying) await view.rowSettled(recordFromDetail(form));
    const current=recordFromDetail(form);
    if(!view.canSubmit(form,data.get('row')) || view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
-    !index.has(key) || cardSubmitBlocked(form,view.rowFading(key)) ||
+    !index.has(key) || cardSubmitBlocked(form,!retrying && view.rowFading(key)) ||
     pendingSaves.has(key) || recoveringForm(key,form) || form.hasAttribute('data-review-saved-draft')) return;
    const row=current;
    recovering.delete(key);
@@ -5264,22 +5505,24 @@ function bindForm(row){
    showActionFailure(notice);
    const validationQuestion=row.dataset.state==='Validating' && outcome==='question';
    const handed=row.dataset.type==='change' && ['validate','question','feedback'].includes(outcome);
-   // A question or feedback on a change or a proposal shows its own result, so its row stays open through the save.
-   const keepOpen=['question','feedback'].includes(outcome) && row.dataset.type==='change';
-   const undoEnabled=content.dataset.undoEnabled==='true';
-   const responseFollowup=outcome==='question' && row.dataset.type==='response';
-   const held=!retrying && undoEnabled && ['later','validate'].includes(outcome);
-   const departing=!retrying && !validationQuestion && !(undoEnabled && responseFollowup);
-   const pending={saved:false,departing,held,keepOpen,toast:false,top:scrollY};
+   const showDetail=['question','feedback'].includes(outcome) && row.dataset.type==='change';
+   const held=!retrying && content.dataset.undoEnabled==='true' && ['later','validate'].includes(outcome);
+   const pending={saved:false,departing:true,held,toast:false,top:scrollY};
    pendingSaves.set(key,pending);pageRefresh.abandon();drawSaveState(key);
    reviewDraftsChanged();
    const request=view.startItemRequest(key),session=view.openSession;
    const closes=outcome==='later' || !['question','feedback','validate'].includes(outcome);
+   const logPosition=view.holdLog();
    const submission=view.preserveRecordRowTop(()=>view.startAction(row));
    const hold=holdCard(row,hidden=>{
     pending.toast=hidden;
     if(hidden){pending.held=true;view.applyAction();}
-   });
+   },{undoPressed(){
+    const departing=pending.departing;
+    pending.departing=false;
+    view.applyAction();
+    return ()=>{pending.departing=departing;};
+   }});
    const reopened=()=>view.openItem?.dataset.key===key && view.opened.has(key) &&
     !view.currentItemRequest(request);
    const showResult=result=>{
@@ -5289,6 +5532,10 @@ function bindForm(row){
    const settle=async()=>{
     pendingSaves.delete(key);setCardSubmitting(form,false);drawSaveState(key);pageRefresh.changed();
     reviewDraftsChanged();
+    if(logPosition && pending.departing && view.currentItemRequest(request)){
+     if(!row.getClientRects().length) await view.rowSettled(row);
+     if(view.currentItemRequest(request)) view.restoreLog(logPosition);
+    }
     if(isDeferredLink(key)){
      const link=deferredLink;
      await afterRowAnimations(()=>{
@@ -5322,7 +5569,7 @@ function bindForm(row){
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
    saved:async result=>{
-    const showOwnDetail=view.currentItemRequest(request) && keepOpen && !result.detail_closed;
+    const showOwnDetail=view.currentItemRequest(request) && showDetail && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}
      : {kind:'success',message:''};
@@ -5343,6 +5590,7 @@ function bindForm(row){
     }
     if(validationQuestion){
      hold.restore();
+     pendingSaves.delete(key);
      view.preserveRecordRowTop(()=>{
       if(result.detail_closed && !reopened()) view.closeCard(key);
       showResult(savedMessage);
@@ -5391,14 +5639,15 @@ function bindForm(row){
     if(view.currentItemRequest(request))
      recordDetails(view.openItem).querySelector('textarea[name="feedback"]')?.focus();
    },
-   displayFailed:wasHeld=>{
+   displayFailed:()=>{
     if(!view.currentItemRequest(request)) return;
+    pendingSaves.delete(key);
     view.preserveRecordRowTop(()=>{
      if(closes){
       view.closeCard(key);
       showResult({kind:'failure',message:'Saved; the item could not refresh.'});
      }else{
-      if(wasHeld) view.applyAction();
+      view.applyAction();
       view.savedItemError(request);
      }
     });
@@ -5461,7 +5710,18 @@ function bindForm(row){
 }
 function bind(){view.replace(false);}
 content.addEventListener('click',event=>{
- if(event.target.matches('[data-retry-review-read]')) void pageRefresh.refresh(true);
+ if(event.target.matches('[data-retry-review-read]')){
+  const button=event.target,notices=content.querySelector('[data-review-source-notices]');
+  notices.hidden=true;
+  button.disabled=true;
+  button.setAttribute('aria-busy','true');
+  void pageRefresh.refresh(true).finally(()=>{
+   notices.hidden=!notices.children.length;
+   button.disabled=false;
+   button.removeAttribute('aria-busy');
+  });
+  return;
+ }
  const chip=event.target.closest('[data-filter-row="type"] [data-filter-value][aria-pressed="false"]');
  const show=content.dataset.show,kind=chip && filterControl.value(chip);
  if(chip && typeChipShow(show,kind==='all' ? '' : kind)!==show)
@@ -5652,11 +5912,15 @@ function renderReviewDrafts(){
   draftRows.set(key,entry);
   const title=record.title ? record.cardId+' · '+record.title : record.cardId;
   if(entry.title.textContent!==title) entry.title.textContent=title;
-  const bug=record.filedBug;
   const choice=record.message==='Not saved: '+reviewDraftChoiceChanged ? record.message : '';
   if(entry.choice.textContent!==choice) entry.choice.textContent=choice;
   entry.choice.hidden=!choice;
-  showSaveBug(entry.message,bug);
+  const delivering=openingDraftKey===key && Boolean(record.deliveryRetry);
+  entry.message.hidden=delivering;
+  if(delivering) entry.row.setAttribute('aria-busy','true');
+  else entry.row.removeAttribute('aria-busy');
+  const failure=record.saveFault || (record.deliveryRetry && record.message) || saveFailureMessage;
+  if(entry.message.textContent!==failure) entry.message.textContent=failure;
   const words=record.edit.draft.feedback;
   if(entry.words.value!==words) entry.words.value=words;
   const action=record.deliveryRetry ? 'Got it' : record.retry?.label || 'Open the card';
@@ -5788,13 +6052,14 @@ function followItemLink(options){
  legacyReviewPlace(linked);
  const linkedItem = linked.get('jump') || linked.get('item');
  const linkedKey=recordItemLink(linked,reviewRecordLinks).key;
- if(linkedItem && !index.has(linkedKey)){
+ if(linkedItem && !options?.unappliedOnly){
   const query=new URLSearchParams({filed:linkedItem});
+  if(index.has(linkedKey)) query.set('indexed','1');
   if(recordItemKind(linked,reviewRecordLinks)==='id') query.set('item-kind','id');
   void fetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
     .then(response=>response.ok ? response.json() : null)
     .then(filed=>{
-      if(filed?.url && view.itemLinkKey()===linkedKey && !index.has(linkedKey)) location.replace(filed.url);
+      if(filed?.url && view.itemLinkKey()===linkedKey) location.replace(filed.url);
     }).catch(()=>{});
  }
  const applyLink=unappliedOnly=>view.followItemLink({...options,unappliedOnly,beforeJump:key=>{

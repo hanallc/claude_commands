@@ -28,6 +28,7 @@ import sys
 
 GIT: str = shutil.which("git") or "git"
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
@@ -46,11 +47,11 @@ from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents import pane_record as hook_pane_record
 
 from scripts.agents import inventory, pane_record
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.message import codex_daemon, roster, send, session_records, sessions
+from scripts.message import codex_daemon, review_hold, roster, send, session_records, sessions
 from scripts.production import codex_hard_stop, session_staff, stall_watch, unit_lookup
 from scripts.whoami import quota_alert
 from scripts.lib.atomic_file import write_text_atomic
@@ -102,7 +103,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                               worktree=staff.PresentWorktree("natedev", self.root / "live"))
         test = fixture_member("test_unit", name="fixture-test", parent=test_parent.id,
                               worktree=staff.PresentWorktree("natedev", self.root / "test"))
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"units":"claude2","test":{"claude":"claude3"}}')
         sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
@@ -479,24 +480,31 @@ class QualifiedRecoveryTests(StaffTestCase):
             return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}\n", ""
 
         first_delivery = f"{prefix}-notice-1"
-        options = send.parse(["--announcement", "--from", prefix, "--to", f"staff:{director.id}",
+        options = send.parse(["--announcement", "--from", parent.name, "--to", f"staff:{director.id}",
                               "--delivery-id", first_delivery, "--text", "Fixture notice"])
         with (patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session, "natedev")),
               patch.object(codex_daemon, "queue", side_effect=queue),
               patch.object(herdr, "Herdr", return_value=world),
-              patch.object(herdr, "native_process", side_effect=world.native_process),
+              patch.object(pane_reader, "native_process", side_effect=world.native_process),
               patch.object(send, "run", side_effect=transport)):
             self.assertEqual(send.send(options).outcome, "sent")
             self.assertTrue(staff.delivery_recorded(director.id, first_delivery))
-            for detail, result_type in (("unavailable before the first request", send.RecipientNotReached),
-                                        ("rejected on the first host", send.Result)):
-                with self.subTest(queue_failure=detail):
+            for detail in ("unavailable before the first request", "rejected on the first host"):
+                with self.subTest(queue_failure=detail), patch.object(review_hold, "start_kept_delivery") as wake:
                     failure = options._replace(delivery_id=f"{prefix}-{detail.split()[0]}",
                                                text=f"Fixture notice {detail}")
                     result = send.send(failure)
-                    self.assertEqual((type(result), result.outcome), (result_type, "failed"))
+                    self.assertEqual(result.outcome, "kept", result.detail)
+                    # The pause lock can also wake the director for an earlier retry.
+                    recipients = [call.args[0] for call in wake.call_args_list]
+                    self.assertEqual(recipients.count(parent.id), 1)
+                    self.assertEqual(set(recipients), {parent.id, director.id})
+                    originals = send.read_queue(send.queue_path(send.staff_queue_key(director.id)))
+                    self.assertEqual(sum(entry["text"] == send.body_text(failure) for entry in originals), 1)
+                    notices = send.read_queue(send.queue_path(send.staff_queue_key(parent.id)))
+                    self.assertEqual(sum(send.body_text(failure) in notice["text"] for notice in notices), 1)
                     self.assertFalse(staff.delivery_recorded(director.id, failure.delivery_id))
             interrupted = options._replace(delivery_id=f"{prefix}-accepted")
             with patch.object(staff, "confirm_delivery", side_effect=OSError("receipt write interrupted")):
@@ -511,7 +519,10 @@ class QualifiedRecoveryTests(StaffTestCase):
                     _ = send.send(rejected)
             ambiguous = options._replace(delivery_id=f"{prefix}-ambiguous",
                                          text="Fixture notice unconfirmed on the first host")
-            self.assertEqual(send.send(ambiguous).outcome, "pending")
+            self.assertEqual(send.send(ambiguous).outcome, "kept")
+            self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            queued, = send.read_queue(send.queue_for(f"codex:{first.current_session}"))
+            self.assertEqual((queued["key"], queued["text"]), (ambiguous.delivery_id, ambiguous.text))
             busy = options._replace(delivery_id=f"{prefix}-busy-pane", text=pane_notice)
             lock_target = send.Message(f"codex:{first.current_session}", prefix, "", pane_notice, busy.delivery_id)
             with (patch.object(roster, "roster", return_value=visible(first.current_session, "natedev", pane="w1:p1")),
@@ -550,10 +561,9 @@ class QualifiedRecoveryTests(StaffTestCase):
                     self.assertEqual(result.outcome, expected, result.detail)
                     self.assertTrue(staff.delivery_recorded(director.id, saved.delivery_id))
                     self.assertEqual(send.send(saved).outcome, "skipped")
-            unsure = send.send(ambiguous)
-            self.assertEqual(unsure.outcome, "pending")
-            self.assertIn(ambiguous.delivery_id, unsure.detail)
-            self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            self.assertEqual(send.send(ambiguous).outcome, "sent")
+            self.assertTrue(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            self.assertEqual(send.send(ambiguous).outcome, "skipped")
             stale = send.parse(["--to", f"codex:{first.current_session}", "--here", "--skip-closed",
                                 "--from", prefix, "--text", "Fixture notice for the fixed address"])
             with (patch.object(roster, "roster", return_value=visible(successor, "mac")),
@@ -574,7 +584,7 @@ class QualifiedRecoveryTests(StaffTestCase):
             self.assertEqual(send.send(second).outcome, "sent")
             self.assertTrue(staff.delivery_recorded(director.id, dispatch))
             self.assertEqual(send.send(second).outcome, "skipped")
-        self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor])
+        self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor, successor])
         assert isinstance(replacement.ownership, staff.RecordedOwnership)
         self.assertEqual(forwarded, [("mac", replacement.ownership.generation)] * 6)
         self.assertEqual([command[2] for command in world.commands if command[:2] == ("agent", "prompt")], ["w1:p2"])
@@ -715,8 +725,8 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = self.enterContext(patch.object(quota_alert, "tell_user", return_value=quota_alert.PushSent()))
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=self.command))
-        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
-        _ = self.enterContext(patch.object(herdr.Herdr, "panes", return_value=[]))
+        _ = self.enterContext(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
+        _ = self.enterContext(patch.object(pane_reader.HerdrReader, "panes", return_value=[]))
         _ = self.enterContext(patch.object(herdr.Herdr, "agents", return_value=[]))
         _ = self.enterContext(patch.object(herdr.Herdr, "close_restore_placeholders"))
         _ = self.fixture.groups(units="claude2")
@@ -943,7 +953,7 @@ class UnitWatchdogTests(unittest.TestCase):
         notice = unit_watchdog.RestartFailureNotice(account="claude4", generation="first",
                                                     session="alpha", reference="alpha")
         outcomes: list[str] = []
-        window = conf.read("shutdown").whole("move_alert_repeat_minutes")
+        window = conf.read("accounts").whole("move.alert_repeat_minutes")
 
         def push(text: RenderedPush, key: str) -> bool:
             argv = user_send_argv(text, key=key)
@@ -1024,12 +1034,12 @@ class UnitWatchdogTests(unittest.TestCase):
             return (sessions.LiveSessionProcess(pid) if any(entry["pid"] == pid for entry in self.fixture.live)
                     else sessions.SessionNotLive())
 
-        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(kind, "claude")
             owner = next(entry for entry in self.fixture.live if entry["pid"] == pid)
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(owner["sessionId"]), "fixture-start", {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(owner["sessionId"]), "fixture-start", {})
 
-        def panes() -> list[herdr.PaneIdentity]:
+        def panes() -> list[pane_reader.PaneIdentity]:
             return [{"pane_id": identity, "terminal_id": "terminal-" + identity, "workspace_id": "fixture",
                      "tab_id": "tab-" + identity, "label": owner["name"], "session_id": identity}
                     for identity, owner in self.units.items()]
@@ -1044,13 +1054,13 @@ class UnitWatchdogTests(unittest.TestCase):
                                           "argv": ["claude"] if live else ["zsh"]}]}}
 
         with (patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
-              patch.object(herdr, "_PLATFORM", "linux"),
+              patch.object(pane_reader, "_PLATFORM", "linux"),
               patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())),
               patch.object(reader_sessions, "session_liveness", side_effect=reader_liveness),
               patch.object(herdr, "shared_session", return_value="shared"),
-              patch.object(herdr, "native_process", side_effect=native_process),
-              patch.object(herdr.Herdr, "panes", side_effect=panes),
-              patch.object(herdr.Herdr, "result", side_effect=process_info),
+              patch.object(pane_reader, "native_process", side_effect=native_process),
+              patch.object(pane_reader.HerdrReader, "panes", side_effect=panes),
+              patch.object(pane_reader.HerdrReader, "result", side_effect=process_info),
               patch.object(pane_record, "seed", return_value=0),
               patch.object(stop_resume, "_tab_of", side_effect=tab),
               patch.object(sessions, "process_start", return_value="fixture-start"),
@@ -1165,7 +1175,7 @@ class UnitWatchdogTests(unittest.TestCase):
             payload = json.dumps({"session_id": "alpha", "cwd": owner["cwd"]})
             proof = ClaudeForegroundSocket("shared", tab.pane_id, owner["pid"])
             with (patch.dict(os.environ, environment),
-                  patch.object(herdr, "session_socket_request", side_effect=proof.request),
+                  patch.object(pane_reader, "session_socket_request", side_effect=proof.request),
                   patch.object(os, "getppid", return_value=owner["pid"]),
                   patch.object(staff, "runtime_id", return_value=owner["session_id"]),
                   patch.object(sys, "stdin", io.StringIO(payload)),
@@ -1912,7 +1922,7 @@ class UnitWatchdogTests(unittest.TestCase):
             with (patch.object(stop_resume, "running_on_account",
                                return_value=stop_resume.LiveMoveSource(up, pid, generation)),
                   patch.object(sessions, "process_liveness", return_value=sessions.LiveSessionProcess(pid, generation)),
-                  patch.object(accounts, "_session_started_at", return_value=datetime.now(timezone.utc) - timedelta(days=1)),
+                  patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc) - timedelta(days=1)),
                   patch.object(stop_resume, "_detach") as detach):
                 stop_resume.observe_restart_stay(identity, identity, "claude")
             detach.assert_not_called()

@@ -1,6 +1,7 @@
 """Background Claude publishes its observed identity before the opening work."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.process_supervisor import launch as launch_process
 
 from functools import cached_property
@@ -226,7 +227,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.write_json(home / ".claude.json", {"oauthAccount": {"emailAddress": "fixture@example.invalid"}})
         (home / ".claude2").mkdir()
         self.write_json(home / ".claude2/.claude.json", {"oauthAccount": {"emailAddress": "worker@example.invalid"}})
-        groups = home / ".local/state/accounts/groups.json"
+        groups = checked_groups_file(home / ".local/state/accounts/groups.json")
         groups.parent.mkdir(parents=True, exist_ok=True)
         self.write_json(groups, {"showrunners": "claude2"})
         work = self.root / "project"
@@ -502,10 +503,10 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertFalse(self.fixture.backend_log.exists())
 
     def test_background_worker_uses_the_configured_role_and_account(self) -> None:
-        command = worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
+        command = worker_command("i1716-live-worker", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
                                  self.root / "summary", self.root / "log", model="fable", role="impl")
         registry = Path(self.fixture.environment["CONF_DIR"]) / "models.conf"
-        _ = write_registry(registry, {"direct.claude": {"impl": "opus:xhigh"}}, update=True)
+        _ = write_registry(registry, {'roles': {'worker.implement': 'claude:opus:xhigh'}}, update=True)
         result = subprocess.run(command, cwd=self.fixture.work,
                                 env={**self.fixture.environment, "TEST_WORKER_EFFORT": "high"},
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
@@ -522,7 +523,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         from scripts.production.staff_test_support import use_test_tree
 
         _ = use_test_tree(self.fixture.unit)
-        command = worker_command("i1716-fixture-worker", self.fixture.run_dir, self.fixture.work,
+        command = worker_command("fixture-worker", self.fixture.run_dir, self.fixture.work,
                                  self.fixture.prompt, self.root / "summary", self.root / "log", role="impl")
         environment = self.fixture.environment
         missing = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
@@ -536,7 +537,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         test_account = home / ".claude9"
         test_account.mkdir()
         self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
-        self.write_json(home / ".local/state/accounts/groups.json",
+        self.write_json(checked_groups_file(home / ".local/state/accounts/groups.json"),
                         {"showrunners": "claude2", "test": {"claude": "claude9"}})
         launched = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
                                   text=True, timeout=TEST_HANG_GUARD_SECS)
@@ -545,13 +546,16 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertEqual(started["account"], str(test_account))
         self.assertEqual(started["STAFF_ID"], "")
         self.assertTrue(self.fixture.sent.exists())
+        row = staff.by_current_session(self.fixture.identity)
+        assert row is not None
+        self.assertEqual((row.kind, row.parent), ("test_worker", staff.ReportsTo(self.fixture.unit.id)))
 
     def test_existing_claude_worker_uses_its_staff_kind_for_the_account(self) -> None:
         home = Path.home()
         test_account = home / ".claude9"
         test_account.mkdir()
         self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
-        self.write_json(home / ".local/state/accounts/groups.json",
+        self.write_json(checked_groups_file(home / ".local/state/accounts/groups.json"),
                         {"showrunners": "claude2", "test": {"claude": "claude9"}})
         runner = fixture_member("test_showrunner", name="i1716-launch-runner")
         director = fixture_member("test_unit", name="i1716-launch-director", parent=runner.id)

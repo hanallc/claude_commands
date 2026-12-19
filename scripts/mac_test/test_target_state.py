@@ -19,7 +19,7 @@ from scripts.build_hold.owning_session import NoOwningSession
 from scripts.lib import process_start as process_identity
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 
 import unittest
 from unittest import mock
@@ -214,6 +214,7 @@ class TargetStateTests(IsolatedTargetState):
             self.assertEqual(self.snapshot(), before)
 
     def test_explicit_mac_reads_registry_settings_and_preserves_legacy_settings(self) -> None:
+        _ = fixture_list_producer()
         legacy = self.root / "mac_test.conf"
         _ = write_config_fixture(legacy, "block_hours=4\nci_repo=", template="mac_test")
         settings = self.root / "mac.conf"

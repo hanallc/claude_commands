@@ -172,11 +172,9 @@ Use a key in the `# own` group only when its comment explains the separate limit
 A tool that only waits for another process to end replaces itself with `scripts/lib/wait.sh` (exec).
 `scripts/lib/test_wait_shell.py` fails when the wait file uses more than this limit or starts python.
 
-## design_roles.conf
+## Document jobs in production.conf
 
-`host` selects the authority for design identities and checkout mappings.
-Both the request router and the local authority check ignore host overrides for this key.
-`new_open` accepts `true` or `false` and controls new role opens and adoptions.
+`document_job_idle_limit_minutes` sets the idle limit for designer and reviewer jobs.
 
 ## machines.conf
 
@@ -231,7 +229,6 @@ A named row inherits the role default when the named row is absent.
 A worker checks its staff ID, its kind, then `worker`.
 Use `worker.implement`, `worker.test`, `worker.fix`, or `worker.review` only when the kind needs a different value.
 Use `designer` and `design_reviewer` for the two design roles.
-The installed file keeps its old form until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -245,7 +242,6 @@ The per-call message uses `context_usage.conf`.
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
 Use `<tool>.family=claude|codex` to select the family for a tool with model rows.
-Before publication, the CLI can inherit its family from the old assignments.
 `/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
@@ -793,7 +789,9 @@ Each lane is 0 or a positive whole number.
 The native Mac and Mac Linux lanes accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
-`lanes.exempt_unit` permits one unit to exceed a positive local run limit.
+`lanes.exempt_unit` holds the staff ID, the current session ID or the unique name of one unit that can exceed a positive local run limit.
+A gate counts as a landing test only when a land of this unit started it.
+A value that matches no staff row, a name that matches more than one row, or a staff file that exists and is unreadable gives no exempt unit and one configuration warning. The warning names the file, the key, the value, the cause and the command that shows the rows. Builds and gates continue. A machine with no staff file, such as an AWS gate host, has no exempt unit and no warning.
 Active claims can report completion after a switch or a lane turns off.
 
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
@@ -891,7 +889,7 @@ The scan runs in series if the setting is unusable.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
 `slowest.claude_commands.runs` limits the runs used to rank each gate module.
-`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.showrunner` holds the staff ID or the name of the showrunner whose checkout supplies the gate history.
 `slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
 `slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
@@ -973,14 +971,13 @@ A time stored without an offset keeps its original zone.
 
 Colors for each role and account in the status line, plus usage-level colors
 and thresholds for context tokens used and quota percentages left. Role keys are
-`role.showrunner` (purple), `role.unit-director` (yellow), `role.producer` (pink),
-`role.astra-designer` (mauve) and `role.astra-reviewer` (bright-green). Workers and
-unassigned sessions have no key and show as plain text. `counts.<type>`
+`role.showrunner`, `role.unit-director`, `role.producer` and `role.worker`.
+Unassigned sessions have no key and show as plain text. `counts.<type>`
 colors each part of the `For you:` row: `questions`, `changes`, `efficiency`,
 `proposals` and `projects`.
 `scripts/statusline/statusline.sh` passes it to `statusline.jq` on each refresh;
 an edit applies on the next refresh. A missing or bad entry leaves that piece
-uncolored. Colors use ANSI names (`cyan`, `bright-magenta`, and so on) or the
+uncolored. Colors use a hex value (`#a379fd`), ANSI names (`cyan`, `bright-magenta`, and so on) or the
 named 256-color entries `orange`, `purple`, `pink`, `teal`, `brown` and `mauve`.
 `/new_account` adds the new Claude account's `account.` line.
 
@@ -996,6 +993,12 @@ MCP server definitions for reference when setting up Claude Code on a new machin
 
 `corpus.max_file_bytes` sets the largest file that `/orphans` reads for references.
 The command reads this setting at the start of each scan.
+
+## transcript_guard.conf
+
+`enabled` turns the conversation file guard hook (List 922, `scripts/hooks/transcript_guard.py`) on or off. The default is `on`.
+The hook reads it only when it refuses a call. A value other than `off` keeps the guard on.
+The two `settings.json` deny rules for Write and Edit on conversation files are outside this switch.
 
 ## orphans_expected.json
 

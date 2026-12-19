@@ -26,9 +26,6 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - Free text amends or narrows the selected work.
 - `single` and `verbose` are mutually exclusive.
 
-<HeldAstraRoles>
-Read `~/.claude/docs/direct/held_astra_roles.md` in full when the run holds an Astra role.
-</HeldAstraRoles>
 
 After restart, compaction, move, or rename, apply <RestartTakeover/> before new dispatches.
 
@@ -101,7 +98,6 @@ it:
 | <NoWorkerMode/> | `docs/direct/no_worker_mode.md` | — |
 | <WorkerLaunchFailure/> | `docs/direct/launch_failure.md` | — |
 | <AuthorizationContract/> | `docs/direct/authorization.md` | — |
-| <HeldAstraRoles/> | `docs/direct/held_astra_roles.md` | — |
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` | — |
 | <CodexDispatchWait/> | `docs/direct/codex_dispatch_wait.md` | — |
 | <ProductionUnit/> | `docs/production_format.md` | — |
@@ -127,7 +123,9 @@ An unknown pane outside this parent's tabs does not make its absent workers unce
 An unknown pane in a parent's tab, or an unreadable parent pane, can leave absence unproved.
 Use `worker.py end <name>` only for permanent removal.
 The worker command selects idle workers and resumes a stopped worker in its same pane.
-Use the short name from `worker.py list all` with `--to` when selecting a retained pane worker.
+Assign without `--to`. The selector gives the next task to a free worker and skips a held worker.
+It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
+Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 Keep every busy or unknown worker unchanged.
 Successful prompt delivery returns the launcher.
 The transcript prevents replay and proves completion with the matching `DONE <dispatch id>` reply.
@@ -257,20 +255,20 @@ The closed list:
   question being asked.
 - **blocked** — Stop for a structural checkpoint block, a refused action or
   a launch failure after <WorkerLaunchFailure/>'s retry.
-  Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+  Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+  Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
   Use `resumed --all` when all work continues.
   File a For you question when a refusal stops work and you need Nate.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+  Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
   Use `--question` for the decision Nate must make. End it with a question mark.
   Use `--action` for what the unit tried and `--why` for why it tried it.
   Put the exact command in backticks in an answer that asks Nate to run it.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
-  With no showrunner, report the action if auto mode refused it.
-  Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
-  Read the send rule in `send.py --help`.
-  If a List item needs a Go and you have no showrunner, have its producer open the Go ask with
+  Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+  It opens the root cause case and sends no push: the user gets nothing while work continues.
+  If a refusal stops work and needs a Go, ask for it in the Studio.
+  If you have no showrunner, have the item's producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
   Then send `send.py --to user --text-id session.needs_go
   --value "session=<session>" --value "item=N"`.
@@ -320,6 +318,9 @@ under that directory. This avoids half-applied durable-state writes.
 - A typed `verify.sh` call or `copies.py run` detaches by itself (List 1079).
   It returns at once, and its result arrives as your next message.
   A stop or move of your session does not end it. Never wrap it in another program; that call runs attached.
+- Run at most one test function directly, one at a time (List 286).
+  Run more tests through the queue with `copies.py run`.
+  `sitecustomize.py` refuses a second direct test in the same command or session.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Saved run output (traces, captures, logs) stays under a few GB: read each run
   and delete it before the next. No job frees disk space automatically;
@@ -339,7 +340,7 @@ Applies to implementation, test, fix, and review assignments.
 5. Read the hook message and its reply file when the message resumes the director.
 6. Resolve `question` or `no DONE` under <LongLivedWorkers/> before changing the worker's role.
 
-Submission does not finish a pass or release a held role.
+Submission does not finish a pass.
 The hook records completion and runs the saved completion actions.
 It receives the Codex `Stop` event from `hooks.json` and the Claude `Stop` event from the launch line.
 No launcher shell waits for a worker.
@@ -359,9 +360,7 @@ To limit memory for the detached command, use this scope form.
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
 ```
 
-`start` checks for a live twin before it applies `config/detached_runs.conf` `live_run_limit` to that worker.
-At the limit, exit 4 starts nothing and names the live runs on stderr.
-Wait for a run's result as the next message, or put more files in one run.
+Each successful `start` creates a separate run, even for the same command and files.
 Exit 3 means the caller has no registered worker route; only that exit permits attached execution.
 
 For `herdr`, keep the pane and native session during detached work.
@@ -390,8 +389,8 @@ only to complete a report.
 - For a run in the memory queue, cancel its owning run as above. The queue
   drops dead callers on its next read. It has no separate cancel command;
   `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet
-  (`docs/plans/sdlc-run-cancel-design.md`); report any run you cannot cancel.
+  and one command for all run kinds are not built yet; report any run you
+  cannot cancel.
 </WorkerRuns>
 
 <WorkerLaunchFailure>

@@ -1,6 +1,7 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.berth import work_name
 from scripts.herdr import foreground_test_support
 from scripts.agents import member_launch, remote
@@ -36,14 +37,14 @@ from scripts.production.rename_rerun_test_support import file_versions, saved_fi
 # RenameDisplays keeps the real Herdr.panes. Import it before setUpModule patches that method.
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import (
-    create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_unit_saved_name, fixture_worker,
+    use_direct_git_locks, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_unit_saved_name, fixture_worker,
 )
 from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.fixture_test_support import set_up_fixture
@@ -51,8 +52,9 @@ from scripts.worktree import worktree_links, worktrees
 
 
 def setUpModule() -> None:
+    use_direct_git_locks()
     # Session fixtures have no panes unless a test supplies pane evidence.
-    _ = unittest.enterModuleContext(mock.patch.object(herdr.Herdr, "panes", return_value=[]))
+    _ = unittest.enterModuleContext(mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[]))
 
 
 class BoundDirectorLifecycleTests(unittest.TestCase):
@@ -87,7 +89,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
         model_path = case.root / "models.conf"
         text = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         write_text_atomic(model_path, text + conf_fixture.APPROVED_MODEL_PROFILES
-                          + f"unit.{case.parent.name}/{name}.model={profile}\nunit.{other.name}/{name}.model={other_profile}\n")
+                          + f"unit.{case.parent.name}/{name}={profile}\nunit.{other.name}/{name}={other_profile}\n")
         models_cache = case.root / "models_cache.json"
         write_text_atomic(models_cache, json.dumps({"models": [{"slug": "gpt-6.2-sol", "visibility": "list",
                                                                "supported_reasoning_levels": [{"effort": "high"}]}]}))
@@ -156,21 +158,37 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             selected = (accounts.CodexWorkersAccount("codex1", owner.home.path) if family == "codex"
                         else accounts.NamedAccount("claude2", owner.home.path))
             receipt = herdr.PromptSubmitted(datetime.now(UTC))
-            submitted = herdr.AgentLaunched("w1:p2", receipt)
-            director_pane = add_unit.VerifiedDirectorPane(herdr.HerdrPlace("fixture", "w1:p2"),
-                                                   herdr.SessionTranscript(owner.home.path, owner.current_session))
+            place = herdr.HerdrPlace("fixture", "w1:p2")
+            submitted = herdr.AgentLaunched(place.pane, receipt)
+            terminal = "director-terminal"
+            generation = herdr.AgentProcessIdentity(4242, 123)
+            native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(owner.current_session), "fixture-start", {})
+            entry = pane_launch.launch(place.pane, owner.current_session, str(case.child_tree),
+                                       {"CODEX_HOME": str(owner.home.path)}, ["codex"], kind="codex")
+            entry.update(pid=generation.pid, proc_start=native.started)
+            director_pane = add_unit.VerifiedCodexLaunch(
+                place, herdr.SessionTranscript(owner.home.path, owner.current_session), entry, ["codex"])
+            pane_row = pane_reader.PaneIdentity(pane_id=place.pane, terminal_id=terminal, workspace_id="w1",
+                                          label=name, session_id=owner.current_session)
             configuration = models_registry.launch_snapshot()
             resolved_profile = models_registry.resolve_owned_profile(
                 models_registry.resolve_profile_owner("showrunner", promoted.id, staff.snapshot()), configuration)
             with (mock.patch.object(herdr, "start_server"),
                   mock.patch.object(herdr, "shared_session", return_value="fixture"),
                   mock.patch.object(herdr, "launch_agent", return_value=submitted) as launch,
+                  mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[pane_row]),
+                  mock.patch.object(herdr.Herdr, "pane_agent_process", return_value=generation) as process,
+                  mock.patch.object(pane_reader, "native_process", return_value=native),
                   mock.patch.object(add_unit, "verify_codex_director", return_value=director_pane),
-                  mock.patch.object(add_unit, "submit_codex_director", return_value=receipt)):
+                  mock.patch.object(add_unit, "submit_codex_director", return_value=receipt) as submit):
                 _ = add_showrunner.launch(read_production(promoted), "", "", promoted.current_session,
                                           case.child_tree, selected, retained_owner=promoted,
                                           before_prompt=lambda transcript: self.assertEqual(transcript, director_pane.transcript),
                                           configuration=configuration, profile=resolved_profile)
+            if family == "codex":
+                process.assert_called_once_with(place.pane, terminal)
+                self.assertEqual(submit.call_args.kwargs["claimed_recipient"], herdr.ClaimedPromptRecipient(
+                    terminal, herdr.PromptRecipientProcess(generation.pid, native.started), generation))
             self.assertEqual(launch.call_args.kwargs["kind"], family)
             environment = cast(dict[str, str], launch.call_args.args[4])
             self.assertEqual(environment[phase_reservation.SESSION_ENVIRONMENT], source.current_session)
@@ -200,7 +218,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                   mock.patch.object(herdr, "shared_session", return_value="fixture"),
                   mock.patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
                       "w1:p2", herdr.PromptSubmissionNotRequired())) as launch,
-                  mock.patch.object(herdr.Herdr, "pane_row", return_value={"pane_id": "w1:p2"}),
+                  mock.patch.object(pane_reader.HerdrReader, "pane_row", return_value={"pane_id": "w1:p2"}),
                   mock.patch.object(herdr.Herdr, "native_session", side_effect=proof),
                   redirect_stderr(io.StringIO()) as restore_errors):
                 if family == "codex":
@@ -464,14 +482,14 @@ class AddUnitResumeFolderTests(AddUnitTestCase):
                   client.empty_shell(shell_pid, old),
                   mock.patch.object(client, "run", side_effect=close),
                   mock.patch.object(herdr, "Herdr", return_value=client)):
-                resumed = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", owner.current_session,
+                resumed = self.cli("alpha", "docs/plans/given.md", "--resume", owner.current_session,
                                    "--cwd", str(old), "--model", "opus")
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / str(shell_pid))
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / "102")
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             destination = self.root / "moved-alpha"
             arguments = ["move-folder", "--unit", owner.id, "--to", str(destination)]
-            with (mock.patch.object(herdr.Herdr, "panes", return_value=[]),
+            with (mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
                   mock.patch.object(herdr, "herdr_processes", return_value=[]),
                   mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
                 moved = invoke_cli(unit_move, lambda: unit_move.main(arguments), arguments, self.env, self.checkout)
@@ -669,9 +687,9 @@ print(finished_output.staff_home_output_use(path, root))
                 mock.patch.object(unit_move, "processes_inside", return_value=[shell, wrapper, director, child, above_pane, *extra]),
                 mock.patch.object(pane_record, "process_parent", side_effect=parent),
                 mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (director,))),
-                mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                    herdr.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
-                mock.patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+                mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                    pane_reader.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
                 mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
             ):
                 self.assertEqual(unit_move.move_processes_inside(self.owner, self.source), [above_pane, *extra])
@@ -689,12 +707,39 @@ print(finished_output.staff_home_output_use(path, root))
                 mock.patch.object(unit_move, "processes_inside", return_value=[shell, wrapper, director, child, *extra]),
                 mock.patch.object(pane_record, "process_parent", side_effect=parent),
                 mock.patch.object(herdr, "read_conversation", side_effect=conversation),
-                mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                    herdr.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
-                mock.patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+                mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                    pane_reader.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
                 mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
             ):
                 self.assertEqual(unit_move.move_processes_inside(self.owner, self.source, preserved_workers=[worker]), list(extra))
+
+    def test_move_processes_inside_skips_only_the_idle_shell_of_a_retained_worker_pane(self) -> None:
+        # List 777: the bare zsh of a stopped worker's pane blocked a postmaster rename.
+        shell = 998060
+        cases: tuple[tuple[str, bool, bool, list[int]], ...] = (("idle retained", True, False, []), ("busy retained", True, True, [shell]),
+                 ("idle other pane", False, False, [shell]))
+        for label, retained, children, expected in cases:
+            with (
+                self.subTest(label),
+                mock.patch.object(unit_move, "processes_inside", return_value=[shell]),
+                mock.patch.object(pane_record, "process_parent", return_value=1),
+                mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2:p1")),
+                mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
+                mock.patch.object(unit_move, "_has_children", return_value=children),
+                mock.patch.object(unit_move, "_retained_worker_panes",
+                                  return_value=frozenset({"w2:p1"} if retained else {"w2:p9"})),
+            ):
+                self.assertEqual(unit_move.move_processes_inside(self.owner, self.source), expected)
+
+    def test_running_work_names_the_pane_of_a_blocking_process(self) -> None:
+        runs = unit_move.FolderMoveRuns((), (), (), ())
+        record = staff.StaffSnapshot((self.owner,))
+        places = {998070: herdr.HerdrPlace("agents", "w2:p1"), 998071: pane_reader.NotInHerdr()}
+        with mock.patch.object(pane_reader, "herdr_place_of", side_effect=places.__getitem__):
+            self.assertEqual(unit_move.running_work(self.owner, record, self.source, runs, (998070, 998071)),
+                             ("process 998070 in pane w2:p1", "process 998071"))
 
     def test_managed_move_reuses_the_git_entry_after_a_partial_move(self) -> None:
         root = self.root / "worktrees"
@@ -800,6 +845,22 @@ print(finished_output.staff_home_output_use(path, root))
               mock.patch.object(sys, "platform", "linux")):
             self.assertEqual(unit_move.processes_inside(self.source), [23, 31, 41])
 
+    def test_folder_move_carries_the_pending_branch_rename(self) -> None:
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                if interrupted:
+                    _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
+                    _ = self.git("worktree", "move", "--force", "--force", str(self.source), str(self.destination))
+                backend = FolderSessionFixture(self.owner, live=False)
+                with backend.installed():
+                    result = self.move_folder()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_moved(backend)
+                self.assertEqual(unit_move.pending_rename(self.owner.id),
+                                 pending._replace(source=self.destination, destination=self.destination))
+
     def test_running_unit_stops_moves_and_resumes_current_session(self) -> None:
         from scripts.agents import detached_run_process
         from scripts.lib import unit_runs
@@ -824,8 +885,8 @@ print(finished_output.staff_home_output_use(path, root))
                         _ = scope.enter_context(mock.patch.object(pane_record, "process_parent", side_effect=parent))
                         _ = scope.enter_context(mock.patch.object(herdr, "read_conversation",
                             return_value=herdr.LiveConversation("claude", (998041,))))
-                        _ = scope.enter_context(mock.patch.object(herdr, "native_process",
-                            return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(self.owner.current_session),
+                        _ = scope.enter_context(mock.patch.object(pane_reader, "native_process",
+                            return_value=pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(self.owner.current_session),
                                 "fixture-start", {})))
                     if pending == "wrapped native director":
                         parents = {os.getpid(): 1, 998041: 998042, 998042: 998040, 998040: 1, 998043: 998041}
@@ -837,10 +898,10 @@ print(finished_output.staff_home_output_use(path, root))
                             return_value=[998040, 998041, 998042, 998043]))
                         _ = scope.enter_context(mock.patch.object(pane_record, "process_parent", side_effect=director_parent))
                         _ = scope.enter_context(mock.patch.object(herdr, "read_conversation", side_effect=conversation))
-                        _ = scope.enter_context(mock.patch.object(herdr, "native_process",
-                            return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(self.owner.current_session),
+                        _ = scope.enter_context(mock.patch.object(pane_reader, "native_process",
+                            return_value=pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(self.owner.current_session),
                                 "fixture-start", {})))
-                        _ = scope.enter_context(mock.patch.object(herdr, "herdr_place_of",
+                        _ = scope.enter_context(mock.patch.object(pane_reader, "herdr_place_of",
                             return_value=herdr.HerdrPlace("agents", "w1:p1")))
                         _ = scope.enter_context(mock.patch.object(pane_record, "pane_shell_pid", return_value=998040))
                     workers = [fixture_worker("late-implementation", self.owner.id)] if pending == "late pane worker" else []
@@ -914,14 +975,14 @@ print(finished_output.staff_home_output_use(path, root))
                             self.assert_finished_rerun(backend)
 
     def test_resume_in_a_new_pane_closes_the_old_terminal_and_keeps_a_reused_pane(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         restore = self.enterContext(saved_fixture(self.root))
         for resumed_pane, close_fails in (("w1:p3", False), ("w1:p1", False), ("", False), ("w1:p3", True)):
             restore()
             with self.subTest(resumed_pane=resumed_pane, close_fails=close_fails):
                 backend = FolderSessionFixture(self.owner, live=True)
-                panes: list[herdr.PaneIdentity] = [
+                panes: list[pane_reader.PaneIdentity] = [
                     {"pane_id": "w1:p1", "terminal_id": "old-terminal", "workspace_id": "w1",
                      "session_id": self.owner.current_session},
                     {"pane_id": "w1:p2", "terminal_id": "sibling-terminal", "workspace_id": "w1",
@@ -934,7 +995,7 @@ print(finished_output.staff_home_output_use(path, root))
                     return resumed_pane
 
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=start),
-                      mock.patch.object(herdr.Herdr, "panes", side_effect=lambda: panes.copy()),
+                      mock.patch.object(pane_reader.HerdrReader, "panes", side_effect=lambda: panes.copy()),
                       mock.patch.object(herdr.Herdr, "close_retained_pane",
                                         side_effect=OSError("fixture close failed") if close_fails else None) as close):
                     result = self.move_folder()
@@ -1093,7 +1154,7 @@ print(finished_output.staff_home_output_use(path, root))
             self.assert_finished_rerun(backend)
 
     def test_real_restart_resumes_each_family_in_the_destination_and_keeps_the_terminal(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions
         from scripts.accounts import accounts
         from scripts.agents import stop_resume
@@ -1105,7 +1166,7 @@ print(finished_output.staff_home_output_use(path, root))
                 backend = FolderSessionFixture(self.owner, live=True)
                 real_start = restart.start_row
                 self.publish_session_process(kind, live=True)
-                panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1",
+                panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1",
                     "terminal_id": "kept-terminal", "label": self.owner.name, "session_id": self.owner.current_session}]
                 resumed: list[tuple[str, list[str]]] = []
                 def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
@@ -1167,8 +1228,8 @@ print(finished_output.staff_home_output_use(path, root))
                       mock.patch.object(herdr, "launch_prepared_agent", side_effect=launch),
                       mock.patch.object(herdr, "running_codex_threads", return_value=set()),
                       mock.patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.ExistingPane("w1:p1", "kept-terminal")),
-                      mock.patch.object(herdr.Herdr, "result", side_effect=process_info),
-                      mock.patch.object(herdr.Herdr, "panes", return_value=panes),
+                      mock.patch.object(pane_reader.HerdrReader, "result", side_effect=process_info),
+                      mock.patch.object(pane_reader.HerdrReader, "panes", return_value=panes),
                       mock.patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneAtShell()),
                       mock.patch.object(herdr.Herdr, "remember_row_tab")):
                     result = self.move_folder()
@@ -1191,7 +1252,7 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
-        panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1", "label": "stale",
+        panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1", "label": "stale",
                                           "session_id": self.owner.current_session}]
         with (mock.patch.object(client, "panes", return_value=panes),
               mock.patch.object(client, "native_session", return_value="another-native-session"),
@@ -1308,14 +1369,14 @@ print(finished_output.staff_home_output_use(path, root))
                                      f"cargo-liner-{expected_name}")
 
     def test_unsafe_resume_sends_no_keystroke_or_second_session(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions as native_sessions
         from scripts.accounts import accounts
         from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
         proc = Path(os.environ["HERDR_PROC"])
-        panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
+        panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
                                           "terminal_id": "kept-terminal", "workspace_id": "w1", "label": self.owner.name}]
         with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
               mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
@@ -1323,12 +1384,12 @@ print(finished_output.staff_home_output_use(path, root))
               mock.patch.object(client, "saved_row_tab", return_value=herdr.NewTab("w1", self.owner.name)),
               mock.patch.object(client, "panes", return_value=panes),
               mock.patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("editor",))),
-              mock.patch.object(herdr, "PROGRAM_TIMEOUT_SECONDS", 0),
+              mock.patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", 0),
               mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target,
               mock.patch.object(client, "result", return_value={"process_info": {"shell_pid": 998040, "foreground_process_group_id": 998099,
                   "foreground_processes": [{"pid": 998099, "name": "claude", "argv": ["claude"]}]}}),
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
               mock.patch.object(herdr, "start_agent") as agent_start,
               mock.patch.object(client, "run") as typed,
               mock.patch.object(herdr, "Herdr", return_value=client),
@@ -1491,7 +1552,7 @@ print(finished_output.staff_home_output_use(path, root))
 
     def test_unknown_folder_resume_retains_a_pane_without_a_terminal(self) -> None:
         client = herdr.Herdr("agents")
-        panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
+        panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
                                           "workspace_id": "w1", "label": self.owner.name}]
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         before = file_versions(self.records)
@@ -1505,12 +1566,12 @@ print(finished_output.staff_home_output_use(path, root))
               mock.patch.object(client, "result", return_value={"process_info": {"shell_pid": 998040,
                   "foreground_process_group_id": 998041, "foreground_processes": [{"pid": 998041,
                       "name": "codex", "argv": ["codex", "resume", self.owner.current_session]}]}}),
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(self.owner.current_session), "fixture-start", {})),
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(self.owner.current_session), "fixture-start", {})),
               mock.patch.object(client, "run") as typed,
               mock.patch.object(client, "remember_row_tab"),
               mock.patch.object(herdr, "Herdr", return_value=client),
-              mock.patch.object(herdr, "PROGRAM_TIMEOUT_SECONDS", 0),
+              mock.patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", 0),
               mock.patch.object(herdr, "start_agent") as start,
               mock.patch.object(herdr, "open_tab") as second,
               redirect_stderr(io.StringIO()) as output):
@@ -1647,7 +1708,7 @@ print(finished_output.staff_home_output_use(path, root))
               mock.patch.object(restart, "stop_row", side_effect=stop),
               mock.patch.object(restart, "start_row", side_effect=start),
               mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              mock.patch.object(herdr.Herdr, "panes", wraps=world.panes),
+              mock.patch.object(pane_reader.HerdrReader, "panes", wraps=world.panes),
               mock.patch.object(os, "kill", side_effect=world.signal)):
             result = self.move_folder()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
@@ -2379,6 +2440,28 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                         self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
                         self.assertEqual(file_versions(self.root), before)
 
+    def test_rename_recovers_the_branch_at_the_current_staff_path(self) -> None:
+        from scripts.agents import shutdown
+
+        for target in ("requested", "replacement", "completed"):
+            with self.subTest(target=target), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                _ = self.git("worktree", "move", str(self.source), str(self.destination))
+                row = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), self.destination),
+                                         expected=self.owner.worktree)
+                if target == "completed":
+                    _ = self.git("branch", "-m", pending.branch, cwd=self.destination)
+                branch = pending.branch if target == "completed" else target
+                plan = shutdown.rename_plan(str(row.id), row.name, to_branch=branch)
+                self.assertEqual(unit_move.pending_rename(row.id), pending)
+                backend = FolderSessionFixture(row, live=False)
+                with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
+                    _ = shutdown.rename_apply_unit(plan)
+                self.assertIsNone(unit_move.pending_rename(row.id))
+                self.assertEqual(unit_move.checked_out_branch(self.destination), branch)
+                self.assertFalse(self.source.exists())
+
     def test_pending_rename_refuses_an_unrecorded_path_or_branch(self) -> None:
         from scripts.agents import shutdown
 
@@ -2819,9 +2902,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(renamed.returncode, 0, renamed.stdout + renamed.stderr)
                 for item in (affected, legacy):
                     with self.subTest(item=item.id):
-                        changed = the_list.load(keeper.id, item.id)
+                        changed = list_records.load(keeper.id, item.id)
                         self.assertEqual((changed.owner, changed.unit), (self.owner.id, self.new_name))
-                self.assertEqual(the_list.load(keeper.id, unrelated.id), unrelated)
+                self.assertEqual(list_records.load(keeper.id, unrelated.id), unrelated)
                 messages = send.read_queue(send.queue_for(self.new_name))
                 self.assertEqual([entry["text"] for entry in messages], ["Monitor the run."])
                 self.assertIn(messages[0]["to"], (self.new_name, send.staff_queue_key(self.owner.id)))
@@ -3023,16 +3106,16 @@ class FolderMoveReviewTests(FolderRenameFixture):
                         return parents.get(pid, 0)
                     def conversation(identity: str) -> herdr.LiveConversation:
                         return herdr.LiveConversation("claude", (998051 if workers and identity == workers[0].current_session else 998041,))
-                    def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+                    def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
                         if pid == 998051 and state.endswith("identity unknown"):
                             raise ValueError("fixture worker identity is unknown")
                         identity = workers[0].current_session if workers and pid == 998051 else self.owner.current_session
-                        return herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", {})
+                        return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start", {})
                     _ = scope.enter_context(mock.patch.object(unit_move, "processes_inside",
                         return_value=[caller, 998040, 998041, 998042, 998043, 998044, *([998051] if workers else [])]))
                     _ = scope.enter_context(mock.patch.object(pane_record, "process_parent", side_effect=parent))
                     _ = scope.enter_context(mock.patch.object(herdr, "read_conversation", side_effect=conversation))
-                    _ = scope.enter_context(mock.patch.object(herdr, "native_process", side_effect=native))
+                    _ = scope.enter_context(mock.patch.object(pane_reader, "native_process", side_effect=native))
                 with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
                       mock.patch.object(restart, "start_row", side_effect=OSError("fixture launch failure")) as start):
                     result = self.command()

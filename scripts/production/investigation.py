@@ -20,6 +20,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast, override
 
+from scripts.production.list_destination import InvestigationError, ListDestination
 from scripts.console_text import check as console_text
 from scripts.notify import review
 
@@ -32,10 +33,6 @@ from scripts.review_links.review_events import ReviewLog
 from scripts.production.record_store import state_root as state_root
 
 ANSWER_SECTION = record_store.section("Answer")
-
-
-class InvestigationError(ValueError):
-    """An investigation cannot accept the requested operation."""
 
 
 class InvestigationState(StrEnum):
@@ -75,27 +72,6 @@ def file_for_list(purpose: InvestigationPurpose) -> Generator[None]:
         yield
     finally:
         _filing_purpose.reset(token)
-
-
-@dataclass(frozen=True)
-class ListDestination:
-    """The List row that owns the report workflow."""
-
-    keeper: staff.StaffId
-    number: int
-
-    def encode(self) -> str:
-        return json.dumps((self.keeper, self.number))
-
-    @staticmethod
-    def decode(raw: str) -> ListDestination:
-        match cast(object, json.loads(raw)):
-            case [str(keeper), int(number)] if (keeper and Path(keeper).name == keeper
-                                                and keeper not in (".", "..")
-                                                and type(number) is int and number > 0):
-                return ListDestination(staff.StaffId(keeper), number)
-            case _:
-                raise InvestigationError("invalid List destination")
 
 
 class NoListDestination(Enum):
@@ -699,6 +675,16 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
     item = _load(store, identity, path)
     if not isinstance(item.list_destination, ListDestination):
         _require_review_entry(item)
+    elif item.state == InvestigationState.OPEN:
+        from scripts.production import list_exchange
+
+        destination = item.list_destination
+        records = record_store.NumberedRecords(destination.keeper, "list", "L", "list item", InvestigationError)
+        fields = records.read(f"L{destination.number}").fields
+        conversation = list_exchange.decode_conversation(fields.get("conversation", ""))
+        prefix = list_exchange.work_prefix(investigation_record_key(item))
+        if conversation and any(message.request.startswith(prefix) for message in conversation.messages):
+            raise InvestigationError("This request has a replacement. Use the List reply command.")
     if isinstance(reply, SubmissionReply):
         key = reply.key
         if (item.kind.value != key.kind.value

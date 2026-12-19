@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TextIO, TypedDict, cast,
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from scripts.build_targets import execution_transport
 from scripts.build_queue import admission_records, execution_identity
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.build_targets import target_config
@@ -84,8 +85,6 @@ INNER_CONNECT_STATUS = 254
 GUEST_ACCEPTED = 'mac-linux command accepted'
 INNER_CONNECT_ERROR = re.compile(
     r'ssh: connect to host [^\s]+ port [0-9]+: Connection (?:reset by peer|refused)\r?\n?')
-# Allow time for setup, cleanup, and result transfer.
-TRANSFER_ALLOWANCE_SECONDS = 120
 GUEST_REF_TIMEOUT_SECONDS = 30
 GUEST_KILL_GRACE_SECONDS = 3
 GUEST_CLEANUP_TIMEOUT_SECONDS = 25
@@ -276,11 +275,11 @@ class GuestSettings:
 
     @property
     def guest_timeout_seconds(self) -> int:
-        return self.run_time_limit_seconds + TRANSFER_ALLOWANCE_SECONDS
+        return self.run_time_limit_seconds + execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 
     @property
     def transfer_timeout_seconds(self) -> int:
-        return self.guest_timeout_seconds + TRANSFER_ALLOWANCE_SECONDS
+        return self.guest_timeout_seconds + execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 
     def command(self, shell: str, *, diagnose_connect: bool = True, budget_inner_connect: bool = False,
                 connect_timeout: int = SSH_CONNECT_TIMEOUT_SECONDS, pin_managed_process: bool = False) -> tuple[str, ...]:
@@ -3236,7 +3235,7 @@ def guest_bundle(repo: Path, settings: GuestSettings) -> FullBundle | DeltaBundl
     if isinstance(guest, EmptyGuestMain):
         return FullBundle(BundleReason.FIRST_RUN)
     if subprocess.run(['git', 'cat-file', '-e', f'{guest.commit}^{{commit}}'], cwd=repo,
-                      capture_output=True, timeout=TRANSFER_ALLOWANCE_SECONDS, check=False).returncode:
+                      capture_output=True, timeout=execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS, check=False).returncode:
         return FullBundle(BundleReason.SOURCE_LACKS_BASE)
     return DeltaBundle(guest.commit)
 
@@ -3402,6 +3401,7 @@ class MacLinuxGateRun(GateRun):
     bundle_form: BundleForm
     bundle_reason: BundleReason
     module_skips: dict[str, int]
+    max_jobs: int
 
 
 def completed_run(reply: GuestReply, request: GuestRequest, source: CandidateSource) -> MacLinuxGateRun:
@@ -3436,6 +3436,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
              if isinstance(job.times, dict)}
     return MacLinuxGateRun(run.jobs, run.seconds, run.peak_memory_mib, run.tests_reused, run.selection_certified,
                            run.executions, run.time_limit_report, coverage=source.coverage,
+                           max_jobs=ledger.nonnegative_integer(row, 'max_jobs') if 'max_jobs' in row else request['jobs'],
                            bundle_bytes=reply.bundle_bytes, bundle_form=reply.bundle_form,
                            bundle_reason=reply.bundle_reason, module_skips=skips)
 
@@ -3453,7 +3454,7 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
         _ = row.pop('vcpus')
         row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection=record.name,
                    reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
-                   max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
+                   max_jobs=run.max_jobs, mac_load_start=samples.start.mac_load,
                    mac_load_end=samples.end.mac_load)
         executions = gate_box.execution_records(run)
         suite_spans: dict[str, gate_record.WallClockSpan] = {}
@@ -4421,6 +4422,7 @@ def run_copy(request_path: Path, reply: int) -> None:
 
             with report.lock:
                 print(json.dumps({'attempt': request['attempt'], 'commit': commit, 'tree': tree, 'origin_main': origin_main,
+                                  'max_jobs': getattr(run, 'max_jobs', request['jobs']),
                                   'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run)}),
                       file=output, flush=True)
     finally:

@@ -30,7 +30,7 @@ from scripts.herdr.pane_launch import without_staff_labels
 from scripts.herdr import pane_launch, herdr_types
 from scripts.production.development_roles import base_kind
 if TYPE_CHECKING:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.herdr.pane_launch import PaneLaunch
 
 
@@ -39,7 +39,7 @@ class ReportProcessIdentity:
     """A process identity recovered only for the units report."""
 
     native_id: str
-    is_morty: bool
+    is_list_keeper: bool
 
 
 @dataclass
@@ -65,7 +65,7 @@ class AnomalyReport:
             if entry not in self.entries:
                 self.entries.append(entry)
             return
-        if check_identity and self.process(pid, "").is_morty:
+        if check_identity and self.process(pid, "").is_list_keeper:
             return
         if pid in self.reported:
             return
@@ -1020,7 +1020,7 @@ class LabeledSession:
     place: Place
     process: ObservedProcess | ProcessUnobserved = ProcessUnobserved()
     identity: LiveSession | StoredReference | NoSession | UnprovedPaneIdentity = NO_SESSION
-    empty: herdr.ObservedEmpty | ShellNotObserved = ShellNotObserved()
+    empty: pane_reader.ObservedEmpty | ShellNotObserved = ShellNotObserved()
     generation: OwnerGeneration = field(default=NoProvedProcessGeneration(), compare=False, repr=False)
 
 
@@ -1269,7 +1269,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
     for unit in labels:
         if not isinstance(unit.identity, UnprovedPaneIdentity):
             identity = report_process(process_pid(unit), unit.identity.id if isinstance(unit.identity, LiveSession) else "")
-            if identity.is_morty:
+            if identity.is_list_keeper:
                 continue
             if identity.native_id and isinstance(unit.identity, NoSession) and not isinstance(unit.claude, ClaudeUnknown):
                 unit = replace(unit, identity=LiveSession(identity.native_id))
@@ -1465,9 +1465,9 @@ def repair_marks() -> list[RepairedSessionLabels]:
     live = sessions.running_sessions()
     repaired: list[RepairedSessionLabels] = []
     if live:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
-        places = herdr.herdr_places()
+        places = pane_reader.herdr_places()
         seen: set[str] = set()
         for session in live:
             pid, identity = session["pid"], session["sessionId"]
@@ -1475,8 +1475,8 @@ def repair_marks() -> list[RepairedSessionLabels]:
             if identity in seen or record.by_current_session(identity) is None:
                 continue
             if place is None:
-                place = herdr.process_placement(pid)
-            if isinstance(place, herdr.UnprovedHerdrPlacement):
+                place = pane_reader.process_placement(pid)
+            if isinstance(place, pane_reader.UnprovedHerdrPlacement):
                 report_anomaly(f"{identity}: {place.reason}", pid=pid, check_identity=False)
             if not isinstance(place, HerdrPlace):
                 continue
@@ -1485,12 +1485,12 @@ def repair_marks() -> list[RepairedSessionLabels]:
             client = herdr.Herdr(place.session)
             herdr.forget_pane_evidence(place.session, place.pane)
             try:
-                info = herdr.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
+                info = pane_reader.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
                                          "pane launch repair process info")
-                owner = herdr.foreground_pane_owner(info)
-                if not isinstance(owner, herdr.ProvedClaudeForeground) or owner.pid != pid:
+                owner = pane_reader.foreground_pane_owner(info)
+                if not isinstance(owner, pane_reader.ProvedClaudeForeground) or owner.pid != pid:
                     continue
-                native = herdr.read_foreground_pane_owner(owner, {})
+                native = pane_reader.read_foreground_pane_owner(owner, {})
                 if native.current_identity != identity:
                     continue
                 entry = pane_record.running_launch(session, place, owner.cwd if isinstance(owner.cwd, str) else "")

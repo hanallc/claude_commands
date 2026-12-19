@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, git_files, merged_branch, removal_guard
+from scripts.lib import build_folder_lock, build_folders, checkout_safety, copy_record, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
 from scripts.production import production_doc, staff
 from scripts.worktree import worktree_records, worktrees
@@ -211,14 +211,6 @@ class FinishExit(Enum):
     UNCOMMITTED_WORK = 4
 
 
-def output_folder(record: worktree_records.WorktreeRecord) -> Path | None:
-    """The build output of the worktree when it exists."""
-    if not isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
-        return None
-    output = worktrees.checked_output(record.layout)
-    return output if os.path.lexists(output) else None
-
-
 def output_lease_use(output: Path) -> str:
     """Probe the locks of the build output that its removal takes later."""
     with (build_folders.authorized_removal_parent(output) as parent,
@@ -257,7 +249,7 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
         return worktrees.Kept(path, WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE.value)
     if checkout_safety.occupied(path, directories):
         return worktrees.Kept(path, WorktreeKeepReason.IN_USE.value)
-    if (output := output_folder(record)) is not None and (reason := output_lease_use(output)):
+    if (output := worktrees.output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
     return None
 
@@ -288,18 +280,32 @@ def remove_output(output: Path) -> str:
     return result.reason if isinstance(result, removal_guard.Kept) else ""
 
 
+@dataclass(frozen=True)
+class RemovedOutput:
+    path: Path
+
+
 def finish(path: Path, *, discard: bool = False,
-           ) -> worktrees.Ended | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
+           ) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
     """
+    requested = path
+    path = path.resolve()
     record_path = worktree_records.record_file(path)
     try:
         revision = worktrees.worktree_record_revision(record_path)
         record = worktree_records.read_record(record_path)
     except FileNotFoundError:
+        if not requested.is_symlink() and removal_guard.is_real_directory(path):
+            form = build_folders.parse_form(path)
+            if isinstance(form, build_folders.WorktreeOutput) and build_folders.worktree_removed(
+                    form, copy_record.worktree_root()):
+                if reason := remove_output(path):
+                    return worktrees.Kept(path, f"the checkout is removed; its build output stays: {reason}")
+                return RemovedOutput(path)
         return worktrees.Kept(path, "the worktree has no record from worktrees.py make")
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
@@ -315,22 +321,39 @@ def finish(path: Path, *, discard: bool = False,
             return refusal
         if (kept := remove_checkout(path, record, discard=discard)) is not None:
             return kept
-    if (output := output_folder(record)) is not None and (reason := remove_output(output)):
+    if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision),
                                           merged_branch.AdvertisedHeads(), keep_without_own_work=False,
                                           discard=discard)
 
 
+def kept_branch_receiver() -> str:
+    """Name the holder of the kept-branches duty, who decides about a pushed branch that is not on main."""
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.KEPT_BRANCHES)
+    except (staff.StaffUnreadable, staff.StaffRefused) as error:
+        cause = " ".join(str(error).split())
+        return (f"Send this line to the showrunner: the {staff.Duty.KEPT_BRANCHES} holder is unknown: {cause}. "
+                + "Check it with: agents duty list")
+    if isinstance(holder, staff.NoDutyHolder):
+        return (f"Send this line to the showrunner: no staff row holds the {staff.Duty.KEPT_BRANCHES} duty. "
+                + f"Run: agents duty move {staff.Duty.KEPT_BRANCHES} --to <staff>")
+    return f"Send this line to {holder.name} through the showrunner."
+
+
 def finish_command(path: Path, *, discard: bool = False) -> int:
     """Run `worktrees.py finish`: print one line and return its exit code."""
     try:
-        result = finish(path.expanduser().resolve(), discard=discard)
+        result = finish(path.expanduser(), discard=discard)
     except (worktree_records.Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused,
             subprocess.SubprocessError) as error:
         print(f"{path} kept: {removal_guard.single_line(error)}", file=sys.stderr)
         return FinishExit.KEPT.value
     match result:
+        case RemovedOutput(path=output):
+            print(f"finished {output}: removed the build output")
+            return FinishExit.FINISHED.value
         case worktrees.Ended(path=ended, branch=branch):
             print(f"finished {ended}: removed the checkout, its build output and branch {branch} here and on origin")
             return FinishExit.FINISHED.value
@@ -339,7 +362,7 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
                   + "finish --discard drops the work and both branches.")
             return FinishExit.UNCOMMITTED_WORK.value
         case worktrees.NotOnMain(path=kept, reason=reason, pushed=True):
-            print(f"{kept} kept: the branch is on origin and not on main: {reason}. Send this line to bob.")
+            print(f"{kept} kept: the branch is on origin and not on main: {reason}. {kept_branch_receiver()}")
             return FinishExit.PUSHED_NOT_ON_MAIN.value
         case worktrees.NotOnMain(path=kept, reason=reason) | worktrees.Kept(path=kept, reason=reason):
             print(f"{kept} kept: {reason}")

@@ -35,7 +35,8 @@ Claude's `Edit|MultiEdit|Write` PostToolUse group runs basedpyright and fn-lengt
 
 ### Codex registration and trust
 
-`scripts/hooks/codex_hooks.py install|check` manages thirteen handlers.
+`scripts/hooks/codex_hooks.py install|check` manages sixteen handlers.
+The `berth-shell` handler runs `post-tool-use-berth.py` at `PostToolUse` on `Bash`, with a 30-second timeout.
 The `queue-start` and `queue-tools` handlers run `codex-queue-drain.py` at `SessionStart` and `PostToolUse`.
 Both use matcher `*` and 10-second timeouts.
 `docs/as-built/session-roster.md` describes these handlers.
@@ -45,6 +46,7 @@ The scratch guard and build-hold guard use `PreToolUse` on `Bash`.
 The scratch guard reads `guard_timeout_seconds` from `config/copies.conf`; the build-hold guard uses 10 seconds.
 Codex uses `Bash` for shell commands, as Claude Code does.
 The guards run `copies/copy_guard.py` and `pre-tool-use-build-hold-guard.sh`.
+The `transcript-guard` and `transcript-guard-patch` handlers run `pre-tool-use-transcript-guard.py` at `PreToolUse`, on `Bash` and on `apply_patch`, with 10-second timeouts (List 922).
 
 The `compaction-marker` handler runs `pre-compact-marker.py --family codex` at `PreCompact`, with matcher `*`.
 It records the input `session_id` before manual or automatic compaction.
@@ -80,7 +82,7 @@ Claude registration in `settings.json` and Codex installation are separate deplo
 Claude's `SessionStart` registration runs `session-start-ste.py` with matcher `startup|resume|clear|compact`.
 Its `SubagentStart` registration runs the same script.
 On natedev and the Mac, `~/.codex`, `~/.codex1`, and `~/.codex2` share one `hooks.json`.
-Each home must trust its thirteen handlers separately.
+Each home must trust its sixteen handlers separately.
 
 Codex 0.167.0 requires integer `timeout` values in `hooks.json`. A floating value such as `10.0` rejects the whole file, including fn-length, STE, and queue handlers. The installer rounds configured timeouts up to whole seconds. It also rounds existing floating timeouts up to integers in every handler, including user handlers. It keeps every other field of a user handler unchanged. This preserves their groups and indexes. The listed `timeoutSec` is then an integer. No older-version matching rule is used.
 
@@ -201,6 +203,8 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
     Missing usage retains the waiting rule.
     Permission prompts and running work retain their separate handling.
   - Idle for `stall_minutes` with no work and a `holding:` status naming an outside party: only a per-unit log line, with no bump or showrunner tell. The hold leaves `tell_sent` false. A later idle unit can receive its bump and tell in the same stretch. Other idle units, including holds naming only their own work and units with no turn-end status, keep one bump to the unit's own socket (`stall-watch: you have been idle since HH:MM <zone> with nothing running. Continue your run; …`, key `stall-watch:<unit>:<since>:bump`) and one report to its showrunner (`<unit> idle since …, nothing running; bumped. Last status: <line>`, key `…:tell`) per idle stretch.
+    The watcher counts `QUEUED`, `KEPT` and repeat guard holds as sent to prevent another send on the next pass.
+    `KEPT: <why>` can mean that Send saved a reader notice. This does not confirm delivery to the original recipient.
   - `send_all` starts every `send.py --to uds:<socket> --from stall-watch --key <key> --text …` together and waits at most 90 s for the batch; a failed recipient is retried next tick with the same key; the stretch flag is set only after a successful send. A successful prompt alert immediately saves `alerted` and its report as `case_pending`. `retry_cases` opens pending cases after the batch and on later ticks, clearing each report only when its case opens or joins; case retries send no second alert. A cleared prompt retires its alert even while the case is pending. Successful retirement moves a pending case to its own `.case.json` snapshot, freeing the active prompt state for new alerts. `retry_cases` reads both prompt and case files and removes each case file only after its case opens or joins.
 
 - `notifier.sh new <instance> --every <min> --run <cmd> [--timeout <s>]` creates a run-only instance with `RUN=` in `conf`.

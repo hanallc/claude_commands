@@ -16,11 +16,13 @@ from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar, Literal, cast, override
 from unittest import mock
 from uuid import uuid4
 
 from scripts.lib import conf
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -52,16 +54,14 @@ from scripts.notify.user_action import ActionRequired, UserAction, parse_user_ac
 Notes = list[quota_alert.AgentNote]
 
 REGISTRY = registry_text({
-    'assignments': ExactRows({'direct': 'codex', 'cli': 'claude',
-                              'design_roles': 'codex   # a trailing comment'}),
-    'direct.codex': ExactRows({'impl': 'gpt-6-sol:high'}),
-    'direct.claude': ExactRows({'impl': 'opus:high'}),
-    'cli.codex': ExactRows({}),
-    'cli.claude': ExactRows({}),
-    'design_roles.codex': ExactRows({'reviewer': 'gpt-6-sol:xhigh'}),
-    'design_roles.claude': ExactRows({'reviewer': 'opus:max'}),
     'codex.agents': ExactRows({'gpt-6-sol': 'low,medium,high,xhigh,max'}),
     'claude.agents': ExactRows({'opus': 'low,medium,high,xhigh,max', 'sonnet': 'low,medium,high'}),
+    'roles': ExactRows({
+        'worker': 'codex:gpt-6-sol:high, claude:opus:high',
+        'worker.review': 'codex:gpt-6-sol:high, claude:opus:xhigh',
+        'designer': 'codex:gpt-6-sol:high',
+        'design_reviewer': 'codex:gpt-6-sol:xhigh',
+    }),
 })
 
 REAL_RECIPIENTS = quota_alert.recipients
@@ -78,6 +78,8 @@ def manual_role_name(role: str) -> str:
 
 @contextmanager
 def manual_quota_role(name: str) -> Generator[None]:
+    if not isinstance(staff.local_snapshot().resolve_member_reference(name), staff.StaffRow):
+        _ = fixture_member("test_showrunner", name=name)
     with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
         assert quota_alert.quota_test_role() == name
         yield
@@ -190,15 +192,15 @@ def quota_entry_case(arguments: list[str]) -> None:
         agent_notes.main()
 
 
-def fresh_worker_launch(registry: Path, name: str, host: str) -> subprocess.CompletedProcess[str]:
+def fresh_worker_launch(registry: Path, name: str, host: str, owner_port: str = "") -> subprocess.CompletedProcess[str]:
     """Admit a worker with the saved registry through the normal pane launcher."""
     checkout = Path(__file__).resolve().parents[2]
     program = "import sys; from scripts.whoami.quota_alert_test_support import launch_saved_worker; launch_saved_worker(*sys.argv[1:])"
-    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, str(registry), name, host],
+    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, str(registry), name, host, owner_port],
                           cwd=checkout, text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
 
-def launch_saved_worker(registry: str, name: str, host: str) -> None:
+def launch_saved_worker(registry: str, name: str, host: str, owner_port: str = "") -> None:
     from scripts.herdr import worker_panes
     from scripts.herdr.test_worker_panes import WorkerPaneTests
     from scripts.production import staff
@@ -206,6 +208,8 @@ def launch_saved_worker(registry: str, name: str, host: str) -> None:
     fixture = WorkerPaneTests()
     result_output = sys.stdout
     with ExitStack() as scope:
+        if owner_port:
+            _ = scope.enter_context(mock.patch.object(WorkerPaneTests, "shared_owner", SimpleNamespace(port=owner_port)))
         _ = scope.callback(fixture.doCleanups)
         fixture.setUp()
         assert host in ("natedev", "mac")
@@ -540,8 +544,8 @@ always=quota-notices
         _ = write_registry(conf.path("models"), {
             "claude.agents": {"fable": "high"},
             "claude.families": {"opus": "opus", "fable": "fable"},
-            "production.claude": {"director": "opus:high", "showrunner": "opus:high"},
-            "roles": {"producer.model": f"claude:{producer}:high"},
+            "roles": {"producer": f"claude:{producer}:high", "unit": "claude:opus:high",
+                      "showrunner": "claude:opus:high"},
         }, update=True)
 
     def save_reminder_target(self, label: str, left: float, at: datetime, *, fable: float | None = None,
@@ -744,7 +748,7 @@ always=quota-notices
 
     def select_units(self, label: str) -> None:
         """Write the role map's units selection."""
-        path = role_map.groups_file()
+        path = fixture_groups_file(self.root)
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": label}) + "\n", encoding="utf-8")
 

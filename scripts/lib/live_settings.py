@@ -14,7 +14,6 @@ import json
 import os
 import platform
 from pathlib import Path, PurePosixPath
-import re
 import shlex
 import sys
 import tempfile
@@ -53,10 +52,9 @@ class NewModelColor:
 
 @dataclass(frozen=True)
 class NamedRow:
-    """A producer_map row: its current value, None when new, and the name comment at the end of its line."""
+    """A producer_map row: its current value, None when new."""
 
     value: str | None
-    comment: str
 
 
 class InheritedCliTier(Enum):
@@ -104,17 +102,17 @@ class StagedCreditUse:
 
 
 def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
-                     comment: str | None = None) -> ExistingSetting | NewModelColor | NamedRow:
-    """Validate the change and identify the current setting; only the Mac takes natedev's name comment unchecked."""
+                     checked_on_natedev: bool = False) -> ExistingSetting | NewModelColor | NamedRow:
+    """Validate the change and identify the current setting; only the Mac takes a producer_map row natedev checked."""
     current_stem, _ = migrated_setting_name(stem, key)
     if current_stem != stem:
         raise conf.Unusable(f"Use {current_stem} for this Save.")
     check_value_line(stem, key, value)
     if stem == NAMED_ROWS:
         current = conf.settings(conf.path(stem).read_text(encoding="utf-8")).get(key)
-        trusted = comment if comment is not None and platform.system() == "Darwin" else None
-        return NamedRow(current.value if current else None,
-                        trusted if trusted is not None else producer_map_rows.checked_comment(key, value))
+        if not (checked_on_natedev and platform.system() == "Darwin"):
+            producer_map_rows.check_row(key, value)
+        return NamedRow(current.value if current else None)
     if stem == "statusline" and key.startswith("model."):
         if host := model_color_host(key):
             raise conf.Unusable(f"{stem}: {key}: .{host} is a host override, not a model color")
@@ -141,7 +139,7 @@ def _write_setting(stem: str, key: str, value: str, setting: ExistingSetting | N
         write_text_atomic(source, append_setting(source.read_text(encoding="utf-8"), key, value))
         return ""
     if isinstance(setting, NamedRow):
-        write_text_atomic(source, named_row(source.read_text(encoding="utf-8"), key, value, setting.comment))
+        write_text_atomic(source, named_row(source.read_text(encoding="utf-8"), key, value))
         return setting.value or ""
     if setting.value != value:
         write_text_atomic(source, replace_value(source.read_text(encoding="utf-8"), setting.line, value))
@@ -233,9 +231,9 @@ def stage_credit_use(label: str, enabled: bool, *,
         if (all_claude or label in labels) == enabled:
             return UnchangedSave()
         if all_claude:
-            from scripts.accounts.accounts import claude_status_labels_on_both_machines
+            from scripts.accounts.accounts import claude_status_labels
 
-            labels = set(claude_status_labels_on_both_machines())
+            labels = set(claude_status_labels())
         updated = labels | {label} if enabled else labels - {label}
         value = " ".join(sorted(updated)) or "none"
         check_value_line(stem, key, value)
@@ -267,7 +265,7 @@ def _commit_row(checkout: Path, relative: str, change: WaitingChange, orders: Sa
     entry = git(checkout, "ls-tree", "HEAD", "--", relative)
     head = show(checkout, "HEAD", relative) if entry else ""
     if change.stem == NAMED_ROWS:
-        text = named_row(head, change.key, change.value, producer_map_rows.name_comment(change.key, change.value))
+        text = named_row(head, change.key, change.value)
     else:
         text = publish_setting_text(head, live_text(checkout / relative) or "", change)
     mode = entry.split()[0] if entry else "100644"
@@ -300,8 +298,8 @@ def _publish_rows(checkout: Path, pending: LockedJournal, changes: list[WaitingC
     return lines
 
 
-def publish(checkout: Path, *, wait: bool) -> list[str] | None:
-    """Publish waiting changes and request a Mac pull. Return None if the lock is busy and wait is False."""
+def publish(checkout: Path, *, wait: bool, sync_mac: bool = True) -> list[str] | None:
+    """Publish waiting changes. Return None if the lock is busy and wait is False."""
     with ExitStack() as locks:
         try:
             locks.enter_context(main_push_lock.main_push_lock(checkout, wait=wait))
@@ -321,6 +319,8 @@ def publish(checkout: Path, *, wait: bool) -> list[str] | None:
             if retained != pending.changes:
                 pending.changes = retained
                 pending.save()
+    if not sync_mac:
+        return lines
     label = " ".join(f"{change.stem}.{change.key}" for change in changes) or "main"
     return [*lines, pull_mac(checkout, label)]
 
@@ -377,7 +377,8 @@ def publish_in_merge(repository: Path) -> MergePublication:
         with locked_journal(journal_path()) as pending:
             first = next((change for change in pending.changes if change.publish_on_main), None)
         if first is not None and _shares_git(conf.path(first.stem).resolve().parent, common):
-            lines += publish(main_publish.checkout_of(conf.path(first.stem).resolve()), wait=True) or []
+            checkout = main_publish.checkout_of(conf.path(first.stem).resolve())
+            lines += publish(checkout, wait=True, sync_mac=False) or []
     except (OSError, main_publish.Refusal, conf.Unusable) as error:
         lines.append(f"settings not on main yet: {' '.join(str(error).split())}; the notes timer tries again")
         failed = True
@@ -403,6 +404,10 @@ def pull_mac(checkout: Path, label: str) -> str:
     return f"mac: queued ({outcome.reason}); it goes out as soon as the Mac answers"
 
 
+# natedev checked the producer_map row against its staff record; the Mac has none.
+CHECKED_ON_NATEDEV = "--checked-on-natedev"
+
+
 class MacWriteSuperseded(StrEnum):
     NEWER_SAVE = "mac: a newer Save is already live"
 
@@ -413,7 +418,7 @@ def write_mac(stem: str, key: str, value: str, *, order: int) -> str | MacWriteS
     if conf.full_model_color_key(stem, key):
         arguments.insert(0, "--accepted-model-color")
     if stem == NAMED_ROWS:
-        arguments[:0] = ["--name-comment", producer_map_rows.name_comment(key, value)]
+        arguments.insert(0, CHECKED_ON_NATEDEV)
     command = (f'{SAVE_ORDER_ENV}={order} "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lib/live_settings.py" '
                + shlex.join(arguments))
     done = main_publish.ssh(command, ssh_program=os.environ.get("ZONE_SSH") or "ssh",
@@ -430,69 +435,10 @@ def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
 
 
-def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str,
-                     model_edits: dict[str, str]) -> bool:
-    path = conf.path("cli")
-    with ExitStack() as stack:
-        pending = None
-        if apply:
-            checkout = main_publish.checkout_of(path)
-            pending = stack.enter_context(locked_journal(journal_path()))
-            pending.restore(checkout, "HEAD")
-        settings = conf.settings(live_text(path) or "")
-        keys = [key for key in settings if
-                (scope != "tool-families" and key == "family")
-                or (scope != "family" and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
-        if not keys and scope != "tool-families":
-            raise ValueError(f"{path}: family: exact stored key is missing")
-        changes = [key for key in keys if settings[key].value != family]
-        kept: list[str] = []
-        if scope == "tool-families":
-            if family not in ("claude", "codex"):
-                raise ValueError(f"{path}: invalid CLI family {family!r}")
-            for key in changes:
-                tool = key.removesuffix(".family")
-                model_key = f"{tool}.{family}.model"
-                model = settings.get(model_key)
-                if model is None:
-                    kept.append(key)
-                    continue
-                if tool == "hand_made":
-                    kept.append(key)
-                    continue
-                for saved_key, setting in settings.items():
-                    host = saved_key.removeprefix(f"{model_key}.")
-                    if saved_key == model_key or (host != saved_key and host and "." not in host):
-                        pair = model_edits.get(saved_key, setting.value)
-                        models_registry.check_agent_value(models_registry.registry_path(), f"cli.{tool}", family, pair)
-        if pending is None:
-            return False
-        changed = False
-        for key in changes:
-            setting = settings[key]
-            if key in kept:
-                tool = key.removesuffix(".family")
-                detail = (f"no {family} pair for cli.{tool}" if f"{tool}.{family}.model" not in settings
-                          else f"cli.{tool} runs on Claude")
-                print(f"# kept cli.{tool} on {setting.value}: {detail}")
-                continue
-            message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
-            change = WaitingChange("cli", key, family, message)
-            _ = _record_save(pending, change, ExistingSetting(setting.line, setting.value))
-            changed = True
-        return changed
-
-
 def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
-    family_edit = rows[0] in ("family", "family-sweep", "tool-families")
-    changed = False
-    if family_edit:
-        model_edits = dict(zip(rows[2::2], rows[3::2], strict=True))
-        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", scope=rows[0], model_edits=model_edits)
-        rows = rows[2:]
     changes = [WaitingChange("cli", key, value, "", action=action)
                for key, value in zip(rows[::2], rows[1::2], strict=True)]
     if command == "cli-check":
@@ -501,10 +447,8 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
         return 0
     for change in changes:
         value_label = change.value if change.action == SaveAction.SET else "inherit"
-        saved = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
-        changed = isinstance(saved, StagedSave) or changed
-    if changed or not family_edit:
-        print("main: waiting; the next merge or the notes timer adds this row")
+        _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
+    print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 
@@ -519,11 +463,11 @@ def main(arguments: list[str] | None = None) -> int:
     accepted = argv[:1] == ["--accepted-model-color"]
     if accepted:
         argv = argv[1:]
-    comment = argv[1] if argv[:1] == ["--name-comment"] and len(argv) > 1 else None
-    if comment is not None:
-        argv = argv[2:]
+    checked_on_natedev = argv[:1] == [CHECKED_ON_NATEDEV]
+    if checked_on_natedev:
+        argv = argv[1:]
     if len(argv) != 3:
-        print("usage: live_settings.py [--accepted-model-color | --name-comment <comment>] <stem> <key> <value>",
+        print(f"usage: live_settings.py [--accepted-model-color | {CHECKED_ON_NATEDEV}] <stem> <key> <value>",
               file=sys.stderr)
         return 2
     try:
@@ -538,7 +482,7 @@ def main(arguments: list[str] | None = None) -> int:
             if order < current:
                 print(MacWriteSuperseded.NEWER_SAVE)
             elif not current or order > current:
-                setting = editable_setting(stem, key, value, accepted=accepted, comment=comment)
+                setting = editable_setting(stem, key, value, accepted=accepted, checked_on_natedev=checked_on_natedev)
                 if not order and not isinstance(setting, NewModelColor) and setting.value == value:
                     return 0
                 base = tree_value(checkout, "HEAD", stem, key) if not order else None

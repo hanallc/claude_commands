@@ -1,6 +1,7 @@
 """Check remote copy removal, admission and recovery through their entry points."""
 from __future__ import annotations
 
+from scripts.copies import remote_copy_records
 from scripts.lib.process_supervisor import launch as launch_process
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -31,7 +32,7 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.build_copies_test_support import private_copy_config
-from scripts.copies.copies_test_support import mirror_arguments, publish_mirror
+from scripts.copies.copies_test_support import activate_fixture_receive, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -122,9 +123,11 @@ class RemoteEntryTests(unittest.TestCase):
         self.source = self.root / "checkout"
         _ = copies.git(self.source, "update-index", "--refresh")
         self.mirror = self.root / "mirrors/repository"
+        _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\nsweep_floor_roots=/tmp ~/rust ~/mirrors\n")
+        _ = activate_fixture_receive(self.root)
 
-    def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> copies.RemoteMirror:
-        return copies.RemoteMirror(owner, copies.SelectedRepository("repository"), "host",
+    def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> remote_copy_records.RemoteMirror:
+        return remote_copy_records.RemoteMirror(owner, copies.SelectedRepository("repository"), "host",
                                    str(self.mirror if path is None else path), "holder-session")
 
     def test_legacy_mirror_removal_respects_the_shared_floor_lease(self) -> None:
@@ -424,8 +427,8 @@ class RemoteEntryTests(unittest.TestCase):
             return run(command, descriptors, environment)
 
         with mock.patch.object(copies, "run_mirror_receiver", replace_before_launch):
-            self.assertEqual(copies.mirror_run(args), 0)
-        self.assertTrue((held / "repository/payload").is_file())
+            self.assertEqual(copies.mirror_run(args), 1)
+        self.assertFalse((held / "repository/payload").exists())
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_standing_checkout_offload_records_and_removes_the_gate_owner(self) -> None:
@@ -452,12 +455,12 @@ class RemoteEntryTests(unittest.TestCase):
                 with (interrupt_descriptor_removal(moment, folder.name),
                       self.assertRaisesRegex(InterruptedError, "removal stopped")):
                     _ = copies.mirror_remove(args)
-                self.assertTrue(copies.remote_record_path(mirror).exists())
+                self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
                 with self.assertRaisesRegex(copies.CopyError, "another owner"):
                     _ = copies.mirror_remove(mirror_arguments(replace(mirror, owner="other"), "mirror-remove"))
                 diagnostic = self.remove_idle_mirrors("alpha")
                 self.assertFalse(self.mirror.exists(), diagnostic)
-                self.assertFalse(copies.remote_record_path(mirror).exists(), diagnostic)
+                self.assertFalse(remote_copy_records.remote_record_path(mirror).exists(), diagnostic)
 
     def test_empty_owner_removes_no_remote_mirrors(self) -> None:
         mirror = self.mirror_record()
@@ -579,7 +582,7 @@ class RemoteEntryTests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", side_effect=remote_cli):
             copies.remove_trees(owner)
 
-    def save_interrupted_mirror(self, mirror: copies.RemoteMirror, key: tuple[str, str]) -> None:
+    def save_interrupted_mirror(self, mirror: remote_copy_records.RemoteMirror, key: tuple[str, str]) -> None:
         """Keep the real interrupted files as an immutable class seed."""
         seed = self.interruption_root / key[0] / key[1]
         seed.mkdir(parents=True)
@@ -587,7 +590,7 @@ class RemoteEntryTests(unittest.TestCase):
         _ = shutil.copyfile(floor_claims.removal_authority_path(Path(mirror.path)), seed / "authority")
         self.interruption_seeds[key] = seed
 
-    def restore_interrupted_mirror(self, mirror: copies.RemoteMirror, key: tuple[str, str]) -> Path:
+    def restore_interrupted_mirror(self, mirror: remote_copy_records.RemoteMirror, key: tuple[str, str]) -> Path:
         """Restore private files and register this case with its real path."""
         seed = self.interruption_seeds[key]
         tree = Path(mirror.path)
@@ -599,7 +602,7 @@ class RemoteEntryTests(unittest.TestCase):
         copies.register_remote(mirror)
         return authority
 
-    def interrupt_mirror_removal(self, mirror: copies.RemoteMirror, moment: str) -> Path:
+    def interrupt_mirror_removal(self, mirror: remote_copy_records.RemoteMirror, moment: str) -> Path:
         key = (moment, "removal")
         if key in self.interruption_seeds:
             return self.restore_interrupted_mirror(mirror, key)
@@ -779,7 +782,7 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
                 diagnostic = self.remove_idle_mirrors(expected_owner)
                 self.assertFalse(tree.exists(), diagnostic)
 
-    def interrupt_receive_recovery(self, original: copies.RemoteMirror, moment: str, stage: str) -> None:
+    def interrupt_receive_recovery(self, original: remote_copy_records.RemoteMirror, moment: str, stage: str) -> None:
         tree = Path(original.path)
         key = (moment, stage)
         if key in self.interruption_seeds:
@@ -910,6 +913,7 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
         self.fail(f"The fixture did not report {label}")
 
     def test_slot_shell_child_keeps_the_lease_after_both_parents_end(self) -> None:
+        self.mirror = self.root / ".local/state/build-target/mirror/repository"
         mirror = self.mirror_record()
         self.assertEqual(publish_mirror(mirror), 0)
         tool_home = self.root / "slot-tools"
@@ -1031,10 +1035,10 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         @contextmanager
         def hold(current: offload.ProcessController, _settings: eligibility.OffloadConfig,
                  selected: offload.OffloadRequest, repository: eligibility.KnownRepository
-                 ) -> Generator[copies.RemoteFixedFolder]:
+                 ) -> Generator[remote_copy_records.RemoteFixedFolder]:
             self.assertIs(current, controller)
             self.assertIsInstance(current.claim_identity, claim_state.ClaimIdentity)
-            folder = copies.RemoteFixedFolder(selected.owner, copies.SelectedRepository(repository.name),
+            folder = remote_copy_records.RemoteFixedFolder(selected.owner, copies.SelectedRepository(repository.name),
                                              config.host, str(checkout), selected.holder_session)
             with copies.remote_lease(folder):
                 copies.record_remote_holder(folder)
@@ -1049,13 +1053,13 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
 
         def stream(arguments: Sequence[str]) -> offload.ReportedMacStatus:
             self.assertIn("mirror-use", arguments[-1])
-            self.assertEqual([record.path for record in copies.remote_registrations()
-                              if isinstance(record, copies.RemoteFixedFolder) and record.owner == "new-owner"],
+            self.assertEqual([record.path for record in remote_copy_records.remote_registrations()
+                              if isinstance(record, remote_copy_records.RemoteFixedFolder) and record.owner == "new-owner"],
                              [str(checkout)])
             return offload.ReportedMacStatus(0, offload.CleanupKept())
 
         def claim_lease(_config: eligibility.OffloadConfig, selected: offload.OffloadRequest,
-                        repository: eligibility.KnownRepository) -> copies.RemoteMirror:
+                        repository: eligibility.KnownRepository) -> remote_copy_records.RemoteMirror:
             self.assertEqual(repository.name, "repository")
             self.assertEqual(selected.target, "mac")
             return replace(self.mirror_record(selected.owner, self.mirror.parent / f"slot-{selected.slot}"),
@@ -1242,7 +1246,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         remove = copies.remove_remote_mirror
         attempts: list[str] = []
 
-        def observe(selected: copies.RemoteMirror) -> None:
+        def observe(selected: remote_copy_records.RemoteMirror) -> None:
             started = time.monotonic()
             try:
                 remove(selected)
@@ -1270,7 +1274,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         reply_reserve = 6.0
         _ = write_config_fixture(config, "git_timeout_seconds=12\n")
         _ = self.enterContext(mock.patch.object(copies, "MIRROR_REMOVAL_REPLY_RESERVE_SECONDS", reply_reserve))
-        allowance = copies.load_config().git_timeout_seconds
+        allowance = remote_copy_records.load_config().git_timeout_seconds
         with self.subTest(wait="mixed receiver versions"):
             mirror = self.mirror_record(path=self.root / "wire-test")
             words: list[str] = []
@@ -1318,15 +1322,40 @@ if program == "copies.py" and arguments[1:] and arguments[1] == "mirror-remove":
     os.environ["REMOVAL_RECEIVER"] = "1"
     del os.environ["STAFF_FILE"]
     os.chdir(Path(__file__).resolve().parents[2])
-    command = ("import runpy, socket, sys; socket.gethostname = lambda: 'mirror-host'; "
-               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    command = """
+import os, runpy, socket, sys, time
+from pathlib import Path
+socket.gethostname = lambda: 'mirror-host'
+from scripts.mac_test import floor_claims
+
+case = Path(os.environ["REMOVAL_CASE"]).name
+advance = int(os.environ["REMOVAL_ADVANCE_SECONDS"])
+clock = time.monotonic
+read = floor_claims.claim_reader_reply
+
+def timed_read(command, deadline):
+    # Advance only the receiver clock. The caller and all children keep real time.
+    remote = command[0] == "ssh"
+    if case in ("partial", "exit") and not remote:
+        time.monotonic = lambda: clock() + advance
+    result = read(command, deadline)
+    if case == "combined" and not remote:
+        time.monotonic = lambda: clock() + advance
+    if remote and case in ("record", "receipt"):
+        time.monotonic = lambda: clock() + advance
+    return result
+
+floor_claims.claim_reader_reply = timed_read
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
     os.execv(sys.executable, [sys.executable, "-S", "-c", command, *arguments])
 if os.environ.get("REMOVAL_RECEIVER"):
     if program == "floor_claims.py" or (program == "-c" and "def read_claims(" in arguments[1]):
         reader = "local" if program == "floor_claims.py" else "remote"
         record(reader + ".pid")
-        if case.name == "combined":
-            time.sleep(6 if reader == "local" else 9)
+        if case.name == "combined" and reader == "remote":
+            time.sleep(9)
         elif case.name == "partial" and reader == "local":
             os.write(1, b'{"repositories":')
             hold()
@@ -1349,21 +1378,19 @@ os.execv(original, [original, *arguments])
         receipt = staff.RetiredUnitCopyCleanup("a" * 32, "natedev", (owner,), (owner,), parent)
         request = staff.RetiredCopyCleanupRequest(owner, receipt.token, receipt.machine)
         staff_file = Path(os.environ["STAFF_FILE"])
-        # Allow eight times the measured work before the block or the end of a successful removal.
-        # The combined case took 0.963 s of work before the remote reader started, after the local fixture wait.
-        # Its 6 s and 9 s waits together pass 14 s. Each wait alone leaves room for a slow reader.
-        # The record estimate adds 0.342 s from the receipt case to the 1.023 s remote reader start.
-        for name, receiver_seconds, started, refusal in (
-            ("combined", 14, "remote", "claim evidence unavailable"),
-            ("partial", 6, "local", "claim evidence unavailable"),
-            ("exit", 6, "local", "claim evidence unavailable"),
-            ("record", 11, "remote", "timed out acquiring lock"),
-            ("receipt", 17, "receipt", "staff remote deadline expired"),
-            ("fits", 15, "receipt", ""),
+        # The combined case charges six seconds to the local read and nine to the remote read.
+        # Each read fits alone. Together they exceed the shared 14 s deadline.
+        for name, receiver_seconds, advance, started, refusal in (
+            ("combined", 14, 6, "remote", "claim evidence unavailable"),
+            ("partial", 6, 4, "local", "claim evidence unavailable"),
+            ("exit", 6, 4, "local", "claim evidence unavailable"),
+            ("record", 11, 7, "remote", "timed out acquiring lock"),
+            ("receipt", 17, 12, "receipt", "staff remote deadline expired"),
+            ("fits", 15, 0, "receipt", ""),
         ):
             with self.subTest(wait=name):
                 _ = write_config_fixture(config, f"git_timeout_seconds={receiver_seconds + reply_reserve:g}\n")
-                allowance = copies.load_config().git_timeout_seconds
+                allowance = remote_copy_records.load_config().git_timeout_seconds
                 case = self.root / name
                 case.mkdir()
                 tree = self.mirror.with_name(name)
@@ -1378,6 +1405,7 @@ os.execv(original, [original, *arguments])
                 lock_path = floor_claims.record_lock_path(tree)
                 hold = file_lock.exclusive(lock_path) if name == "record" else nullcontext()
                 with (mock.patch.dict(os.environ, {"REMOVAL_CASE": str(case),
+                                                  "REMOVAL_ADVANCE_SECONDS": str(advance),
                                                   "REMOVAL_STAFF_FILE": str(staff_file)}), hold):
                     before = time.monotonic()
                     error = None
@@ -1386,7 +1414,7 @@ os.execv(original, [original, *arguments])
                             copies.remove_remote_mirror(mirror, retirement=request)
                     except copies.CopyError as caught:
                         error = caught
-                    elapsed = time.monotonic() - before
+                    elapsed = time.monotonic() - before + advance
                 children = ", ".join(sorted(path.stem for path in case.glob("*.pid")))
                 diagnostic = f"{elapsed:.3f}s of {allowance}s; receiver result: {error}; children: {children}"
                 self.assertLess(elapsed, allowance, diagnostic)
@@ -1398,7 +1426,7 @@ os.execv(original, [original, *arguments])
                 else:
                     self.assertIsNone(error, diagnostic)
                 self.assertEqual(tree.exists(), bool(refusal), diagnostic)
-                self.assertEqual(copies.remote_record_path(mirror).exists(), bool(refusal), diagnostic)
+                self.assertEqual(remote_copy_records.remote_record_path(mirror).exists(), bool(refusal), diagnostic)
                 self.assertEqual(staff.snapshot().retirement_cleanup[owner], receipt)
                 for path in case.glob("*.pid"):
                     pid = int(path.read_text())

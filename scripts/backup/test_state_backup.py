@@ -33,7 +33,8 @@ from scripts.aws_target.ledger_test_support import install_cost_settings
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import pane_reader, herdr, worker_panes
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.atomic_file import AtomicPublicationFailed, prepared_replacement
 from scripts.production import showrunners, staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
@@ -65,7 +66,7 @@ def submit_recovery_fixture(command: list[str], env: dict[str, str], *, capture:
         with (patch.object(worker, "_dispatch_ready", return_value=pane),
               patch.object(worker, "_compact_before_dispatch"),
               patch.object(herdr, "check_target", return_value=True),
-              patch.object(herdr, "herdr_binary", return_value=env["FIXTURE_HERDR"])):
+              patch.object(pane_reader, "herdr_binary", return_value=env["FIXTURE_HERDR"])):
             result = worker.dispatch_turn(owner.id, pane, herdr.Herdr("fixture"), delivery.line,
                                           completion, run=run, instance_id=instance,
                                           before_input=lambda _row: worker_panes.CloseAllowed())
@@ -281,6 +282,11 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return cast(LastBackup, json.loads(self.last_path.read_text(encoding="utf-8")))
 
+    def backup_manifest(self) -> LastBackup:
+        """Run the backup with a successful receiver for tests of file selection."""
+        with patch.object(state_backup, "receive_on_mac", autospec=True):
+            return self.backup()
+
     def check_run_failed(self, result: subprocess.CompletedProcess[str], message: str) -> None:
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr)
@@ -317,7 +323,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         (self.source / "gate-trial-link.json").symlink_to(outside / "private")
         (self.source / "affinity/link").symlink_to(outside, target_is_directory=True)
         os.mkfifo(self.source / "gate-trial-pipe.txt")
-        self.assertEqual(set(self.backup()["manifest"]["files"]), set(included))
+        self.assertEqual(set(self.backup_manifest()["manifest"]["files"]), set(included))
 
     def test_excluded_provider_locks_logs_and_markers_do_not_refuse_backup(self) -> None:
         self.replace_setting("state_backup.conf", "include.patterns = cost-ledger.json", "include.patterns = ** cost-ledger.json")
@@ -326,7 +332,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         for name in ("hana/provider/x.json", "release-evidence/worker.lock", "paired-trials/a/b/worker.log",
                      "worker.lock", "worker.log", "up", "gate-up", "unreachable_until"):
             self.put(name, b"X-Amz-Signature=excluded")
-        self.assertEqual(set(self.backup()["manifest"]["files"]), {"cost-ledger.json", "hana/unlisted.txt"})
+        self.assertEqual(set(self.backup_manifest()["manifest"]["files"]), {"cost-ledger.json", "hana/unlisted.txt"})
         self.assertFalse(self.send_log.exists())
 
     def test_backup_skips_atomic_writer_temporary_files(self) -> None:
@@ -337,7 +343,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
               prepared_replacement(evidence, "AWS_SESSION_TOKEN=fixture", mode=0o600) as evidence_stage):
             self.assertTrue(launch_stage.is_file())
             self.assertTrue(evidence_stage.is_file())
-            self.assertEqual(set(self.backup()["manifest"]["files"]), {"paired-trials/a/b/result.json"})
+            self.assertEqual(set(self.backup_manifest()["manifest"]["files"]), {"paired-trials/a/b/result.json"})
         self.assertFalse(self.send_log.exists())
 
     def test_backup_and_restore_pair_the_ledger_with_the_sqlite_snapshot(self) -> None:
@@ -515,7 +521,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
 
     def test_lowercase_key_ids_do_not_match_the_exact_patterns(self) -> None:
         self.put_ledger("akia" + "0" * 16 + " ASIA" + "a" * 16)
-        self.assertIn("cost-ledger.json", self.backup()["manifest"]["files"])
+        self.assertIn("cost-ledger.json", self.backup_manifest()["manifest"]["files"])
         self.assertFalse(self.send_log.exists())
 
     def test_mac_refuses_a_symlink_in_a_parent_folder(self) -> None:
@@ -760,10 +766,20 @@ os.execvp("mv", sys.argv)
             fields["frozen_main_agent"] = {"family": reviewer.ownership.family, "model": "saved-director-model", "effort": "low"}
         pass_record.write_state(run, fields)
 
+    def fork_peer(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        def run() -> int:
+            with open(os.devnull) as stream:
+                _ = os.dup2(stream.fileno(), 0)
+                sys.stdin = stream
+                return state_backup_peer.main(list(arguments))
+
+        return forked_main(run, [str(PEER_TOOL), *arguments], self.env, self.root, timeout=20)
+
     def export_fixture(self, source: Path, rows: tuple[staff.StaffRow, ...],
-                       work_order: str = "phases/3/work-order.md") -> subprocess.CompletedProcess[str]:
+                       work_order: str = "phases/3/work-order.md", *, fork: bool = False) -> subprocess.CompletedProcess[str]:
         selectors = [argument for row in rows for argument in ("--member", row.id)]
-        return self.command_line("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
+        run = self.fork_peer if fork else self.command_line
+        return run("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
 
     def test_peer_restore_preserves_final_review_bytes_for_both_native_families(self) -> None:
         self.use_private_recovery_config()
@@ -1815,7 +1831,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
               patch("scripts.production.worker_admission.catch_up_context", return_value=b"worker fixture context"),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
-            set_fixture_test_route(claude="claude2")
+            set_fixture_test_route(Path(self.env["HOME"]), claude="claude2")
             self.export_switch_fixture(source, operation, (first, second))
             self.assertIs(moves.read_member_move_claims(unit.id).admitted, moves.NoAdmittedMemberMove.NONE)
             revision = state_backup_peer.read_revision(self.peer_archive(1))
@@ -1825,7 +1841,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             with (ThreadPoolExecutor(max_workers=1) as move_worker,
                   patch.object(progress_history, "restore_assignment", side_effect=during_import),
                   patch.object(herdr, "shared_session", return_value="fixture"),
-                  patch.object(herdr, "herdr_binary", return_value=str(self.root / "bin/herdr")),
+                  patch.object(pane_reader, "herdr_binary", return_value=str(self.root / "bin/herdr")),
                   patch.object(pane_moves, "run_for_worker", return_value=target),
                   patch.object(pane_moves, "_move_locked", side_effect=start_private_move) as move_started,
                   patch.object(pane_moves, "finish_worker_authority_claim", return_value=True),
@@ -1855,8 +1871,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
     def test_managed_export_and_import_allow_a_move_of_the_same_staff_row(self) -> None:
         self.use_private_recovery_config()
-        _ = (self.root / "config/shutdown.conf").write_text(
-            "# whole: 1..300\nmove_stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
+        _ = (self.root / "config/accounts.conf").write_text(
+            "# whole: 1..300\nmove.stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
         source, target = self.root / "source", self.root / "target"
         unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)
@@ -1916,7 +1932,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
               patch.object(stop_resume, "_alert_pending_moves"),
               patch.object(stop_resume, "_await_row_operation", side_effect=AssertionError("the move waited for a row")),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
-            set_fixture_test_route(claude="claude2")
+            set_fixture_test_route(Path(self.env["HOME"]), claude="claude2")
             with (patch("scripts.production.worker_admission.catch_up_context", side_effect=read_context),
                   patch.object(state_backup_peer, "stage_revision", side_effect=stage)):
                 self.export_switch_fixture(source, operation, (unit, reviewer))
@@ -2436,14 +2452,14 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                 proof = state.ACCEPTED if name == "expired" else state.PREPARED
                 self.recorder_fixture(source, unit, reviewer, key, True, proof)
                 self.recorder_fixture(target, unit, reviewer, key, False, proof)
-                exported = self.export_fixture(source, rows)
+                exported = self.export_fixture(source, rows, fork=True)
                 self.assertEqual(exported.returncode, 0, exported.stderr)
                 if name == "newer":
                     reviewer = replace(reviewer, ownership=staff.RecordedOwnership(2, "claude", "natedev"))
                 _ = self.save_recovery_staff((*rows[:-1], self.reviewer_with_evidence(reviewer, completion, current)))
                 for _attempt in range(2):
-                    result = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),
-                                               "--completion-id", completion)
+                    result = self.fork_peer("peer-restore", str(self.peer_archive(number)), "--into", str(target),
+                                            "--completion-id", completion)
                     self.assertEqual(result.returncode, status, result.stderr)
                     restored = pass_record.read_state(target, resolve_staff=False)
                     passed = pass_record.pass_slots(restored)["review"]
@@ -2469,8 +2485,8 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                 _ = self.save_recovery_staff((*rows[:-1], live_parent, live_unit, live))
                 before = record.read_bytes()
                 previous = pass_record.state_path(target).read_bytes()
-                refused = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),
-                                            "--completion-id", completion)
+                refused = self.fork_peer("peer-restore", str(self.peer_archive(number)), "--into", str(target),
+                                         "--completion-id", completion)
                 self.assertEqual(refused.returncode, 1, refused.stderr)
                 self.assertIn("no continuing test role", refused.stderr)
                 self.assertEqual(record.read_bytes(), before)

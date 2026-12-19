@@ -16,12 +16,12 @@ import sys
 from threading import Lock
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
@@ -37,8 +37,6 @@ PHONE_QUERY = "(max-width:680px)"
 PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
-# The console script's placeKey uses the same prefix for the place it keeps for each page.
-PLACE_PREFIX = new_item_dialog.CONSOLE_PLACE_PREFIX
 REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
@@ -46,7 +44,8 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug",
+                        "hourglass"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -111,6 +110,11 @@ def _move_id(value: object) -> str:
     return identifier
 
 
+def _test_named_profile(record: staff.StaffSnapshot, name: str) -> bool:
+    member = record.resolve_member_reference(name)
+    return isinstance(member, staff.StaffRow) and is_test_kind(member.kind)
+
+
 def accounts_move_request(value: object) -> AccountsMoveRequest:
     fields = _move_object(value)
     action = AccountsMoveAction(_move_text(fields.get("action")))
@@ -127,8 +131,6 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
         if role not in DOCUMENT_PROFILE_ROLES or not separator:
             raise ValueError("Select an exact named designer or reviewer profile.")
         member = _move_text(registry_rows.decode_component(component))
-        if not is_test_role(member):
-            raise ValueError("The named profile must belong to a test role.")
     elif scope.keys() == {"group", "member"}:
         role = ACCOUNT_MOVE_GROUPS.get(_move_text(scope["group"]), "")
         member = _move_text(scope["member"])
@@ -307,10 +309,15 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
         report = _move_report(saved)
         _verify_move_family(request, report)
     else:
-        if not request.profile_key and request.scope.member:
-            row = staff.initial_snapshot().by_id(staff.StaffId(request.scope.member))
-            if row is None or not moves.is_test_profile_member(row, request.scope.role):
-                raise ValueError("Select a current test member by its ID.")
+        if request.scope.member:
+            record = staff.initial_snapshot()
+            if request.profile_key:
+                if not _test_named_profile(record, request.scope.member):
+                    raise ValueError("The named profile must belong to a test role.")
+            else:
+                row = record.by_id(staff.StaffId(request.scope.member))
+                if row is None or not moves.is_test_profile_member(row, request.scope.role):
+                    raise ValueError("Select a current test member by its ID.")
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
                                          digest=True, family=request.family, pilot=True)
@@ -419,9 +426,11 @@ def accounts_move_data() -> dict[str, object]:
     record = staff.initial_snapshot()
     snapshot = models_registry.preview_snapshot()
     revision = snapshot.revision
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_upcoming_move_lines=False)
-    account_rows = [dict(label=account.label, family=account.tool) for row in reading.rows
-                    if isinstance(account := parse_account_label(row.label), NumberedAccountLabel)]
+    # The labels alone: a status read also scans the live sessions of every role (List 2801).
+    numbered = (account for label in accounts.claude_status_labels() | accounts.codex_status_labels()
+                if isinstance(account := parse_account_label(label), NumberedAccountLabel))
+    account_rows = [dict(label=account.label, family=account.tool)
+                    for account in sorted(numbered, key=lambda account: (account.tool, account.number))]
     members: list[dict[str, object]] = []
     role_defaults: list[dict[str, object]] = []
     pilot_registry = moves.is_profile_pilot_registry(snapshot.path)
@@ -464,7 +473,7 @@ def accounts_move_data() -> dict[str, object]:
             key = owner.key.removesuffix(".model")
             members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
                                 source=profile.key, override=profile.key == owner.key, revision=revision,
-                                editable=is_test_role(name)))
+                                editable=_test_named_profile(record, name)))
     profiles = _accounts_profile_choices(snapshot)
     labels = _profile_model_labels(snapshot)
     capacity_error = ""
@@ -550,16 +559,6 @@ def read_pages(*, fixture_paths: Mapping[str, str] | None = None) -> tuple[Conso
     if not pages:
         raise ValueError("console.conf has no page entries")
     return tuple(pages)
-
-
-def place_query(identity: str, place: str) -> str:
-    """Return the console query that opens a page at a place in it, such as one image."""
-    return new_item_dialog.console_place_query(identity, place)
-
-
-def place_url(identity: str, place: str) -> str:
-    """Open a place inside the console."""
-    return new_item_dialog.console_place_url(identity, place)
 
 
 def read_rebuilds() -> AvailablePage | UnavailablePage:
@@ -665,13 +664,17 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, 
     return _record_news(root, pages, opened, item_sets)
 
 
-def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
+def _read_seen(folder: Path, *, recover_invalid: bool = False) -> dict[str, frozenset[str]]:
     try:
         stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
+        if not isinstance(stored, dict):
+            raise ValueError(f"{SEEN_NAME}: expected an object")
     except FileNotFoundError:
         return {}
-    if not isinstance(stored, dict):
-        raise ValueError(f"{SEEN_NAME}: expected an object")
+    except (ValueError, RecursionError):
+        if recover_invalid:
+            return {}
+        raise
     return {page: frozenset(str(key) for key in cast(list[object], keys))
             for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
 
@@ -679,6 +682,58 @@ def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
 def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
     atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
+
+
+def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+    return items - seen.get(scope, frozenset())
+
+
+def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid: bool = False) -> frozenset[str]:
+    """Read the new rows without changing the seen record."""
+    seen = _read_seen(root / change_page.CONSOLE_FOLDER, recover_invalid=recover_invalid)
+    return _unseen_items(seen, scope, items)
+
+
+def seen_items(root: Path, scope: str, first: Callable[[], frozenset[str]], *,
+               recover_invalid: bool = False) -> frozenset[str]:
+    """Read the seen keys of one scope. The first read of a scope saves the first keys as seen."""
+    # The browser token stays unwritten: a cached Studio page records its absence.
+    folder = root / change_page.CONSOLE_FOLDER
+
+    def read() -> dict[str, frozenset[str]] | None:
+        try:
+            return _read_seen(folder)
+        except (ValueError, RecursionError):
+            # An invalid record has no seen keys, so each current key stays new until a save replaces it.
+            if recover_invalid:
+                return None
+            raise
+
+    if (seen := read()) is None:
+        return frozenset()
+    if scope in seen:
+        return seen[scope]
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(folder / SEEN_LOCK):
+        if (seen := read()) is None:
+            return frozenset()
+        if scope not in seen:
+            seen[scope] = first()
+            _write_seen(folder, seen)
+        return seen[scope]
+
+
+def update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]], *,
+                      recover_invalid: bool = False) -> None:
+    """Read, update and save the seen keys under one lock."""
+    folder = change_page.console_folder(root)
+    with file_lock.exclusive(folder / SEEN_LOCK):
+        seen = _read_seen(folder, recover_invalid=recover_invalid)
+        previous = seen.get(scope, frozenset())
+        items = update(previous)
+        if items != previous:
+            seen[scope] = items
+            _write_seen(folder, seen)
 
 
 def remove_delivered_state(root: Path) -> None:
@@ -714,7 +769,7 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
-            elif items - updated[identity]:
+            elif _unseen_items(updated, identity, items):
                 fresh.append(identity)
         if updated != seen:
             _write_seen(folder, updated)
@@ -900,7 +955,13 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     entries.insert(position, f'<a class="nav-entry" href="{FOR_YOU_QUERY}" data-page="for-you" '
                    + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
                    + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
+    if any(page.identity == "studio" and isinstance(page.destination, AvailablePage) for page in pages):
+        # The Go entry opens the Studio at its Go box. It is not a page, so the page code skips it.
+        entries.insert(position + 1, f'<a class="nav-entry" href="{GO_QUERY}" data-go-entry data-url="{GO_PLACE}" '
+                       + 'aria-label="Waiting for your Go" hidden>' + icon_svg("hourglass")
+                       + '<span class="entry-label">Go</span><b data-go-count></b></a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
+               .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
                .replace("/* Tooltip style. */", console_theme.TOOLTIP_STYLE))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
@@ -937,9 +998,14 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     return content.replace("/* Phone query */", PHONE_QUERY).encode("utf-8")
 
 
+GO_PLACE = page_frame.STUDIO_PAGE_PATH + "#go-requests"
+GO_QUERY = html.escape("?" + urlencode({"page": "studio", "at.studio": GO_PLACE}), quote=True)
+
+
 NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
  const entries=document.querySelectorAll('[data-page=for-you],[data-mobile-page=for-you]');
+ const goEntries=document.querySelectorAll('[data-go-entry]');
  const countKey='console.for-you.count';
  const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:is(:not([hidden]),[data-clear-pending])');
  let count=0, fallbackCount=0, stale=false, reading=false, completionPending=false;
@@ -987,6 +1053,15 @@ function createNavBadges(showNavLabel){
   quota.dataset.quotaLevel=alert.level;
   quota.innerHTML=quotaIcons[alert.level] || '';
  }
+ function drawGo(value){
+  if(!Number.isSafeInteger(value) || value<0) return;
+  for(const entry of goEntries){
+   entry.hidden=value===0;
+   entry.querySelector('[data-go-count]').textContent=String(value);
+   entry.setAttribute('aria-label','Waiting for your Go: '+value);
+  }
+  showNavLabel();
+ }
  const alertMark=document.getElementById('nav-alerts'),alertIcon=/* Alert icon. */ '';
  function drawAlerts(alert){
   if(!alertMark || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
@@ -999,13 +1074,12 @@ function createNavBadges(showNavLabel){
   if(reading || document.visibilityState!=='visible') return;
   // The open page or its held Clear supplies the count.
   const readCount=!actionFrame(), own=source;
-  if(!readCount && !quota && !alertMark) return;
   const query=readCount ? (quota || alertMark ? '?view=console' : '') : '?view=badges';
   reading=true;completionPending=false;
   try{
    const response=await fetch('/console/for-you.json'+query,{cache:'no-store'});
    const value=await response.json();
-   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
+   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);drawGo(value?.go_count);
    if(!readCount || own!==source) return;
    if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0) throw Error('Invalid action count.');
    count=value.count;
@@ -1077,7 +1151,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .nav-entry[aria-current=page]:before{content:"";position:absolute;left:-12px;top:13px;bottom:13px;width:3px;background:var(--accent);border-radius:0 3px 3px 0}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .unavailable-dot{width:6px;height:6px;border-radius:50%;background:var(--muted);margin:0 4px 0 auto}
-.new-mark{display:grid;place-items:center;margin-left:auto;color:var(--accent)}.new-mark svg{width:14px;height:14px;fill:currentColor}
+/* New marks. */
 .collapsed .new-mark{position:absolute;top:7px;left:33px;margin:0}.collapsed .new-mark svg{width:11px;height:11px}
 #nav-quota{display:grid;place-items:center;margin-left:auto}
 #nav-quota svg{width:19px;height:19px;display:block}
@@ -1131,10 +1205,10 @@ border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-
 /* Button states. */
 .rebuild-slot{display:none!important}
 .nav-bottom{margin-top:auto}
-[data-for-you-count]{margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
+:is([data-for-you-count],[data-go-count]){margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
  background:var(--accent);color:var(--nav);text-align:center;font-size:12px;font-weight:700}
 [data-stale] [data-for-you-count]{outline:1px dotted var(--accent);outline-offset:2px}
-.collapsed [data-for-you-count]{position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
+.collapsed :is([data-for-you-count],[data-go-count]){position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
 </style></head><body>
 <div class="shell" id="console-shell" <!-- SHELL -->>
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
@@ -1182,7 +1256,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const label = entry.querySelector('.entry-label').firstChild.textContent;
     const suffix = !entry.dataset.url ? ' · Not available'
       : entry.querySelector('.new-mark:not([hidden])') ? ' · New' : '';
-    tooltip.textContent = entry.querySelector('[data-for-you-count]') ? entry.getAttribute('aria-label') : label + suffix;
+    tooltip.textContent = entry.querySelector('[data-for-you-count],[data-go-count]') ? entry.getAttribute('aria-label') : label + suffix;
     tooltip.style.setProperty('--label-left', (viewport.right + 10) + 'px');
     tooltip.style.setProperty('--label-top', middle + 'px');
   }
@@ -1199,7 +1273,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   addEventListener('resize', showNavLabel);
   const rebuildLink = document.getElementById('rebuild-link');
   // The rebuild link opens its page as a navigation entry does, so it is one of the pages.
-  const pages = [...entries, rebuildLink];
+  const pages = [...entries.filter(entry => !entry.hasAttribute('data-go-entry')), rebuildLink];
   const pageLinks = [...pages, mobileForYou];
   const linkPage = link => link.dataset.page ?? link.dataset.mobilePage;
   const frameArea = document.querySelector('.frame-area');
@@ -1374,10 +1448,11 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const marked = entries.filter(entry => entry.querySelector('.new-mark'));
   const labels = new Map(marked.map(entry => [entry, entry.getAttribute('aria-label')]));
   const menuNew = document.getElementById('menu-new');
-  let fresh = new Set();
+  let fresh = new Set(), unsaved = '';
   function showNews() {
     marked.forEach(entry => {
-      const value = fresh.has(entry.dataset.page) && !entry.hasAttribute('aria-current');
+      // A page whose seen-save failed keeps its mark, so the failure shows (docs/console_pages.md).
+      const value = fresh.has(entry.dataset.page) && (!entry.hasAttribute('aria-current') || entry.dataset.page === unsaved);
       entry.querySelector('.new-mark').hidden = !value;
       entry.setAttribute('aria-label', labels.get(entry) + (value ? ' — New items' : ''));
     });
@@ -1387,17 +1462,20 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   async function loadNews() {
     const current = pages.find(entry => entry.hasAttribute('aria-current'));
     if (!current?.dataset.url || document.visibilityState !== 'visible') return;
+    // Rebuilds and For you do not have news marks.
+    // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
+    const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
+      ? '' : current.dataset.page;
     try {
-      // Rebuilds and For you do not have news marks.
-      // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
-      const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
-        ? '' : current.dataset.page;
       const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
         body: new URLSearchParams({open: opened})});
-      if (!response.ok) return;
+      if (!response.ok) throw new Error('HTTP ' + response.status);
       fresh = new Set((await response.json()).new);
-      showNews();
-    } catch (_) {}
+      unsaved = '';
+    } catch (_) {
+      unsaved = opened;
+    }
+    showNews();
   }
   function select(identity, navigate = false, destination) {
     const kind = legacyTypes.get(identity);
@@ -1481,6 +1559,18 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     openConsolePlace(entry, url);
   }
   document.addEventListener('click', openFrameLink);
+  // The Go entry opens the Studio at its Go box. An open Studio keeps its filters and scrolls to the box.
+  const goEntry = document.querySelector('[data-go-entry]');
+  goEntry?.addEventListener('click', event => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !studioEntry) return;
+    event.preventDefault();
+    const box = () => frames.get('studio')?.contentDocument?.getElementById('go-requests');
+    if (frames.has('studio') && box()) {
+      select('studio', true);
+      box().open = true;
+      box().scrollIntoView({block: 'start'});
+    } else openConsolePlace(studioEntry, new URL(goEntry.href, location.href));
+  });
   collapse(collapsed);
   pageLinks.forEach(entry => entry.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

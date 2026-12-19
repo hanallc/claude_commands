@@ -23,6 +23,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import process_start
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.process_supervisor import ManagedProcess
+from scripts.message import review_hold, send
 from scripts.production import staff
 
 
@@ -143,6 +144,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         record = cast(CompletedLintRun, json.loads((self.control / "lint-run.json").read_text()))
         log = (self.control / "lint-run.log").read_text()
         self.assertEqual((record["status"], record["exit_code"]), ("finished", 143), log)
+        self.assertIn("exit 143", (self.control / "lint-run.result").read_text())
         for group in self.started_groups:
             self.assertEqual(self.live_group_processes(group), [], "lint kept a verify process")
         with self.admission.loop_turn():
@@ -154,7 +156,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertEqual(list((self.root / "verify-steps").glob("*.json")), [])
         self.assert_no_cache_verdict()
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(detached_runs, "deliver", return_value="private fixture") as delivery):
+              patch.object(detached_runs, "_send_result") as delivery):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_not_called()
 
@@ -191,7 +193,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
         path = self.control / "lint-run.json"
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(detached_runs, "deliver", return_value="private fixture") as delivery,
+              patch.object(send, "queue_run_result") as delivery,
+              patch.object(review_hold, "request_kept_delivery"),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
@@ -206,8 +209,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             finished = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertEqual((finished["status"], finished.get("exit_code")), ("finished", 143))
             delivery.assert_called_once()
-            delivered = cast(detached_runs.CompletedCommand, delivery.call_args.args[1])
-            self.assertEqual(delivered.code, 143)
+            self.assertIn("exit 143", cast(str, delivery.call_args.args[2]))
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_called_once()
 

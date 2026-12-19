@@ -1053,6 +1053,7 @@ class StylePlanTests(StylePlanFixture):
             paths.unlink()
             style_plan.widen(self.repo, ticket, (destination,), "move the tests", worker)
         self.assertEqual(paths.read_text().splitlines(), [self.sources[0], destination])
+        self.assertEqual((phase / "files").read_text().splitlines(), [self.sources[0], destination])
         self.assertEqual(json.loads(manifest.read_text()), {**original, "paths": [self.sources[0], destination]})
         self.assertEqual(list(phase.glob("dispatch_*_paths.json")), [manifest])
         self.write(destination, "fn sample() {}\n")

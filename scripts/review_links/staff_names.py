@@ -4,11 +4,12 @@ from __future__ import annotations
 import html
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from pathlib import Path
 from typing import Literal, TypedDict
 
-from scripts.accounts import accounts
+from scripts.accounts import account_colors
 from scripts.build_queue.snapshot_codec import public_queue_text, row_text, select_queue_name
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -94,7 +95,7 @@ class StaffNames:
 
     def __init__(self, members: staff.StaffSnapshot, *, read_colors: bool = True) -> None:
         self.members: staff.StaffSnapshot = members
-        self.colors: dict[str, str] = accounts.role_colors() if read_colors else {}
+        self.colors: dict[str, str] = account_colors.role_colors() if read_colors else {}
         candidates: dict[str, list[staff.StaffRow]] = {}
         for member in members.rows:
             parent = members.parent_of(member)
@@ -111,7 +112,7 @@ class StaffNames:
         if member is None:
             return ""
         color = self._member_color(member)
-        return f' style="color:{color.css}"' if isinstance(color, accounts.StaffRoleColor) else ""
+        return f' style="color:{color.css}"' if isinstance(color, account_colors.StaffRoleColor) else ""
 
     def html(self, reference: str, text: str = "") -> str:
         """Render one staff name, or escape a name that has no staff record."""
@@ -120,25 +121,25 @@ class StaffNames:
         if member is None:
             return label
         color = self._member_color(member)
-        if not isinstance(color, accounts.StaffRoleColor):
+        if not isinstance(color, account_colors.StaffRoleColor):
             return label
         return _role_span_open(color) + label + "</span>"
 
-    def _member_color(self, member: staff.StaffRow) -> accounts.StaffRoleColor | accounts.NoAccountColor:
+    def _member_color(self, member: staff.StaffRow) -> account_colors.StaffRoleColor | account_colors.NoAccountColor:
         if is_test_kind(member.kind):
             return self.label_color(base_kind(member.kind))
-        return accounts.staff_role_color(member, self.colors)
+        return account_colors.staff_role_color(member, self.colors)
 
-    def label_color(self, role: str) -> accounts.StaffRoleColor | accounts.NoAccountColor:
+    def label_color(self, role: str) -> account_colors.StaffRoleColor | account_colors.NoAccountColor:
         """Resolve the configured color for an explicit role label."""
         group = ROLE_GROUPS.get(role)
-        return accounts.NoAccountColor() if group is None else accounts.role_color(group, self.colors)
+        return account_colors.NoAccountColor() if group is None else account_colors.role_color(group, self.colors)
 
     def role_label(self, role: str, text: str) -> str:
         """Render a role label with escaped text."""
         label = html.escape(text)
         color = self.label_color(role)
-        return _role_span_open(color) + label + "</span>" if isinstance(color, accounts.StaffRoleColor) else label
+        return _role_span_open(color) + label + "</span>" if isinstance(color, account_colors.StaffRoleColor) else label
 
     def showrunner_kind(self, recipients: tuple[staff.StaffId, ...]) -> Literal["showrunner", "test_showrunner"]:
         """Name the role of a change's showrunner."""
@@ -151,7 +152,7 @@ class StaffNames:
     def role_labels(self) -> dict[str, RoleLabel]:
         """Supply validated label colors and spans to JavaScript."""
         return {role: {"opening": _role_span_open(color), "css": color.css}
-                for role in ROLE_GROUPS if isinstance(color := self.label_color(role), accounts.StaffRoleColor)}
+                for role in ROLE_GROUPS if isinstance(color := self.label_color(role), account_colors.StaffRoleColor)}
 
     def source(self, identity: staff.StaffId) -> str:
         """Keep a unit's parent and name separate, with their own role colors."""
@@ -167,17 +168,64 @@ class StaffNames:
 
         A page shows a unit in the unit color with this span also when the unit has no staff entry.
         """
-        color = accounts.role_color("units", self.colors)
-        return _role_span_open(color) if isinstance(color, accounts.StaffRoleColor) else ""
+        color = account_colors.role_color("units", self.colors)
+        return _role_span_open(color) if isinstance(color, account_colors.StaffRoleColor) else ""
 
     def registry(self) -> dict[str, str]:
         """Supply the same escaped name spans to pages that render in JavaScript."""
         return {alias: self.html(member.id, alias) for alias, member in self.rows.items()}
 
 
-def _role_span_open(color: accounts.StaffRoleColor) -> str:
+def _role_span_open(color: account_colors.StaffRoleColor) -> str:
     """Open a span in the role color."""
     return f'<span class="staff-name" data-color-text="{color.key}" style="color:{color.css}">'
+
+
+@dataclass(frozen=True)
+class StaffFileIdentity:
+    path: Path
+    inode: int
+    size: int
+    modified: int
+    changed: int
+
+    @classmethod
+    def current(cls) -> StaffFileIdentity:
+        path = staff.record_path()
+        info = path.stat()
+        return cls(path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class FeedStaffNames:
+    """Keep one local staff record for the life of a page feed."""
+
+    def __init__(self) -> None:
+        self._records: dict[StaffFileIdentity, staff.StaffSnapshot] = {}
+
+    def read(self) -> StaffNames:
+        if not staff.is_owner():
+            self._records.clear()
+            return read()
+        try:
+            identity = StaffFileIdentity.current()
+        except OSError:
+            self._records.clear()
+            return read()
+        members = self._records.get(identity)
+        if members is not None:
+            # Session files and role colors can change without a staff edit.
+            return StaffNames(replace(members))
+        self._records.clear()
+        try:
+            members = staff.snapshot()
+        except staff.StaffUnreadable:
+            return StaffNames(staff.StaffSnapshot(()))
+        try:
+            if identity == StaffFileIdentity.current():
+                self._records[identity] = members
+        except OSError:
+            pass
+        return StaffNames(members)
 
 
 def read() -> StaffNames:

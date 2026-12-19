@@ -72,14 +72,7 @@ _ = record_path.write_text(json.dumps(dict(
 # Simulate a supervisor that inherited the root from an older launcher.
 os.environ['PYTHONPATH'] = str(Path(__file__).parent)
 
-def deliver_result(path):
-    record = json.loads(path.read_text())
-    record['delivery'] = 'sent: private fixture'
-    path.write_text(json.dumps(record))
-    return 0
-
-with (mock.patch.object(detached_runs, '_finish_record'),
-      mock.patch.object(detached_runs, 'deliver_in_fresh_process', side_effect=deliver_result)):
+with mock.patch.object(detached_runs, '_send_result'):
     status = waiter_fixture.run_and_finish(record_path)
 record = json.loads(record_path.read_text())
 print(Path(record['log']).read_text())
@@ -436,7 +429,7 @@ class PythonRootTests(unittest.TestCase):
         environment = {
             **os.environ, **private.environment, "BUILDLOG_DIR": str(queue / "log"),
             "PYTHONPATH": os.pathsep.join((str(other), str(other), str(selected))),
-            "EXPECTED_CHECKOUT": str(selected), "DETACHED_RUN_SLICE": "", "BUILDLOG_GATE_TARGETS": "",
+            "EXPECTED_CHECKOUT": str(selected), "DETACHED_RUN_SLICE": "",
             "HOME": str(queue), "XDG_STATE_HOME": str(queue / "state"),
             "GATE_STATE_DIR": str(base / "gate-state"), "GATE_PASSED_DIR": str(base / "gate-passes"),
             "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0", "TMPDIR": str(base),

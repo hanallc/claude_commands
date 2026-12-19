@@ -40,7 +40,7 @@ from scripts.copies import caller_env
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
-from scripts.production.gate_test_support import gate_suites
+from scripts.production.gate_test_support import fixture_type_folders, gate_suites
 
 
 HOOKS = "scripts/hooks/test_first.py"
@@ -938,7 +938,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         jobs = (gate.GateJobResult("lib", "test_first.py", 1, 1, "first failure"),
                 gate.GateJobResult("lib", "test_second.py", 2, 1, "second failure"),
                 gate.GateJobResult("hooks", "test_first.py", 0, 1, "passed job"))
-        result = mac_linux.MacLinuxGateRun(jobs, 3, 0, bundle_bytes=10, bundle_form=mac_linux.BundleForm.FIRST,
+        result = mac_linux.MacLinuxGateRun(jobs, 3, 0, max_jobs=2, bundle_bytes=10, bundle_form=mac_linux.BundleForm.FIRST,
                                           bundle_reason=mac_linux.BundleReason.FIRST_RUN, module_skips={})
         with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
               mock.patch.object(mac_linux, "route", return_value=result) as guest,
@@ -1194,7 +1194,8 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.assert_targeted_cloud_selection(HOOKS, MESSAGE)
         self.assertEqual(self.module_events(), [])
         self.assertEqual(run.jobs[:2], jobs)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
+        self.assertCountEqual([call["args"][-1] for call in self.calls() if call["tool"] == "basedpyright"],
+                              fixture_type_folders(self.suites))
         limit.assert_called_once()
         self.assertTrue(limit.call_args.args[3])
         self.assertEqual(self.pass_records(), passes)

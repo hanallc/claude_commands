@@ -58,6 +58,8 @@ if command == "systemd-run":
         sys.exit(1)
     unit = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--unit="))
     (root / (unit + ".timer")).touch()
+    start = next(index for index, arg in enumerate(args) if not arg.startswith("--"))
+    (root / (unit + ".service")).write_text(" ".join(args[start:]))
 else:
     timer = root / args[-1]
     if "stop" in args:
@@ -66,7 +68,10 @@ else:
         print("active" if timer.is_file() else "inactive")
         sys.exit(0 if timer.is_file() else 3)
     elif "show" in args:
-        print("active" if timer.is_file() else "inactive")
+        running = timer.with_suffix(".running").exists()
+        print("ActiveState=" + ("active" if running else "inactive"))
+        argv = timer.read_text() if timer.is_file() else ""
+        print(f"ExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}")
     else:
         sys.exit(2)
 """
@@ -85,9 +90,24 @@ else:
             if include_scan:
                 actions.add("_scan-director-groups")
             action = next((arg for arg in args if arg in actions), "")
-            if args[0] == "systemd-run" and action:
-                unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
-                callbacks.append(TimerCallback(args, unit, args[args.index(action):]))
+            if args[0] != "systemd-run":
+                continue
+            if action:
+                callback = args[args.index(action):]
+            else:
+                shell = next((index for index, arg in enumerate(args)
+                              if Path(arg).name == "director_group_recovery.sh"), None)
+                if shell is None:
+                    continue
+                argument = args[shell + 1]
+                if argument == "--scan":
+                    if not include_scan:
+                        continue
+                    callback = ["_scan-director-groups"]
+                else:
+                    callback = ["_recover-director-groups", argument]
+            unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
+            callbacks.append(TimerCallback(args, unit, callback))
         return callbacks
 
     def stop(self, callback: TimerCallback) -> None:
@@ -142,17 +162,72 @@ class ProducerBatchTests(unittest.TestCase):
         binaries.mkdir()
         FakeProducerTimers(self.root).install(binaries)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "CONF_DIR": str(config), "USER_ZONE": "UTC",
+            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"), "CONF_DIR": str(config), "USER_ZONE": "UTC",
             "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
         })))
         _ = self.enterContext(use_local_timer())
         _ = self.enterContext(mock.patch.object(review_hold, "time", side_effect=lambda: self.clock))
         _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
 
+    def test_standalone_holder_releases_the_group_before_it_changes_state(self) -> None:
+        key = review_hold.BatchRecipientKey.director("recipient")
+        sender = self.root / "send.py"
+        _ = sender.write_text(
+            f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+            + """\
+from pathlib import Path
+from scripts.message import review_hold
+
+_, command, session, option, identity = sys.argv
+assert command == "release-director-batch" and option == "--under-lock"
+
+def release(conversation):
+    key = review_hold.BatchRecipientKey.director(conversation)
+    with review_hold.try_director_release_locks(), review_hold.director_release_lock(identity, key, wake_on_unlock=False):
+        (Path.home() / "released").write_text(conversation)
+
+review_hold.release_marked_group = release
+review_hold.release_under_lock(identity, session, sys.stdin.fileno())
+""")
+        with (mock.patch.object(review_hold, "__file__", str(sender)),
+              mock.patch.object(review_hold, "release_marked_group", None),
+              mock.patch.object(review_hold, "_start_release") as wake):
+            with review_hold.try_pause_lock(STAFF_ID) as held:
+                self.assertTrue(held)
+                with (self.assertRaises(review_hold.DirectorReleaseLockBusy),
+                      review_hold.try_director_release_locks(),
+                      review_hold.director_release_lock(STAFF_ID, key, wake_on_unlock=True)):
+                    self.fail("The holder still owns the lock.")
+            wake.reset_mock()
+            with review_hold.pause_lock(STAFF_ID):
+                self.assertEqual((self.root / "released").read_text(), "recipient")
+                with review_hold.try_pause_lock(STAFF_ID) as acquired:
+                    self.assertFalse(acquired)
+            wake.assert_not_called()
+
     def reserve(self, at: float) -> review_hold.ProducerBatch | review_hold.NoProducerBatch:
         self.clock = at
         with review_hold.pause_lock(STAFF_ID):
             return review_hold.reserve_producer_batch(BATCH_KEY, at)
+
+    def test_producer_notice_uses_the_rounded_promise_after_reservation(self) -> None:
+        message = review_hold.ReviewMessage("impl", FIRST_AT + 1, "Saved report.")
+        _ = review_hold.keep_producer_message(BATCH_KEY, message, urgent=False)
+        _ = self.reserve(FIRST_AT + 61)
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 179)[1], ())
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 180)[1], (message,))
+
+    def test_human_prompts_move_the_late_notice_with_the_pending_group(self) -> None:
+        message = review_hold.ReviewMessage("impl", FIRST_AT, "Saved report.")
+        _ = review_hold.keep_producer_message(BATCH_KEY, message, urgent=False)
+        for offset in (40, 80, 120):
+            self.clock = FIRST_AT + offset
+            review_hold.record_user_prompt(BATCH_KEY, self.clock)
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 180)[1], ())
+        _ = self.reserve(FIRST_AT + 180)
+        review_hold.record_user_prompt(BATCH_KEY, FIRST_AT + 200)
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 239)[1], ())
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 240)[1], (message,))
 
     def test_early_timer_reschedules_after_a_typed_input_moves_the_time(self) -> None:
         message = review_hold.ReviewMessage("impl", FIRST_AT, "Saved report.")
@@ -160,7 +235,7 @@ class ProducerBatchTests(unittest.TestCase):
         refusal = self.root / "refuse-producer-timer"
         refusal.touch()
         self.clock = FIRST_AT + 20
-        with redirect_stderr(io.StringIO()) as errors:
+        with redirect_stderr(io.StringIO()) as errors, mock.patch.object(review_hold, "_start_release"):
             review_hold.record_user_prompt(BATCH_KEY, FIRST_AT + 20)
         self.assertIn("producer batch timer:", errors.getvalue())
         refusal.unlink()
@@ -372,6 +447,69 @@ class ProducerBatchTests(unittest.TestCase):
         self.assertEqual(review_hold.scan_director_batches().unreadable, (path,))
         self.assertTrue(review_hold.director_batch_needs_retry("director"))
 
+    def test_director_retry_registers_the_shell_with_only_the_staff_id(self) -> None:
+        self.director_config(4096)
+        identity = staff.StaffId("director-fixed")
+        review_hold.arm_director_group_retry(identity)
+        review_hold.arm_director_group_retry(identity)
+        unit = review_hold.director_retry_unit(identity)
+        callback, = (timer for timer in FakeProducerTimers(self.root).callbacks() if timer.unit == unit)
+        shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+        command = callback.arguments[callback.arguments.index(str(shell)):]
+        self.assertEqual(command, [str(shell), identity])
+        self.assertIn("--on-active=30.000000s", callback.arguments)
+        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
+
+    def test_director_retry_replaces_the_legacy_command_after_recovery_exits(self) -> None:
+        self.director_config(4096)
+        identity = staff.StaffId("director-fixed")
+        unit = review_hold.director_retry_unit(identity)
+        timer = self.root / f"{unit}.timer"
+        service = self.root / f"{unit}.service"
+        running = service.with_suffix(".running")
+        legacy = "/old/python shutdown.py _recover-director-groups director-fixed"
+        _ = service.write_text(legacy)
+        timer.touch()
+        running.touch()
+        key = review_hold.BatchRecipientKey.director("director-session")
+        _ = review_hold.keep_producer_message(
+            key, review_hold.ReviewMessage("impl", FIRST_AT, "Saved report."), urgent=False,
+            wait=review_hold.BatchWait.DIRECTOR, director_owner=identity,
+        )
+        review_hold.arm_director_group_retry(identity)
+        self.assertTrue(timer.exists())
+        self.assertEqual(service.read_text(), legacy)
+        self.assertTrue((self.root / "director-group-scan-linux.timer").exists())
+
+        running.unlink()
+        from scripts.agents import shutdown
+
+        with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())):
+            self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+        callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks() if timer.unit == unit)
+        self.assertTrue(service.read_text().endswith("/director_group_recovery.sh director-fixed"))
+        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
+
+    def test_busy_director_recovery_migrates_the_legacy_scan_timer(self) -> None:
+        self.director_config(4096)
+        identity = staff.StaffId("director-fixed")
+        retry = review_hold.director_retry_unit(identity)
+        scan = "director-group-scan-linux"
+        for unit, action in ((retry, "_recover-director-groups director-fixed"), (scan, "_scan-director-groups")):
+            (self.root / f"{unit}.timer").touch()
+            _ = (self.root / f"{unit}.service").write_text(f"/old/python shutdown.py {action}")
+        (self.root / f"{retry}.running").touch()
+
+        review_hold.arm_director_group_retry(identity)
+        retry_command = (self.root / f"{retry}.service").read_text()
+        self.assertTrue(retry_command.startswith("/old/python "))
+        self.assertTrue((self.root / f"{retry}.timer").exists())
+        callback, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
+        self.assertEqual(callback.unit, scan)
+        self.assertEqual(callback.callback, ["_scan-director-groups"])
+        shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+        self.assertEqual(callback.arguments[-2:], [str(shell), "--scan"])
+        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
 
 class ClearReviewHoldTests(StaffTestCase):
@@ -426,13 +564,47 @@ class ClearReviewHoldTests(StaffTestCase):
 class ReleaseScopeTests(unittest.TestCase):
     """A release starts outside the caller's cgroup (rca 261215-1)."""
 
+    @override
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        _ = self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": directory}))
+
+    def test_release_worker_does_not_inherit_the_callers_claude_account(self) -> None:
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
+              mock.patch.object(process_stop, "user_scope_available", return_value=False),
+              mock.patch.object(subprocess, "Popen") as launch):
+            review_hold.start_kept_delivery(STAFF_ID)
+            child = cast(dict[str, str], launch.call_args.kwargs.get("env", os.environ))
+            self.assertEqual(child, {key: value for key, value in os.environ.items() if key != "CLAUDE_CONFIG_DIR"})
+            self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], "/fixture/claude1")
+
+    def test_timer_gate_removes_only_the_callers_claude_account(self) -> None:
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(review_hold, "release_inbox", return_value=Path(directory))):
+            command = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
+            expected = {"PATH": os.environ["PATH"], "LC_ALL": "C", "CONF_DIR": directory, "XDG_STATE_HOME": directory}
+            baseline = subprocess.run(command, check=True, capture_output=True, text=True, env=expected)
+            result = subprocess.run(review_hold.timer_gate(command), check=True, capture_output=True, text=True,
+                                    env={**expected, "CLAUDE_CONFIG_DIR": "/fixture/claude1"})
+            self.assertEqual(json.loads(result.stdout), json.loads(baseline.stdout))
+
     def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
               mock.patch.object(subprocess, "Popen") as launch):
             review_hold.start_kept_delivery(STAFF_ID)
         command = cast(list[str], launch.call_args.args[0])
-        self.assertEqual(command[:4], ["systemd-run", "--user", "--scope", "--quiet"])
-        self.assertEqual(command[command.index("--") + 1:][-2:], ["deliver-kept", STAFF_ID])
+        self.assertEqual(command[2:], ["release-worker", "start", "deliver-kept", STAFF_ID])
+        from scripts.message import send
+        with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
+              mock.patch.object(subprocess, "Popen") as scoped, mock.patch.object(send.socket, "socketpair") as sockets):
+            parent, child = mock.MagicMock(), mock.MagicMock()
+            parent.recv.return_value = b"R"
+            sockets.return_value = parent, child
+            send.hand_over_release_worker(0, startup=tuple(command[4:]))
+        launch_args = scoped.call_args.args[0]
+        self.assertEqual(launch_args[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertEqual(launch_args[-4:], ["release-worker", "confirm", "deliver-kept", STAFF_ID])
+        parent.sendall.assert_called_once_with(b"G")
 
     def test_a_kept_delivery_starts_directly_without_a_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=False),

@@ -1,6 +1,7 @@
 """Test page publication, HTTP forms, verdict calls and checkpoint routing."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, rewriting_reader, using_console_reviewer
 from scripts.console_text import check as console_text
 from scripts.notify import review
@@ -38,16 +39,16 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
 from scripts.review_links.browser_test_support import (
-    UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    UNDO_ACTION_SCRIPT, source_retry_results, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
 )
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import atomic_file, conf, limit_stops, scratch, urgency
+from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urgency
 from scripts.message import review_hold, roster, send, send_result, sessions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
-from scripts.production import change_routing, change_review, delivery_state, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
@@ -816,13 +817,13 @@ class ChangePageTests(unittest.TestCase):
         command = ["answer-question", "--item", key, "--question", first, "--text", answers[0]]
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertEqual(change_page.main(command), 0)
-        before_retry = the_list.load(target.keeper, list_id)
+        before_retry = list_records.load(target.keeper, list_id)
         self.assertEqual(len(before_retry.filed_exchanges), 3)
         with patch.object(review, "review_question") as review_reply:
             self.assertFalse(change_page.answer_item(key, answers[0], first, status))
         review_reply.assert_not_called()
 
-        stored = the_list.load(target.keeper, list_id)
+        stored = list_records.load(target.keeper, list_id)
         filed = [(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
                  if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
         self.assertEqual(filed, [(prompts[i], answers[i]) for i in (1, 2, 0)])
@@ -852,7 +853,7 @@ class ChangePageTests(unittest.TestCase):
         assert member is not None
         events = review_events.decode(update_registration.read_question_record(delivery.page.review_list).item.get("review_log", ""))
         reference = f"{question.question_id}:{len(events) - 1}"
-        self.write_delivery_config(tries=1)
+        self.write_delivery_config()
         for name in ("send", "send_repeat_guard"):
             _ = write_config_fixture(self.temporary / "config" / f"{name}.conf")
 
@@ -878,6 +879,7 @@ class ChangePageTests(unittest.TestCase):
               patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
               patch.object(sessions, "live_sessions", return_value=[]),
+              patch.object(review_hold, "start_kept_delivery"),
               patch.object(unrouted_alert, "message_outcome", side_effect=deliver_in_fixture) as sender,
               patch.object(change_page, "send_message", REAL_REVIEW_SEND)):
             change_page.deliver(delivery, status)
@@ -885,6 +887,37 @@ class ChangePageTests(unittest.TestCase):
         logged = cast(dict[str, object], json.loads((state / "log.jsonl").read_text().splitlines()[-1]))
         self.assertEqual(logged.get("review_ask", ""), reference if record_reference else "")
         return question.question_id, delivery
+
+    def test_tracked_reply_reaches_the_second_imported_followup(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        members = staff.snapshot()
+        first, delivery = self.ask_for_reply_recovery(key, status, "Which layout fits?", record_reference=True)
+        path = delivery.page.review_list
+        record = update_registration.read_question_record(path)
+        update_registration.record_followup_reply(record.item, "The wide layout.", str(record.owner))
+        assert "followups" in record.item
+        record.item["followups"][-1]["question_id"] = first
+        update_registration.write_question_record(record)
+        answer_sources.file_saved_question(record, members)
+        second, _ = self.ask_for_reply_recovery(key, status, "Who checked it?", record_reference=True)
+        current = update_registration.read_question_record(path)
+        source = answer_sources.conversation_source(current, members)
+        assert source is not None
+        keeper = source.destination.keeper
+        item_id = f"L{source.destination.number}"
+        saved = the_list.save_message(keeper, item_id, sender=list_exchange.Nate.USER,
+                                      action=list_exchange.ConversationAction.ASK, words="Where is the preview?",
+                                      request="local", recipient=current.owner, source=source.exchanges)
+        assert saved is not None
+        self.assertTrue(change_page.answer_item(key, "Bob checked it.", second, status))
+        self.assertFalse(change_page.answer_item(key, "Bob checked it.", second, status))
+        conversation = list_records.load(keeper, item_id).conversation
+        assert conversation is not None
+        replies = conversation.replies()
+        self.assertCountEqual([(ask.words, replies[ask.id].words) for ask in conversation.messages if ask.id in replies],
+                         [("Which layout fits?", "The wide layout."), ("Who checked it?", "Bob checked it.")])
+        self.assertEqual(update_registration.read_question_record(path).item, current.item)
 
     def test_an_answer_reads_the_ask_log_and_not_the_whole_message_log(self) -> None:
         key = self.file_user_question()
@@ -993,6 +1026,38 @@ class ChangePageTests(unittest.TestCase):
         indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', base_card)]
         self.assertEqual(indices, list(reversed(range(len(snapshot.records[key].log)))))
         self.assertEqual(card, base_card)
+
+    def test_queue_asks_with_the_same_words_keep_their_own_replies(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        browser = change_page.ReviewBrowser("private", kind="questions")
+        words = "Which layout fits?"
+        body = urlencode({"row": key, "token": change_browser.row_token(browser, key),
+                          "outcome": "question", "feedback": words})
+        ask_ids: list[str] = []
+        for answer in ("The wide layout fits.", "The compact layout fits."):
+            delivery, _ = change_browser.submit(browser, body, status, require_question_revision=False)
+            assert isinstance(delivery, change_page.MessageDelivery)
+            page = delivery.page
+            assert isinstance(page, change_page.UserQuestionPage)
+            with patch.object(change_page, "send_to_staff", return_value=None) as sender:
+                change_page.deliver(delivery, status)
+            sender.assert_called_once()
+            reference = cast(str, sender.call_args.kwargs["review_ask"])
+            self.log_sent_question(delivery, delivery.message, reference=reference)
+            identity = page.saved.get("question_id", "")
+            self.assertTrue(identity)
+            self.assertTrue(change_page.answer_item(key, answer, identity, status))
+            ask_ids.append(identity)
+
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        log = snapshot.records[key].log
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+        shown = [log[index].feedback_request_id for index in indices if log[index].feedback_request_id]
+        older, newer = ask_ids
+        self.assertEqual(shown, [question_path.answer_log_id(newer), newer,
+                                 question_path.answer_log_id(older), older])
 
     def test_review_card_pairs_an_old_late_reply_from_the_saved_exchange(self) -> None:
         key = self.file_user_question()
@@ -1205,6 +1270,77 @@ class ChangePageTests(unittest.TestCase):
     def test_legacy_reply_recovers_the_ask_after_the_unit_is_renamed(self) -> None:
         self.check_legacy_reply_after_unit_change("renamed")
 
+    def test_review_save_keeps_the_ask_reference_when_the_unit_is_renamed(self) -> None:
+        for delivery in ("direct", "retry", "restart"):
+            with self.subTest(delivery=delivery):
+                self.check_review_ask_saved_during_rename(delivery)
+
+    def check_review_ask_saved_during_rename(self, mode: Literal["direct", "retry", "restart"]) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        _ = change_page.console_folder(self.root)
+        page_snapshot = review_page.build_snapshot(self.root)
+        revision = re.search(rb'name="revision" value="([^"]+)"', page_snapshot.body(key))
+        assert revision is not None
+        words = "For: phones\n\nWhich layout fits?"
+        body = urlencode({"row": key, "token": change_browser.row_token(page_snapshot.browser, key),
+                          "outcome": "question", "feedback": words, "revision": revision[1].decode()})
+        members = staff.snapshot()
+        renamed = replace(members, rows=tuple(replace(member, name="renamed-unit") if member.id == self.unit.id
+                                             else member for member in members.rows))
+        format_message = change_browser.question_message
+        write_slots = status.write_slots
+
+        def write(page: change_page.ReviewPage, row: str, slots: change_page.DeliverySlots) -> None:
+            if mode != "direct" and isinstance(page, change_page.UserQuestionPage) and page.saved["saved"]:
+                raise OSError("fixture saved mark failed")
+            write_slots(page, row, slots)
+
+        with patch.object(staff, "snapshot", return_value=members) as snapshot:
+            def format_before_rename(outcome: change_page.QuestionOutcome, production: str, title: str,
+                                     unit: str, text: str, item: str = "") -> str:
+                message = format_message(outcome, production, title, unit, text, item)
+                snapshot.return_value = renamed
+                return message
+
+            with (patch.object(change_browser, "question_message", new=format_before_rename),
+                  patch.object(status, "write_slots", new=write)):
+                delivery = review_page.submit(self.root, body, status, snapshot=page_snapshot).delivery
+            assert isinstance(delivery, change_page.MessageDelivery)
+            page = status.metadata_page(delivery.page)
+            assert isinstance(page, change_page.UserQuestionPage)
+            asks = change_page.native_asks(review_events.decode(
+                update_registration.read_question_record(page.review_list).item.get("review_log", "")))
+            position, = asks
+            identifier = page.saved.get("question_id", "")
+            self.assertTrue(identifier)
+            reference = f"{identifier}:{position}"
+            self.assertIn(f"\nFor: {self.unit.name}\n{words}\n", delivery.message)
+            if mode != "direct":
+                slots = status.slots(page, delivery.row)
+                self.assertEqual(slots.question,
+                                 change_page.OpenQuestion(identifier, f"For: {self.unit.name}\n{words}", change_page.NoDelivery()))
+                self.assertEqual(status.read_review_save_receipt(page, delivery.row, slots.verdict), (True, reference))
+            else:
+                self.assertEqual(page.saved.get("review_ask"), reference)
+            with patch.object(change_page, "send_to_staff", return_value=None) as sender:
+                if mode == "restart":
+                    with patch.object(change_page, "alert_delivery_failures") as alert:
+                        change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
+                        change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
+                    alert.assert_called_once()
+                    sender.assert_not_called()
+                else:
+                    change_page.deliver(delivery, status)
+                    sender.assert_called_once()
+                    self.assertEqual(sender.call_args.kwargs.get("review_ask"), reference)
+            page = status.metadata_page(delivery.page)
+            assert isinstance(page, change_page.UserQuestionPage)
+            self.assertEqual(page.saved.get("review_ask"), reference)
+            self.assertEqual(status.slots(page, delivery.row).question,
+                             change_page.OpenQuestion(identifier, words, change_page.NoDelivery()))
+            self.assertFalse(status.review_save_receipt(page, delivery.row).exists())
+
     def check_legacy_reply_after_unit_change(self, change: Literal["retired", "renamed"]) -> None:
         key = self.file_user_question()
         status = change_page.DeliveryStatus(self.root)
@@ -1262,6 +1398,18 @@ class ChangePageTests(unittest.TestCase):
         record = update_registration.read_question_record(delivery.page.review_list)
         self.assertEqual([(pair.get("question_id"), pair["reply"]) for pair in record.item.get("followups", [])],
                          [(earlier, answer)])
+        events = review_events.decode(record.item.get("review_log", ""))
+        self.assertEqual([events[index].feedback_request_id for index in change_page.native_asks(events)], [earlier, ""])
+        self.assertEqual(events[-1].feedback_request_id, question_path.answer_log_id(earlier))
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        log = snapshot.records[key].log
+        old_ask, = (index for index, event in enumerate(log) if event.feedback_request_id == earlier)
+        new_ask = max(change_page.native_asks(log))
+        reply, = (index for index, event in enumerate(log) if event.feedback_request_id == question_path.answer_log_id(earlier))
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+        self.assertLess(indices.index(new_ask), indices.index(old_ask))
+        self.assertEqual(indices.index(reply), indices.index(old_ask) + 1)
         self.assertIn("followup", record.item)
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
                          change_page.OpenQuestion(latest, words, change_page.NoDelivery()))
@@ -1278,6 +1426,12 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn("followup", record.item)
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
                          change_page.AnsweredQuestion(latest, words, current_answer))
+        snapshot = review_page.build_snapshot(self.root)
+        log = snapshot.records[key].log
+        ask_ids = {earlier, latest, question_path.answer_log_id(earlier), question_path.answer_log_id(latest)}
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+        self.assertEqual([log[index].feedback_request_id for index in indices if log[index].feedback_request_id in ask_ids],
+                         [question_path.answer_log_id(latest), latest, earlier, question_path.answer_log_id(earlier)])
 
     def test_legacy_reply_uses_the_current_command_when_two_asks_have_the_same_words(self) -> None:
         key = self.file_user_question()
@@ -1295,8 +1449,116 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(status.slots(delivery.page, delivery.row).question,
                          change_page.AnsweredQuestion(latest, words, answer))
 
+    def test_legacy_replies_keep_their_asks_when_the_latest_reply_arrives_first(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words = "Which layout fits?"
+        earlier, _ = self.ask_for_reply_recovery(key, status, words)
+        latest, delivery = self.ask_for_reply_recovery(key, status, words)
+        path = status.path(delivery.page, delivery.row)
+        fields = delivery_state.read_fields(path)
+        metadata = status.metadata_page(delivery.page)
+        assert isinstance(metadata, change_page.UserQuestionPage)
+        saved = metadata.saved.copy()
+        _ = saved.pop("review_ask")
+        fields["user_answer"] = saved
+        _ = path.write_text(json.dumps(fields))
+
+        latest_reply = "The compact layout fits."
+        earlier_reply = "The wide layout fits."
+        self.assertTrue(change_page.answer_item(key, latest_reply, latest, status))
+        self.assertTrue(change_page.answer_item(key, earlier_reply, earlier, status))
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.AnsweredQuestion(latest, words, latest_reply))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["reply"]) for pair in record.item.get("followups", [])],
+                         [(latest, latest_reply), (earlier, earlier_reply)])
+        _ = change_page.console_folder(self.root)
+        snapshot = review_page.build_snapshot(self.root)
+        item = snapshot.records[key]
+        ask_ids = {earlier, latest, question_path.answer_log_id(earlier), question_path.answer_log_id(latest)}
+        indices = [int(match[1]) for match in re.finditer(rb'data-log-index="(\d+)"', snapshot.body(key))]
+        self.assertEqual([item.log[index].feedback_request_id for index in indices
+                          if item.log[index].feedback_request_id in ask_ids],
+                         [question_path.answer_log_id(latest), latest, earlier, question_path.answer_log_id(earlier)])
+
+    def test_late_reply_keeps_its_ask_id_after_an_interrupted_save(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words, answer = "Which layout fits?", "The wide layout fits."
+        earlier, _ = self.ask_for_reply_recovery(key, status, words)
+        latest, delivery = self.ask_for_reply_recovery(key, status, words)
+        path = status.path(delivery.page, delivery.row)
+        fields = delivery_state.read_fields(path)
+        fields["earlier_questions"] = {earlier: words, "interrupted": words}
+        _ = path.write_text(json.dumps(fields))
+
+        interrupted_reply = "Use the full width."
+        self.assertTrue(change_page.answer_item(key, interrupted_reply, "interrupted", status))
+        self.assertFalse(change_page.answer_item(key, interrupted_reply, "interrupted", status))
+        self.assertTrue(change_page.answer_item(key, answer, earlier, status))
+        record = update_registration.read_question_record(delivery.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["reply"]) for pair in record.item.get("followups", [])],
+                         [("interrupted", interrupted_reply), (earlier, answer)])
+        events = review_events.decode(record.item.get("review_log", ""))
+        self.assertEqual([events[index].feedback_request_id for index in change_page.native_asks(events)], [earlier, ""])
+        self.assertEqual(events[-1].feedback_request_id, question_path.answer_log_id(earlier))
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(latest, words, change_page.NoDelivery()))
+
+    def test_legacy_reply_saves_after_an_older_ask_received_an_untracked_reply(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words = "Which layout fits?"
+        first, delivery = self.ask_for_reply_recovery(key, status, words)
+        path = delivery.page.review_list
+        old_reply = "The compact layout fits."
+        record = update_registration.read_question_record(path)
+        update_registration.record_followup_reply(record.item, old_reply, str(record.owner))
+        update_registration.write_question_record(record)
+        earlier, _ = self.ask_for_reply_recovery(key, status, words)
+        latest_words = "Who reviewed it?"
+        latest, delivery = self.ask_for_reply_recovery(key, status, latest_words)
+        slots = status.slots(delivery.page, delivery.row)
+        self.assertEqual(slots.earlier_questions, {first: words, earlier: words})
+
+        reply = "The wide layout fits."
+        self.assertTrue(change_page.answer_item(key, reply, earlier, status))
+        self.assertFalse(change_page.answer_item(key, reply, earlier, status))
+        record = update_registration.read_question_record(path)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])],
+                         [(None, words, old_reply), (earlier, words, reply)])
+        events = review_events.decode(record.item.get("review_log", ""))
+        self.assertEqual([events[index].feedback_request_id for index in change_page.native_asks(events)], ["", "", ""])
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(latest, latest_words, change_page.NoDelivery()))
+
+    def test_legacy_reply_saves_from_the_earlier_slot_without_an_ask_log(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        words = "Which layout fits?"
+        earlier, delivery = self.ask_for_reply_recovery(key, status, words)
+        (self.temporary / "state/message/log.jsonl").unlink()
+        path = delivery.page.review_list
+        record = update_registration.read_question_record(path)
+        events = review_events.decode(record.item.get("review_log", ""))
+        record.item["review_log"] = review_events.encode(tuple(event for event in events if event.words != "question: " + words))
+        update_registration.write_question_record(record)
+        latest_words = "Who reviewed it?"
+        latest, delivery = self.ask_for_reply_recovery(key, status, latest_words)
+
+        reply = "The wide layout fits."
+        self.assertTrue(change_page.answer_item(key, reply, earlier, status))
+        self.assertFalse(change_page.answer_item(key, reply, earlier, status))
+        record = update_registration.read_question_record(path)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])], [(earlier, words, reply)])
+        self.assertEqual(status.slots(delivery.page, delivery.row).question,
+                         change_page.OpenQuestion(latest, latest_words, change_page.NoDelivery()))
+
     def test_studio_recovers_earlier_replies_from_the_sender_log(self) -> None:
-        self.write_delivery_config(tries=1)
+        self.write_delivery_config()
         for name in ("send", "send_repeat_guard"):
             _ = write_config_fixture(self.temporary / "config" / f"{name}.conf")
         for scenario in ("queued", "kept", "delayed", "delayed route change", "legacy", "legacy route",
@@ -1393,6 +1655,7 @@ class ChangePageTests(unittest.TestCase):
         with (patch.object(send, "STATE", state), patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
               patch.object(sessions, "live_sessions", return_value=[]),
+              patch.object(review_hold, "start_kept_delivery"),
               patch.object(unrouted_alert, "message_outcome", side_effect=deliver_in_fixture) as sender,
               patch.object(change_page, "send_message", REAL_REVIEW_SEND),
               patch.object(status, "send_pending_alerts")):
@@ -1406,7 +1669,10 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(command, send.pending(f"staff:{target.owner}"))
 
         entries = [cast(dict[str, object], json.loads(line)) for line in (state / "log.jsonl").read_text().splitlines()]
-        entry, = [entry for entry in entries if entry.get("key") == transport_key]
+        entry, *events_for_send = [entry for entry in entries if entry.get("key") == transport_key]
+        self.assertNotIn("kept_event", entry)
+        self.assertEqual([event.get("kept_event") for event in events_for_send],
+                         [] if scenario == "kept" else ["delivered"])
         self.assertEqual(entry.get("outcome"), "kept" if scenario == "kept" else "queued")
         if delayed:
             self.assertNotEqual(earlier.question_id, first_id)
@@ -1447,7 +1713,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
                           for pair in item.source.record.item.get("followups", [])],
                          [(reply_id, reply_words, answer)])
-        stored = the_list.load(target.keeper, f"L{target.number}")
+        stored = list_records.load(target.keeper, f"L{target.number}")
         self.assertEqual([(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
                           if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(reply_words, answer)])
         detail = list_page.render_item_detail(self.root, list_page.ListRecord(target.keeper, stored), status=status,
@@ -1839,7 +2105,7 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "nix_env", "notify", "the_list"):
+        for stem in ("change_review", "models", "nix_env", "notify", "the_list"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
@@ -1943,9 +2209,9 @@ class ChangePageTests(unittest.TestCase):
         self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
         self.addCleanup(server.shutdown)
 
-    def write_delivery_config(self, tries: int = 3, pause: int = 0) -> None:
+    def write_delivery_config(self) -> None:
         _ = write_config_fixture(self.temporary / "config/review_links.conf",
-                                 f"delivery_tries={tries}\ndelivery_pause_seconds={pause}\nfeedback_rows=5\n"
+                                 "feedback_rows=5\n"
                                  + "changes_first_root=natedev\nunrouted_alert_retry_seconds=60\npage_refresh_seconds=15\n"
                                  # Undo is off, so each send saves at once; test_send_hold and test_serve check the wait.
                                  + "undo_seconds=0\n")
@@ -2079,8 +2345,9 @@ class ChangePageTests(unittest.TestCase):
                 raise RuntimeError("test did not release routing")
             return assign(router, listing, row)
 
-        with patch.object(change_routing.StaffRouting, "owner_and_production", autospec=True,
-                          side_effect=pause_assignment) as routed, ThreadPoolExecutor(max_workers=1) as executor:
+        with (patch.object(change_routing.StaffRouting, "owner_and_production", autospec=True,
+                           side_effect=pause_assignment) as routed, ThreadPoolExecutor(max_workers=1) as executor,
+              patch.object(change_page, "alert_delivery_failures") as alert):
             first = executor.submit(change_page.recover_pending, status)
             try:
                 self.assertTrue(started.wait(10))
@@ -2093,9 +2360,9 @@ class ChangePageTests(unittest.TestCase):
             finally:
                 release.set()
             first.result(10)
-        self.assertEqual(len(self.messages), 2)
-        self.assertEqual(sum("the user asks you to validate this" in message for _, _, message in self.messages), 1)
-        self.assertEqual(sum("the user asks a question" in message for _, _, message in self.messages), 1)
+        alert.assert_called_once()
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("the user asks you to validate this", self.messages[0][2])
         self.assertEqual(status.request_attempts, {})
 
     def test_duplicate_deliver_calls_send_once_with_or_without_a_request_claim(self) -> None:
@@ -2351,7 +2618,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(self.messages, [])
         self.assertIsInstance(restarted.slots(self.page, "C1").verdict, change_page.NoDelivery)
 
-    def test_a_send_that_fails_once_uses_two_tries_and_clears_its_record_without_an_alert(self) -> None:
+    def test_a_failed_send_uses_the_second_call_for_the_alert(self) -> None:
         calls: list[str] = []
         def send(recipient: str, sender: str, message: str, **_options: str) -> None:
             calls.append(message)
@@ -2362,7 +2629,8 @@ class ChangePageTests(unittest.TestCase):
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
         self.assertEqual(len(calls), 2)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
-        self.assertTrue(all("delivery needs attention" not in message for message in calls))
+        self.assertNotIn("delivery needs attention", calls[0])
+        self.assertIn("delivery needs attention", calls[1])
         self.assert_record_cleared()
 
     def test_a_failed_showrunner_send_keeps_the_saved_row_out_of_the_page_and_footer(self) -> None:
@@ -2370,7 +2638,7 @@ class ChangePageTests(unittest.TestCase):
         with (patch.object(change_page, "send_message", side_effect=self.fail_all_but_alerts(calls)),
               redirect_stderr(StringIO()) as errors):
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 2)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
         self.assertIn("socket unavailable", self.messages[0][2])
         self.assertNotIn("no separate showrunner for the alert", errors.getvalue())
@@ -2388,7 +2656,7 @@ class ChangePageTests(unittest.TestCase):
         with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("offline")) as send,
               redirect_stderr(StringIO())):
             _ = change_page.deliver_with_outcome(delivery, status)
-        self.assertEqual(send.call_count, 4)
+        self.assertEqual(send.call_count, 2)
         [alert] = status.closeout_fields(self.page, "C1").get("pending_alerts", [])
         assert "recipient" in alert
         self.assertEqual(alert["recipient"], self.showrunner_id)
@@ -2423,7 +2691,7 @@ class ChangePageTests(unittest.TestCase):
         sent_message = first.message.removesuffix(command) + change_page.reply_command(native.key, native.reply_token)
         self.assertNotIn(native.reply_token, native.path.read_text(encoding="utf-8"))
         self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
-        with patch.object(change_page, 'send_with_retries', return_value=[
+        with patch.object(change_page, 'send_once', return_value=[
             change_page.DeliveryFailure(recipient.id, 'The fixture sender is unavailable.')
         ]), patch.object(change_page, 'send_to_staff') as alert:
             change_page.deliver(first, status)
@@ -2447,6 +2715,24 @@ class ChangePageTests(unittest.TestCase):
         self.assertTrue(review_submissions.answer(native.key, 'The check passed.', native.reply_token))
         self.assertIsInstance(review_actions.prepare_submission_delivery(
             review_submissions.submit(request), request.words, restarted), change_page.NoMessageDelivery)
+
+    def test_a_draft_sent_two_times_gives_its_owner_one_notice_while_the_sender_keeps_it(self) -> None:
+        # List 3052 (I508): the sender kept the notice for a busy owner; each try, repost and restart sent a copy.
+        recipient = fixture_member('producer', name='producer')
+        kind = new_item_dialog.SubmissionKind.BUG
+        request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-{kind}-{recipient.id}', kind,
+                                                recipient.id, 'Check the build.', new_item_dialog.NoEvidence())
+        status = change_page.DeliveryStatus(self.root)
+        held = change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
+        with (patch.object(change_page, 'send_to_staff', return_value=held) as send,
+              patch.object(staff, 'delivery_recorded', return_value=False)):
+            for _ in range(2):
+                delivery = review_actions.prepare_submission_delivery(review_submissions.submit(request),
+                                                                      request.words, status)
+                change_page.deliver(delivery, status)
+            change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+        owner_notices = [call for call in send.call_args_list if call.args[0] == recipient.id]
+        self.assertEqual(len(owner_notices), 1)
 
     def test_delivery_failure_survives_restart_until_the_same_row_succeeds(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -2487,42 +2773,56 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(status.failed_delivery(self.page, 'C1'), failed)
 
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
+        from scripts.review_links import delivery_stops
+
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         status = change_page.DeliveryStatus(self.root)
-        for code, output in ((1, "QUEUED: recipient absent"), (5, "PENDING: delivery unconfirmed")):
+        for code, output in ((0, "KEPT: sender holds the message"), (1, "QUEUED: recipient absent"), (5, "PENDING: delivery unconfirmed")):
             with self.subTest(output=output):
                 result = subprocess.CompletedProcess([], code, output, "")
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(delivery_stops, "record") as stop,
                       patch.object(subprocess, "run", return_value=result) as run):
                     pending: set[staff.StaffId] = set()
-                    self.assertEqual(change_page.send_with_retries(
-                        "fixture", (runner.id,), "Saved answer", 3, 0, key="review:fixture", pending_recipients=pending), [])
+                    self.assertEqual(change_page.send_once(
+                        "fixture", (runner.id,), "Saved answer", key="review:fixture", pending_recipients=pending), [])
                     self.assertEqual(pending, {runner.id})
                     run.reset_mock()
                     attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
                     delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt,
                                                           (runner.id,))
-                    change_page.deliver(delivery, status)
-                    # One pending send, then the kept alert to the only showrunner.
-                    self.assertEqual(run.call_count, 2)
+                    outcome = change_page.deliver_with_outcome(delivery, status)
+                    if code == 5:
+                        self.assertIsInstance(outcome, change_page.FailedDelivery)
+                        self.assertEqual(run.call_count, 2)
+                        self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
+                    else:
+                        self.assertEqual(run.call_count, 1)
+                        self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
+                        self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
+                        stop.assert_not_called()
                 self.assert_record_cleared()
-                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
 
     def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
-        for header in (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
-                       send_result.OutcomeHeader("skipped", "The batch already has the words.", "", send_result.HandoffWait.BATCH)):
-            with self.subTest(outcome=header.outcome):
-                kept = send_result.ConfirmedSendOutcome(header)
+        headers = (send_result.OutcomeHeader("kept", "page-owner is in a review; held in held.md", ""),
+                   send_result.OutcomeHeader("skipped", "The batch already has the words.", "", send_result.HandoffWait.BATCH),
+                   send_result.OutcomeHeader("queued", "recipient absent", "", send_result.HandoffWait.QUEUED))
+        outcomes: tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, ...] = (
+            *(send_result.ConfirmedSendOutcome(header) for header in headers), send_result.UnconfirmedSendOutcome())
+        for kept in outcomes:
+            with self.subTest(outcome=kept):
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
                       patch.object(unrouted_alert, "message_outcome", return_value=(kept, "")) as transport):
-                    failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
+                    failures = change_page.send_once("fixture", (runner.id,), "Saved answer",
                                                              key="review:fixture", confirm=True)
+                # List 3052: kept, batched, queued or unknown, the sender has the words: one try sends one copy,
+                # and the send stays pending.
                 self.assertEqual(failures, [change_page.UnconfirmedDelivery(
-                    runner.id, "The sender has not confirmed delivery.")])
-                self.assertEqual(transport.call_count, 2)
+                    runner.id, "The sender keeps the message for later delivery.", held=True)])
+                self.assertEqual(transport.call_count, 1)
                 self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
 
     def test_a_refusal_before_transport_stays_a_failure_that_alerts(self) -> None:
@@ -2531,23 +2831,24 @@ class ChangePageTests(unittest.TestCase):
         refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
               patch.object(subprocess, "run", return_value=refused)):
-            failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
+            failures = change_page.send_once("fixture", (runner.id,), "Saved answer", key="review:fixture")
         self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
 
-    def test_the_last_failed_try_records_one_delivery_tries_stop(self) -> None:
+    def test_one_failed_send_records_one_delivery_tries_stop(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
-              patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(change_page, "send_message", wraps=SEND_MESSAGE) as send,
               patch.object(subprocess, "run", return_value=refused)):
-            _ = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0, key="review:fixture")
+            _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key="review:fixture")
+        send.assert_called_once()
         # List 1124: the limit that stopped the send writes one line to the shared stop record.
         line, = (state / limit_stops.RECORD_NAME).read_text(encoding="utf-8").splitlines()
         stop = cast(dict[str, object], json.loads(line))
         self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
-                         ("review_links.conf delivery_tries", 2, "Review delivery review:fixture", 1))
+                         ("review_links.conf delivery_tries", 1, "Review delivery review:fixture", 1))
 
     def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
@@ -2556,10 +2857,11 @@ class ChangePageTests(unittest.TestCase):
         for outcome in (busy, send_result.UnconfirmedSendOutcome()):
             with (self.subTest(outcome=outcome), patch.object(change_page, "send_message", new=SEND_MESSAGE),
                   patch.object(unrouted_alert, "message_outcome", return_value=(outcome, ""))):
-                failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0,
+                failures = change_page.send_once("fixture", (runner.id,), "Saved answer",
                                                          key="review:fixture", confirm=True)
+                # List 3052: a busy key or a lost header gets no second send.
                 self.assertEqual(failures, [change_page.UnconfirmedDelivery(
-                    runner.id, "The sender has not confirmed delivery.")])
+                    runner.id, "The sender keeps the message for later delivery.", held=True)])
                 with patch.object(change_page, "send_to_staff", return_value=None) as alert:
                     self.assertTrue(change_page.alert_delivery_failures(
                         failures, 1, source=self.review_list, row="C1", message="Saved answer",
@@ -2610,7 +2912,7 @@ class ChangePageTests(unittest.TestCase):
               patch.object(send, "STATE", self.temporary / "message"),
               patch("scripts.message.send._send_with_review", side_effect=accept)):
             self.assertEqual(change_page.send_to_staff(member.id, "fixture", "Saved words.", key=original),
-                             change_page.DeliveryUnconfirmed(needs_staff_receipt=True))
+                             change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True))
             self.assertTrue(staff.delivery_recorded(member.id, original))
             second = staff.publish_owner(first, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now().astimezone())
             self.assertEqual(change_page.send_to_staff(member.id, "fixture", "Saved words.", key=original),
@@ -2662,6 +2964,20 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(result, change_page.DeliveryConfirmed())
         transport.assert_called_once_with(f"staff:{member.id}", "fixture", "Saved words.", "saved-action",
                                           member.id, staff_delivery=True, urgent=True)
+
+    def test_failed_alert_does_not_stop_the_next_alert(self) -> None:
+        failures = [change_page.DeliveryFailure(staff.StaffId(name), "offline") for name in ("producer", "owner")]
+        outcomes = [change_page.FinalSendFailure(send.RELAY_FAILED), change_page.DeliveryConfirmed()]
+        with (patch.object(change_page, "send_to_staff", side_effect=outcomes) as sender,
+              redirect_stderr(StringIO()) as journal):
+            reached = change_page.alert_delivery_failures(
+                failures, 1, source=self.review_list, row="C1", message="Saved answer",
+                recipients=(staff.StaffId("another-showrunner"),), attempt="fixture")
+        self.assertIn(send.RELAY_FAILED, journal.getvalue())
+        self.assertEqual(sender.call_count, 2)
+        for attempt, failure in zip(sender.call_args_list, failures, strict=True):
+            self.assertIn(f"Recipient: {failure.recipient}", cast(str, attempt.args[2]))
+        self.assertTrue(reached)
 
     def test_an_alert_that_stays_pending_has_not_reached_anyone(self) -> None:
         failure = change_page.DeliveryFailure(staff.StaffId("page-owner"), "recipient is offline")
@@ -2836,17 +3152,14 @@ class ChangePageTests(unittest.TestCase):
                          change_page.AnsweredQuestion(question.question_id, question.text, "The comments below the change"))
         self.assertNotIn("page", cast(dict[str, object], json.loads(status.path(self.page, "C3").read_text())))
 
-    def test_delivery_uses_the_live_config_budget_and_pause(self) -> None:
-        self.write_delivery_config(tries=2)
+    def test_delivery_sends_once_before_the_alert(self) -> None:
         calls: list[str] = []
-        with patch.object(change_page, "send_message", side_effect=self.fail_all_but_alerts(calls)), patch.object(time, "sleep") as pause:
+        with patch.object(change_page, "send_message", side_effect=self.fail_all_but_alerts(calls)):
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
-        first, second, alert = calls
-        self.assertEqual(first, second)
+        first, alert = calls
         self.assertIn("Change review: works", first)
         self.assertIn("delivery needs attention", alert)
         self.assertEqual(self.messages, [("page-owner", change_page.SENDER, alert)])
-        pause.assert_called_once_with(0)
 
     def test_pending_and_legacy_failed_records_have_no_delivery_controls_on_either_page(self) -> None:
         path, forms, body = self.browser()
@@ -2867,18 +3180,14 @@ class ChangePageTests(unittest.TestCase):
         runner = fixture_member("showrunner", name="resources-unit", runtime_id=str(previous_session))
         owner = change_routing.StaffRoutedChange(self.unit.id, runner.id, runner.name)
         status = change_page.DeliveryStatus(self.root)
-        def send_after_account_move(recipient: str, sender: str, message: str, **_options: str) -> None:
-            if recipient == f"session:{previous_session}":
-                _ = staff.update_current_session(previous_session, new_session)
-                raise RuntimeError("the account moved")
-            self.capture_message(recipient, sender, message)
         for row, outcome, feedback in (("C1", "not works", ""), ("C2", "validate", "Check"), ("C3", "question", "Why?")):
-            with self.subTest(outcome=outcome), patch.object(change_page, "send_message", side_effect=send_after_account_move):
+            with self.subTest(outcome=outcome):
                 current = staff.snapshot().by_id(runner.id)
                 assert current is not None
                 _ = staff.update_current_session(current.current_session, previous_session)
                 page = change_page.AssignedReviewPage(self.review_list, self.production, (row,), self.page.token, owner)
                 delivery = change_page.submit(page, urlencode(self.answer(row, outcome, feedback)), status)
+                _ = staff.update_current_session(previous_session, new_session)
                 change_page.deliver(delivery, status)
         self.assertEqual(sum(recipient == f"session:{new_session}" for recipient, _, _ in self.raw_messages), 3)
         for detail in ("not works", "validate this", "user asks a question"):
@@ -3496,19 +3805,18 @@ class ChangePageTests(unittest.TestCase):
                 source = next(item for item in change_browser.prepare(browser, status).questions if item.key == key)
                 delivery, _ = change_browser.submit_question(source, "answer", "Use the tool clock.", status)
                 with patch.object(change_page, "send_to_staff", side_effect=[
-                    RuntimeError("recipient is offline"), RuntimeError("recipient is offline"),
                     RuntimeError("recipient is offline"), None,
                 ]) as send:
                     change_page.deliver(delivery, status)
                     change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
-                self.assertEqual([call.args[0] for call in send.call_args_list], [producer.id] * 3 + [showrunner.id])
+                self.assertEqual([call.args[0] for call in send.call_args_list], [producer.id, showrunner.id])
                 alert = cast(str, send.call_args.args[2])
                 self.assertIn("Change review delivery needs attention", alert)
                 assert isinstance(delivery, change_page.MessageDelivery)
                 self.assertIn(f"List: {delivery.page.review_list}", alert)
                 self.assertIn(f"Row: {delivery.row}", alert)
                 self.assertIn(f"Recipient: {producer.id}", alert)
-                self.assertIn("Tries: 3", alert)
+                self.assertIn("Tries: 1", alert)
                 self.assertIn("Last error: recipient is offline", alert)
                 self.assertIn("The user's answer is saved. Pass it on by hand.", alert)
                 self.assertIn("Use the tool clock.", alert)
@@ -4314,7 +4622,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(refreshed.counts["page-owner"], 2)
         self.assert_record_cleared()
 
-        for failures in (1, 3):
+        for failures in (0, 1):
             with self.subTest(user_question_failures=failures):
                 key = self.file_user_question("Choose retry " + str(failures))
                 path, forms, _ = self.browser("questions")
@@ -4334,8 +4642,8 @@ class ChangePageTests(unittest.TestCase):
                     saved = self.http_request(path, self.browser_fields(forms, key, "answer", "Keep it"))
                     self.assertEqual(saved.status, 200, saved.body)
                     self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-                self.assertEqual(len(calls), 2 if failures == 1 else 4)
-                self.assertEqual(sum("delivery needs attention" in text for text in calls), int(failures == 3))
+                self.assertEqual(len(calls), 1 + failures)
+                self.assertEqual(sum("delivery needs attention" in text for text in calls), failures)
                 self.assertNotIn(key, self.browser("questions")[1].rows)
 
     def test_the_browser_refuses_extra_fields_bad_tokens_and_unshown_rows(self) -> None:
@@ -4423,8 +4731,9 @@ class ChangePageTests(unittest.TestCase):
         urgency.move_to_end(hana_queue.name, "C1", datetime(2026, 11, 5))
         self.assertEqual(expected(doc, below=True), ["hana/C3", "hana/C2", "hana/C1"])
         settings = self.temporary / "config/review_links.conf"
-        for first, roots in (("natedev", ("natedev", "hana")), ("hana", ("hana", "natedev")),
-                             ("missing", ("hana", "natedev")), ("alpha", ("hana", "natedev"))):
+        ids = {row.name: row.id for row in staff.snapshot().rows}
+        for first, roots in ((ids["natedev"], ("natedev", "hana")), (ids["hana"], ("hana", "natedev")),
+                             ("natedev", ("hana", "natedev")), ("00000000-0000-4000-8000-000000000000", ("hana", "natedev"))):
             _ = write_config_fixture(settings, f"changes_first_root={first}\n")
             _, forms, _ = self.browser()
             with self.subTest(first_root=first):
@@ -4559,8 +4868,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(row, before)
         keeper = fixture_member("producer", name="morty")
         report, = the_list.records(keeper.id)
-        self.assertEqual(report.report, the_list.ListReport(
-            the_list.ReportKind.CHANGE, "page-owner/C1", "Make <this> proof clearer"))
+        self.assertEqual(report.report, list_records.ListReport(
+            list_records.ReportKind.CHANGE, "page-owner/C1", "Make <this> proof clearer"))
         self.assertEqual([entry.words for entry in log],
                          ["feedback: Make <this> proof clearer", f"moved to List item {report.number}"])
         self.assertEqual([recipient for recipient, _, _ in self.messages], ["page-owner"])
@@ -4915,27 +5224,21 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn("page-owner/C1", [item.key for item in prepared.changes if item.waiting])
         self.assertNotIn("C1", [entry.key for entry in prepared.queues["page-owner"].entries])
         self.assertIn("Which &lt;groups&gt;?", content)
-        self.assertIn("The showrunner will answer this", content)
+        self.assertNotIn("The showrunner will answer this", content)
         current = change_page.DeliveryStatus(self.root)
         question = current.slots(self.page, "C1").question
         self.assertTrue(change_page.review_question_failed(current, self.page, "C1", question))
-        self.assertEqual(refreshed.outcomes["page-owner/C1"], [])
+        self.assertEqual(refreshed.outcomes["page-owner/C1"], ["question"])
         self.assertEqual(footer_counts.changes(self.production), refreshed.counts["page-owner"])
         self.assert_no_delivery_controls(content)
 
-        with self.subTest(delivery="recovery retries the question after both sends fail"):
-            restarted = change_page.DeliveryStatus(self.root)
-            pending = restarted.slots(self.page, "C1").question
-            assert isinstance(pending, change_page.OpenQuestion)
-            self.assertIsInstance(pending.delivery, change_page.DeliveryIntent)
-            change_page.recover_pending(restarted)
+        with self.subTest(delivery="a failed alert cannot send the question again"):
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
-            recovered = restarted.slots(self.page, "C1").question
-            self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery()))
-            self.assertEqual(sum(message.startswith("Change review: the user asks a question")
-                                 for _, _, message in self.messages), 1)
+            self.assertEqual(current.slots(self.page, "C1").question, question)
+            self.assertFalse(any(message.startswith("Change review: the user asks a question")
+                                 for _, _, message in self.messages))
 
-        with self.subTest(delivery="feedback retries through the question path"):
+        with self.subTest(delivery="feedback uses the question path once"):
             attempts: list[str] = []
             def fail_once(recipient: str, sender: str, message: str, **_options: str) -> None:
                 attempts.append(message)
@@ -4946,8 +5249,8 @@ class ChangePageTests(unittest.TestCase):
             with patch.object(change_page, "send_message", side_effect=fail_once):
                 self.assertEqual(self.http_request(path, self.browser_fields(forms, "page-owner/C3", "feedback", "Add a title")).status, 200)
                 self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-            self.assertEqual(len(attempts), 2)
-            self.assertTrue(all("the user sends feedback to act on" in message for message in attempts))
+            self.assertEqual(len(attempts), 1)
+            self.assertIn("the user sends feedback to act on", attempts[0])
             feedback = change_page.DeliveryStatus(self.root).slots(self.page, "C3").question
             self.assertIsInstance(feedback, change_page.OpenFeedback)
             assert isinstance(feedback, change_page.OpenFeedback)
@@ -5035,7 +5338,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn("C1", [entry.key for entry in next_item.change_queue(self.production).entries])
         self.assert_no_delivery_controls(content)
 
-    def test_a_fresh_question_post_cannot_retry_a_failed_question(self) -> None:
+    def test_a_fresh_question_post_can_retry_a_failed_question(self) -> None:
         path, forms, body = self.browser()
         del body
         fields = self.browser_fields(forms, "page-owner/C1", "question", "Which groups?")
@@ -5043,15 +5346,17 @@ class ChangePageTests(unittest.TestCase):
             self.delivery_done.clear()
             self.assertEqual(self.http_request(path, fields).status, 200)
             self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-        record = change_page.DeliveryStatus(self.root).path(self.page, "C1")
-        failed = (record.read_bytes(), record.stat().st_mtime_ns)
+        refreshed = BrowserForms()
+        refreshed.feed(self.legacy_browser_reply(path).body)
+        self.assertIn("question", refreshed.outcomes["page-owner/C1"])
+        self.messages.clear()
         self.delivery_done.clear()
-        refused = self.http_request(path, fields)
-        self.assertEqual(refused.status, 400)
-        self.assertEqual(json.loads(refused.body), {"reason": change_page.WITH_SHOWRUNNER})
-        self.assertFalse(self.delivery_done.is_set())
-        self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), failed)
-        self.assertEqual(self.messages, [])
+        fresh = self.browser_fields(refreshed, "page-owner/C1", "question", "Which groups?")
+        self.assertEqual(self.http_request(path, fresh).status, 200)
+        self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(self.http_request(path, fresh).status, 400)
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("Which groups?", self.messages[0][2])
 
     def test_review_question_checks_the_change_list_before_sending(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -5063,50 +5368,80 @@ class ChangePageTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(status.request_attempts, {})
 
-    def test_review_question_stops_retrying_after_an_answer(self) -> None:
+    def test_review_send_blocks_only_its_own_answer(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         question = status.slots(delivery.page, delivery.row).question
         assert isinstance(question, change_page.OpenQuestion)
+        started = threading.Event()
+        release = threading.Event()
 
-        def send(*_args: str, **_options: str) -> None:
-            self.assertTrue(status.answer_question(delivery.page, delivery.row, question.question_id, "All groups."))
-            raise RuntimeError("The fixture sender is offline.")
+        def send(*_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            started.set()
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            return change_page.DeliveryUnconfirmed(held=True)
 
-        with patch.object(change_page, "send_to_staff", side_effect=send) as transport:
+        with patch.object(change_page, "send_to_staff", side_effect=send) as transport, ThreadPoolExecutor(3) as pool:
+            job = pool.submit(change_page.deliver, delivery, status)
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                answer = pool.submit(status.answer_question, self.page, "C1", question.question_id, "All groups.")
+                other = pool.submit(status.ask, self.page, "C3", "Which title?")
+                self.assertIsInstance(other.result(timeout=TEST_HANG_GUARD_SECS), change_page.QuestionDelivery)
+                path = question_record.lock_path(delivery.page.review_list, question.question_id)
+                with file_lock.exclusive(path, wait=False) as lock:
+                    self.assertEqual(lock, file_lock.LockResult.BUSY)
+                self.assertFalse(answer.done())
+            finally:
+                release.set()
+            job.result()
+            self.assertTrue(answer.result())
+            transport.assert_called_once()
+            transport.reset_mock()
             change_page.deliver(delivery, status)
-        transport.assert_called_once()
-        self.assertIsInstance(status.slots(delivery.page, delivery.row).question, change_page.AnsweredQuestion)
-        self.assertEqual(status.request_attempts, {})
+            # The other question on C3 needs a startup alert.
+            with patch.object(change_page, "alert_delivery_failures") as alert:
+                change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            alert.assert_called_once()
+            self.assertEqual(alert.call_args.kwargs["row"], "C3")
+            transport.assert_not_called()
+        self.assertIsInstance(status.slots(self.page, "C1").question, change_page.AnsweredQuestion)
 
-    def test_review_question_keeps_a_pending_send_for_recovery(self) -> None:
+    def test_review_question_stops_after_the_relay_exhausts_its_tries(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", send.RELAY_FAILED, ""))
+        count = len(delivery.recipients)
+        outcomes = [(failed, send.RELAY_FAILED)] * count
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", side_effect=outcomes) as transport,
+              patch.object(change_page, "alert_delivery_failures", return_value=False) as alert):
+            change_page.deliver(delivery, status)
+            self.assertFalse(status.has_deferred_studio_notices())
+            self.assertIsInstance(status.failed_delivery(delivery.page, delivery.row), change_page.FailedDelivery)
+            change_page.recover_deferred_studio_notices(status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        alert.assert_called_once()
+        self.assertEqual(transport.call_count, count)
+
+    def test_review_question_sends_once_even_after_restart(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
-        skipped = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
-            "skipped", "postmaster confirmed delivery of entry fixture", ""))
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
               patch.object(unrouted_alert, "message_outcome", return_value=(pending, pending.header.detail)) as transport):
             change_page.deliver(delivery, status)
-            self.assertEqual(transport.call_count, 3 * len(delivery.recipients))
-            sends = transport.call_args_list.copy()
-            self.assertTrue(all("--urgent" in call.args for call in sends))
-            question = status.slots(delivery.page, delivery.row).question
-            assert isinstance(question, change_page.OpenQuestion)
-            self.assertIsInstance(question.delivery, change_page.DeliveryIntent)
-            self.assertTrue(status.has_deferred_questions())
-
-            transport.reset_mock(return_value=True)
-            transport.return_value = (skipped, skipped.header.detail)
-            restarted = change_page.DeliveryStatus(self.root)
-            change_page.recover_pending(restarted)
-            change_page.recover_deferred_questions(status)
-
-        self.assertEqual(transport.call_args_list, sends[:len(delivery.recipients)])
-        self.assertEqual(status.slots(delivery.page, delivery.row).question,
-                         replace(question, delivery=change_page.NoDelivery()))
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            change_page.recover_deferred_studio_notices(status)
+        self.assertEqual(transport.call_count, len(delivery.recipients))
+        self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
+        self.assertFalse(status.has_deferred_studio_notices())
+        question = status.slots(delivery.page, delivery.row).question
+        assert isinstance(question, change_page.OpenQuestion)
+        self.assertIsInstance(question.delivery, change_page.NoDelivery)
 
     def test_review_question_alerts_after_a_refusal_before_transport(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -5119,22 +5454,19 @@ class ChangePageTests(unittest.TestCase):
             change_page.deliver(delivery, status)
         failures = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
         self.assertEqual({failure.error for failure in failures}, {"send.py: the roster entry cannot receive messages"})
-        self.assertFalse(status.has_deferred_questions())
+        self.assertFalse(status.has_deferred_studio_notices())
 
-    def test_review_question_configuration_refusal_releases_its_claim(self) -> None:
+    def test_review_question_does_not_read_retry_settings(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         with (patch.object(conf, "read", side_effect=OSError("Cannot read the retry settings.")),
-              patch.object(change_page, "send_to_staff") as send, redirect_stderr(StringIO()) as errors):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send):
             change_page.deliver(delivery, status)
-        send.assert_not_called()
-        question = status.slots(delivery.page, delivery.row).question
-        self.assertTrue(change_page.review_question_failed(status, delivery.page, delivery.row, question))
+        send.assert_called_once()
         self.assertEqual(status.request_attempts, {})
-        self.assertEqual(errors.getvalue(), "review-links question C1: Cannot read the retry settings.\n")
 
-    def test_a_server_restart_sends_a_question_interrupted_before_the_send(self) -> None:
+    def test_a_restart_never_repeats_a_started_question(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         fields = self.answer(outcome='question', feedback='Which groups?')
         delivery = change_page.submit(self.page, urlencode(fields), status)
@@ -5153,23 +5485,94 @@ class ChangePageTests(unittest.TestCase):
         restarted = change_page.DeliveryStatus(self.root)
         change_page.recover_pending(restarted)
         change_page.recover_pending(restarted)
-        self.assertEqual(len(self.messages), 1)
-        self.assertIn('Question id: '+pending.question_id, self.messages[0][2])
+        self.assertEqual(self.messages, [])
         self.assertEqual(restarted.slots(delivery.page, delivery.row).question,
                          replace(pending, delivery=change_page.NoDelivery()))
 
-    def test_a_server_restart_delivers_a_pending_question_once(self) -> None:
+    def test_question_locks_use_shared_state_and_distinct_sources(self) -> None:
+        source = self.page.review_list
+        path = question_record.lock_path(source, "Q1")
+        self.assertNotEqual(path.parent, source.parent)
+        self.assertEqual(path.parent, record_store.state_root() / "question-locks")
+        self.assertNotEqual(path, question_record.lock_path(source.parent / "other" / source.name, "Q1"))
+        self.assertNotEqual(path, question_record.lock_path(source, "Q2"))
+
+    def test_studio_reports_the_write_error_after_a_direct_alert(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "studio_review_delivery", return_value=True),
+              patch.object(change_page, "send_to_staff", side_effect=[OSError("Refused"), change_page.DeliveryConfirmed()]) as sender,
+              patch.object(change_page, "studio_alert_targets", return_value=(duty_alert.Recipient(self.showrunner_id),)),
+              patch.object(status, "record_studio_failure_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(StringIO()) as errors):
+            change_page.deliver(delivery, status)
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Refused", errors.getvalue())
+        self.assertIn("alert write failed: Disk full", errors.getvalue())
+        self.assertNotIn("alert error", errors.getvalue())
+
+    def test_studio_refusal_alert_precedes_a_failed_result_write(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "studio_review_delivery", return_value=True),
+              patch.object(change_page, "send_to_staff", side_effect=[OSError("Refused"), None]) as sender,
+              patch.object(change_page, "studio_alert_targets", return_value=(duty_alert.Recipient(self.showrunner_id),)),
+              patch.object(status, "record_studio_failure_locked", side_effect=OSError("Disk full")),
+              patch.object(status, "record_result_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(StringIO()) as errors):
+            result = change_page.deliver_with_outcome(delivery, status)
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertIsInstance(result, change_page.FailedDelivery)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Refused", errors.getvalue())
+        self.assertIn("Disk full", errors.getvalue())
+
+    def test_restart_alerts_the_only_showrunner_once(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        _ = status.ask(self.page, "C1", "Which groups?")
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sender,
+              redirect_stderr(StringIO()) as errors):
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        sender.assert_called_once()
+        self.assertEqual(sender.call_args.args[0], self.showrunner_id)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+
+    def test_review_refusal_survives_a_failed_result_write(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=[OSError("Refused"), None]) as sender,
+              patch.object(status, "record_result_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(StringIO()) as errors):
+            result = change_page.deliver_with_outcome(delivery, status)
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertIsInstance(result, change_page.FailedDelivery)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Refused", errors.getvalue())
+        self.assertIn("Disk full", errors.getvalue())
+
+    def test_a_server_restart_fails_an_unsent_question_once(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         question = status.ask(self.page, "C1", "Which groups?")
         assert isinstance(question, change_page.QuestionDelivery)
-        self.delivery_done.clear()
-        with started_review_server(("127.0.0.1", 0), self.root):
-            self.assertTrue(self.delivery_done.is_set())
+        with (patch.object(change_page, "alert_delivery_failures", return_value=False) as alert,
+              redirect_stderr(StringIO()) as errors):
+            with started_review_server(("127.0.0.1", 0), self.root):
+                pass
+            change_page.recover_pending(status)
+        self.assertEqual(self.messages, [])
+        alert.assert_called_once()
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
         saved = status.slots(self.page, "C1").question
-        self.assertEqual(saved, change_page.OpenQuestion(question.question_id, "Which groups?", change_page.NoDelivery()))
-        self.assertIn("Question id: " + question.question_id, self.messages[0][2])
-        change_page.recover_pending(status)
-        self.assertEqual(len(self.messages), 1)
+        self.assertTrue(change_page.review_question_failed(status, self.page, "C1", saved))
 
         with self.subTest(recovery="feedback uses the question record"):
             feedback = status.ask(self.page, "C3", "Use a larger title", kind="feedback")
@@ -5674,12 +6077,96 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_actions_advance_before_the_reply_and_restore_the_draft_on_failure(self) -> None:
+        _ = self.file_user_question("Pick a size")
+        probe = r"""<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ try{
+  const actions=kind==='questions' ? ['answer','followup'] : ['question','feedback','validate'];
+  for(const action of actions){
+   const row=current,form=row.querySelector('form'),field=form.elements.feedback;
+   field.value='Keep my words.';
+   let reply;
+   window.fetch=()=>new Promise(resolve=>{reply=resolve;});
+   const saving=save(row,form,action);
+   if(current===row || waiting().includes(row)) failures.push(action+' did not advance at once.');
+   await motion.settled();
+   reply(Response.json({reason:'Try again.'},{status:400}));
+   await saving;
+   if(current!==row) saveNotice.querySelector('button').click();
+   await motion.settled();
+   if(current!==row || row.hidden || form.hidden || !waiting().includes(row) ||
+      field.value!=='Keep my words.' || row.querySelector('[data-save-state]').textContent!=='Not saved: Try again.')
+    failures.push(action+' did not restore the card, words and reason.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
+        markup = self.browser()[2].replace(
+            '<div data-showrunner-filter>', '<p role="status">Source unavailable. '
+            + '<button type="button" data-retry-review-read>Retry</button></p><div data-showrunner-filter>')
+        self.assertEqual(source_retry_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_undo_offers_the_card_before_the_reply(self) -> None:
+        _ = self.file_user_question("First question")
+        _ = self.file_user_question("Second question")
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),respond=window.fetch,failures=[];
+ let release;
+ window.fetch=(url,options)=>String(url).endsWith('/undo') ?
+  new Promise(resolve=>{release=()=>resolve(respond(url,options));}) : respond(url,options);
+ try{
+  for(const action of kind==='questions' ? ['answer','followup'] : ['feedback']){
+   const row=current,form=row.querySelector('form');
+   form.elements.feedback.value='Keep my words.';
+   const saving=save(row,form,action),next=current;
+   const button=()=>top.document.querySelector('[data-send-undo] button');
+   await until(button,'Undo did not appear.');
+   button().click();
+   const open=saveNotice.querySelector('button');
+   if(!release || !next || next===row || next!==current || !waiting().includes(row) || open?.textContent!=='Open it')
+    failures.push(action+' must offer Open it before the Undo reply.');
+   open?.click();
+   if(current!==row || form.hidden || form.elements.feedback.value!=='Keep my words.')
+    failures.push(action+' must restore the draft.');
+   const field=form.elements.feedback,submit=form.querySelector('[value="'+action+'"]');
+   field.value='My edited words.';
+   field.dispatchEvent(new Event('input',{bubbles:true}));
+   if(!submit.disabled) failures.push(action+' must stay disabled until Undo finishes.');
+   release();await saving;await motion.settled();
+   if(submit.disabled || field.value!=='My edited words.') failures.push(action+' must allow the edited draft after Undo.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_browser_undo_restores_the_skipped_question(self) -> None:
         _ = self.file_user_question("Pick the first choice")
         _ = self.file_user_question("Pick the second choice")
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
- const {realFetch,posts,until,undo}=fixtureUndo();
+ const {realFetch,posts,until,undo}=fixtureUndo(),respond=window.fetch;
+ let release;
+ window.fetch=(url,options)=>String(url).endsWith('/undo') ?
+  new Promise(resolve=>{release=()=>resolve(respond(url,options));}) : respond(url,options);
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
   const row=current,form=row.querySelector('form'),words=form.querySelector('textarea');
@@ -5688,7 +6175,10 @@ class ChangePageTests(unittest.TestCase):
   words.value='Keep this answer.';
   form.querySelector('[value="skip"]').click();
   check(current!==row && !waiting().includes(row),'Skip advances at once.');
-  await undo();
+  const done=undo();
+  await until(()=>release,'Undo did not start.');
+  check(current===row && waiting().includes(row) && !form.hidden,'Undo restores the question before the reply.');
+  release();await done;
   await until(()=>current===row && !row.hidden && !form.hidden,'Undo did not restore the open question.');
   check(location.hash===place && order()===previous,'Undo restores the question order and location.');
   check(words.value==='Keep this answer.','Undo keeps the draft.');
@@ -5697,6 +6187,34 @@ class ChangePageTests(unittest.TestCase):
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
+        markup = self.browser("questions")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_late_undo_shows_the_skip_result(self) -> None:
+        _ = self.file_user_question("Pick a size")
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),respond=window.fetch,failures=[];
+ const row=current,form=row.querySelector('form');
+ window.fetch=async(url,options)=>{
+  if(String(url).endsWith('/undo')) return Response.json({outcome:'already sent'},{status:409});
+  if(String(url).startsWith('/send-hold/')) return Response.json({answer:''});
+  return respond(url,options);
+ };
+ try{
+  form.elements.feedback.value='Keep the draft.';
+  const saving=save(row,form,'skip');
+  const button=()=>top.document.querySelector('[data-send-undo] button');
+  await until(button,'Missing Undo.');
+  button().click();
+  await saving;
+  if(current!==row || form.hidden || row.querySelector('[data-save-state]').textContent ||
+     saveNotice.hidden || saveNotice.textContent!=='Skipped.' || form.elements.feedback.value!=='Keep the draft.')
+   failures.push('A successful Skip must replace the rejected Undo and keep the draft.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
         markup = self.browser("questions")[2].replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
@@ -5837,7 +6355,7 @@ class ChangePageTests(unittest.TestCase):
                 release.set()
                 if started.is_set():
                     self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-        self.assertEqual(len(sent), 3)
+        self.assertEqual(len(sent), 1)
         self.assertFalse(change_page.answer_row(self.page, "C1").get("Verdict"))
         self.assertEqual(self.messages, [])
         self.assertTrue(all(words in message for message in sent))
@@ -6209,7 +6727,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(text.count("Numbered moves"), 1)
         self.assertEqual(text.count("Internal comments clarified"), 1)
 
-    def test_feedback_that_starts_with_works_still_requests_action_and_retries(self) -> None:
+    def test_feedback_that_starts_with_works_still_requests_action_once(self) -> None:
         with self.subTest(request="fine through Send feedback"):
             self.assertEqual(self.request(self.page_path, self.answer("C3", "feedback", "fine with the title")).status, 303)
             self.assertFalse(change_page.answer_row(self.page, "C3").get("Verdict"))
@@ -6221,14 +6739,14 @@ class ChangePageTests(unittest.TestCase):
             raise RuntimeError("delivery receipt missing")
         with patch.object(change_page, "send_message", side_effect=report_delivery_failure), redirect_stderr(StringIO()) as error:
             self.assertEqual(self.request(self.page_path, self.answer(outcome="feedback", feedback="works")).status, 303)
-        self.assertEqual([target for target, _, _ in self.messages], ["page-owner"] * 3)
+        self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
         self.assertIn("C1: delivery receipt missing; no separate showrunner for the alert", error.getvalue())
         self.assert_no_delivery_controls(self.request(self.page_path, {}).body)
         before = self.review_list.read_bytes()
         change_page.recover_pending(change_page.DeliveryStatus(self.root))
         self.assertEqual(self.review_list.read_bytes(), before)
 
-    def test_a_failed_unit_delivery_uses_its_budget_and_alerts_the_showrunner_once(self) -> None:
+    def test_a_failed_unit_delivery_alerts_the_showrunner_once(self) -> None:
         attempts: list[str] = []
         def fail_unit_delivery(recipient: str, sender: str, message: str, **_options: str) -> None:
             name = self.recipient_name(recipient)
@@ -6240,7 +6758,7 @@ class ChangePageTests(unittest.TestCase):
         with patch.object(change_page, "send_message", side_effect=fail_unit_delivery):
             reply = self.request(self.page_path, self.answer(outcome="not works", feedback="Use a smaller title"))
         self.assertEqual(reply.status, 303)
-        self.assertEqual(attempts, ["builder-unit", "page-owner", "builder-unit", "builder-unit"])
+        self.assertEqual(attempts, ["builder-unit", "page-owner"])
         self.assertEqual(sum("delivery needs attention" in message for _, _, message in self.messages), 1)
         self.assertTrue(all("Use a smaller title" in message for _, _, message in self.messages))
         self.assertIn("Recipient: " + str(self.unit.id), self.messages[-1][2])
@@ -6278,7 +6796,7 @@ class ChangePageTests(unittest.TestCase):
         send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key,
                                      purpose="alert")
 
-    def test_the_showrunner_receives_its_first_attempt_before_the_unit_receives_its_second(self) -> None:
+    def test_a_failed_unit_send_does_not_block_the_showrunner_send(self) -> None:
         events: list[str] = []
 
         def fail_the_unit_once(recipient: str, sender: str, message: str, **_options: str) -> None:
@@ -6288,18 +6806,14 @@ class ChangePageTests(unittest.TestCase):
                 raise RuntimeError("unit session unavailable")
             self.capture_message(recipient, sender, message)
 
-        def pause_round(seconds: float) -> None:
-            self.assertEqual(seconds, 0)
-            events.append("pause")
-
-        with patch.object(change_page, "send_message", side_effect=fail_the_unit_once), patch.object(
-                time, "sleep", side_effect=pause_round):
+        with patch.object(change_page, "send_message", side_effect=fail_the_unit_once):
             reply = self.request(self.page_path, self.answer(outcome="not works"))
         self.assertEqual(reply.status, 303)
-        self.assertEqual(events, ["builder-unit", "page-owner", "pause", "builder-unit"])
+        self.assertEqual(events, ["builder-unit", "page-owner", "page-owner"])
+        self.assertIn("delivery needs attention", self.messages[-1][2])
         self.assert_record_cleared()
 
-    def test_a_recipient_that_succeeds_in_the_first_round_receives_no_retry(self) -> None:
+    def test_a_failed_showrunner_send_does_not_repeat_the_unit_send(self) -> None:
         attempts: list[str] = []
 
         def fail_the_showrunner_once(recipient: str, sender: str, message: str, **_options: str) -> None:
@@ -6309,12 +6823,12 @@ class ChangePageTests(unittest.TestCase):
                 raise RuntimeError("showrunner session unavailable")
             self.capture_message(recipient, sender, message)
 
-        with patch.object(change_page, "send_message", side_effect=fail_the_showrunner_once), patch.object(time, "sleep") as pause:
+        with patch.object(change_page, "send_message", side_effect=fail_the_showrunner_once):
             reply = self.request(self.page_path, self.answer(outcome="not works"))
         self.assertEqual(reply.status, 303)
         self.assertEqual(attempts, ["builder-unit", "page-owner", "page-owner"])
         self.assertEqual([target for target, _, _ in self.messages], ["builder-unit", "page-owner"])
-        pause.assert_called_once_with(0)
+        self.assertIn("delivery needs attention", self.messages[-1][2])
         self.assert_record_cleared()
 
     def test_saved_verdict_keeps_the_feature_closeout_until_its_alert_arrives(self) -> None:

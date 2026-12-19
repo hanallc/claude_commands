@@ -14,7 +14,8 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_service, head_stall
+from scripts.build_queue import admission_alerts
+from scripts.build_queue import head_stall
 from scripts.build_queue.loan_starts import last_kill
 from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, memory_stop, sample, store
 from scripts.lib.agent_scope import agents_slice
@@ -72,7 +73,7 @@ class MemoryStopTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(machine_facts, "sample_once"))
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
-        _ = self.enterContext(mock.patch.object(admission_service, "run_admission_sender", side_effect=self.run_sender))
+        _ = self.enterContext(mock.patch.object(admission_alerts, "run_admission_sender", side_effect=self.run_sender))
         _ = self.enterContext(mock.patch.object(memory_stop, "MACHINE_ID", self.root / "machine-id"))
         _ = self.enterContext(mock.patch.object(memory_stop, "JOURNAL_ROOTS", (self.root / "journal",)))
         self.add_journal("old", START - 1, "An earlier journal entry.")
@@ -227,6 +228,36 @@ class MemoryStopTests(unittest.TestCase):
         duty.assert_called_once_with(staff.Duty.UNROUTED_ALERTS)
         self.assertEqual([recipient for recipient, _, _ in self.sent], [duty_alert.Recipient(staff.StaffId("fixture-holder")).address])
         self.assertIn("No agent session is left in the pane.", self.sent[0][2])
+
+    def write_pane_limits(self, maximum: str, swap: str) -> Path:
+        scope = self.root / "run-p77.scope"
+        scope.mkdir()
+        _ = (scope / "memory.max").write_text(f"{maximum}\n")
+        _ = (scope / "memory.swap.max").write_text(f"{swap}\n")
+        return scope
+
+    def assert_pane_limit_notice(self, scope: Path, expected: str) -> None:
+        entry = memory.JournalEntry(datetime.fromtimestamp(START + 10, UTC), None, BOOT, "stop", "", "kernel")
+        stop = memory_stop.MemoryStop(entry, "Agent pane limit", "rustc", 123, scope)
+        with mock.patch.object(duty_alert, "recipient",
+                               return_value=duty_alert.Recipient(HOLDER.id)):
+            self.assertTrue(memory_stop.send_pane_stop("natedev", stop, scope))
+        self.assert_notice(f"The agent pane limit ({expected}) stopped rustc (pid 123) in run-p77.scope.")
+
+    def test_pane_alert_reads_the_scope_memory_and_zero_swap_limits(self) -> None:
+        scope = self.write_pane_limits(str(64 * 2**20), "0")
+        self.assert_pane_limit_notice(scope, "64 MiB plus 0 MiB swap")
+
+    def test_pane_alert_formats_fractional_gib_and_mib_swap(self) -> None:
+        scope = self.write_pane_limits(str(3 * memory.GIB // 2), str(256 * 2**20))
+        self.assert_pane_limit_notice(scope, "1.5 GiB plus 256 MiB swap")
+
+    def test_pane_alert_names_unlimited_memory_and_swap(self) -> None:
+        scope = self.write_pane_limits("max", "max")
+        self.assert_pane_limit_notice(scope, "no limit plus no swap limit")
+
+    def test_pane_alert_sends_when_the_scope_is_gone(self) -> None:
+        self.assert_pane_limit_notice(self.root / "run-p77.scope", "not known")
 
     def test_the_pane_owner_is_the_session_of_a_process_left_in_the_scope(self) -> None:
         scope, proc = self.root / "scope", self.root / "proc"

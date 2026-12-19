@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import final, override
 from unittest.mock import patch
 
+from scripts.production import list_records
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, showrunners, staff, the_list
 from scripts.production import test_merge_checkpoint_batch as group_tests
-from scripts.production.investigation import ListDestination
+from scripts.production.list_destination import ListDestination
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member
@@ -27,6 +29,7 @@ GATE = ["py", "/repo/scripts/production/gate.py", "--checkout", ".", "--tests-on
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 @final
@@ -62,8 +65,8 @@ class BlockingItemTests(MergeCheckpointFixture):
         keeper = fixture_member("producer", name="list-keeper")
         _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
 
-    def _blocking_items(self) -> tuple[the_list.ScannedListRow, ...]:
-        return tuple(row for row in the_list.scan_list_records() if the_list.Tag("merge blocking") in row.item.tags)
+    def _blocking_items(self) -> tuple[list_records.ScannedListRow, ...]:
+        return tuple(row for row in list_records.scan_list_records() if list_records.Tag("merge blocking") in row.item.tags)
 
     def _group(self, commit: str) -> merge_group_record.GroupRecord:
         main = self.git("rev-parse", "main")
@@ -84,8 +87,8 @@ class BlockingItemTests(MergeCheckpointFixture):
         row, = self._blocking_items()
         self.assertEqual(first, land_queue.FiledBlockingItem(row.destination))
         self.assertEqual(row.item.title, f"Main fails {module}")
-        self.assertIs(row.item.item_type, the_list.ItemType.BUG)
-        self.assertIn(the_list.Tag("merge blocking"), row.item.tags)
+        self.assertIs(row.item.item_type, list_records.ItemType.BUG)
+        self.assertIn(list_records.Tag("merge blocking"), row.item.tags)
         self.assertEqual(row.item.owner, showrunners.owner_for("example").id)
 
         second = merge_checkpoint.file_blocking(module, second_log, second_group.group_id, cause)
@@ -147,10 +150,10 @@ class BlockingItemTests(MergeCheckpointFixture):
         former = staff.StaffId("former-keeper")
         number = first.destination.number
         item_id = f"L{number}"
-        current_file = the_list.folder(current) / f"{item_id}.md"
+        current_file = list_records.folder(current) / f"{item_id}.md"
         open_item = current_file.read_bytes()
         _ = the_list.close(current, item_id, "The test passes.", source="test")
-        former_folder = the_list.folder(former)
+        former_folder = list_records.folder(former)
         former_folder.mkdir(parents=True)
         _ = (former_folder / current_file.name).write_bytes(open_item)
 
@@ -158,8 +161,8 @@ class BlockingItemTests(MergeCheckpointFixture):
         _ = later_log.write_text(f"--- {module} exit=1 ---\n", encoding="utf-8")
         reused = merge_checkpoint.file_blocking(module, later_log, group.group_id, cause)
         self.assertEqual(reused, land_queue.FiledBlockingItem(ListDestination(former, number)))
-        self.assertIn(str(later_log), the_list.load(former, item_id).evidence)
-        self.assertNotIn(str(later_log), the_list.load(current, item_id).evidence)
+        self.assertIn(str(later_log), list_records.load(former, item_id).evidence)
+        self.assertNotIn(str(later_log), list_records.load(current, item_id).evidence)
 
     def test_an_unexplained_failure_files_an_intermittent_item(self) -> None:
         module = "lib/test_unexplained.py"
@@ -238,7 +241,7 @@ class BlockingItemTests(MergeCheckpointFixture):
         self.assertNotEqual(failed.commit, later.commit)
 
         filed = merge_checkpoint.file_blocking(module, log, group.group_id, merge_checkpoint.BlockingCause.INTERMITTENT)
-        item = the_list.load(filed.destination.keeper, f"L{filed.destination.number}")
+        item = list_records.load(filed.destination.keeper, f"L{filed.destination.number}")
         showrunner = showrunners.owner_for("example")
         unit, = (unit for unit in staff.snapshot().find(kind="unit", parent=showrunner.id) if unit.name == "alpha")
         self.assertEqual((item.owner, item.unit), (unit.id, unit.name))

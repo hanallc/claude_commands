@@ -19,6 +19,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -105,7 +106,7 @@ class FailedProbeTests(OffloadCommandFixture):
 
     def test_two_mac_eligibility_reads_share_the_failure_backoff(self) -> None:
         target = target_config.configured_ssh_target("mac")
-        for failure in (offload.COMMAND_COULD_NOT_START, offload.COMMAND_TIMED_OUT,
+        for failure in (command_capture.COMMAND_COULD_NOT_START, command_capture.COMMAND_TIMED_OUT,
                         offload.CommandOutput(255, "", "private connection refused")):
             with self.subTest(failure=type(failure).__name__):
                 eligibility.backoff_path("mac").unlink(missing_ok=True)
@@ -120,12 +121,13 @@ class FailedProbeTests(OffloadCommandFixture):
                 self.assertIsInstance(second, targets.ExcludedTarget)
                 self.assertEqual(capture.call_count, 1)
                 self.assertIsInstance(eligibility.read_backoff(time.time(), "mac"), eligibility.ActiveBackoff)
-                self.assertIsInstance(eligibility.read_failed_probe("mac"), eligibility.FailedProbe)
+                self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory(), time.time()),
+                                      eligibility.FailedProbe)
 
     def test_probe_logs_only_failure_and_recovery_transitions(self) -> None:
         config = eligibility.read_config(self.config_path)
         errors = io.StringIO()
-        with mock.patch.object(offload.ProcessController, "capture", return_value=offload.COMMAND_COULD_NOT_START) as capture, \
+        with mock.patch.object(offload.ProcessController, "capture", return_value=command_capture.COMMAND_COULD_NOT_START) as capture, \
              redirect_stderr(errors):
             for _ in range(3):
                 self.assertIsInstance(offload.probe_mac(offload.ProcessController(), config, self.identity),
@@ -139,7 +141,8 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertEqual(len(lines), 2)
         self.assertIn("could not start", lines[0])
         self.assertIn("reachable again", lines[1])
-        self.assertIsInstance(eligibility.read_failed_probe("mac"), eligibility.NoFailedProbe)
+        self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory(), time.time()),
+                              eligibility.NoFailedProbe)
         self.assertIsInstance(eligibility.read_backoff(time.time(), "mac"), eligibility.NoBackoff)
 
     def test_version_decline_stays_repository_specific_after_backoff_expires(self) -> None:
@@ -156,7 +159,7 @@ class FailedProbeTests(OffloadCommandFixture):
         self.assertIsInstance(self.probe(), offload.ProbeSnapshot)
         self.assertEqual(self.free(), "bad", "A target probe must keep a repository decline")
 
-    def test_failed_reach_stays_bad_for_every_repository_until_a_good_probe(self) -> None:
+    def test_failed_probe_blocks_all_repositories_only_until_its_deadline(self) -> None:
         self.fixture["probe_status"] = 255
         with redirect_stderr(io.StringIO()):
             self.assertIsInstance(self.probe(), offload.UnavailableProbe)
@@ -165,6 +168,11 @@ class FailedProbeTests(OffloadCommandFixture):
         _ = subprocess.run(["git", "init", "-q", str(other)], check=True, capture_output=True)
         self.assertEqual(self.free(), "bad")
         self.assertEqual(self.free(repository=other), "bad")
+        failure = eligibility.read_failed_probe(eligibility.state_directory("box"), time.time())
+        assert isinstance(failure, eligibility.FailedProbe), failure
+        with mock.patch.object(time, "time", return_value=failure.until):
+            self.assertEqual(self.free(), "free")
+            self.assertEqual(self.free(repository=other), "free")
         self.healthy()
         self.assertIsInstance(self.probe(), offload.ProbeSnapshot)
         self.assertEqual(self.free(), "free")
@@ -349,7 +357,8 @@ class FailedProbeTests(OffloadCommandFixture):
         with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         elapsed = time.monotonic() - started
-        self.assertIsInstance(eligibility.read_failed_probe("box"), eligibility.NoFailedProbe)
+        self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory("box"), time.time()),
+                              eligibility.NoFailedProbe)
         self.assertEqual(eligibility.linux_version_decline_path("box", "hana").read_text(), decline)
         self.assertEqual(stale_source.read_text(), "current repository tree")
         copies = [event for event in self.events() if event["command"] == "rsync"]
@@ -469,7 +478,8 @@ class FailedProbeTests(OffloadCommandFixture):
         with (eligibility.state_directory("box") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         self.assertEqual(len(self.events()), count)
-        self.assertIsInstance(eligibility.read_failed_probe("box"), eligibility.FailedProbe)
+        self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory("box"), time.time()),
+                              eligibility.FailedProbe)
         self.assertEqual(self.release_reservation(), 0)
 
     def install_probe_gate(self) -> Path:
@@ -522,7 +532,8 @@ fi
                       if not event["args"][-1].startswith("printf") and event["args"][-1] != "true"]
             self.assertEqual(len(probes), 1)
             self.assertEqual(self.free("mac"), "busy")
-            self.assertIsInstance(eligibility.read_failed_probe(), eligibility.FailedProbe)
+            self.assertIsInstance(eligibility.read_failed_probe(eligibility.state_directory(), time.time()),
+                                  eligibility.FailedProbe)
         finally:
             self.finish_recovery("mac")
         self.assertEqual(self.free("mac"), "free")
@@ -679,7 +690,8 @@ class StepRecoveryTests(VerifyLintScopeFixture):
         state = self.root / "mac-state"
         state.mkdir(parents=True)
         self.environment["MAC_TEST_STATE_DIR"] = str(state)
-        _ = (state / "failed_probe").write_text("failed\n")
+        until = time.time() + eligibility.read_target_settings(self.root / "mac_test.conf").number("unreachable_backoff_s")
+        _ = (state / "failed_probe").write_text(f"{until}\n")
         _ = (self.root / "remote-stamp").write_text("old")
         gate = self.root / "probe-release"
         os.mkfifo(gate)
@@ -753,7 +765,7 @@ raise SystemExit(255)
         self.assertTrue(any(args[:1] == ["clippy"] for args in self.cargo_calls()))
         # The remote probe remains blocked after local work finishes.
         with mock.patch.dict(os.environ, self.environment):
-            self.assertIsInstance(eligibility.read_failed_probe("mac"), eligibility.FailedProbe)
+            self.assertIsInstance(eligibility.read_failed_probe(state, time.time()), eligibility.FailedProbe)
         _ = os.write(descriptor, b"continue\n")
         with (state / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from typing import override
+from typing import cast, override
 from unittest import mock
 
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, WITHOUT_GATE_ANCESTRY, copy_test_runner,
@@ -19,6 +19,7 @@ from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, WITHOUT_
                                               without_user_test_manager, write_stdlib_tool)
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -26,14 +27,15 @@ MODULE_RUN = REPO / "scripts/test_times/module_run.py"
 CASE_LIMIT = 2
 LIMIT_LINE = (f"stopped at the {CASE_LIMIT}-second direct test limit. "
               "Run longer tests with copies.py run and gate.py --affected --module.")
-LIMIT_REQUEST = f"scope requested: {CASE_LIMIT}"
-SELECTION_REFUSAL = "more than one test: run it with copies.py --affected or --module"
+LIMIT_REQUEST = f"scope requested: {CASE_LIMIT} 2147483648"
 FIXTURE_SCOPE = "claude-direct-test-" + "0" * 32 + ".scope"
 CALLER_REGISTRY_PIN = "/home/worker/.claude/config/models.conf"
 DIRECT_TEST_STARTUP = STANDALONE_TEST_STARTUP + """
 import os
 
 startup = sys.modules["_devtools_python_startup"]
+startup._direct_lock_root = lambda: os.path.join(os.environ["HOME"], "locks")
+startup._is_agent = lambda pid: False
 if sys.platform == "linux":
     inherited_cgroup = startup.runtime_test_proof.process_cgroup(os.getpid())
     direct_test_unit = startup.runtime_test_proof.direct_test_unit
@@ -45,7 +47,7 @@ if sys.platform == "linux":
 """
 LIMIT_FIXTURE = DIRECT_TEST_STARTUP + """
 startup._user_test_manager_available = lambda: True
-startup._adopt_direct_test_scope = lambda seconds: print(f"scope requested: {seconds}", flush=True)
+startup._adopt_direct_test_scope = lambda seconds, memory: print(f"scope requested: {seconds} {memory}", flush=True)
 """
 CASE = """
 import os, sys, unittest
@@ -162,6 +164,7 @@ class DirectTestLimitTests(unittest.TestCase):
         _ = (self.root / "direct_case.py").write_text(CASE)
         _ = (self.root / "two_cases.py").write_text(TWO_CASES)
         self.environment = direct_test_fixture_environment(self.root, seconds=CASE_LIMIT)
+        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=2048\n")
         self.environment["HOME"] = str(self.root / "home")
         hooks = self.root / "startup"
         hooks.mkdir()
@@ -186,6 +189,13 @@ class DirectTestLimitTests(unittest.TestCase):
     def test_plain_python_requests_the_direct_limit_before_the_test(self) -> None:
         self.assert_limit_before_fixture(self.run_case("test_long"))
 
+    @unittest.skipUnless(sys.platform == "linux", "Direct test scopes use Linux cgroups")
+    def test_scope_uses_the_configured_memory_in_bytes(self) -> None:
+        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=512\n")
+        result = self.run_case("test_short")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"scope requested: {CASE_LIMIT} 536870912", result.stdout.splitlines())
+
     def test_unittest_clears_the_inherited_registry_pin(self) -> None:
         self.environment["MODELS_CONFIG_FILE"] = CALLER_REGISTRY_PIN
         result = self.invoke(sys.executable, "-c", """
@@ -209,6 +219,88 @@ runpy.run_module("unittest", run_name="__main__", alter_sys=True)
         _ = (berth / "check_installed_hooks.py").write_text(TWO_CASES)
         return checkout
 
+    def test_successive_single_selections_refuse_the_second_case(self) -> None:
+        checkout = self.selection_checkout()
+        result = self.invoke(sys.executable, "-c", """
+import unittest
+from scripts.berth.tests.test_two_cases import Example
+runner = unittest.TextTestRunner()
+assert runner.run(Example("test_first")).wasSuccessful()
+runner.run(Example("test_second"))
+""", cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(result.stderr.endswith(startup.MULTI_TEST_REFUSAL + "\n"), result.stderr)
+        self.assertTrue((checkout / "scripts/berth/tests/first-ran").exists())
+        self.assertFalse((checkout / "scripts/berth/tests/second-ran").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "The launcher identity uses the Linux process table")
+    def test_one_command_refuses_the_second_process_and_a_new_command_passes(self) -> None:
+        checkout = self.selection_checkout()
+        _ = (self.root / "startup/sitecustomize.py").write_text(
+            LIMIT_FIXTURE + f"startup._is_agent = lambda pid: pid == {os.getpid()}\n")
+        first = "scripts.berth.tests.test_two_cases.Example.test_first"
+        second = "scripts.berth.tests.test_two_cases.Example.test_second"
+        result = self.invoke("sh", "-c", '"$1" -m unittest "$2" && "$1" -m unittest "$3"; exit $?',
+                             "command", sys.executable, first, second, cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(result.stderr.endswith(startup.MULTI_TEST_REFUSAL + "\n"), result.stderr)
+        marker = checkout / "scripts/berth/tests/second-ran"
+        self.assertTrue((marker.parent / "first-ran").exists())
+        self.assertFalse(marker.exists())
+        fresh = self.invoke(sys.executable, "-m", "unittest", second, cwd=checkout)
+        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+        self.assertTrue(marker.exists())
+
+    def holding_test(self) -> subprocess.Popen[str]:
+        _ = (self.root / "holder.py").write_text("""
+import os, sys, unittest
+class Holder(unittest.TestCase):
+    def test_hold(self):
+        print(os.environ["DEVTOOLS_TEST_RUN_FOLDER"], flush=True)
+        sys.stdin.read(1)
+""")
+        child = subprocess.Popen([sys.executable, "-m", "unittest", "holder"], cwd=self.root, env=self.environment,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop_holder, child)
+        assert child.stdout is not None
+        self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+        line = cast(str, child.stdout.readline()).strip()
+        folder = cast(str, child.stdout.readline()).strip() if line == LIMIT_REQUEST else line
+        self.assertTrue(folder)
+        self.environment["DEVTOOLS_TEST_RUN_FOLDER"] = folder
+        return child
+
+    def stop_holder(self, child: subprocess.Popen[str]) -> None:
+        if child.poll() is None:
+            child.kill()
+            _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_parallel_direct_runs_refuse_the_second_until_sigkill(self) -> None:
+        checkout = self.selection_checkout()
+        self.environment["UNIT_DETACHED_RUN"] = "1"
+        child = self.holding_test()
+        command = (sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases.Example.test_first")
+        result = self.invoke(*command, cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
+        marker = checkout / "scripts/berth/tests/first-ran"
+        self.assertFalse(marker.exists())
+        self.stop_holder(child)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        fresh = self.invoke(*command, cwd=checkout)
+        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+        self.assertTrue(marker.exists())
+
+    def test_another_callers_held_folder_does_not_exempt_a_suite(self) -> None:
+        checkout = self.selection_checkout()
+        self.environment["CODEX_THREAD_ID"] = "holder"
+        _ = self.holding_test()
+        self.environment["CODEX_THREAD_ID"] = "sibling"
+        result = self.invoke(sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases", cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
+        self.assertFalse((checkout / "scripts/berth/tests/first-ran").exists())
+
     def test_a_second_selection_still_checks_its_count(self) -> None:
         checkout = self.selection_checkout()
         first = checkout / "scripts/berth/tests/first-ran"
@@ -227,7 +319,7 @@ assert runner.run(Example("test_first")).wasSuccessful()
 runner.run({selection})
 """, cwd=checkout)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertTrue(result.stderr.endswith(SELECTION_REFUSAL + "\n"), result.stderr)
+                self.assertTrue(result.stderr.endswith(startup.MULTI_TEST_REFUSAL + "\n"), result.stderr)
                 self.assertTrue(first.exists())
                 self.assertFalse(second.exists())
                 first.unlink()
@@ -272,7 +364,7 @@ class Parent(unittest.TestCase):
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(Parent)
 before = child()
-assert before.returncode == 1 and before.stderr == {SELECTION_REFUSAL + "\n"!r}, before
+assert before.returncode == 1 and before.stderr == {startup.MULTI_TEST_REFUSAL + "\n"!r}, before
 raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
 """, str(checkout), str(self.root), cwd=REPO)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -311,7 +403,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
         checkout = self.selection_checkout()
         result = self.invoke(sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases", cwd=checkout)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, SELECTION_REFUSAL + "\n")
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
         if sys.platform == "linux":
             self.assertIn(LIMIT_REQUEST, result.stdout)
         self.assertEqual(list((self.root / "test-runs").glob("*")), [])
@@ -334,7 +426,7 @@ spec.loader.exec_module(module)
 unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(module))
 """, str(alias / "scripts/berth/tests/test_two_cases.py"), cwd=checkout)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, SELECTION_REFUSAL + "\n")
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
         self.assertFalse((checkout / "scripts/berth/tests/first-ran").exists())
         self.assertFalse((checkout / "scripts/berth/tests/second-ran").exists())
 
@@ -718,7 +810,8 @@ unittest.TextTestRunner().run(Example("test_long"))
 
     def test_observer_requests_scope_deadline_and_reports_timeout(self) -> None:
         output, errors = io.StringIO(), io.StringIO()
-        with (mock.patch.object(runtime_test_proof, "process_cgroup", return_value="/user.slice/fixture.slice/test.service"),
+        with (mock.patch.object(startup, "_CGROUP_ROOT", str(self.root)),
+              mock.patch.object(runtime_test_proof, "process_cgroup", return_value="/user.slice/fixture.slice/test.service"),
               mock.patch.object(startup, "_start_transient_unit") as start,
               mock.patch.object(subprocess, "run") as run,
               mock.patch("secrets.token_hex", return_value="0" * 32),
@@ -727,12 +820,13 @@ unittest.TextTestRunner().run(Example("test_long"))
               mock.patch.object(os, "dup", return_value=12),
               mock.patch.object(os, "close"),
               contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
-            startup._observe_direct_test(os.getpid(), CASE_LIMIT)  # pyright: ignore[reportPrivateUsage]
+            startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),
             ("RuntimeMaxUSec", "t", str(CASE_LIMIT * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
+            ("MemoryMax", "t", "2147483648"),
         ), (12,))
         run.assert_called_once_with(["systemctl", "--user", "start", "--", FIXTURE_SCOPE], check=True)
         settle.assert_called_once_with(FIXTURE_SCOPE)
@@ -740,12 +834,21 @@ unittest.TextTestRunner().run(Example("test_long"))
         self.assertEqual(errors.getvalue(), LIMIT_LINE + "\n")
 
     def test_observer_keeps_the_lowest_memory_limits_below_the_slice(self) -> None:
+        for caller, inner, expected in (("max", "max", "2147483648"),
+                                        ("8589934592", "max", "2147483648"),
+                                        ("1073741824", "3000000000", "1073741824"),
+                                        ("1073741824", "805306368", "805306368")):
+            with self.subTest(caller=caller):
+                self.assert_scope_memory(caller, inner, expected)
+
+    def assert_scope_memory(self, caller: str, inner: str, expected: str) -> None:
         cgroup = "/user.slice/fixture.slice/outer.scope/inner"
         limits = {
             "user.slice/fixture.slice": {"memory.max": "1000"},
-            "user.slice/fixture.slice/outer.scope": {"memory.max": "2147483648", "memory.high": "max",
+            "user.slice/fixture.slice/outer.scope": {"memory.max": caller, "memory.high": "max",
                                                      "memory.swap.max": "0"},
-            "user.slice/fixture.slice/outer.scope/inner": {"memory.max": "3000000000", "memory.swap.max": "max"},
+            "user.slice/fixture.slice/outer.scope/inner": {"memory.max": inner, "memory.high": "536870912",
+                                                           "memory.swap.max": "max"},
         }
         with tempfile.TemporaryDirectory() as root:
             for folder, files in limits.items():
@@ -762,13 +865,13 @@ unittest.TextTestRunner().run(Example("test_long"))
                   mock.patch.object(os, "dup", return_value=12),
                   mock.patch.object(os, "close"),
                   contextlib.redirect_stdout(io.StringIO())):
-                startup._observe_direct_test(os.getpid(), CASE_LIMIT)  # pyright: ignore[reportPrivateUsage]
-        # The slice stays above the scope, so its limit is not copied; "max" sets no property.
+                startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),
             ("RuntimeMaxUSec", "t", str(CASE_LIMIT * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
-            ("MemoryMax", "t", "2147483648"),
+            ("MemoryMax", "t", expected),
+            ("MemoryHigh", "t", "536870912"),
             ("MemorySwapMax", "t", "0"),
         ), (12,))

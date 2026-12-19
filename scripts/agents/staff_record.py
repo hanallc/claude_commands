@@ -8,16 +8,19 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Literal, Required, TypedDict, cast
+from typing import Literal, NewType, Required, TypedDict, cast
 
 from scripts.production.development_roles import TEST_KINDS, BaseKind, TestKind, base_kind
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 OWNER_MACHINE = "natedev"
+# Defined here, not in staff, so a reader of records can name it without the staff import (L643).
+StaffId = NewType("StaffId", str)
 
 GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows", "completeness"))
-GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
-                                   "design_workers", "sealed_design_starts", "publication_receipts"))
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "retired_test_model_keys",
+                                   "priority_request_proofs",
+                                   "publication_receipts"))
 Kind = Literal[BaseKind, TestKind]
 STAFF_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session", *TEST_KINDS)
 UnitType = Literal["direct", "merge", "style"]
@@ -68,13 +71,6 @@ def _location(value: object) -> bool:
             return False
 
 
-def _valid_design_claim(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    design, _, role = value.partition("/")
-    return role in ("designer", "reviewer") and len(design) == 36 and valid_staff_id(design)
-
-
 def _validate_hold(value: object, label: str) -> None:
     if not isinstance(value, dict):
         raise ValueError(f"{label} must contain since, by and why")
@@ -116,8 +112,6 @@ def _validate_optional_row_fields(row: dict[str, object], kind: Kind) -> None:
         if not isinstance(key, str) or not key:
             raise ValueError("pending resume requires a key")
         _validate_hold(pending.get("original_pause"), "paused")
-    if "design_claim" in row and (kind != "worker" or not _valid_design_claim(row["design_claim"])):
-        raise ValueError("invalid design worker claim")
     if "top_item" in row:
         number = row["top_item"]
         revision = row.get("top_item_revision", "legacy")

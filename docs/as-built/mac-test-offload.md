@@ -32,7 +32,7 @@ The higher step can take the place in that pass.
 The queue keeps each step's other eligibility results.
 A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
 A waiting Mac route or Mac pin also holds the Mac place for one probe after a blocked, backoff or unreachable result.
-An explicit `--mac-only` request keeps its refusal and holds no place.
+A `macos` fact request keeps its refusal and holds no place.
 On the Mac, the oldest waiter decides: its probe answer ends the hold, and a younger waiter cannot start a new hold.
 A free probe that finishes during the pass gives the older step the place in that pass.
 The remote claim checks the place again before the step starts.
@@ -123,6 +123,8 @@ Other queue runs retry a busy reply unless they use `--no-wait`.
 Doc uses a snapshot of the staged tree.
 After success, verify writes a doc pass record if the staged tree still matches the snapshot.
 The Mac runner uses the original repository identity and copies the snapshot from `--source-root`.
+A `source_changed` decline of a doc step refreshes and asks again, like every other step.
+A doc step whose staged tree changed stops with exit 77 before its copy.
 Default routing excludes the Mac for `doc` from the `.claude` repository through `offload_exclude..claude=doc`.
 An explicit Mac pin permits doc for that repository.
 
@@ -310,6 +312,7 @@ It releases the lock when no live claim remains.
 - A claim without a saved root or identity uses the Mac idle rule.
   An identity mismatch also uses the idle rule.
   A complete zero count with a missing fence uses the idle rule.
+  When the owner ended and the fence stays missing for `kept_run_cleanup_minutes` (30), the watcher releases the claim also while the Mac is active (L3119).
   A held fence, a nonzero count, or a failed or partial check keeps the claim.
 - `MacActive` clears `idle_since`. The first `MacIdle` records `idle_since`.
   The idle rule permits release after `claim_idle_minutes` (15) minutes with no Mac activity.
@@ -385,10 +388,9 @@ The watch sends the `build-queue-alerts` duty holder one message after `alert_se
 The message names the block, idle claim, free Mac, disk exclusion, or unreachable Mac.
 It lists the waiting steps and their wait evidence.
 The views place the same `MAC IDLE` alert first.
-`MAC UNREACHABLE` shows the retry deadline while the connection backoff is active.
-After the deadline, running Mac CI counts as work when eligible steps wait.
-The `failed_probe` mark keeps the alert visible when the watch finds no work.
-The line says that the last probe failed.
+`MAC UNREACHABLE` shows the deadline of the current retry backoff or failed probe.
+The failed probe stops contributing to this alert at its deadline.
+Running Mac CI counts as work after the connection backoff when eligible steps wait.
 `MAC IDLE WATCH` identifies unreadable or stale state.
 The unreachable state sends the message after `alert_seconds` while eligible steps wait.
 The outage clock starts when the watch first reads an unreachable or unreadable state.
@@ -399,14 +401,17 @@ The unreadable state sends no message or phone push.
 The machine watch, `scripts/buildlog/machine_watch.py`, sends the phone push. See [build-targets.md](build-targets.md).
 It reads the saved alert of the same pass.
 The unreachable state uses `mac_idle.unreachable` with `need=blocked` after `excluded_notice_seconds.mac` (600 s) while eligible steps wait.
-The failed probe mark keeps the same outage across retry deadlines.
-A successful probe clears the mark.
+An expired Mac probe stops contributing to the outage.
+The Mac Linux guest keeps its outage notice until a probe answers.
 A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone push.
 `mac_idle` counts a waiting step only after `alert_seconds`.
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
 A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
-With `enabled.mac=off`, no sender sends a phone push or a message about the Mac.
+With `enabled.mac=off`, only alert 76 can send a message about the Mac.
+Alert 76 sends a session message to the `machine-outage-alerts` duty holder.
+The holder asks nate if the Mac switch goes on.
+The alert sends no phone push.
 `mac_test.machine_switched_off` holds this one rule for every machine message and takes any target name.
 A block or a `/build:hold` hold stops work, not messages. A machine that does not answer while its switch is on is reported.
 Only an explicit `off` counts. A missing `enabled.<machine>` key, an unusable value or an unreadable record counts as on.
@@ -541,9 +546,10 @@ The default verb is `nextest`.
 Claims use the verb and the package name, or `workspace`.
 Remote doc sets `LINT_CONFIG_FORCE=1`.
 Workspace verbs use the same manifest-based Linux-only check as eligibility.
-With `--target`, the target record gives the settings for both the platform choice and the copy host.
-A `--settings` path that resolves to another file is refused before any copy.
-Without `--target`, `--settings` selects the configuration.
+The queue's assignment names the target; a direct call with no assignment runs on the Mac.
+The target record gives the settings for both the platform choice and the copy host.
+A `--settings` path that resolves to another file is refused before any copy. A Mac run keeps its own `--settings` file.
+`offload.py` accepts `--target`, does not read it, and prints one stderr line that says so. A verify copy made before L2602 part a still sends it. Remove the option when no such copy runs.
 `--last-decline` suppresses an unchanged retry notice.
 
 `write_result` writes `mac`, `reason`, and `seconds` from the typed run outcome.
@@ -847,7 +853,7 @@ A new block writes one `hold_event` `began`; record removal in `expire_block` or
 
 `holds.py` reads current coordination records separately from the `holds` view. Both reports show `Now: Mac blocked by ...`, `Now: natedev held by ...`, a natedev `releasing` line, or state unreadable. The Mac report unions recorded intervals into `Blocked` and `natedev held` for each user's-zone day. `open` requires this machine's matching coordination key and no later row; a releasing holder file still counts until removed. Missing ends read `end not recorded`, bounded by the key's next event when present; missing beginnings read `began not recorded`, affecting every possible day since the key's prior event or target's first event. Unrecorded time adds nothing, and affected days say `at least`. Earlier Mac days use decline lower bounds; earlier natedev days say `not recorded`. Each target closes with its recording start and interval counts, or `holds: no event recorded yet`.
 
-`offload.py` reads `treekey.tree_key` immediately before and after a successful copy. It sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
+`offload.py` reads `treekey.tree_key` immediately before and after a successful copy. It sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. A `source_changed` decline names the assignment key and the copy key, or why the copy key is unavailable: a read failure before or after the copy, or a key change during the copy. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
 
 ## Config — `config/mac_test.conf`
 
@@ -988,9 +994,19 @@ The token boundary, local repair rule, and step records remain in verify.sh.
 
 ### Failed probes and recovery
 
-A failed reach writes `failed_probe` in the target state folder.
-The record has no expiry time.
+A failed Mac probe writes `failed_probe` in the target state folder.
+The record contains an absolute deadline based on `unreachable_backoff_s`.
+Old `failed` records expire at their `unreachable_until` deadline.
+A missing or unreadable deadline leaves an old mark inactive.
 A successful probe removes the mark and retry backoff if both records predate the probe.
+
+While the Mac switch is off, admission on natedev runs the shared host probe every `unreachable_backoff_s` seconds.
+Each completed probe sets the next probe time.
+The alert probe uses no claim and writes no queue backoff or failed-probe record.
+The admission state keeps the last off-switch result for the physical Mac.
+A change from no answer to answer sends alert 76 once.
+The guest has no separate return alert.
+An on switch clears this alert state.
 An unresolved startup or an interrupted target keeps the record unchanged.
 
 A tool version mismatch writes `version-decline-<repository>` in the same folder.
@@ -1014,10 +1030,11 @@ A second step does not duplicate a running recovery probe.
 The step routes without waiting for recovery.
 Repeated reads from a waiting step start no recovery probe.
 
-Target status reports a failed probe as unreachable.
+Target status and the Builds page show the Mac as off while its machine switch is off.
+With the switch on, target status reports a current failed probe as unreachable.
 The reach error shows only the last nonempty stderr line.
-A fixed target returns when the next new step probes it.
-Existing waits keep their place on natedev until then.
+An idle Mac with an expired mark and no active backoff shows as free.
+The next step probes the Mac.
 
 ### Disk floor recovery
 
@@ -1235,7 +1252,7 @@ Use local checkouts and choose tests that will still run when you restart the Ma
 ```bash
 ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/restart_proof.py \
   --mac-repo ~/rust/cargo-liner --mac-package cargo-berth \
-  --guest-repo ~/.claude --guest-module production/test_gate.py \
+  --guest-repo ~/.claude --guest-module production/test_gate_checkout.py \
   --start-seconds 1800 --restart-seconds 600 --recovery-seconds 1800 --poll-seconds 5
 ```
 

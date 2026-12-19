@@ -43,6 +43,7 @@ class Notice:
     revision: str = ""
     # A busy or uncertain notice sends only while this dispatch delivery stays unconfirmed.
     unconfirmed_delivery: str = ""
+    ended: bool = False
 
     @property
     def ordered_turn(self) -> bool:
@@ -132,6 +133,11 @@ class PassNotices:
                         and (sent == _digest(notice.text) if sent is not None else not notice.revision)):
                     record.notices[key] = replace(notice, settled=True)
                 continue
+            if isinstance(key := fields.get("ended"), str):
+                if (record is not None and (notice := record.notices.get(key)) is not None
+                        and fields.get("text_sha256") == _digest(notice.text)):
+                    record.notices[key] = replace(notice, ended=True)
+                continue
             route = _read_route(path, fields)
             notices = pass_record.object_dict(fields.get("notices")) or {}
             if record is None:
@@ -143,7 +149,7 @@ class PassNotices:
                 if key in seen:
                     replacement = _read_notice(path, key, value)
                     if (replacement.revision and (saved := record.notices.get(key)) is not None
-                            and not saved.settled and saved.text != replacement.text):
+                            and not saved.settled and not saved.ended and saved.text != replacement.text):
                         record.notices[key] = replacement
                     continue
                 seen.add(key)
@@ -177,7 +183,7 @@ def _read_notice(path: Path, key: str, value: object) -> Notice:
                   pass_record.string(fields.get("transition")), pass_record.string(fields.get("source_event_id")),
                   fields.get("settled") is True, pass_record.string(fields.get("legacy_stamp")),
                   pass_record.string(fields.get("revision")),
-                  pass_record.string(fields.get("unconfirmed_delivery")))
+                  pass_record.string(fields.get("unconfirmed_delivery")), fields.get("ended") is True)
 
 
 def _append(path: Path, content: dict[str, object]) -> None:
@@ -222,7 +228,8 @@ def stage_status(run: Path, route: Route, notice: Notice, *, legacy: LegacyNotic
             _publish(path, route, imported)
             return "status:1" if legacy.matches_replay else "status:2"
         saved = {} if record is None else record.notices
-        if any(entry.kind == NoticeKind.RESULT for entry in saved.values()):
+        if any(entry.kind == NoticeKind.RESULT and not key.startswith("detached-result:")
+               for key, entry in saved.items()):
             return ""
         statuses = [(key, entry) for key, entry in saved.items() if entry.kind == NoticeKind.STATUS]
         replay_key = "" if record is None else record.status_replays.get(notice.source_event_id, "")
@@ -347,19 +354,51 @@ def _send(run: Path, route: Route, key: str, notice: Notice) -> send.Result:
     prefix = "codex:" if isinstance(staff.backend(director), staff.CodexBackend) else "session:"
     body = (_completion_text(run, route.instance_id, notice.text)
             if notice.kind == NoticeKind.RESULT and key != "stopped" else notice.text)
+    if notice.ended:
+        separator = "" if body.endswith("\n") else "\n"
+        body += f"{separator}{route.worker_name}: the worker conversation ended; this result is final."
+    delivery_key = _delivery_key(route, key, notice)
     options = send.parse(session_send.send_arguments(
         "--to", prefix + str(director.current_session), "--from", route.worker_name,
-        "--text", body, "--key", _delivery_key(route, key, notice),
+        "--text", body, "--key", delivery_key,
         "--recipient-key", send.staff_queue_key(route.director_id),
         "--repeat-minutes", str(REPEAT_MINUTES), urgent=False,
     ))
-    return send.send(options._replace(sender_origin=send.ForwardedSender(send.read_sender_stamp(notice.sender_native_id)),
-                                      shown_sender=send.ShownSender(route.worker_name)))
+    stamp = send.read_sender_stamp(notice.sender_native_id)
+    result = send.send(options._replace(sender_origin=send.ForwardedSender(stamp),
+                                        shown_sender=send.ShownSender(route.worker_name)))
+    if result.outcome == "failed" and result.detail == send.RELAY_FAILED:
+        return send.keep_failed_worker_notice(route.director_id, route.worker_name, body, stamp, delivery_key)
+    return result
 
 
 def _settle(path: Path, key: str, notice: Notice) -> None:
     with _locked(path, "record"):
         _append(path, {"settled": key, "text_sha256": _digest(notice.text)})
+
+
+def _result_worker_ended(run: Path, route: Route, notice: Notice) -> bool:
+    match send.read_sender_stamp(notice.sender_native_id):
+        case send.CodexSender(thread_id=session) | send.ClaudeSender(session_id=session):
+            pass
+        case send.UnavailableSender():
+            session = ""
+    membership = staff.snapshot()
+    passed = progress_history.pass_for_finalization(run, route.instance_id)
+    identity = pass_record.string(passed.get("worker_id"))
+    if not identity and not session:
+        return False
+    row = membership.by_id(staff.StaffId(identity)) if identity else membership.by_current_session(session)
+    return row is None or isinstance(row.exited, staff.Exited) or bool(session and row.current_session != session)
+
+
+def _mark_ended(path: Path, key: str, notice: Notice) -> bool:
+    with _locked(path, "record"):
+        record = PassNotices.read(path)
+        if record is None or record.notices.get(key) != notice:
+            return False
+        _append(path, {"ended": key, "text_sha256": _digest(notice.text)})
+        return True
 
 
 def read(run: Path, instance: str) -> PassNotices | None:
@@ -387,6 +426,11 @@ def _deliver(path: Path, keys: Collection[str], *, retry: bool = False) -> None:
         _deliver_held(path, keys, retry=retry)
 
 
+def _report_retry_error(path: Path, error: BaseException) -> None:
+    reason = error.reason if isinstance(error, send.RecipientResolutionFailed) else str(error)
+    unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {reason}".splitlines()))
+
+
 def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> None:
     status_blocked = False
     for key in keys:
@@ -401,18 +445,25 @@ def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> 
                     path.parent, record.route.instance_id, notice.unconfirmed_delivery):
                 _settle(path, key, notice)
                 continue
-            if not retry or not _received(record.route, key, notice):
-                result = _send(path.parent, record.route, key, notice)
-                if not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped"):
+            if not (retry or notice.ended) or not _received(record.route, key, notice):
+                outgoing = notice
+                ended = notice.ended or (retry and notice.kind == NoticeKind.RESULT
+                                         and _result_worker_ended(path.parent, record.route, notice))
+                if ended:
+                    if not notice.ended and not _mark_ended(path, key, notice):
+                        continue
+                    outgoing = replace(notice, ended=True)
+                result = _send(path.parent, record.route, key, outgoing)
+                if not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped", "queued", "kept"):
                     if result.outcome == "held" and notice.kind == NoticeKind.DIAGNOSTIC:
                         continue
                     raise ValueError(result.detail)
             _settle(path, key, notice)
-        except (OSError, ValueError, staff.StaffRefused) as error:
+        except (OSError, ValueError, staff.StaffRefused, send.RecipientResolutionFailed) as error:
             if not retry:
                 raise
             status_blocked |= notice.kind == NoticeKind.STATUS
-            unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {error}".splitlines()))
+            _report_retry_error(path, error)
 
 
 def deliver(run: Path, instance: str, keys: Collection[str]) -> None:
@@ -484,5 +535,5 @@ def retry(run: Path, worker: str = "", *, exclude_instance: str = "",
                             and (not excluded or retry_excluded_diagnostics and notice.kind == NoticeKind.DIAGNOSTIC))
             if pending:
                 _deliver(path, pending, retry=True)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {error}".splitlines()))
+        except (OSError, ValueError, staff.StaffRefused, send.RecipientResolutionFailed) as error:
+            _report_retry_error(path, error)

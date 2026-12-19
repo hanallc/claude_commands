@@ -26,7 +26,7 @@ from scripts.production import staff, staff_sources, session_staff
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import DEFAULT_SHOWRUNNER_LOG, StaffTestCase, unit_membership
 from scripts.agents import pane_record, remote
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.production import showrunners
 from scripts.message import sessions
 from scripts.production.session_staff import MemberSources
@@ -88,7 +88,7 @@ class StaffSourcesTests(StaffTestCase):
         before = self.staff_file.read_bytes()
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config), "ROSTER_RUN_ROOT": str(self.root / "runs")}),
               mock.patch.object(worker_panes, "_client", return_value=world),
-              mock.patch.object(herdr, "native_process", side_effect=world.native_process),
+              mock.patch.object(pane_reader, "native_process", side_effect=world.native_process),
               mock.patch.object(herdr, "_startup_processes", side_effect=world.descendants)):
             with mock.patch.object(staff, "snapshot", wraps=staff.snapshot) as reads:
                 document = staff_sources.live()
@@ -307,7 +307,7 @@ class StaffSourcesTests(StaffTestCase):
             42402: process_table.Process(42402, 1, "codex", "codex --model gpt-6"),
         }
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value={"CODEX_THREAD_ID": owner.current_session}) as environment,
+              mock.patch.object(pane_reader, "process_environment", return_value={"CODEX_THREAD_ID": owner.current_session}) as environment,
               redirect_stderr(io.StringIO()) as errors):
             document = staff_sources.live()
         environment.assert_called_once_with(42402)
@@ -327,7 +327,7 @@ class StaffSourcesTests(StaffTestCase):
         _ = staff.set_doc(owner.id, staff.LiveDoc("natedev", doc))
         table = {pid: process_table.Process(pid, 1, "codex", "codex") for pid in (42401, 42402)}
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", side_effect=[
+              mock.patch.object(pane_reader, "process_environment", side_effect=[
                   FileNotFoundError("process disappeared"), {"CODEX_THREAD_ID": owner.current_session}]),
               redirect_stderr(io.StringIO()) as errors):
             document = staff_sources.live()
@@ -360,10 +360,10 @@ class StaffSourcesTests(StaffTestCase):
                     pane["terminal_title_stripped"] = "Reply ready | herdr"
                 with (mock.patch.dict(os.environ, {"HERDR_PROC": str(process.parent), "HERDR_PLATFORM": "linux"}),
                       mock.patch.object(process_table, "snapshot", return_value=table),
-                      mock.patch.object(herdr, "process_environment", return_value=environment),
+                      mock.patch.object(pane_reader, "process_environment", return_value=environment),
                       mock.patch.object(sessions, "process_start", return_value="1"),
-                      mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "test:pane")),
-                      mock.patch.object(herdr.Herdr, "result", return_value={
+                      mock.patch.object(pane_reader, "process_placement", return_value=herdr.HerdrPlace("agents", "test:pane")),
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value={
                           "pane": pane, "process_info": {"foreground_processes": [{"pid": 42401, "argv": arguments}]}})):
                     evidence = staff_sources.observe_workers(staff.snapshot(), MemberSources(()), current_only=True)
                 if source in ("terminal", "environment"):
@@ -378,7 +378,7 @@ class StaffSourcesTests(StaffTestCase):
 
     def test_unplaced_codex_with_pane_claim_cannot_use_resume_arguments(self) -> None:
         identity = fixture_runtime_id("unplaced-codex")
-        with mock.patch.object(herdr, "codex_resume_thread", return_value=identity) as resume:
+        with mock.patch.object(pane_reader, "codex_resume_thread", return_value=identity) as resume:
             reader = staff_sources.CodexProcessThreads()
             self.assertIsInstance(reader.thread(42401, {"HERDR_PANE_ID": "w1:p1"}), staff_sources.UnprovedCodexPaneThread)
             resume.assert_not_called()
@@ -388,11 +388,46 @@ class StaffSourcesTests(StaffTestCase):
     def test_herdr_environment_without_a_pane_id_cannot_use_resume_arguments(self) -> None:
         identity = fixture_runtime_id("unplaced-codex")
         environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_SOCKET_PATH": "/fixture.sock"}
-        with (mock.patch.object(herdr, "_process_environment", return_value=environment),
-              mock.patch.object(herdr, "codex_resume_thread", return_value=identity) as resume):
+        with (mock.patch.object(pane_reader, "read_process_environment", return_value=environment),
+              mock.patch.object(pane_reader, "codex_resume_thread", return_value=identity) as resume):
             self.assertIsInstance(staff_sources.CodexProcessThreads().thread(42401, environment),
                                   staff_sources.UnprovedCodexPaneThread)
         resume.assert_not_called()
+
+    def test_worker_removal_checks_only_matching_fresh_codex_launches(self) -> None:
+        from scripts.message import process_table
+
+        owner = unit_membership("show", "unit")
+        worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
+        record = staff.snapshot()
+        place = herdr.HerdrPlace("agents", "test:pane")
+        arguments = ["codex", "--model", "gpt-6.3-astra"]
+        proc = self.root / "proc"
+        foreground_test_support.write_argv(proc, 42401, arguments)
+        table = {42401: process_table.Process(42401, 1, "codex", " ".join(arguments))}
+        environment = {"HERDR_PANE_ID": place.pane}
+        launch = pane_record.launch(place.pane, worker.current_session, str(self.root), {}, [], kind="codex")
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc), "HERDR_PLATFORM": "linux"}),
+              mock.patch.object(process_table, "snapshot", return_value=table),
+              mock.patch.object(pane_reader, "process_environment", return_value=environment),
+              mock.patch.object(sessions, "process_start", return_value="1"),
+              mock.patch.object(pane_reader, "process_placement", return_value=place),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={
+                  "pane": {}, "process_info": {"foreground_processes": [{"pid": 42401, "argv": arguments}]}}),
+              mock.patch.object(session_staff, "member_sources", return_value=MemberSources(())) as sources,
+              redirect_stderr(io.StringIO()) as errors):
+            staff_sources.require_worker_stopped(record, worker.id)
+            self.assertIn("pane is starting", errors.getvalue())
+            other = pane_record.launch(place.pane, owner.current_session, str(self.root), {}, [], kind="codex")
+            sources.return_value = MemberSources((other,))
+            staff_sources.require_worker_stopped(record, worker.id)
+            sources.return_value = MemberSources((launch,))
+            with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+                staff_sources.require_worker_stopped(record, worker.id)
+            sources.return_value = MemberSources(())
+            environment["CODEX_THREAD_ID"] = worker.current_session
+            with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+                staff_sources.require_worker_stopped(record, worker.id)
 
     def test_worker_removal_refuses_an_unreadable_codex_placement(self) -> None:
         from scripts.message import process_table
@@ -401,8 +436,8 @@ class StaffSourcesTests(StaffTestCase):
         worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
         table = {42401: process_table.Process(42401, 1, "codex", "codex task")}
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value={"HERDR_ENV": "1"}),
-              mock.patch.object(herdr, "codex_resume_thread") as resume):
+              mock.patch.object(pane_reader, "process_environment", return_value={"HERDR_ENV": "1"}),
+              mock.patch.object(pane_reader, "codex_resume_thread") as resume):
             with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
                 staff_sources.require_worker_stopped(staff.snapshot(), worker.id)
         resume.assert_not_called()
@@ -422,10 +457,10 @@ class StaffSourcesTests(StaffTestCase):
         foreground_test_support.write_argv(proc, 42402, ["codex"])
         with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
               mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value=environment),
-              mock.patch.object(herdr, "process_placement", return_value=place),
-              mock.patch.object(herdr.Herdr, "result") as read,
-              mock.patch.object(herdr, "read_foreground_pane_owner",
+              mock.patch.object(pane_reader, "process_environment", return_value=environment),
+              mock.patch.object(pane_reader, "process_placement", return_value=place),
+              mock.patch.object(pane_reader.HerdrReader, "result") as read,
+              mock.patch.object(pane_reader, "read_foreground_pane_owner",
                                 side_effect=herdr_types.HerdrFailure("conversation denied")) as native,
               mock.patch.object(session_staff, "member_sources", return_value=sources),
               redirect_stderr(io.StringIO())):
@@ -462,12 +497,12 @@ class StaffSourcesTests(StaffTestCase):
             "process_info": {"foreground_processes": [{"pid": 42402, "argv": ["codex", "--no-daemon"]}]},
         }
         with (foreground_test_support.process_table(self.root / "proc", payload),
-              mock.patch.object(herdr, "codex_resume_thread", side_effect=ValueError("no resume argument")),
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(worker.current_session), "1", {})),
-              mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "test:pane")),
-              mock.patch.object(herdr.Herdr, "result", return_value=payload) as reads,
-              mock.patch.object(herdr, "process_environment", return_value={}),
+              mock.patch.object(pane_reader, "codex_resume_thread", side_effect=ValueError("no resume argument")),
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(worker.current_session), "1", {})),
+              mock.patch.object(pane_reader, "process_placement", return_value=herdr.HerdrPlace("agents", "test:pane")),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value=payload) as reads,
+              mock.patch.object(pane_reader, "process_environment", return_value={}),
               mock.patch.object(process_table, "snapshot", return_value=table),
               mock.patch.object(session_staff, "member_sources", return_value=MemberSources(()))):
             reader = staff_sources.CodexProcessThreads()
@@ -497,14 +532,14 @@ class StaffSourcesTests(StaffTestCase):
                 foreground_test_support.write_argv(process.parent, 42402, arguments)
                 table = {42401: process_table.Process(42401, 1, "codex", " ".join(arguments))}
                 with (mock.patch.dict(os.environ, {"HERDR_PROC": str(process.parent), "HERDR_PLATFORM": "linux"}),
-                      mock.patch.object(herdr, "process_environment", return_value=environment),
-                      mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "test:pane"),
+                      mock.patch.object(pane_reader, "process_environment", return_value=environment),
+                      mock.patch.object(pane_reader, "process_placement", return_value=herdr.HerdrPlace("agents", "test:pane"),
                           side_effect=herdr_types.HerdrFailure("pane read failed") if evidence == "herdr read failure" else None),
-                      mock.patch.object(herdr.Herdr, "result", return_value={
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value={
                           "pane": {"session_id": current.current_session}, "process_info": {
                               "foreground_processes": [{"pid": 42401 if evidence == "resume" else 42402, "argv": arguments}]}}),
-                      mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                          herdr.PaneSessionReport(current.current_session), "1", {})),
+                      mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                          pane_reader.PaneSessionReport(current.current_session), "1", {})),
                       mock.patch.object(process_table, "snapshot", return_value=table),
                       mock.patch.object(session_staff, "member_sources", return_value=MemberSources(()))):
                     reader = staff_sources.CodexProcessThreads()
@@ -532,7 +567,7 @@ class StaffSourcesTests(StaffTestCase):
         record = staff.snapshot()
         with (mock.patch.dict(os.environ, {"HERDR_PROC": str(process.parent), "HERDR_PLATFORM": "linux"}),
               mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value={}),
+              mock.patch.object(pane_reader, "process_environment", return_value={}),
               redirect_stderr(io.StringIO()) as errors):
             evidence = staff_sources.observe_workers(record, MemberSources(()), current_only=True)
         self.assertEqual(errors.getvalue(), "")
@@ -552,7 +587,7 @@ class StaffSourcesTests(StaffTestCase):
         record = staff.snapshot()
         sources = MemberSources((launch,))
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"}),
+              mock.patch.object(pane_reader, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"}),
               mock.patch.object(staff_sources.CodexProcessThreads, "thread",
                                 return_value=staff_sources.NoStandaloneCodexThread()) as recover):
             evidence = staff_sources.observe_workers(record, sources)
@@ -571,7 +606,7 @@ class StaffSourcesTests(StaffTestCase):
                         herdr_types.HerdrFailure("process 42401: exited")):
             with (self.subTest(failure=type(failure).__name__),
                   mock.patch.object(process_table, "snapshot", side_effect=[table, {}]),
-                  mock.patch.object(herdr, "process_environment", side_effect=failure),
+                  mock.patch.object(pane_reader, "process_environment", side_effect=failure),
                   redirect_stderr(io.StringIO()) as errors):
                 evidence = staff_sources.observe_workers(staff.StaffSnapshot(()), MemberSources(()))
             self.assertEqual(evidence.diagnostics, ())
@@ -583,7 +618,7 @@ class StaffSourcesTests(StaffTestCase):
 
         table = {42401: process_table.Process(42401, 1, "codex", "codex resume")}
         with (mock.patch.object(process_table, "snapshot", side_effect=[table, table]),
-              mock.patch.object(herdr, "process_environment", side_effect=PermissionError("permission denied"))):
+              mock.patch.object(pane_reader, "process_environment", side_effect=PermissionError("permission denied"))):
             evidence = staff_sources.observe_workers(staff.StaffSnapshot(()), MemberSources(()))
         self.assertIn("staff sources: Codex process 42401: permission denied", evidence.diagnostics)
 
@@ -600,7 +635,7 @@ class StaffSourcesTests(StaffTestCase):
         for launches in ((held,), (held, unowned)):
             with (self.subTest(recorded=unowned in launches),
                   mock.patch.object(process_table, "snapshot", return_value=table),
-                  mock.patch.object(herdr, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"})):
+                  mock.patch.object(pane_reader, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"})):
                 evidence = staff_sources.observe_workers(staff.snapshot(), MemberSources(launches))
             self.assertEqual(evidence.diagnostics, (
                 "staff sources: Codex process 42401: cannot establish the herdr session of process 42401",))
@@ -617,7 +652,7 @@ class StaffSourcesTests(StaffTestCase):
             ('' + 'SHOWRUNNER_' + 'UNIT'): "label-pane-demo", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "models"}, [])
         table = {42401: process_table.Process(42401, 1, "codex", "codex resume")}
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"})):
+              mock.patch.object(pane_reader, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"})):
             evidence = staff_sources.observe_workers(staff.snapshot(), MemberSources((launch,)))
         self.assertEqual(evidence.diagnostics, (
             "staff sources: Codex process 42401: cannot establish the herdr session of process 42401",))
@@ -636,7 +671,7 @@ class StaffSourcesTests(StaffTestCase):
                                         'claude --resume session --settings {"name":"unfinished}'),
         }
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment") as environment,
+              mock.patch.object(pane_reader, "process_environment") as environment,
               redirect_stderr(io.StringIO()) as errors):
             document = staff_sources.live()
         environment.assert_not_called()
@@ -649,7 +684,7 @@ class StaffSourcesTests(StaffTestCase):
 
         table = {42401: process_table.Process(42401, 1, "codex", "/local/bin/codex resume")}
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value={})):
+              mock.patch.object(pane_reader, "process_environment", return_value={})):
             evidence = staff_sources.observe_workers(staff.StaffSnapshot(()), MemberSources(()))
         self.assertEqual(evidence.diagnostics, ())
         self.assertEqual(evidence.workers, ())
@@ -661,7 +696,7 @@ class StaffSourcesTests(StaffTestCase):
         table = {42401: process_table.Process(
             42401, 1, "node", 'node /modules/@openai/codex/bin/codex.js --config "unfinished')}
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment") as environment):
+              mock.patch.object(pane_reader, "process_environment") as environment):
             evidence = staff_sources.observe_workers(staff.StaffSnapshot(()), MemberSources(()))
         environment.assert_not_called()
         self.assertEqual(evidence.diagnostics,
@@ -698,7 +733,7 @@ class StaffSourcesTests(StaffTestCase):
                         42403: {"CODEX_THREAD_ID": fixture_runtime_id("app-server-host-only")}}
         before = self.staff_file.read_bytes()
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", side_effect=environments.__getitem__),
+              mock.patch.object(pane_reader, "process_environment", side_effect=environments.__getitem__),
               redirect_stderr(io.StringIO()) as errors):
             document = staff_sources.live()
         members = cast(list[dict[str, object]], document["members"])
@@ -1148,7 +1183,7 @@ class StaffWorkerIdentityTests(StaffTestCase):
         owner = replace(owner, home=staff.SessionHome(Path.home() / ".claude"))
         table = {42401: process_table.Process(42401, 1, "codex", "codex resume")}
         with (mock.patch.object(process_table, "snapshot", return_value=table),
-              mock.patch.object(herdr, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"}),
+              mock.patch.object(pane_reader, "process_environment", return_value={"HERDR_PANE_ID": "test:pane"}),
               mock.patch.object(session_staff, "member_sources", return_value=MemberSources((launch,))),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(staff.retire(worker.id), worker)

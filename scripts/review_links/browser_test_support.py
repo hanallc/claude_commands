@@ -833,6 +833,28 @@ function fixtureUndo(){
 }
 """
 
+def source_retry_results(markup: str) -> list[list[str]]:
+    probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ try{
+  const button=document.querySelector('[data-retry-review-read]');
+  const notice=document.querySelector('[data-review-source-notices]') || button.parentElement;
+  let rejectRead;
+  window.fetch=()=>new Promise((resolve,reject)=>{rejectRead=reject;});
+  button.click();
+  if(!notice.hidden) failures.push('Retry must hide the old failure at the press.');
+  await until(()=>rejectRead,'Retry did not request the source.');
+  rejectRead(new Error('Offline.'));
+  await until(()=>!button.disabled,'Retry stayed disabled.');
+  if(notice.hidden || !notice.textContent.includes('Source unavailable.') || button.hidden)
+   failures.push('A failed read must restore the reason and Retry.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+    return firefox_probe_results(markup.replace('</body>', probe+'</body>').encode())
+
+
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),
@@ -868,6 +890,10 @@ def status_configuration() -> Generator[None]:
             yield
 
 
+PROBE_SAVE_NOTICE = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
+"""The notice that a probe page receives for a failed save report (List 587)."""
+
+
 def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
@@ -891,6 +917,13 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                # A failed save sends its fault report here; the probe sees the receiver's notice.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                return
             if self.path == "/accounts" and post_page is not None:
                 status, body = post_page(payload)
                 self.send_response(status)

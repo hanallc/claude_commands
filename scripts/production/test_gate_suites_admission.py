@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from collections.abc import Callable
 import unittest
 import io
+from itertools import chain, repeat
 import json
 import os
 from pathlib import Path
@@ -690,6 +691,7 @@ class AdmissionRun:
 class MergeGateRecordedPeakTests(ServiceGateFixture):
     def observe_gate(self, measured_peaks: dict[str, float], *,
                      governor_mib: int = 4096,
+                     machine: gate.SharedMachine | gate.WholeMachine = gate.SHARED_MACHINE,
                      type_dirs: tuple[str, ...] = ()) -> AdmissionRun:
         """Hold real jobs until a controlled sample, then release them through fixture events."""
         self.configure_gate(f"gate_memory_limit_gib={governor_mib / 1024}")
@@ -709,10 +711,10 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
 
         def start_held(suite: str, path: Path, argv: list[str], repo: Path,
                        environment: dict[str, str], log: Path, *,
-                       kind: gate.GateJobKind = gate.GateJobKind.TEST_MODULE) -> gate.RunningGateJob:
-            job = start(suite, path, argv, repo, environment, log, kind=kind)
+                       kind: gate.GateJobKind = gate.GateJobKind.TEST_MODULE, container: bool = False) -> gate.RunningGateJob:
+            job = start(suite, path, argv, repo, environment, log, kind=kind, container=container)
             started[job.process.pid] = job
-            wait_for_file(self.state / ("types-ran" if job.kind is gate.GateJobKind.TYPE_CHECK
+            wait_for_file(self.state / (f"type-{job.process.pid}.started" if job.kind is gate.GateJobKind.TYPE_CHECK
                                         else f"{job.process.pid}.started"))
             concurrent_starts.append({key(active) for active in started.values() if active.process.poll() is None})
             return job
@@ -731,7 +733,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                 sampled.add(pid)
                 measured[pid] = measured_peaks.get(key(job), 12.0)
                 if job.kind is gate.GateJobKind.TYPE_CHECK:
-                    (self.state / "types-sampled").touch()
+                    (self.state / f"type-{pid}.sampled").touch()
                 else:
                     (self.state / f"{pid}.released").touch()
             return {os.getpid(): 24.0 + sum(measured.values()), **measured}
@@ -743,7 +745,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                 mock.patch.object(gate, "process_memory_mib", side_effect=sample_and_release), \
                 redirect_stdout(output):
             run = gate.run_suites(self.checkout, type_dirs=type_dirs,
-                                        max_running_jobs=2, full=True)
+                                  max_running_jobs=2, full=True, machine=machine)
         return AdmissionRun(run, output.getvalue(), reservations, sampled_before_reservation, concurrent_starts)
 
     def test_module_above_six_gib_passes_without_a_memory_kill(self) -> None:
@@ -773,6 +775,22 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         self.assertEqual(read_measures(self.state / "runner" / "module_peak_mib.json"),
                          {"lib/test_first.py": 12.0, "lib/test_second.py": 12.0})
 
+        for machine in (gate.WholeMachine(), gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8))):
+            with self.subTest(machine=machine):
+                self.restore_fixture(("lib",))
+                with mock.patch.dict(os.environ, self.environment):
+                    parent = gate.gate_suite_parent(self.checkout, gate.CHECKOUT_TEST_RUNS)
+                gate.save_measures(parent / "module_peak_mib.json", {"lib/test_first.py": 400.0, "lib/test_second.py": 100.0})
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "whole_machine_jobs_per_cpu=2.0")
+                with (mock.patch.object(gate, "whole_machine_memory_mib", return_value=490),
+                      mock.patch.object(os, "cpu_count", return_value=1)):
+                    observed = self.observe_gate({}, machine=machine)
+                self.assertTrue(observed.gate.passed, observed.report)
+                self.assertIn("at most 2 modules at once", observed.report)
+                self.assertEqual(observed.reservations_mib, {"lib/test_first.py": 480.0, "lib/test_second.py": 120.0})
+                self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
+                self.assertEqual(len(observed.gate.jobs), self.module_count)
+
     @gate_suites("lib")
     def test_unrecorded_module_reserves_the_largest_recorded_module_peak(self) -> None:
         self.record_module_peaks({"lib/test_first.py": 100.0, "other/tests/test_large.py": 500.0})
@@ -792,17 +810,56 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
         self.assertEqual(len(observed.gate.jobs), self.module_count)
 
+        # The first job reserves 768 MiB. The second case leaves 700 MiB for the next job.
+        for available in (1100, 768 + 700):
+            with self.subTest(factor=2.0, history=False, available=available):
+                self.restore_fixture(("lib",))
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "whole_machine_jobs_per_cpu=2.0")
+                readings = chain((32768,), repeat(available))
+                with (mock.patch.object(gate, "whole_machine_memory_mib", side_effect=readings),
+                      mock.patch.object(os, "cpu_count", return_value=1)):
+                    observed = self.observe_gate({}, machine=gate.WholeMachine())
+                self.assertTrue(observed.gate.passed, observed.report)
+                self.assertIn("at most 2 modules at once", observed.report)
+                self.assertEqual(observed.reservations_mib, {"lib/test_first.py": 768.0, "lib/test_second.py": 768.0})
+                self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
+                self.assertEqual(len(observed.gate.jobs), self.module_count)
+
     @gate_suites("types")
     def test_a_types_suite_module_keeps_its_own_reservation_and_peak_record(self) -> None:
         self.record_module_peaks({"types/test_first.py": 100.0})
-        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 5500.0})
-        observed = self.observe_gate({"types/basedpyright": 5500.0}, type_dirs=("scripts",))
+        gate.save_measures(self.state / "runner/types_peak_mib.json", {"scripts": 5500.0, "scripts/types": 5600.0})
+        observed = self.observe_gate({"types/basedpyright/scripts/types": 5700.0}, type_dirs=("scripts/types",))
         self.assertTrue(observed.gate.passed, observed.report)
-        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0, "types/basedpyright": 6600.0})
+        self.assertEqual(observed.reservations_mib, {"types/test_first.py": 120.0,
+                                                     "types/basedpyright/scripts/types": 6720.0})
         self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json"),
                          {"types/test_first.py": 12.0})
-        self.assertEqual(read_measures(self.state / "runner/types_peak_mib.json"), {"scripts": 5500.0})
+        self.assertEqual(read_measures(self.state / "runner/types_peak_mib.json"),
+                         {"scripts": 5500.0, "scripts/types": 5700.0})
         self.assertIn("module: types/test_first.py", observed.report)
+
+    @gate_suites("hooks", "lib")
+    def test_type_groups_respect_the_whole_reservation_and_run_an_oversize_group_alone(self) -> None:
+        directories = ("scripts/hooks", "scripts/lib", "scripts/production")
+        keys = {f"types/basedpyright/{folder}" for folder in directories}
+        whole_key = " ".join(directories)
+        for whole_peak, max_groups in ((5500.0, 1), (11000.0, 2)):
+            with self.subTest(whole_peak=whole_peak):
+                if max_groups == 2:
+                    self.restore_fixture(("hooks", "lib"))
+                peaks_path = self.state / "runner/types_peak_mib.json"
+                gate.save_measures(peaks_path, {whole_key: whole_peak, "scripts/production": 12000.0})
+                observed = self.observe_gate(dict.fromkeys(keys, 300.0), governor_mib=30000, type_dirs=directories)
+                self.assertTrue(observed.gate.passed, observed.report)
+                starts = [active & keys for active in observed.concurrent_starts]
+                self.assertEqual(max(map(len, starts)), max_groups)
+                self.assertIn({"types/basedpyright/scripts/production"}, starts)
+                for active in starts:
+                    if len(active) > 1:
+                        self.assertLessEqual(sum(observed.reservations_mib[key] for key in active), whole_peak * 1.2)
+                self.assertEqual(observed.reservations_mib["types/basedpyright/scripts/production"], 14400.0)
+                self.assertEqual(read_measures(peaks_path), {whole_key: whole_peak, **dict.fromkeys(directories, 300.0)})
 
 
 if __name__ == "__main__":

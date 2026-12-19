@@ -1,15 +1,175 @@
 """Test Builds Stop when the shared supervisor starts the gate."""
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from textwrap import dedent
 from typing import cast
 import unittest
 
 from scripts.build_queue import test_kill_action
-from scripts.lib.process_supervisor import launch
+from scripts.copies import copies
+from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment
+from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+CHECKOUT = Path(__file__).resolve().parents[2]
+SUPERVISED_COMMAND = dedent(r"""
+    import os
+    import signal
+    import sys
+
+    if "--tests-only" in sys.argv:
+        with os.fdopen(int(os.environ.pop("BUILDLOG_PREPARED_GATE_FD")), "rb") as token:
+            assert token.read() == f"{os.getpid()}\n".encode("ascii")
+    leader = os.getpid()
+    reader, writer = os.pipe()
+    if os.fork():
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, lambda *_: None)
+        os.close(writer)
+        os.read(reader, 1)
+        print("leader ready", flush=True)
+        sys.stdin.read(1)
+        print("leader released", flush=True)
+    else:
+        os.close(reader)
+        def stop(number, frame):
+            print(f"grandchild {number}", flush=True)
+            if number != signal.SIGTERM:
+                sys.exit(0)
+
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, stop)
+        print(leader, os.getpid(), os.getpgrp(), flush=True)
+        os.close(writer)
+        while True:
+            signal.pause()
+    """)
+
+COPY_LAUNCH = dedent("""\
+    import os
+    from pathlib import Path
+    import sys
+    from scripts.copies import copies
+
+    try:
+        with copies.term_ends_run():
+            status = copies.launch_command(
+                [sys.executable, "-c", sys.argv[1]], cwd=Path.cwd(), pass_fds=(),
+                env=dict(os.environ), text=True).returncode
+    except KeyboardInterrupt:
+        status = 130
+    except copies.RunTerminated:
+        status = copies.TERMINATED_EXIT
+    raise SystemExit(status)
+    """)
+
+GATE_STEP_LAUNCH = dedent("""\
+    import sys
+    from unittest.mock import patch
+    from scripts.build_queue import admission_protocol, placement
+    from scripts.build_targets import gate_targets
+    from scripts.copies import copies
+
+    with (patch("scripts.build_queue.first_step.gate_targets", return_value=placement.GateTargets((), ())),
+          patch.object(gate_targets, "parent_reservation", return_value=admission_protocol.ParentReservation("test"))):
+        raise SystemExit(copies.main(sys.argv[1:]))
+    """)
+
+@dataclass(frozen=True)
+class CommandGroup:
+    leader: int
+    grandchild: int
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires Linux pidfds")
+class CopyCommandStopTests(unittest.TestCase):
+    def line(self, owner: ManagedProcess[bytes]) -> bytes:
+        assert owner.stdout is not None
+        self.assertTrue(select.select([owner.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+        return cast(bytes, owner.stdout.readline())
+
+    @contextmanager
+    def start_copy(self, *, gate_step: bool = False) -> Generator[ManagedProcess[bytes]]:
+        with TemporaryDirectory() as path:
+            root = Path(path)
+            env = {key: value for key, value in os.environ.items() if key not in CALLER_RUN_VARIABLES}
+            env.update(copies_environment(root), PYTHONPATH=str(CHECKOUT))
+            directory = root / "checkout"
+            directory.mkdir()
+            _ = env.pop(copies.PREPARED_GATE_FD, None)
+            if gate_step:
+                gate = directory / copies.GATE_SCRIPT
+                gate.parent.mkdir(parents=True)
+                _ = gate.write_text(SUPERVISED_COMMAND)
+                command = ["-c", GATE_STEP_LAUNCH, "gate-step", "--item", "L2628",
+                           "--repo", str(directory), "--", sys.executable, copies.GATE_SCRIPT, "--tests-only"]
+            else:
+                command = ["-c", COPY_LAUNCH, SUPERVISED_COMMAND]
+            with launch(with_default_sigint([sys.executable, *command]), cwd=directory, env=env,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as owner:
+                yield owner
+
+    def group(self, owner: ManagedProcess[bytes]) -> CommandGroup:
+        leader, grandchild, group = map(int, self.line(owner).split())
+        self.assertEqual(group, leader)
+        self.assertNotEqual(owner.pid, group)
+        self.assertEqual(self.line(owner), b"leader ready\n")
+        return CommandGroup(leader, grandchild)
+
+    def check_stop(self, signum: signal.Signals, *, group_stop: bool = False, gate_step: bool = False) -> None:
+        with self.start_copy(gate_step=gate_step) as owner, ExitStack() as descriptors:
+            members = self.group(owner)
+            grandchild = os.pidfd_open(members.grandchild)
+            _ = descriptors.callback(os.close, grandchild)
+            if group_stop:
+                owner.send_group_signal(signum)
+            else:
+                owner.send_signal(signum)
+            self.assertEqual(self.line(owner), f"grandchild {int(signum)}\n".encode())
+            if signum is signal.SIGTERM:
+                owner.send_signal(signal.SIGTERM)
+            assert owner.stdin is not None
+            owner.stdin.close()
+            self.assertEqual(self.line(owner), b"leader released\n")
+            status = owner.wait(TEST_HANG_GUARD_SECS)
+            expected = 128 + signum
+            self.assertEqual(128 - status if status < 0 else status, expected)
+            self.assertEqual(self.line(owner), b"")
+            self.assertTrue(select.select([grandchild], [], [], TEST_HANG_GUARD_SECS)[0])
+
+    def test_copies_forwards_each_stop_to_the_command_grandchild(self) -> None:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                self.check_stop(signum)
+
+    def test_foreground_group_interrupt_reaches_the_command_grandchild(self) -> None:
+        self.check_stop(signal.SIGINT, group_stop=True)
+
+    def test_checkpoint_interrupt_stops_the_gate_and_its_verify_worker(self) -> None:
+        self.check_stop(signal.SIGINT, gate_step=True)
+
+    def test_guardian_clears_the_command_group_after_copies_sigkill(self) -> None:
+        with self.start_copy() as owner, ExitStack() as descriptors:
+            members = self.group(owner)
+            leader = os.pidfd_open(members.leader)
+            _ = descriptors.callback(os.close, leader)
+            grandchild = os.pidfd_open(members.grandchild)
+            _ = descriptors.callback(os.close, grandchild)
+            owner.kill()
+            self.assertEqual(owner.wait(TEST_HANG_GUARD_SECS), -signal.SIGKILL)
+            for descriptor in (leader, grandchild):
+                self.assertTrue(select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)[0])
 
 
 class CopyGateStopTests(unittest.TestCase):

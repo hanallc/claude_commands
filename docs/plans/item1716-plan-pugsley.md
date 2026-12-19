@@ -134,9 +134,41 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 ### Phase 6b — Quota under manual family selection  · status: done
 
-**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repairs `e7e75a7565` and `c2191e5588`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and both `HOME` and the quota state file are private; otherwise every path is main's. Live use of spec 1 waits for nate's go.
+**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repairs `e7e75a7565` and `c2191e5588`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and both `HOME` and the quota state file are private; otherwise every path is main's. Phase 6e (`6519a31b9a`, List 2399) removed the automatic Codex to Claude move for all roles, so spec 1 has no live part left.
 
 **Open note (spec 15, brain 2026-12-07 17:54):** the workers-stay notice never names a destination. A staff delivery receipt records the delivery ID and `accepted_at` but not the native account, so a receipt is no proof of acceptance on an account (a unit moved from codex2 to codex3 keeps its old receipt). brain kept "no destination without proof" and added no runtime record. A test covers the codex2 to codex3 case. To name a destination later, the receipt must record the Codex account.
+
+### Phase 6c — Config key for the Codex workers move, off path  · status: done
+
+**As built:** on branch `pugsley-qk` (`d754c44efd`), nate's order (List 2399, 07:31-07:42 PST Dec 8). Phase 6e removed its key and readers.
+
+### Phase 6d — Key off: quota refresh and the return to Codex  · status: stopped
+
+Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
+
+### Phase 6e — Remove the automatic move from Codex to Claude  · status: done
+
+**As built:** on branch `pugsley-qk` (`6519a31b9a`) on top of `d754c44efd`, nate's order (List 2399, 08:49 PST Dec 8). Codex workers never move to Claude by themselves. The fallback state, `switch_back`, the restore and `codex_workers.move_to_claude` are gone. An empty Codex pool keeps the family, starts no-worker mode and sends nate's push. `move_workers_now(target, initiator)` in `scripts/whoami/quota_alert.py` is the one entry for direct and scheduled worker moves to a Codex or a Claude account; it records the move as nate's, sets no hold and makes no return at the weekly reset. Moves between Codex accounts and test-role isolation stay. `/quota_refresh` ends no-worker mode at once.
+
+### Phase 6f — Repair of Phase 6e: failed moves and the refusal handler  · status: done
+
+**As built:** on branch `pugsley-qk` (`028a4057c9`), brain's repair round 1 on `6519a31b9a`. A failed Claude pane move is recorded, clears the pending move and never stops the quota pass. A new move of nate replaces an unfinished one. The refusal handler uses `readings.workers` and checks the role map under the lock. Queued Codex moves keep cause `auto`. A queued move from Claude may return to the selected Codex account. A test role runs queued Claude moves only with a private registry and a private queue. `append_routing` is gone; old journal rows stay readable. `move_workers_now(target, initiator)` is unchanged.
+
+### Phase 7a — Showrunner astra review route  · status: done
+
+**As built:** on branch `pugsley-ar` (`b277b48752`) from main `0605562efd`. `astra_review.run_review` sends an enrolled showrunner to the read-only consultation pane, so a showrunner with `run=NoRun` gets its review. Units and other callers keep their route.
+
+### Phase 6g — Follow-up to Phase 6f: every move error and the notices  · status: done
+
+**As built:** on branch `pugsley-qk` (`2df2be9bde`), brain's follow-up on `028a4057c9`. Any pane mover error is a failed move, and later queue entries run. The blocked notice says the worker family changed to Claude and names the workers that did not move. A failure found at a later pass start sends that notice once. The refusal handler acts only for the current role owner. A replayed pending move keeps cause `auto`.
+
+### Phase 7b — An interrupted pass frees its worker  · status: done
+
+**As built:** on branch `pugsley-ip` (`cbf269d2d2`) from main `3a76760255`, familyplan's go. An ended pass with status `interrupted` frees its idle pane the same way as a canceled pass; a pane that is not idle stays kept. This replaces the panedone2 rule that held the pane for a late stage DONE. `worker.py list` shows `worker DONE` while a pass waits for the worker's DONE line.
+
+### Phase 7c — A document job keeps its own launch profile  · status: done
+
+**As built:** on branch `pugsley-dj` (`e6dca56831`) from main `e6d6428293`, familyplan's order (List 2450). `member_launch.launch_member` returns `LaunchWithoutStaff` for a launch with no staff row whose environment carries `DOCUMENT_JOB`, so a document job keeps its own model and effort. A plain launch from a unit checkout still resolves to the unit. The key has one definition, `member_launch.DOCUMENT_JOB_ENV`; `astra_work.JOB_ENV` reads it.
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
@@ -233,7 +265,7 @@ Phase 3 finishes the shared dispatcher, worker, pass recorder and turn-end hook.
 3. Save one family-neutral brief with the caller, plan or code, prior findings, rulings, Nate’s decisions and allowed plan paths. Record an empty list when there are no earlier findings or decisions. Bind the brief and its document revisions before launch. The caller keeps the brief, reply and acceptance receipt. The trusted recorder saves the reply.
 4. Enforce read-only review on Claude and Codex. Restrict each designer to its canonical plan paths. Allow edits only through a tool that checks the job’s file list at write time. Disable shell and other tools that can bypass that check. Reject symlink escapes and renames outside the list. Verify the native policy before prompt delivery. Test allowed edits and denied writes through both clients. Deny the start if enforcement is unavailable.
 5. Route generic jobs through the configured family, model and effort. Preserve the explicit `/astra_review` requirement for Codex, literal `gpt-6-astra` and `xhigh`. Verify all three before delivery. Exercise both managed and standalone review, including the behavior-review caller. Use the job receipt for completion.
-   For standalone consultation, use the private run folder that `/astra_review` creates. See `scripts/astra/astra_review.py:84–88,147–155,249–256`. Reserve a unique folder before dispatch and return its path as the retry handle. Use the host and canonical folder as the consultation request identity. Persist the brief digest and job ID there before native launch. Use `/astra_review --retry RUN` to reopen that folder and reconcile its receipt. Keep `--read` read-only. A new consultation gets a new folder. Reject retry paths outside the runner’s consultation root. This route permits only explicit read-only Astra review.
+   For standalone consultation, use the private run folder that `/astra_review` creates. See `scripts/astra/astra_review.py:84–88,147–155,249–256`. Reserve a unique folder before dispatch and return its path as the retry handle. Use the host and canonical folder as the consultation request identity. Persist the brief digest and job ID there before native launch. Use `/astra_review --retry RUN` to reopen that folder and reconcile its receipt. Keep `--read` read-only. A new consultation gets a new folder. Reject retry paths outside the runner’s consultation root. This route permits only explicit read-only Astra review. The consultation pane keeps the read-only sandbox and adds the read-only `host_diagnostics` MCP tools (`scripts/astra/host_diagnostics.py`), so a consultation can read host processes and locks.
 6. Before launch, atomically bind the request identity to one job ID. Staff requests use the caller’s staff ID and request ID. Standalone requests use the consultation identity. Save the role, raw profile name, requested paths, input digest, effective profile and launch state. The current launcher allocates a pass ID at `scripts/direct/assign.py:828–830`. Represent `JobLaunchNotStarted`, `JobLaunchUnproved` and `JobLaunchProved` as distinct states. Only `JobLaunchNotStarted` permits a start. Find the saved native launch or its receipt by job ID before any retry. Permit a start only when the journal proves no start occurred. A retry returns its running state or saved result. Refuse changed inputs under either saved identity. Keep the request pending when native state is uncertain. Test concurrent retries and lost launch and completion acknowledgments. Require one job, one native start and one accepted reply.
 7. Start each distinct request from its documents. Record the host, account, checkout, native ID and actual session-store path in the launch receipt. Verify the path selected by the running client. Record any disposable root and any native option that disables persistence. Publish Phase 1’s verified job binding before delivering the prompt. Add back `bind_document_job` from commit b9ef869b48 (`scripts/production/staff.py`); Phase 2 removed it. Gate it on `is_test_role`. For a fresh job, publish its native owner before binding it. For a recorded session change, pass the observed `expected_owner` and an explicit `NativeOwnerStart`. A legacy caller keeps its existing route. Retain its dated role for usage. Retire the active binding with the temporary row. Keep private stores outside ordinary worker history and backups. Capture usage in a separate, nonresumable receipt through Phase 4’s writer. Capture native usage events during the job when the client has no persistent log. On completion or interruption, stop the writer of native session data. Flush final usage under the job ID before removing session data. Remove only job-owned session data and retire the temporary row. Keep the caller’s documents, outcome and usage receipt. Recover unfinished capture and cleanup by job ID after a crash. Publish final cleanup only after usage and store checks agree.
 8. On interruption, record the outcome under the same request and job IDs. Record one notice ID for the original caller. Restore the test-role job completion and retry consumers from commit b9ef869b48 in `scripts/herdr/turn_end.py` and `scripts/message/notifier.sh`. Phase 2 removed them. Add back `resolve_document_job`, `DocumentJobBinding`, `NoDocumentJob`, `ActiveDocumentJob` and the `job_binding` field from b9ef869b48; Phase 2 removed them. Use `resolve_document_job` for the bound owner. Keep the saved outcome after retirement. The test timer keeps a notice until matching acceptance. The legacy timer starts no extra process. Save the reply or interruption outcome durably where the caller can read it. Keep the notice pending until the matching staff receipt proves acceptance. `scripts/message/send.py:7140–7145` reconciles known staff routes before a local skip. A retry returns the saved outcome without a second job or notice. Retry delivery with that ID until the caller acknowledges it. Reconcile that receipt after host or acknowledgment loss. Test interruption and duplicate hook delivery on both native clients. Require one notice, zero automatic replacement jobs and no resumable session. A caller can authorize a new request using the saved documents. Finalize cleanup from the stored launch paths on both completion and interruption. A repeated cleanup preserves the same usage totals.
@@ -391,14 +423,24 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **As built:** on `pugsley-w5` (`a06725ff5a`), with Phase 3h merged. `/astra_review` reads the caller once. The retry digest keeps plan paths and excludes their content. `document_job` is imported only on job paths. `document_job_idle_limit_minutes` in `config/design_roles.conf` counts from the last transcript change. The lens rule and the `test_astra_review` setUp are as on main. Each document job refusal states its reason.
 
-### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
+### Phase 5b — Live cutover and removal of the old design roles (specs 13–15)  · status: in progress
 
-**Depends on:** Phase 5a, and nate's authorized live cutover.
+**Depends on:** Phase 5a. nate's go: List 2450, natedev alone.
 
-Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: matching receipts from both hosts, the owner's live guide receipt, and zero active callers of retired entries.
+Fresh document jobs are the only form on main. Three real proofs passed on natedev on 2026-12-17 (main `66c31ca760`): a design job, a review job and a split behavior review of a unit land. Specs 10–12 (cutover ID, drain receipts, generation check) are dropped (brain, 2026-12-16): no row has an active pass, and the Mac has no row.
 
-Also before the cutover (brain, 5a review):
-1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.
-2. `behavior_review.prepare_review_evidence` reads all transcripts with no limit. Bound it.
-3. A pending pointer whose caller row is gone repeats recovery at each tick (`document_job.py:582-642`). Give it an end.
+**Step c — retire.** familyplan sends one notice to the caller of each open held role. Then end each open held role with `design_roles.py end <design>/<role>`, and end each old designer and reviewer row with `worker.py end <name>`. Briefs and replies stay readable.
 
+**Step d — one change.**
+1. Remove the held-role runtime (spec 13): `scripts/astra/design_roles.py`, `scripts/astra/astra_roles.py`, their tests and test support, the placement configuration, the old role guide and the Lasting roles instructions. Remove `DesignWorkerClaim`, `DurableDesignRole`, `--target durable-design-role`, `--design-role`, `design_claim` and `held_review`, with claim recovery, adoption, release actions, the census and the role queues. Keep ordinary worker roles, phase holds and review locks. Both jobs use the `worker` status line.
+2. Remove `--resume` from `assign.sh`, `/astra_review`, the docs, the command files and the tests. Keep `ASTRA_REVIEW_HELP` as it is.
+3. Map `designer` to `writes the design` on the units board (spec 14, `docs/plans/units-board-readable.md`).
+4. Add one small test that fails unless `astra_review.run_review` holds `staff_open_lock` while `fresh_review` runs.
+5. An account move restarts an open document job on the new account (`pane_moves.py`); it does not end the job.
+6. Bound the transcript reads in `behavior_review.prepare_review_evidence`.
+7. Give pending-pointer recovery an end when the caller row is gone (`document_job.py`).
+8. Keep `document_job_idle_limit_minutes`. Add no config key. No tracked file, installed command or skill uses a removed entry.
+
+**Spec 15.** The SDLC live guide is outside Git and has its own owner. After the merge, send the owner the replacement text for its held-role lines.
+
+**Mac.** The Mac has no old row. It gets the change at its next update.

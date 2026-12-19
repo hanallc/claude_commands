@@ -3,12 +3,15 @@
 <PhaseReservationContract>
 Coordination applies to all unit work. Each piece of work has one name.
 New work usually uses the unit name and the UTC start time, including seconds.
-For example, `organon.2026-12-05.12:13:07` is a work name.
+For example, `<unit name>.2026-12-05.12:13:07` is a work name.
 When a name already exists, use the next free second.
 Open work with an old name keeps its session ID for the checkout.
 New phase and ad hoc work in that checkout use the same session ID and the new work ID.
 New work in another checkout uses the start time unless that checkout has open work with an old name.
 The phase directory stores the name in `berth_work_name` beside the checkout record.
+A phase that moves into a worktree keeps the name of the one live reservation that worktree holds.
+The worktree then gets no second reservation for the paths its first reservation holds.
+The paths a phase claims leave out the commits that the reservation target already has.
 A phase instance keeps its name when another instance uses the same phase label.
 Checkpoint merge and bound release use the instance in the checkpoint event.
 Each style claim keeps the name of the phase instance that acquired it.
@@ -36,6 +39,8 @@ durable before dispatch. The verbs:
 | First touch to `Active` | The Codex worker hook, or `phase_reservation.py record-active` at <CheckpointCommit/> step 5 |
 | Lost open phase record | `phase_reservation.py repair --session-dir "${SESSION_DIR}" --phase <id> --repo <repository>` requires a recorder-open phase. It restores `Active` from a live mapped reservation and the phase baseline. Without that mapping, a recorded `Active` reservation in `CHECKPOINT_RELEASED` returns to `enrolled_awaiting_first_touch`. Repair logs and posts the change, then prints `claim`. Other reservation-bearing records stay unchanged. Missing records without a live mapping exit 2 with enroll/claim commands. A finished phase prints `progress_history.py start-phase`. A phase with its own release marker refuses repair. |
 | `Active` to pending release | `phase_reservation.py committed --session-dir "${SESSION_DIR}" --phase <id> --commit <checkpoint commit>`; a style ticket adds `--ticket <ticket>`, and the record then also names the ticket and the worktree, so the reservation stays held until that ticket's merge |
+| Unbound checkpoint release | `phase_reservation.py release` calls `cargo-berth release` under the phase's work name. If `Active` names the requested reservation and the open instance's checkpoint event names `HEAD`, the wrapper writes Pending first. A failed release keeps Pending for the next invocation. |
+| Missing checkout | For an `Active` record, read the lifecycle from a surviving checkout. For `outstanding` or `released_after_checkpoint`, run the printed `committed` and `clear --released` commands with the protected tip. For `released_without_checkpoint`, run `clear`. For `active`, tell your showrunner and run the orphan retirement command only on its word. Then run `clear`. |
 | Held reservation released at ticket merge | `style_ledger.py ticket merge` runs `phase_reservation.py release-held --session-dir <run> --phase <id> --ticket <ticket> --merged <style branch tip>`: it releases an `active` reservation from the recorded worktree at the checkpoint, confirms on the board a release whose protected tip is the checkpoint, or a later commit that descends from it and that the merged commit contains, and clears the record as `clear --released` does; a record not held for that ticket is a no-op, and a moved worktree or an unconfirmed release exits 2 and keeps it |
 | Pending release confirmed | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --released <checkpoint commit>` leaves `reservation_released` with the commit; the phase leaves edit attribution while its plan review finishes. |
 | Inactive state at phase end | `progress_history.py finish-phase --status completed` |
@@ -57,7 +62,7 @@ leaves that state as it is. The domain states and on-disk shapes are:
 | `RepositoryNotEnrolled` | `/sync board` returning `unconfigured` | Owns no reservation; supplies no release argument. |
 | `EnrolledAwaitingFirstTouch` | `/sync board` returning `board_ready` | The registered edit hook still owns first-touch acquisition; supplies no release argument. |
 | `Active` | A clear check that acquired or already held the scopes: the Codex worker hook, or the checkpoint backstop for a first touch no hook recorded. A later clear check that names another reservation of the same phase replaces it, as after berth released the recorded one. `repair` may restore it from berth's session map only after the board confirms it is active | Copies the returned reservation and coordination-run ids, phase, and protected phase-start HEAD; supplies a release argument. |
-| `CheckpointCommittedAwaitingReleaseConfirmation` | <CheckpointCommit/> step 6, atomically replacing `Active` once that step's commit succeeds | Copies the active fields plus the full object id captured immediately from that commit; supplies a release argument, and resumes only at release confirmation. A style ticket's record also names the ticket and the worktree; it supplies no release argument, and only `release-held` at that ticket's merge releases it. |
+| `CheckpointCommittedAwaitingReleaseConfirmation` | <CheckpointCommit/> step 6 or the unbound `release` wrapper. The wrapper uses the open instance's checkpoint event when its commit matches `HEAD`. | Keeps the active fields and the full checkpoint ID. Resume at release confirmation. For a style ticket, the record also names the ticket and checkout. `release-held` releases that reservation at ticket merge. |
 
 These are
 `PhaseReservationState::{RepositoryNotEnrolled,
@@ -172,6 +177,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When several pieces of work use the checkout, exactly one files list must cover each path.
    When the checkout has no open work, the first edit opens ad hoc work.
    The unit's next checkpoint in that checkout ends the ad hoc work.
+   When Berth released the ad hoc reservation first, `clear --released <checkpoint>` ends the record.
+   Berth's protected tip must be that checkpoint or contain it.
    The edit hook records its reservation as `Active`.
    A path a sibling phase holds can produce `left_unmapped`.
    The hook allows that edit without recording the sibling's reservation.

@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 from stat import S_ISREG
+import sys
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold.shared_state_defaults import DEFAULT_ADMISSION_SOCKET as DEFAULT_ADMISSION_SOCKET
@@ -188,19 +189,6 @@ class RunPlace:
     item: ItemRecord | None = field(default=None, kw_only=True)
 
 
-@dataclass(frozen=True)
-class AskedMachines:
-    """The machines that the caller's own word named: --targets, BUILDLOG_GATE_TARGETS or place-step --target (List 2760)."""
-    names: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class NoAskedMachine:
-    """The caller named no machine, so the queue assigns one (List 2760)."""
-
-
-NO_ASKED_MACHINE = NoAskedMachine()
-
 # What a step needs, from the code of the step: --needs, --writes-tree, --gpu-targets, the gate.py local-machine flags
 # and a gate without a prepared handoff (List 2760).
 StepFactWord = Literal["macos", "linux-only", "gpu", "tree-write", "local-only", "no-handoff"]
@@ -232,14 +220,13 @@ class Identity:
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
-    # The one field that says whether the caller asked for a machine; the queue infers nothing else (List 2760).
-    asked: AskedMachines | NoAskedMachine = field(default=NO_ASKED_MACHINE, kw_only=True)
     # What the step needs, as the code of the step says it; the queue reads no fact from a route or argv (List 2760).
     facts: tuple[StepFactWord, ...] = field(default=(), kw_only=True)
     reservation: ParentReservation | NoParentReservation = field(default=NO_PARENT_RESERVATION, kw_only=True)
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
+    run_kind: placement.RunKind = field(default_factory=lambda: placement.STANDARD_RUN, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -473,42 +460,26 @@ class MachinePermissionRequest(CallerCode):
     words: str
 
 
-@dataclass(frozen=True)
-class MachineRefusalRequest(CallerCode):
-    """A producer refuses the machine that the waiting runs of one staff member ask for (List 2760)."""
-    request_id: str
-    member: str
-    words: str
-
-
-# The resource of a run that waits for its producer's answer to a machine ask (List 2760).
-PRODUCER_RESOURCE = "producer"
-
-
-@dataclass(frozen=True)
-class MachineAsk:
-    """A run that asks for a machine waits for its producer's answer: allow-machine or refuse-machine (List 2760).
-
-    The queue sends the producer one urgent message per ask. A run that ends takes its ask away.
-    """
-    episode: str
-    member_id: str
-    member: str
-    producer: str
-    machines: tuple[str, ...]
-    command: tuple[str, ...]
-    owner: RunIdentity
-    asked_at: float
-
-    def line(self) -> str:
-        """The wait line in nate's words (bob's answer 5)."""
-        return f"{self.member} asks for a machine: {', '.join(self.machines)}. Waits for producer {self.producer}."
 
 
 @dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
+    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602).
+
+    `run` is the verify run that asks; a run that was in line at the grant gets no pin (L3152).
+    """
     request_id: str
+    run: RunIdentity | NoRun = field(default=NO_RUN, kw_only=True)
+
+
+def parse_run_identity(value: str) -> RunIdentity | NoRun:
+    """Parse the run identity (BUILDLOG_RUN: pid and start time) at the client boundary."""
+    if sys.platform == "darwin":
+        return NO_RUN
+    pid, separator, start = value.partition(":")
+    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
+        return RunIdentity(int(pid), start)
+    return NO_RUN
 
 
 @dataclass(frozen=True)
@@ -516,6 +487,11 @@ class MachinePermission:
     """A producer pins one run of a staff member to one machine (List 2602).
 
     The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
+    A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
+    `pinned` names the run that the permission pinned before its assignment: it keeps the permission past `until`.
+    `member_id` is the holder (the unit of a worker). `named_id` is the staff member that the producer named.
+    A permission that names a worker covers only that worker; one that names its holder covers the holder's workers (L3152).
+    An empty `named_id` is a permission saved before L3152, and it covers the holder's workers.
     """
     member_id: str
     member: str
@@ -524,6 +500,9 @@ class MachinePermission:
     words: str
     until: float
     run: RunIdentity | NoRun = NO_RUN
+    older: tuple[str, ...] = ()
+    pinned: RunIdentity | NoRun = NO_RUN
+    named_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -562,6 +541,7 @@ class QueueMoved:
     line: records.QueueMoveLine
     old_place: int
     new_place: int
+    notice: str = ""
 
 
 @dataclass(frozen=True)
@@ -681,20 +661,13 @@ REPLACED_REASON = "a newer run of this unit took its place"
 # A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
 WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
-# nate via bob, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
+# nate via the producer, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
 NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can authorize a named machine."
 
 
 @dataclass(frozen=True)
 class Ok:
     """The reply confirms that the request succeeded."""
-
-
-@dataclass(frozen=True)
-class MachineRefused:
-    """The reply names the member and the count of waiting runs that the refusal ends."""
-    member: str
-    runs: int
 
 
 @dataclass(frozen=True)
@@ -900,9 +873,6 @@ class PlacementResourceWait:
     aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
 
 
-MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
-
-
 @dataclass(frozen=True)
 class PlacementWait:
     """The wait holds candidate eligibility, queue position, and provider diagnostics."""
@@ -960,12 +930,12 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | MachinePermissionRequest | MachineRefusalRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
+           | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
 Reply = (VerifyRunSlotWaiting
-         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachineRefused | MachinePin | BuildHistoryReply
+         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachinePin | BuildHistoryReply
          | PlacementWait | Assignment | LocalPlacementGranted | FirstAuthorization | DispatchStatus | PlacementStatusReply
          | QueueMoved | QueueMoveConflict)
 
@@ -978,7 +948,7 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
-    "machine_permission": MachinePermissionRequest, "machine_refusal": MachineRefusalRequest,
+    "machine_permission": MachinePermissionRequest,
     "machine_pin": MachinePinRequest,
     "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
@@ -992,7 +962,7 @@ REPLY_TYPES: dict[str, type] = {
     "wait": Wait, "runner_admitted": RunnerAdmitted, "admitted": Admitted, "launch_admitted": LaunchAdmitted,
     "queue_moved": QueueMoved, "queue_move_conflict": QueueMoveConflict,
     "build_history": BuildHistoryReply, "refused": Refused, "ok": Ok,
-    "machine_permission_granted": MachinePermissionGranted, "machine_refused": MachineRefused,
+    "machine_permission_granted": MachinePermissionGranted,
     "machine_pin": MachinePin,
     "placement_wait": PlacementWait, "assignment": Assignment,
     "first_authorization": FirstAuthorization, "dispatch_status": DispatchStatus,
@@ -1058,6 +1028,10 @@ def _write_wire_record(value: object) -> object:
         del record["gate_targets"]
     if "item" in record and record["item"] is None:
         del record["item"]
+    if record.get("kind") == "Identity" and record.get("run_kind") == {"kind": "StandardRun"}:
+        del record["run_kind"]
+    if record.get("kind") == "QueueMoved" and record.get("notice") == "":
+        del record["notice"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:

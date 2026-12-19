@@ -27,7 +27,7 @@ from html import escape
 from math import inf
 from pathlib import Path
 from statistics import median
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, overload
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
@@ -281,6 +281,7 @@ class RegionalImageRead(TypedDict):
     read_at: int
     images: list[StoredImage]
     error: str
+    notice_error: NotRequired[str]
 
 
 SNAPSHOT_READS = {
@@ -422,7 +423,7 @@ def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.Spot
             name = (f'Spot placement score read ({request.scope.value}, {request.type_set.value}, '
                     f'{request.boxes} boxes, {", ".join(request.instance_types)}) in {", ".join(sorted(request.regions))}')
             _ = observed_reads.setdefault(
-                name, read_failure(AwsUnavailable(reading.reason), PLACEMENT_SCORE_ACTION).detail()
+                name, read_failure(AwsUnavailable(reading.reason), PLACEMENT_SCORE_ACTION).notice_detail()
                 if isinstance(reading, ledger.SpotPlacementFailure) else None)
 
     regions_with_zones = {place.region for place in locations if isinstance(place, ledger.SpotPlacementZone)}
@@ -782,7 +783,7 @@ def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str
                 if isinstance(reading, quota_requests.QuotaRequest | quota_requests.NoQuotaRequest):
                     observed_reads[name] = None
                 elif (failure := quota_history_failure(reading)) is not None:
-                    observed_reads[name] = failure.detail()
+                    observed_reads[name] = failure.notice_detail()
         if (isinstance(request, quota_requests.QuotaRequest)
                 and request.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES
                 and request.status is not quota_requests.QuotaRequestStatus.UNKNOWN):
@@ -793,10 +794,13 @@ def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str
 GATE_SWITCH_ON = aws_config.AwsOn()
 
 
-def snapshot_failure_detail(failure: aws_target.SnapshotFailure) -> tuple[str, str]:
+def snapshot_failure_detail(failure: aws_target.SnapshotFailure) -> tuple[str, ReadFailure]:
     label, action = SNAPSHOT_READS.get(failure.read, ('AWS snapshot', ''))
-    detail = read_failure(AwsUnavailable(f'{failure.reason}\n{failure.error}'), action).detail()
-    return label, detail
+    diagnostic = read_failure(AwsUnavailable(f'{failure.reason}\n{failure.error}'), action)
+    if failure.error in ('OSError', 'ValueError', 'KeyError', 'TypeError', 'ArithmeticError', 'SubprocessError',
+                         'TimeoutExpired', 'CalledProcessError', 'FileNotFoundError', 'PermissionError'):
+        diagnostic = replace(diagnostic, diagnostic=failure.error)
+    return label, diagnostic
 
 
 def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
@@ -808,7 +812,8 @@ def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
             continue
         failure = read.failure
         if failure is not None:
-            label, detail = snapshot_failure_detail(failure)
+            label, diagnostic = snapshot_failure_detail(failure)
+            detail = diagnostic.detail()
             stamp = datetime.fromtimestamp(failure.at, UTC).isoformat()
             text = f'{read.region}: {label} read failed: {detail}. Last failure at {stamp}.'
             if read.age_s is not None:
@@ -816,7 +821,7 @@ def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
             errors[read.region] = text
             statuses[read.region] = f'read failed: {detail}'
             if observed_reads is not None:
-                observed_reads[f'{label} read in {read.region}'] = detail
+                observed_reads[f'{label} read in {read.region}'] = diagnostic.notice_detail()
         elif read.stale:
             statuses[read.region] = 'old'
         if observed_reads is not None:
@@ -1122,9 +1127,10 @@ def _read_image_region(api: AwsCli, scope: ImageScope, tag: str, now: int) -> Re
                          'size_bytes': sum(sizes[snapshot] for snapshot in snapshots[image])})
         return {'region': scope.region, 'read_at': now, 'images': rows, 'error': ''}
     except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        detail = read_failure(error, action).detail()
-        print(f'aws_page: {scope.region}: image storage read failed: {detail}', file=sys.stderr)
-        return {'region': scope.region, 'read_at': now, 'images': [], 'error': detail}
+        failure = read_failure(error, action)
+        print(f'aws_page: {scope.region}: image storage read failed: {failure.notice_detail()}', file=sys.stderr)
+        return {'region': scope.region, 'read_at': now, 'images': [], 'error': failure.detail(),
+                'notice_error': failure.notice_detail()}
 
 
 def _cached_image_reads(path: Path, signature: str, now: int) -> dict[str, RegionalImageRead]:
@@ -1252,7 +1258,7 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
             for read in workers.map(partial(_read_image_region, api, tag=tag, now=now), missing):
                 cached[read['region']] = read
                 if observed_reads is not None:
-                    observed_reads[f"Image storage read in {read['region']}"] = read['error'] or None
+                    observed_reads[f"Image storage read in {read['region']}"] = read.get('notice_error')
         try:
             saved = [read for read in cached.values() if not read['error']]
             write_text_atomic(path, json.dumps({'signature': signature, 'readings': saved}) + '\n')
@@ -1263,9 +1269,22 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
     return _image_storage_data(directory, at, now, scopes, readings)
 
 
+@overload
 def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
-            image_api: AwsCli | None = None, force_image_read: bool = False) -> Path:
-    """Write the page with the tables of the local snapshot and run ledger."""
+            image_api: AwsCli | None = None, force_image_read: bool = False,
+            notice_sender: aws_reads.NoticeSender | None = None, return_images: Literal[False] = False) -> Path: ...
+
+
+@overload
+def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
+            image_api: AwsCli, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None,
+            return_images: Literal[True]) -> ImageStorageData: ...
+
+
+def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
+            image_api: AwsCli | None = None, force_image_read: bool = False,
+            notice_sender: aws_reads.NoticeSender | None = None, return_images: bool = False) -> Path | ImageStorageData:
+    """Write the page and return its path or the inventory from this publication."""
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder / '.aws-page.lock'):
@@ -1273,11 +1292,15 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
         gate_configuration = cloud_gate.settings()
         journal = ledger.GateSpendingReader(directory).read_page_launch_history()
         with machines.use_configuration(gate_configuration), ledger.page_ledger_reads(directory):
-            page_path = _publish(directory, at, folder, configuration, gate_configuration, journal,
-                                 settings_path, image_api, force_image_read)
+            data = _publish(directory, at, folder, configuration, gate_configuration, journal,
+                            settings_path, image_api, force_image_read, private_notices=notice_sender is None)
     if image_api is not None and not force_image_read:
-        aws_reads.deliver(directory, configuration)
-    return page_path
+        aws_reads.deliver(directory, configuration, notice_sender=notice_sender)
+    if return_images:
+        if 'image_storage' not in data:
+            raise ValueError('The AWS page has no image inventory.')
+        return data['image_storage']
+    return folder / PAGE_NAME
 
 
 def _read_spend(settings_path: Path, directory: Path, now: int, today: str, journal: ledger.GateLaunchHistory
@@ -1292,7 +1315,7 @@ def _read_spend(settings_path: Path, directory: Path, now: int, today: str, jour
 
 def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, gate_configuration: conf.ConfigRead,
              journal: ledger.GateLaunchHistory, settings_path: Path | None, image_api: AwsCli | None,
-             force_image_read: bool) -> Path:
+             force_image_read: bool, *, private_notices: bool) -> PageData:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
@@ -1349,21 +1372,33 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
     page_path = folder / PAGE_NAME
     write_text_atomic(page_path, page, new_file_mode=0o644)
     if observed_reads is not None:
-        aws_reads.record(directory, observed_reads)
-    return page_path
+        aws_reads.record(directory, observed_reads, private=private_notices)
+    return data
 
 
-def publish_configured(*, force_image_read: bool = False) -> int:
+def publish_configured(*, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None) -> int:
     """Publish the configured AWS page."""
+    directory, folder, settings_path, api = _publication_inputs()
+    _ = publish(directory, None, folder, settings_path=settings_path, image_api=api,
+                force_image_read=force_image_read, notice_sender=notice_sender)
+    return 0
+
+
+def read_images_now() -> ImageStorageData:
+    """Return the inventory from this publication, even if another writer replaces the page."""
+    directory, folder, settings_path, api = _publication_inputs()
+    return publish(directory, None, folder, settings_path=settings_path, image_api=api,
+                   force_image_read=True, notice_sender=aws_reads.send_notice, return_images=True)
+
+
+def _publication_inputs() -> tuple[Path, Path, Path, AwsCli]:
     from scripts.build_targets.target_config import ssh_target_state_directory
 
     folder = output_folder()
     settings_path = conf.path('aws_target')
     api = aws_target.scaler_snapshot_api(conf.read(settings_path), admin_secrets.credentials_file(),
                                          execute_command, single_attempt=True)
-    _ = publish(ssh_target_state_directory('aws'), None, folder, settings_path=settings_path,
-                image_api=api, force_image_read=force_image_read)
-    return 0
+    return ssh_target_state_directory('aws'), folder, settings_path, api
 
 
 def page_url() -> str:
@@ -1378,15 +1413,17 @@ def page_url() -> str:
 class Arguments(argparse.Namespace):
     command: str = 'link'
     quiet: bool = False
+    notice_route: Literal['private', 'live'] = 'private'
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Publish the AWS page, or print its link.')
     _ = parser.add_argument('command', choices=('publish', 'link'))
     _ = parser.add_argument('--quiet', action='store_true', help='Publish without printing the link.')
+    _ = parser.add_argument('--notice-route', choices=('private', 'live'), default='private')
     args = parser.parse_args(argv, namespace=Arguments())
     if args.command == 'publish':
-        status = publish_configured()
+        status = publish_configured(notice_sender=aws_reads.send_notice if args.notice_route == 'live' else None)
         if status or args.quiet:
             return status
     print(page_url())

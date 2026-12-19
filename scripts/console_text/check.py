@@ -94,9 +94,21 @@ def _check_visible_text(content: str, failures: list[review.RuleFailure]) -> Non
         visible = pattern.sub(" ", visible)
 
 
-def fast_check(text: str, kind: Kind) -> tuple[review.RuleFailure, ...]:
+_CAPTION_HISTORY = re.compile(
+    r"\b(?:(?:item|list|l)[ \t]*(?P<number>[0-9]+)|l[0-9]+[a-z][a-z0-9]*"
+    + r"|merge|on[ \t]+main|branch|commit|tip|gate|phase|whole-item)\b", re.I
+)
+_CAPTION_RULE = "picture-without-history"
+
+
+def fast_check(text: str, kind: Kind, *, list_item: str | None = None) -> tuple[review.RuleFailure, ...]:
     """Return failed patterns with quotes. Put the question title in the first block."""
     failures = _length_failures(text, kind)
+    if kind == "image caption":
+        for match in _CAPTION_HISTORY.finditer(text):
+            number = match["number"]
+            if number is None or f"L{number}" != list_item:
+                failures.append(review.RuleFailure(_CAPTION_RULE, match[0]))
     command_allowed = used_command = shell_fence = False
     for line in text.splitlines():
         content = _ITEM.sub("", line.strip(), count=1)
@@ -186,13 +198,11 @@ def clear_refusal(key: review.QuestionKey) -> None:
         print(f"Could not clear the text review refusal. {error}", file=sys.stderr)
 
 
-def clear_draft_field_refusals(draft: review.QuestionKey) -> None:
-    """Clear refusals for fields the caller omitted on the successful save."""
+def draft_field_refusals(draft: review.QuestionKey) -> list[review.QuestionKey]:
+    """Find all earlier refusals, including fields that the caller now omits."""
     folder = _refusal_path(draft).parent / "draft-fields" / draft.text
-    for marker in folder.glob("*"):
-        digest = marker.name
-        if re.fullmatch(r"[0-9a-f]{64}", digest):
-            clear_refusal(review.QuestionKey(draft.name, digest, request_key=digest, refusal_scope=draft.text))
+    return [review.QuestionKey(draft.name, marker.name, request_key=marker.name, refusal_scope=draft.text)
+            for marker in folder.glob("*") if re.fullmatch(r"[0-9a-f]{64}", marker.name) and marker.is_file()]
 
 
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
@@ -211,8 +221,8 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
     return result
 
 
-def _draft_failures(draft: review.ConsoleDraft, kind: Kind) -> tuple[review.RuleFailure, ...]:
-    failures = fast_check(draft.text, kind)
+def _draft_failures(draft: review.ConsoleDraft, kind: Kind, list_item: str | None) -> tuple[review.RuleFailure, ...]:
+    failures = fast_check(draft.text, kind, list_item=list_item)
     if draft.has_separate_title:
         failures += fast_check(draft.title, "list field")
     return failures
@@ -227,13 +237,15 @@ def _model_context(context: review.QuestionReview, draft: review.ConsoleDraft) -
 
 
 def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
-                 key: review.QuestionKey | None, *, runner: review.ProcessRunner | None = None
+                 key: review.QuestionKey | None, *, list_item: str | None = None, runner: review.ProcessRunner | None = None
                  ) -> review.QuestionOutcome:
-    if kind not in _FAST_ONLY and review.accept_approved_console_rewrite(context, draft):
+    failures = _draft_failures(draft, kind, list_item) if kind == "image caption" else ()
+    if not failures and kind not in _FAST_ONLY and review.accept_approved_console_rewrite(context, draft):
         if key is not None:
             clear_refusal(key)
         return review.QuestionAccepted(draft.text)
-    failures = _draft_failures(draft, kind)
+    if kind != "image caption":
+        failures = _draft_failures(draft, kind, list_item)
     if failures:
         outcome = review.QuestionReviewFailed(draft.text, (), failures, model_refusal=False)
         if key is not None:
@@ -269,7 +281,10 @@ type HeldDraft = review.QuestionReviewFailed | review.QuestionAwaitingFacts
 
 
 def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
-                   held: HeldDraft, prepare_rewrite: RewritePreparation, *, keep_title: bool) -> HeldDraft:
+                   held: HeldDraft, prepare_rewrite: RewritePreparation, *, keep_title: bool,
+                   list_item: str | None = None) -> HeldDraft:
+    if any(failure.rule == _CAPTION_RULE for failure in held.failures):
+        return held
     if kind in _FAST_ONLY or (isinstance(held, review.QuestionReviewFailed) and not held.failures):
         return held
     rewritten = review.rewrite_console_text(context, draft, held, keep_title=keep_title)
@@ -280,7 +295,7 @@ def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.Quest
             rewritten = prepare_rewrite(rewritten)
         except ValueError:
             return held
-    if rewritten == draft or _draft_failures(rewritten, kind):
+    if rewritten == draft or _draft_failures(rewritten, kind, list_item):
         return held
     if rewritten.has_separate_title != draft.has_separate_title:
         return held
@@ -307,7 +322,11 @@ def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: st
     rewrite = ""
     for held in held_drafts:
         findings.extend(held.questions if isinstance(held, review.QuestionAwaitingFacts) else held.details)
-        findings.extend(f"{failure.rule}: {failure.quote}" for failure in held.failures)
+        words = dict.fromkeys(failure.quote for failure in held.failures if failure.rule == _CAPTION_RULE)
+        if words:
+            quoted = ", ".join(f'"{word}"' for word in words)
+            findings.append(f"Replace {quoted} with what Nate does and sees on the screen.")
+        findings.extend(f"{failure.rule}: {failure.quote}" for failure in held.failures if failure.rule != _CAPTION_RULE)
         if isinstance(held, review.QuestionRewriteSuggested):
             rewrite = held.checked_rewrite.full_text
     message = "; ".join(findings)
@@ -322,7 +341,8 @@ def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: st
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",
             refusal: type[Exception] = ValueError, caption_layout: review.CaptionLayout | None = None,
-            prepare_rewrite: RewritePreparation = "as written", keep_title: bool = False) -> None:
+            prepare_rewrite: RewritePreparation = "as written", keep_title: bool = False,
+            list_item: str | None = None) -> None:
     """Refuse a failed draft. Use a sequence for separate fields that need only the fast check."""
     if isinstance(identity, str):
         key = key_for_identity(kind, identity) if identity else None
@@ -335,13 +355,13 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
         if not words.strip():
             continue
         draft = review.ConsoleDraft(words, title)
-        result = _check_draft(draft, kind, context, key)
+        result = _check_draft(draft, kind, context, key, list_item=list_item)
         if isinstance(result, (review.QuestionReviewFailed, review.QuestionAwaitingFacts)):
             held_drafts.append((draft, result))
     for index, (draft, held) in enumerate(held_drafts):
         if held.failures or isinstance(held, review.QuestionAwaitingFacts):
             held_drafts[index] = draft, _check_rewrite(draft, kind, context, held, prepare_rewrite,
-                                                       keep_title=keep_title)
+                                                       keep_title=keep_title, list_item=list_item)
             break
     message = format_console_refusal(tuple(held for _, held in held_drafts))
     if held_drafts:

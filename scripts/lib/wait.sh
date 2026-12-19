@@ -3,6 +3,7 @@
 # A tool that must wait replaces itself with this file (exec), so the waiting process keeps the
 # pid of the tool. The file uses bash builtins between checks. It starts a short process only
 # for --unit and --step. config/waits.conf wait_memory_limit_kb is its memory limit.
+# The waiter installs its stop traps before it parses arguments or opens the pause pipe.
 #
 # Usage: wait.sh --interval SECONDS [--pid PID] [--unit NAME] [--follow FILE] [--step COMMAND]
 #                [--on-stop COMMAND] [--finish COMMAND]
@@ -17,6 +18,17 @@
 # The --on-stop COMMAND gets WAIT_END "stopped <signal>". After a stop, the end stays "stopped <signal>".
 # With no --finish, the exit status is 0 after "ended", 128 plus the signal number after "stopped"
 # and the step status after "step".
+stop_requested="" pause_fd=""
+request_stop() {
+    [[ -n "$stop_requested" ]] || stop_requested="$1"
+    # The newline ends a timed read that Bash would continue after the trap.
+    if [[ -n "$pause_fd" ]]; then
+        printf '\n' >&"$pause_fd"
+    fi
+}
+trap 'request_stop INT' INT
+trap 'request_stop HUP' HUP
+trap 'request_stop TERM' TERM
 set -u
 
 interval="" pid="" unit="" follow="" step="" on_stop="" finish=""
@@ -40,18 +52,8 @@ if [[ -z "$interval" || -z "$pid$unit$step" ]]; then
 fi
 
 stopped=0
-stop_requested=""
 # read -t on a pipe with no data is a sleep with no process.
 exec {pause_fd}<> <(:)
-# Bash continues a read after a trap, so the trap writes a line to the pipe to end the pause.
-# The first signal names the stop. A later signal does not change it.
-request_stop() {
-    [[ -n "$stop_requested" ]] || stop_requested="$1"
-    printf '\n' >&"$pause_fd"
-}
-trap 'request_stop INT' INT
-trap 'request_stop HUP' HUP
-trap 'request_stop TERM' TERM
 
 follow_fd=""
 follow_rest=""

@@ -155,7 +155,8 @@ class UpkeepTests(unittest.TestCase):
                                  for path in nightly.glob("*.json")), 26)
 
             lookup.return_value = showrunners.ShowrunnerDiscovery([
-                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])
+                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock",
+                                         address="session:quiet", zone="", doc="")])
             job.upkeep()
         self.assertEqual(lookup.call_args_list, [call(), call()])
         self.assertEqual(owner.call_count, 2)
@@ -250,7 +251,7 @@ class UpkeepTests(unittest.TestCase):
                     for name, folder in folders.items()}
         _ = staff.set_hold(str(rows["paused"].id), staff.Paused("now", "user", "keep stopped"))
         _ = staff.set_hold(str(rows["exited"].id), staff.Exited("now", "user", "keep stopped"))
-        _ = write_registry(case.root / "configuration/models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
+        _ = write_registry(case.root / "configuration/models.conf", {'roles': {'producer': 'claude:opus:max'}})
         ready = False
         restores: list[str] = []
         attempts: list[str] = []
@@ -369,7 +370,13 @@ class UpkeepTests(unittest.TestCase):
             self.assertEqual(set(launches), {*before, rows["failed"].current_session})
             _ = errors.truncate(0)
             _ = errors.seek(0)
-            job.upkeep()
+            for name in ("alpha", "failed", "omega"):
+                _ = staff.set_home(rows[name].id, staff.SessionHome(case.root / ".claude3"))
+            with (patch.object(staff, "row_operation", wraps=staff.row_operation) as lock,
+                  patch.object(case.client, "scan_row_panes", wraps=case.client.scan_row_panes) as scan):
+                job.upkeep()
+                lock.assert_not_called()
+                scan.assert_not_called()
             self.assertEqual(attempts.count("omega"), 1)
             self.assertEqual(restores, ["agents"] * 3)
 

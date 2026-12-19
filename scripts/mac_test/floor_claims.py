@@ -50,6 +50,7 @@ MIRROR_RECORD = ".copy-record.json"
 MIRROR_SESSION = ".copy-session"
 MIRROR_METADATA = (MIRROR_SESSION, MIRROR_MARK, MIRROR_RECORD)
 MIRROR_REMOVAL_SUFFIX = ".copy-removing.json"
+FIXED_RECEIVE_RECEIPT = "COPIES_FIXED_RECEIVE_RECEIPT"
 MIRROR_LEASE_FDS = "COPIES_MIRROR_LEASE_FDS"
 DIAGNOSTIC_FIELD_CHARS = 240
 MIRROR_REFUSAL_KEY = "COPIES_MIRROR_REFUSAL_KEY"
@@ -367,7 +368,7 @@ def serve() -> int:
         names: set[str] = set()
         holders: dict[str, dict[str, str]] = {}
         held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
-            import_module("scripts.copies.copies").held_remote_mirrors)
+            import_module("scripts.copies.remote_copy_records").held_remote_mirrors)
         mirrors = [{"host": held.identity.host, "path": held.identity.path,
                     "session": claim_display_field(held.session)}
                    for held in held_remote_mirrors()]

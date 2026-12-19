@@ -24,7 +24,7 @@ from scripts.lib import build_folders, models_registry, folder_publication
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id
 
 OLD_PANE = "w1:p7"
 OLD_SESSION = staff.native_id(fixture_runtime_id("previous-dwight"))
@@ -101,7 +101,7 @@ def transfer_fixture(kind: Literal["claude", "codex"], settings: str) -> Generat
         case = world.case
         fixture = TransferFixture(world)
         case.set_test_accounts()
-        _ = write_registry(fixture.registry, {"producer_defaults": {"model": settings}}, update=True)
+        _ = write_registry(fixture.registry, {'roles': {'producer': settings}}, update=True)
         world.active = True
         world.environment = {"HERDR_SESSION": "agents", "HERDR_PANE_ID": world.pane,
                              "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME": str(world.home)}
@@ -222,8 +222,6 @@ class ProducerTransferTests(unittest.TestCase):
         for kind, settings in cases:
             with self.subTest(to=kind), transfer_fixture(kind, settings) as fixture:
                 world = fixture.world
-                other = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
-                _ = write_registry(fixture.registry, {"roles": {"producer.dwight.model": other}}, update=True)
                 if kind == "claude":
                     row = fixture.producer()
                 else:
@@ -267,7 +265,7 @@ class ProducerTransferTests(unittest.TestCase):
                 world = fixture.world
                 name = f"i1716-{uuid4().hex[:8]}-5-producer"
                 row = fixture.producer(name=name)
-                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}.model": profile}}, update=True)
+                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}": profile}}, update=True)
                 world.arguments.append(arguments)
                 catalog = claude_catalog_environment(world.home, {"opus": "claude-opus-4-6"}) if kind == "claude" else {}
                 configuration = models_registry.launch_snapshot()
@@ -319,13 +317,13 @@ class ProducerTransferTests(unittest.TestCase):
                   transfer_fixture("claude", "claude:opus:high") as fixture):
                 name = f"i1716-{uuid4().hex[:8]}-5-producer"
                 _ = fixture.producer(name=name)
-                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}}, update=True)
+                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}": "claude:opus:high"}}, update=True)
                 world = fixture.world
                 world.arguments.append(["--model", "opus", "--effort", "high"])
                 catalog = claude_catalog_environment(world.home, {"opus": "claude-opus-4-6"})
                 environment = models_registry.launch_snapshot().environment(catalog)
                 if stale_revision:
-                    _ = write_registry(fixture.registry, {"producer_defaults": {"model": "claude:sonnet:high"}},
+                    _ = write_registry(fixture.registry, {'roles': {'producer': 'claude:sonnet:high'}},
                                        update=True)
                 before = fixture.state()
                 with (patch.dict(os.environ, environment),
@@ -367,6 +365,7 @@ class ProducerTransferTests(unittest.TestCase):
 
     def test_transfer_refuses_the_reserved_suffix_before_stopping_the_producer(self) -> None:
         with transfer_fixture("claude", "claude:opus:high") as fixture:
+            _ = fixture_list_producer()
             name = "dwight-unit"
             _ = staff.rename(fixture.producer().id, name)
             before = fixture.state()

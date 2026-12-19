@@ -70,6 +70,10 @@ class GateControllerStopFailed(SliceStopFailed):
     """The stop could not confirm the end of a gate controller."""
 
 
+class GateControllerOutsideRunSlice(GateControllerStopFailed):
+    """The caller cannot start a controller for a different run slice."""
+
+
 class GateControllerBusy(GateControllerStopFailed):
     """Another caller holds the controller submission lock."""
 
@@ -150,6 +154,11 @@ def _cgroup_path(pid: int) -> Path:
         if line.startswith(b"0::"):
             return Path(os.fsdecode(line[3:]))
     raise FileNotFoundError("the process has no cgroup v2 entry")
+
+
+def cgroup_path(pid: int) -> Path:
+    """Read the cgroup v2 path for a process."""
+    return _cgroup_path(pid)
 
 
 def _directory_identity(unit: str, path: Path, directory: int) -> RunSliceIdentity:
@@ -305,8 +314,8 @@ class GateController:
         slice_name = os.environ.get(DETACHED_SLICE_ENV, "")
         if slice_name:
             if not any(parent.name == slice_name and _is_run_slice_path(parent)
-                       for parent in _cgroup_path(os.getpid()).parents):
-                raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
+                       for parent in cgroup_path(os.getpid()).parents):
+                raise GateControllerOutsideRunSlice(f"{unit}: the caller is outside its run slice")
         controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name)
         atomic_file.write_text_atomic(controller.record, json.dumps({
             "unit": unit, "timeout": timeout, "folder": str(folder), "slice": slice_name,
@@ -338,6 +347,10 @@ class GateController:
     @property
     def description(self) -> str:
         return f"Gate controller {self.record.stem}"
+
+    @property
+    def log_path(self) -> Path:
+        return self.record.with_suffix(".log")
 
     def _forget_index(self) -> None:
         if self.slice_name:
@@ -482,8 +495,9 @@ class GateController:
                 return
         except (OSError, subprocess.SubprocessError) as error:
             raise GateControllerStopFailed(f"{self.unit}: {error}") from error
+        log_path = f" Read {self.log_path}." if self.unit.startswith("cloud-gate-") else ""
         raise GateControllerCleanupUnconfirmed(
-            "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.")
+            "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.{log_path}")
 
 
 def start_gate_controller() -> bool:
@@ -561,7 +575,7 @@ def command_slice(pid: int, scope: ScopeUnit) -> RunSliceIdentity:
     """Identify the run slice while the launcher is in its command scope."""
     if sys.platform != "linux":
         raise SliceStopFailed("run slices require Linux")
-    path = _cgroup_path(pid)
+    path = cgroup_path(pid)
     if (path.name != scope.unit or path.suffix != ".scope" or path.parent.name != scope.slice
             or not _is_run_slice_path(path.parent)):
         raise ValueError("the command did not enter its dedicated slice")
@@ -753,7 +767,7 @@ def _cgroup_processes(directory: int) -> set[ProcessLifetime]:
 
 def _in_slice(process: ProcessLifetime, scope: RunSliceIdentity) -> bool:
     with suppress(FileNotFoundError, ProcessLookupError):
-        path = _cgroup_path(process.pid)
+        path = cgroup_path(process.pid)
         return path.is_relative_to(scope["path"])
     return False
 

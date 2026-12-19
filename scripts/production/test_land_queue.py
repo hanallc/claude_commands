@@ -11,12 +11,16 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.build_targets import target_config
+from scripts.build_targets.exempt_test_support import EXEMPT_ROW
+from scripts.production import list_records
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import LauncherHangGuard
@@ -24,9 +28,10 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.production import (
     land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, production_doc, staff, the_list, unit_phases,
 )
-from scripts.production.land_queue import BlockingCause, ListDestination
+from scripts.production.land_queue import BlockingCause
+from scripts.production.list_destination import ListDestination
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
-from scripts.production.staff_rows_test_support import OTHER, RUNNER
+from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.production.staff_test_support import isolated_staff_file
 from zoneinfo import ZoneInfo
 
@@ -59,6 +64,7 @@ class LandQueueTests(unittest.TestCase):
         _ = self.enterContext(patch.object(land_queue, "send_merge_wake", side_effect=self._record_wake))
         self.merge_units = {}
         self.wake_keys = []
+        _ = self.enterContext(patch.object(target_config, "lane_exempt_staff", return_value=""))
         _ = self.enterContext(patch.object(land_queue, "merge_unit_of", side_effect=self._merge_unit_of))
         _ = self.enterContext(patch.object(staff, "caller_identity", return_value=""))
 
@@ -91,9 +97,9 @@ class LandQueueTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, settings))
         self.enterContext(isolated_staff_file(staff_file, settings))
 
-    def _blocker(self, title: str) -> the_list.ListItem:
+    def _blocker(self, title: str) -> list_records.ListItem:
         return the_list.add(OTHER.id, title, owner=RUNNER.id, source="test",
-                            changes={"item_type": the_list.ItemType.BUG, "tags": (the_list.Tag("merge blocking"),)})
+                            changes={"item_type": list_records.ItemType.BUG, "tags": (list_records.Tag("merge blocking"),)})
 
     def _add_approved_legacy(self, label: str, commit: str, *options: str) -> None:
         self.assertEqual(self.run_line("add", label, "--commit", commit, *options), (0, "", ""))
@@ -183,9 +189,9 @@ class LandQueueTests(unittest.TestCase):
         self._private_list()
         item = self._blocker("Main fails a test")
         former = staff.StaffId("former-keeper")
-        former_folder = the_list.folder(former)
+        former_folder = list_records.folder(former)
         former_folder.mkdir(parents=True)
-        _ = (the_list.folder(OTHER.id) / f"{item.id}.md").rename(former_folder / f"{item.id}.md")
+        _ = (list_records.folder(OTHER.id) / f"{item.id}.md").rename(former_folder / f"{item.id}.md")
 
         self._add_approved("builds ordinary", "a" * 40, item="L2")
         self._add_approved("builds fix", "b" * 40, item=item.id)
@@ -208,6 +214,29 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(words[4:], [*shlex.split(self._invocation("builds fix", "c" * 40, red.id)), "--bump"])
         self.assertEqual(list(self._rows()), ["urgent l1", "builds ordinary"])
 
+    def test_take_bump_reports_a_damaged_bare_list_id(self) -> None:
+        self._private_list()
+        self._add_approved("builds fix", "c" * 40, item="L1")
+        self.assertEqual(self._rows()["builds fix"].get("item"), "L1")
+        red = self._blocker("Main fails a test")
+        path = list_records.folder(OTHER.id) / f"{red.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(b"missing frontmatter")
+        before = self._rows()
+
+        status, output, error = self.run_line("take-bump")
+
+        self.assertEqual(self._rows(), before)
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn(red.id, error)
+        self.assertIn("missing frontmatter", error)
+        _ = path.write_bytes(original)
+        unrelated = self._blocker("Another test fails")
+        _ = (path.parent / f"{unrelated.id}.md").write_bytes(b"missing frontmatter")
+        status, output, error = self.run_line("take-bump")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("c" * 40, output)
+
     def test_a_closed_blocking_item_makes_no_red_fix(self) -> None:
         self._private_list()
         red = self._blocker("Main fails a test")
@@ -217,7 +246,7 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(land_queue.take_bump(), "")
         self.assertEqual(list(self._rows()), ["builds fix"])
 
-    def _held_behind_a_red_fix(self) -> tuple[the_list.ListItem, the_list.ListItem]:
+    def _held_behind_a_red_fix(self) -> tuple[list_records.ListItem, list_records.ListItem]:
         """Hold one row on a main-red item and one on another item; claim the red fix as a bump."""
         self._private_list()
         red = self._blocker("Main fails a test")
@@ -239,7 +268,7 @@ class LandQueueTests(unittest.TestCase):
         rows = self._rows()
         self.assertEqual(rows["builds held"].get("held_on"), [])
         self.assertEqual(rows["builds other"].get("held_on"), [f"{OTHER.id}/{other.id}"])
-        self.assertIsNot(the_list.load(OTHER.id, red.id).state, the_list.ItemState.CLOSED)
+        self.assertIsNot(list_records.load(OTHER.id, red.id).state, list_records.ItemState.CLOSED)
         self.assertEqual(land_queue.release_red_fix_holds("c" * 40), "")
 
     def test_a_gate_of_another_commit_keeps_the_holds(self) -> None:
@@ -270,10 +299,10 @@ class LandQueueTests(unittest.TestCase):
     def test_a_closed_copy_does_not_release_a_row_held_on_the_open_item(self) -> None:
         self._private_list()
         item = self._blocker("Main fails a test")
-        original = the_list.folder(OTHER.id) / f"{item.id}.md"
+        original = list_records.folder(OTHER.id) / f"{item.id}.md"
         open_contents = original.read_bytes()
         _ = the_list.close(OTHER.id, item.id, "The test passes.", source="test")
-        former_folder = the_list.folder(staff.StaffId("former-keeper"))
+        former_folder = list_records.folder(staff.StaffId("former-keeper"))
         former_folder.mkdir(parents=True)
         _ = (former_folder / original.name).write_bytes(original.read_bytes())
         _ = original.write_bytes(open_contents)
@@ -289,7 +318,7 @@ class LandQueueTests(unittest.TestCase):
         self._private_list()
         item = self._blocker("Main fails a test")
         unrelated = self._blocker("Main fails another test")
-        _ = (the_list.folder(OTHER.id) / f"{unrelated.id}.md").write_bytes(b"\xff")
+        _ = (list_records.folder(OTHER.id) / f"{unrelated.id}.md").write_bytes(b"\xff")
 
         self._add_approved("builds held", "a" * 40)
         self._add_approved("builds ready", "b" * 40)
@@ -370,7 +399,7 @@ class LandQueueTests(unittest.TestCase):
                                           group_id="second", log=second_log)
 
         calls: list[tuple[str, Path, str, BlockingCause]] = []
-        records: dict[BlockingCause, the_list.ListItem] = {}
+        records: dict[BlockingCause, list_records.ListItem] = {}
 
         def file(failed_module: str, saved_log: Path, saved_group: str, cause: BlockingCause) -> land_queue.FiledBlockingItem:
             calls.append((failed_module, saved_log, saved_group, cause))
@@ -676,25 +705,50 @@ class LandQueueTests(unittest.TestCase):
         return (f"merge line: {reason}. Rows wait for {destination}. "
                 + "If no group of yours runs, run take-bump, then claim-group.")
 
-    def test_an_added_row_wakes_the_merge_unit_of_its_destination(self) -> None:
-        """sdlc Dec 13: a row added while another group runs waited 90 minutes for a message."""
+    def _line_unit(self) -> staff.StaffRow:
         self._private_list()
-        self.merge_units.update({"example": RUNNER})
-        self.assertEqual(self.run_line("add", *self._row_args("unit-1 l1", "1" * 40)), (0, "", ""))
-        self.assertEqual(self.wakes, [(RUNNER.id, self._wake("row unit-1 l1 added", "example"))])
+        owner = replace(RUNNER, name="linus")
+        unit = replace(EXEMPT_ROW, name="natemerge", parent=staff.ReportsTo(owner.id), unit_type=staff.UnitDetails("merge"))
+        other = replace(OWNER, name="cargo-liner-merges", unit_type=staff.UnitDetails("merge"))
+        self.merge_units.update({"linus": unit, "cargo-liner": other})
+        _ = (self.root / "staff.json").write_text(
+            json.dumps({"schema": 1, "rows": [row.to_json() for row in (OTHER, owner, unit)]}), encoding="utf-8")
+        _ = self.enterContext(patch.object(target_config, "lane_exempt_staff", return_value=unit.name))
+        return unit
 
-    def test_a_group_end_wakes_the_merge_unit_of_another_destination(self) -> None:
-        """sdlc Dec 13: the end of one unit's group woke only that unit; rows of another unit waited."""
-        self._private_list()
-        self.merge_units.update({"example": RUNNER, "different": OTHER})
-        self._add_approved("unit-1 l1", "1" * 40, destination="example")
-        self._add_approved("other-production l1", "a" * 40, destination="different")
-        claim = land_queue.claim_group(destination=("different", "production"),
-                                       requested=(land_queue.BatchCommit("other-production", "l1", "a" * 40),))
-        assert claim is not None
+    def test_each_destination_wakes_the_line_unit_once_on_add(self) -> None:
+        unit = self._line_unit()
+        for index, destination in enumerate(("cargo-liner", "linus"), 1):
+            label = f"unit-{index} l1"
+            self.wakes.clear()
+            args = self._row_args(label, str(index) * 40, destination=destination)
+            self.assertEqual(self.run_line("add", *args), (0, "", ""))
+            self.assertEqual(self.wakes, [(unit.id, self._wake(f"row {label} added", destination))])
+
+    def test_a_group_end_wakes_the_line_unit_once_for_all_other_destinations(self) -> None:
+        unit = self._line_unit()
+        self._add_approved("unit-1 l1", "1" * 40, destination="cargo-liner")
+        claim = self._claim()
+        self._add_approved("unit-2 l1", "2" * 40, destination="linus")
+        self._add_approved("unit-3 l1", "3" * 40, destination="different")
         self.wakes.clear()
         self._finish_claim(claim.group_id)
-        self.assertEqual(self.wakes, [(RUNNER.id, self._wake(f"group {claim.group_id} ended", "example"))])
+        self.assertEqual(self.wakes, [(unit.id, self._wake(f"group {claim.group_id} ended", "different, linus"))])
+
+    def test_a_waiting_cargo_row_wakes_the_line_unit_when_another_group_ends(self) -> None:
+        unit = self._line_unit()
+        self._add_approved("unit-1 l1", "1" * 40, destination="different")
+        claim = self._claim()
+        self._add_approved("unit-2 l1", "2" * 40, destination="cargo-liner")
+        self.wakes.clear()
+        self._finish_claim(claim.group_id)
+        self.assertEqual(self.wakes, [(unit.id, self._wake(f"group {claim.group_id} ended", "cargo-liner"))])
+
+    def test_the_line_unit_does_not_wake_itself(self) -> None:
+        unit = self._line_unit()
+        with patch.object(staff, "caller_identity", return_value=str(unit.current_session)):
+            self._add_approved("unit-1 l1", "1" * 40, destination="cargo-liner")
+        self.assertEqual(self.wakes, [])
 
     def test_a_publish_wakes_the_merge_unit_of_the_destination_with_its_own_key(self) -> None:
         """List 2467, Dec 14: a group published to cargo-liner-merges-integration; its merge unit heard nothing."""
@@ -710,8 +764,8 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.wakes, [])
 
     def test_a_group_end_does_not_wake_the_merge_unit_of_the_group(self) -> None:
-        self._private_list()
-        self.merge_units.update({"example": RUNNER, "different": RUNNER})
+        unit = self._line_unit()
+        self.merge_units.update({"example": unit, "different": unit})
         self._add_approved("unit-1 l1", "1" * 40, destination="example")
         self._add_approved("other-production l1", "a" * 40, destination="different")
         claim = land_queue.claim_group(destination=("different", "production"),

@@ -28,6 +28,26 @@ The For you page shows the three sentences above Clear.
 When the action names a tab, the page shows its name above the command.
 Older actions without the three sentences show their reason.
 
+### Who requested the action
+
+`ForYouRow.__post_init__` resolves the sender and item for actions, refusal questions, rebuilds and Go requests.
+The page shares one staff snapshot and producer map. Count reads skip the producer map.
+`for_you_page.card` adds the same sender, item and time block after each layout builds its controls.
+
+Each card shows the requester above **Requested**. This includes refusal questions and Go requests.
+The console resolves a staff ID, a session ID or a unique name against staff records.
+
+- A producer request shows the producer.
+- A showrunner request shows the showrunner and producer.
+- A unit request shows the unit, showrunner and producer. A worker request starts at its unit.
+
+The unit’s producer mapping takes priority over the showrunner’s mapping.
+For a service or an unknown requester, **Requester** shows the saved name or **Not recorded**.
+The **Item** number opens the linked Studio item in a dialog.
+Studio shows open Go requests in its Go box. The sender line includes the mapped producer. The item link opens the request’s item.
+
+### Filing an action
+
 The filer prints the action key and the For you page URL.
 The filer never executes the stored command.
 The filer uses the requester and dedupe key to find an open action.
@@ -36,15 +56,22 @@ The filer updates a changed card and keeps its key, requester, and creation time
 An identical request keeps the existing record.
 
 The refusal scan runs every minute on natedev.
-It sends one message per refusal to the unit and its showrunner.
-The message gives the command, the permission check reason, the refusal ID, and the commands for the unit.
+It sends a notice to the unit and its showrunner for each new refusal.
+If the permission check refuses a response to the unit's pending refusal, the scan keeps the denial with the original refusal.
+It records the time, tool, command and reason. It sends no further notices or reminders for that refusal.
+Leave the card open for review. Do nothing more.
+One hour after the first notice, the scan checks whether the unit recorded a resume or filed a question.
+If the unit made no response attempt, the scan sends one reminder to the unit and its showrunner.
+For older notices without a time, the hour starts at the first scan after the update.
+Only the unit can file the question for Nate.
+Both messages give the command, the reason for the refusal, the refusal ID, and the commands for the unit.
 A Tool line names the tool when it is not Bash.
 A cut line follows the command when the command is cut.
 The scan releases its locks before it sends messages.
 The stall watch also reports unresolved permission stops through its existing report.
 
-Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
-The unit uses `resumed <refusal-id>` when work continues.
+Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
+The unit uses `resumed <refusal-id>` when work continued without the refused action.
 This closes each open card that has that refusal ID and records "work resumed".
 Use `resumed --all` to close all the unit's refusal cards.
 That command also covers refusals through the current time that the scan has yet to read.
@@ -53,7 +80,7 @@ The unit files a card when the refusal stops work and it needs Nate.
 Run the following command from the staff session.
 
 ```sh
-~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
+env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
   --question "<question?>" --action "<action>" --why "<why>" \
   --answer "<answer>: <effect>" --answer "<answer>: <effect>"
 ```
@@ -69,7 +96,7 @@ Review and the Studio question card, log row and answered card also keep the com
 The scan cuts a command after `refusal_command_chars` characters or `refusal_command_lines` lines in `config/stall_watch.conf`.
 The defaults are 2000 characters and 40 lines.
 A cut command shows "The command is cut. N more characters are not shown." below Refused command (with "1 more character is" for one), also when the section is closed.
-Below the card, For you shows the time of the request and the Close item.
+Below the answers, For you shows the requester, the linked item, the request time and **Close item**.
 Ask question and Later open the right control on the Studio card.
 Escape closes the dialog and restores focus to the control in For you.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
@@ -140,8 +167,8 @@ The CLI provides no completion command.
 
 `scripts/review_links/for_you.py` returns a `ForYouSnapshot` with typed `ForYouRow` values.
 It groups rebuild needs into one row per machine.
-Each rebuild card lists its open requests under Why.
-Each request shows its reason, requester and time.
+Each rebuild card shows the reasons and each distinct requester.
+A comparison without a request shows **Found by the system check**.
 An old time without a UTC offset uses UTC.
 An old request with no reason shows `No reason given`.
 The card uses the oldest open request for its age.

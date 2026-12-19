@@ -20,9 +20,12 @@ from typing import TextIO, cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
+from scripts.copies import remote_copy_records
 from scripts.build_queue.placement import PlacementAssignment
 from scripts.build_targets.target_config import SshTarget
 from scripts.copies import copies
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.lib import build_folders, process_supervisor
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment, write_config_fixture
@@ -537,7 +540,7 @@ class CopiedCheckoutTests(unittest.TestCase):
         resolved = claim_state.ResolvedMacMirror("key", "repo", "repo.json", "repo", str(repo))
         saved = resolved.claim_repository(history_key=claim_state.KnownMacHistoryKey("https://fixture.invalid/repo"))
         identity = claim_state.ClaimIdentity("claim", assignment.episode, assignment.attempt)
-        folder = copies.RemoteFixedFolder("fixture-owner", copies.SelectedRepository("repo"),
+        folder = remote_copy_records.RemoteFixedFolder("fixture-owner", copies.SelectedRepository("repo"),
                                           "mac-host", str(checkout), "fixture-session")
 
         def claim(controller: offload.ProcessController, *_args: object, **_kwargs: object) -> offload.FreshMacClaim:
@@ -545,7 +548,7 @@ class CopiedCheckoutTests(unittest.TestCase):
             return offload.FreshMacClaim()
 
         @contextmanager
-        def hold(_controller: offload.ProcessController, *_args: object) -> Generator[copies.RemoteFixedFolder]:
+        def hold(_controller: offload.ProcessController, *_args: object) -> Generator[remote_copy_records.RemoteFixedFolder]:
             token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(checkout))
             try:
                 yield folder
@@ -576,7 +579,9 @@ class CopiedCheckoutTests(unittest.TestCase):
         home = root / "home"
         shim = home / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
-        mirror = home / MIRROR
+        config = home / "config"
+        mirror = config / "build/repo/mac"
+        mirror.mkdir(parents=True)
         lease = floor_claims.mirror_lock_path(mirror)
         group = lease.with_name(lease.name + build_folders.MacFloorLeaseFile.GROUP.value)
         receiver = root / "receiver.py"
@@ -592,19 +597,28 @@ class CopiedCheckoutTests(unittest.TestCase):
             + "        raise SystemExit('receiver has no shared lease')\n")
         started = root / "received"
         python = shlex.quote(sys.executable)
+        # The receiver now takes the floor lease. Only replace the rsync payload.
+        write_shell(home / "rsync", "exec " + shlex.join([sys.executable, str(receiver), str(group), str(started)]) + "\n")
+        receipt = floor_claims.FIXED_RECEIVE_RECEIPT
         write_shell(shim, f'if [ "$1" = -B ]; then exec {python} "$@"; fi\n'
-                    + "exec " + shlex.join([sys.executable, str(receiver), str(group), str(started)]) + "\n")
-        config = root / "config"
-        # The mirror sits below the configured root, so the copy takes the floor lease of its folder.
+                    + f'folder="${receipt}"\n'
+                    + 'mkdir -p "$(dirname "$folder")"\n'
+                    + 'printf "%s\\n" "$4" > "$folder"\n'
+                    + 'exec 8>"${folder%.folder}.lock"\n'
+                    + f'{python} -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX)" || exit 1\n'
+                    + f'shift\nexec {python} {shlex.quote(copies.__file__)} "$@"\n')
+        _ = write_config_fixture(config / "build_folders.conf", "forms.build.mac=per-repository\n")
         _ = write_config_fixture(config / "mac_test.conf",
-                                 f"floor_sweep_timeout_s=5\nmirror_root=~/{Path(MIRROR).parent}\n")
+                                 "floor_sweep_timeout_s=5\nmirror_root=~/config/build/repo\n")
         checkout = Path(__file__).resolve().parents[2]
 
         def rsync(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             command = next(word.removeprefix("--rsync-path=") for word in argv if word.startswith("--rsync-path="))
             with ExitStack() as floor:
                 self.assertTrue(floor.enter_context(sweep.mac_floor_mirror_leases({mirror})))
-                environment = {**os.environ, "HOME": str(home), "PYTHONPATH": str(checkout)}
+                _ = activate_fixture_receive(root)
+                environment = {**os.environ, "HOME": str(home), "PYTHONPATH": str(checkout),
+                               "PATH": f"{home}:{os.environ['PATH']}"}
                 with subprocess.Popen(["/bin/sh", "-c", command], cwd=home, env=environment,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                     assert process.stderr is not None
@@ -626,7 +640,7 @@ class CopiedCheckoutTests(unittest.TestCase):
         assignment = self.fixture_holder(repo, mirror)
         capture_copy = offload.ProcessController.capture_copy
 
-        def capture(controller: offload.ProcessController, argv: list[str]) -> offload.CapturedCommandResult:
+        def capture(controller: offload.ProcessController, argv: list[str]) -> command_capture.CapturedCommandResult:
             if argv[0] != "rsync":
                 return capture_copy(controller, argv)
             result = rsync(argv)
@@ -650,7 +664,7 @@ class CopiedCheckoutTests(unittest.TestCase):
         copied: list[tuple[list[str], str]] = []
         capture_copy = offload.ProcessController.capture_copy
 
-        def capture(controller: offload.ProcessController, argv: list[str]) -> offload.CapturedCommandResult:
+        def capture(controller: offload.ProcessController, argv: list[str]) -> command_capture.CapturedCommandResult:
             if argv[0] != "rsync":
                 return capture_copy(controller, argv)
             self.assertEqual(offload.offload_fixed_folder.get(), offload.HeldOffloadFolder(checkout))

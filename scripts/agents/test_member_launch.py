@@ -24,12 +24,13 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.agents import clone_session, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.astra import astra_work
 from scripts.direct import claude_worker
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
+from scripts.whoami import note_file
 
 
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
@@ -131,6 +132,7 @@ _NON_LAUNCH_LINES = {
     },
     "scripts/shot_report/shot_report.py": {  # Report sources.
         ('_host_coverage', 'else frozenset(("codex", "timings")))'),
+        ('_scan_locked', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
         ('_mac_evidence', 'if not parts or parts[0] not in ("codex", "claude", "timings") or ".." in parts or key in announced:'),
         ('report', '("codex", "Codex transcripts"),'),
         ('scan', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
@@ -146,9 +148,8 @@ _NON_LAUNCH_LINES = {
 }
 
 
-def _python_scopes(tree: ast.AST) -> dict[int, str]:
+def _python_scopes(functions: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> dict[int, str]:
     scopes: dict[int, str] = {}
-    functions = (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     for function in sorted(functions, key=lambda node: node.lineno):
         scopes.update((line, function.name) for line in range(function.lineno, (function.end_lineno or function.lineno) + 1))
     return scopes
@@ -228,7 +229,7 @@ def _heredoc_launch_lines(body: str, depth: int) -> set[int]:
         tree = ast.parse(textwrap.dedent(body))
     except SyntaxError:
         return _shell_launch_lines(body, depth)
-    return _python_launch_lines(tree, _python_scopes(tree), "") | _shell_launch_lines(body, depth)
+    return _python_launch_lines(tree, "")[0] | _shell_launch_lines(body, depth)
 
 
 def _shell_arithmetic_end(source: str, cursor: int) -> int:
@@ -457,18 +458,34 @@ def _family_data(node: ast.expr) -> bool:
             return False
 
 
-def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) -> set[int]:
+def _python_launch_lines(tree: ast.Module, path: str) -> tuple[set[int], dict[int, str]]:
     found = _accounts_program_lines(tree) if path == "scripts/accounts/accounts.py" else set[int]()
     builders = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "codex_command"
                 and path == "scripts/agents/member_launch.py"]
     builder = set(_function_nodes(builders[0])) if len(builders) == 1 else set[ast.AST]()
-    nodes = list(ast.walk(tree))
-    names = _import_names(nodes)
-    calls = {node: _call_name(node.func, names) for node in nodes if isinstance(node, ast.Call)}
+    functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    imports: list[ast.AST] = []
+    assignments: list[ast.Assign] = []
+    commands: list[ast.List | ast.Tuple | ast.Call] = []
+    contexts: list[ast.Compare | ast.Subscript | ast.Call] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append(node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+        elif isinstance(node, ast.Assign):
+            assignments.append(node)
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Call)):
+            commands.append(node)
+        if isinstance(node, (ast.Compare, ast.Subscript, ast.Call)):
+            contexts.append(node)
+    scopes = _python_scopes(functions)
+    names = _import_names(imports)
+    calls = {node: _call_name(node.func, names) for node in commands if isinstance(node, ast.Call)}
     handled_vectors: set[ast.expr] = set()
     process_programs = {node: _process_programs(node, name, found, handled_vectors) for node, name in calls.items()}
     data: set[ast.expr] = set()
-    for node in nodes:
+    for node in contexts:
         if isinstance(node, ast.Compare):
             data.update(part for expression in (node.left, *node.comparators) if _family_data(expression)
                         for part in ast.walk(expression) if isinstance(part, ast.expr))
@@ -478,7 +495,7 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
             data.update(node.args[:1])
             data.update(keyword.value for keyword in node.keywords if keyword.arg == "args")
     variables: set[tuple[str, str]] = set()
-    for node in nodes:
+    for node in commands:
         programs: list[ast.expr] = []
         if isinstance(node, (ast.List, ast.Tuple)) and node.elts and node not in data:
             if node not in handled_vectors:
@@ -501,20 +518,19 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
                 found.add(program.lineno)
             elif isinstance(program, ast.Name):
                 variables.add((scopes.get(program.lineno, ""), program.id))
-    for node in nodes:
-        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+    for node in assignments:
+        if any(isinstance(target, ast.Name)
                 and (scopes.get(target.lineno, ""), target.id) in variables for target in node.targets
                 ) and (_codex_program(node.value) or _shell_launch_lines(_command_text(node.value))):
             found.add(node.value.lineno)
-    return found
+    return found, scopes
 
 
 def codex_launch_bypasses(path: str, source: str) -> list[str]:
     lines = source.splitlines()
     if path.endswith(".py") or (lines and re.match(r"^#!.*\bpython[0-9.]*\b", lines[0])):
         tree = ast.parse(source)
-        scopes = _python_scopes(tree)
-        found = _python_launch_lines(tree, scopes, path)
+        found, scopes = _python_launch_lines(tree, path)
     else:
         scopes = _shell_scopes(lines)
         found = _shell_launch_lines(source)
@@ -828,7 +844,7 @@ class ShellCodexLaunchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = target.write_bytes((source / relative).read_bytes())
         _ = (self.scripts / "agents/models_config.sh").write_text("""
-models_launch_configuration() { return 0; }
+_agents_resolve_task_from_table() { agents_resolve "$2"; }
 models_agent_environment() { return 0; }
 agents_resolve() { AGENT_FAMILY=codex; AGENT_MODEL=fixture; }
 agents_workers_home() { printf '%s\\n' "$HOME/workers"; }
@@ -961,6 +977,14 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
+        row = replace(self.row, kind="test_unit")
+        record = staff.StaffSnapshot((row,))
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nunit.fixture=claude:opus:high\n")
+        configuration = models_registry.launch_snapshot()
+        with self.assertRaisesRegex(ValueError, "has no verified showrunner"):
+            _ = member_launch.staff_launch_settings(row, record, configuration)
+
     def test_approved_worker_launch_uses_staff_id_kind_then_default(self) -> None:
         from scripts.lib import registry_rows
 
@@ -1011,8 +1035,8 @@ gpt-test=medium,high
         self.unit = self.root / "unit"
         self.unit.mkdir()
         self.registry = self.root / "models.conf"
-        _ = self.registry.write_text("[production.claude]\ndirector=opus:xhigh\nshowrunner=opus:xhigh\n"
-                                     + "[direct.claude]\nimpl=opus:xhigh\n[producer_defaults]\nmodel=claude:opus:xhigh\n"
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nshowrunner=claude:opus:xhigh\n"
+                                     + "worker=claude:opus:xhigh\nproducer=claude:opus:xhigh\n"
                                      + "[claude.agents]\nopus=xhigh\nfable=high\n")
         self.groups = self.root / "groups.json"
         _ = self.groups.write_text('{"units": "claude2"}')
@@ -1109,6 +1133,7 @@ gpt-test=medium,high
                         allowed = worker_admission.WorkerStartAllowed(turn.name, self.row.id, turn.run,
                                                                       worker_admission.NewWorkerSlot())
                         with (patch.object(subprocess, "Popen", side_effect=run_accounts_child),
+                              staff.supplied_snapshot(staff.StaffSnapshot((self.row,))),
                               patch.object(worker_admission, "admit", return_value=allowed),
                               patch.object(worker_admission, "switch_worker", side_effect=start_worker),
                               patch.object(worker_admission, "assignment_id"),
@@ -1204,10 +1229,11 @@ gpt-test=medium,high
         profile = astra_work.JobProfile("claude", "fable", "high", "", "claude1")
         job = astra_work.reserve_document_job(folder, brief, profile)
         with (patch.object(accounts, "claude_account_dir", return_value=home),
-              patch.object(role_map, "read_authoritative_role_map", return_value=role_map.RoleMap(
-                  role_map.StoredGroupSelections(), "", test=role_map.TestAccounts(claude="claude1"))),
+              patch.object(role_map, "read_role_map", return_value=role_map.RoleMap(
+                  role_map.StoredGroupSelections(showrunners="claude1"), "codex1",
+                  test=role_map.TestAccounts(claude="claude9"))),
               patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json")):
-            environment, arguments = document_job.document_job_launch_options(job, folder)
+            environment, arguments = document_job.document_job_launch_options(job, folder, caller_kind=self.row.kind)
 
         with self.subTest("member resolution"):
             resolved = member_launch.launch_member("claude", arguments, environment, self.unit, "fixture-machine")
@@ -1230,8 +1256,8 @@ gpt-test=medium,high
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
-        _ = self.registry.write_text("[assignments]\ndirect=codex\n\n[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
-                                     + f"[roles]\nproducer.{row.name}.model=claude:opus:xhigh\n"
+        _ = self.registry.write_text("[roles]\nproducer=claude:opus:xhigh\n"
+                                     + f"producer.{row.name}=codex:gpt-6.2-sol:medium\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
@@ -1293,7 +1319,7 @@ gpt-test=medium,high
 
     def test_clone_fork_hands_the_builders_arguments_and_source_home_to_herdr(self) -> None:
         environment = {"CODEX_HOME": str(self.root / ".codex2")}
-        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.conversation), "fixture", environment)
+        process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(self.conversation), "fixture", environment)
         foreground = herdr.ForegroundLaunch(process, 42, str(self.unit), ["codex"])
         source = clone_session.CloneSource("fixture", "w1:p2", "codex", foreground, staff.NotAClone())
         client = Mock(spec=herdr.Herdr, session="fixture", foreground_launch=Mock(return_value=foreground))
@@ -1394,6 +1420,48 @@ gpt-test=medium,high
         _ = self.groups.write_text(json.dumps(document))
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
 
+    def test_unit_launch_intent_checks_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("claude", "opus", "high"),
+                                                  "unit.model", "opus", "revision", settings)
+        parent = staff.StaffId("parent")
+        routes = role_map.RoleMap({"units": "claude2"}, "")
+        intent = member_launch.UnitLaunchIntent("intent", parent, "unused", "", self.unit, "enrollment",
+            note_file.NumberedAccountLabel("claude", 2), self.home, profile, "unit@example.invalid")
+        cases: tuple[tuple[str, staff.Kind, staff.Kind | None, bool], ...] = (
+            ("i1716-live", "showrunner", "unit", False),
+            ("test-unit", "test_showrunner", "test_unit", True),
+            ("new-unit", "test_showrunner", None, True),
+            ("i1716-new", "showrunner", None, False),
+        )
+        for name, parent_kind, kind, test in cases:
+            owner = staff.StaffRow(parent, parent_kind, "parent", staff.STAFF_ROOT, current_session=parent)
+            members = () if kind is None else (
+                replace(self.row, kind=kind, name=name, parent=staff.ReportsTo(parent)),)
+            record = staff.StaffSnapshot((owner, *members))
+            with (self.subTest(name=name),
+                  patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+                  patch.object(accounts, "profile_preview_account", return_value=intent.account) as select,
+                  patch.object(accounts, "claude_account_dir", return_value=intent.home),
+                  patch.object(accounts, "check", return_value=[]),
+                  patch.object(accounts, "claude_login", return_value=intent.login)):
+                accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
+                select.assert_called_once_with(routes, "claude", "units", requested="claude2", test_role=test)
+
+    def test_named_producer_launch_uses_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        routes = role_map.RoleMap({"producers": "claude2"}, "", test=role_map.TestAccounts(claude="claude9"))
+        cases: tuple[tuple[staff.Kind, str, str], ...] = (
+            ("producer", "i1716-live-producer", "claude2"), ("test_producer", "test-producer", "claude9"))
+        for kind, name, expected in cases:
+            row = replace(self.row, kind=kind, name=name)
+            with (self.subTest(name=name),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(models_registry, "producer_launch_settings", return_value=settings),
+                  patch.object(role_map, "read_role_map", return_value=routes),
+                  patch.object(role_map, "read_authoritative_role_map", return_value=routes)):
+                self.assertEqual(member_launch.producer_launch(name).account.label, expected)
+
     def test_a_test_role_launch_refuses_an_old_authority_without_a_test_route(self) -> None:
         row = replace(self.row, kind="test_unit", name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
@@ -1421,7 +1489,7 @@ gpt-test=medium,high
         with patch.object(role_map, "read_authoritative_role_map", return_value=routes):
             self.assertEqual(member_launch.document_job_account(settings).account.label, "codex9")
 
-    def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
-        _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")
-        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "production.director: missing effort"):
+    def test_an_invalid_staff_role_refuses_a_start(self) -> None:
+        _ = self.registry.write_text("[roles]\nunit=claude:opus\n[claude.agents]\nopus=xhigh\n")
+        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "expected <family>:<model>:<effort>"):
             _ = member_launch.configured_launch(self.row.id)

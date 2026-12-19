@@ -177,24 +177,31 @@ def highest_daily_limit(changes: Sequence[LimitChange], current: Decimal, day: s
     return max([at_start, *(change.new for change in after)])
 
 
-def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsMeasurement | aws_config.MeasurementUnavailable,
-               directory: Path, instant: int, last_day: str, *, journal: ledger.GateLaunchHistory | None = None
-               ) -> Spend | aws_config.MeasurementUnavailable:
-    """The shown spend days from measurement inputs that the caller already read."""
+def _spend_settings(settings: aws_config.SpendingSettings | aws_config.MeasurementUnavailable,
+                    snapshot: measurement.AwsMeasurement | aws_config.MeasurementUnavailable
+                    ) -> aws_config.SpendingSettings | aws_config.MeasurementUnavailable:
     if isinstance(snapshot, aws_config.MeasurementUnavailable):
         return snapshot
     if isinstance(snapshot.costs, ledger.CostEvidenceUnavailable):
         return aws_config.MeasurementUnavailable(snapshot.costs.reason)
-    if isinstance(inputs.settings, aws_config.MeasurementUnavailable):
-        return inputs.settings
-    spends = ledger.CostLedger(directory).spend_days(inputs.settings, instant, journal=journal)
+    return settings
+
+
+def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsMeasurement | aws_config.MeasurementUnavailable,
+               directory: Path, instant: int, last_day: str, *, journal: ledger.GateLaunchHistory | None = None
+               ) -> Spend | aws_config.MeasurementUnavailable:
+    """The shown spend days from measurement inputs that the caller already read."""
+    settings = _spend_settings(inputs.settings, snapshot)
+    if isinstance(settings, aws_config.MeasurementUnavailable):
+        return settings
+    spends = ledger.CostLedger(directory).spend_days(settings, instant, journal=journal)
     newest_bill_day = max((spend.day for spend in spends if spend.source == 'AWS bill'), default='')
     month_start = last_day[:7] + '-01'
     days = sorted((spend for spend in spends if spend.source == 'AWS bill'
                    or (spend.day <= last_day
                        and (spend.bill_so_far is not None or spend.day >= month_start or spend.day > newest_bill_day))),
                   key=lambda spend: spend.day, reverse=True)
-    return Spend(tuple(days), inputs.settings.daily_limit_usd, inputs.settings.monthly_limit_usd,
+    return Spend(tuple(days), settings.daily_limit_usd, settings.monthly_limit_usd,
                  ledger.outside_daily_limit_sources(inputs.state.gate_reservations))
 
 
@@ -204,6 +211,28 @@ def read_spend(settings_path: Path, directory: Path, instant: int, last_day: str
         inputs = measurement.read_inputs(aws_config.account_settings_path(), directory)
         snapshot = measurement.read_measurement(settings_path, directory, instant, inputs=inputs)
         return spend_from(inputs, snapshot, directory, instant, last_day)
+    except (OSError, ValueError, ArithmeticError) as error:
+        return aws_config.MeasurementUnavailable(str(error))
+
+
+def _read_spend_settings(settings_path: Path, directory: Path, instant: int
+                         ) -> aws_config.SpendingSettings | aws_config.MeasurementUnavailable:
+    """Check the evidence that makes the spend report readable."""
+    inputs = measurement.read_inputs(aws_config.account_settings_path(), directory)
+    snapshot = measurement.read_measurement(settings_path, directory, instant, inputs=inputs)
+    return _spend_settings(inputs.settings, snapshot)
+
+
+def read_today_spend(settings_path: Path, directory: Path, instant: int
+                     ) -> ledger.DailySpend | aws_config.MeasurementUnavailable:
+    """Read the current UTC day's spend with the full report's evidence checks."""
+    try:
+        settings = _read_spend_settings(settings_path, directory, instant)
+        if isinstance(settings, aws_config.MeasurementUnavailable):
+            return settings
+        today = datetime.fromtimestamp(instant, UTC).date()
+        day, = ledger.CostLedger(directory).spend_days(settings, instant, only_day=today)
+        return day
     except (OSError, ValueError, ArithmeticError) as error:
         return aws_config.MeasurementUnavailable(str(error))
 

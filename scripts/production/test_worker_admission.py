@@ -42,31 +42,6 @@ def record_destination_stop(identities: list[str], identity: str) -> worker_admi
 
 
 class RecordedDirectorAdmissionTests(StaffTestCase):
-    def test_document_job_caller_admission_tracks_the_current_test_parent(self) -> None:
-        prefix = f"i1716-{uuid4().hex[:8]}-5a"
-        producer = fixture_member("test_producer", name=f"{prefix}-producer")
-        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("test_unit", name=f"{prefix}-unit", parent=showrunner.id)
-        worker = fixture_worker(f"{prefix}-worker", director.id)
-        live = fixture_member("showrunner", name="live-review-parent")
-        started = datetime.now(timezone.utc)
-        for caller in (producer, showrunner, director):
-            with self.subTest(kind=caller.kind):
-                self.assertIsInstance(caller.run, staff.NoRun)
-                self.assertEqual(worker_admission.document_job_caller(staff.snapshot(), caller.current_session), caller)
-                owned = staff.publish_owner(caller, caller.current_session, "claude", "natedev", started_at=started)
-                native = staff.native_id(fixture_runtime_id(f"{caller.name}-successor"))
-                moved = staff.publish_owner(owned, native, "codex", "natedev", started_at=started)
-                snapshot = staff.snapshot()
-                self.assertEqual(worker_admission.document_job_caller(snapshot, native), moved)
-                with self.assertRaises(worker_admission.AdmissionRefused):
-                    _ = worker_admission.document_job_caller(snapshot, caller.current_session)
-
-        for caller in (worker, live):
-            with self.subTest(rejected=caller.name), self.assertRaises(worker_admission.AdmissionRefused):
-                _ = worker_admission.document_job_caller(staff.snapshot(), caller.current_session)
-        self.assertEqual(worker_admission.parent(staff.snapshot(), staff_id=live.current_session), live)
-
     def test_missing_run_owner_and_caller_report_what_is_missing(self) -> None:
         _ = self.tree()
         run = self.root / "ownerless-run"
@@ -316,6 +291,38 @@ class WorkerAdmissionTests(StaffTestCase):
                     ownership=staff.RecordedOwnership(2, "claude", host)))
                 self.assertEqual(staff.by_id(worker.id), result.row)
                 self.assertEqual(staff.by_id(parent.id), parent)
+
+
+class TurnEndedWithReplyTests(StaffTestCase):
+    def transcript(self, *records: dict[str, object]) -> Path:
+        path = self.root / f"turn-{uuid4().hex}.jsonl"
+        write_text_atomic(path, "".join(json.dumps(record) + "\n" for record in records))
+        return path
+
+    def test_a_codex_turn_that_ended_with_a_reply_waits(self) -> None:
+        prompt: dict[str, object] = {"type": "event_msg", "payload": {"type": "user_message", "message": "Do the work."}}
+        reply: dict[str, object] = {"type": "event_msg", "payload": {"type": "agent_message", "message": "I wait for the run."}}
+        ended: dict[str, object] = {"type": "event_msg", "payload": {"type": "task_complete"}}
+        aborted: dict[str, object] = {"type": "event_msg", "payload": {"type": "turn_aborted"}}
+        self.assertTrue(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, ended)))
+        # A newer input, an aborted turn or a turn with no reply leaves the worker in the middle of its pass.
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, ended, prompt)))
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, aborted)))
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, ended)))
+
+    def test_a_claude_turn_that_ended_with_a_reply_waits(self) -> None:
+        prompt: dict[str, object] = {"type": "user", "message": {"role": "user", "content": "Do the work."}}
+        reply: dict[str, object] = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "I wait for the run."}]}}
+        ended: dict[str, object] = {"type": "system", "subtype": "turn_duration", "durationMs": 1000}
+        self.assertTrue(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply, ended)))
+        self.assertFalse(worker_admission.turn_ended_with_reply(self.transcript(prompt, reply)))
+
+    def test_a_torn_transcript_gives_no_proof(self) -> None:
+        path = self.root / "torn.jsonl"
+        write_text_atomic(path, '{"type": "user"')
+        with self.assertRaises(ValueError):
+            _ = worker_admission.turn_ended_with_reply(path)
 
 
 class FamilyHandoffTests(StaffTestCase):

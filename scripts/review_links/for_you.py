@@ -20,6 +20,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.for_you.action import (
     PRICE_READ_REQUESTER, SERVICE_REQUESTER_KEYS, ActionClearCheck, ActionStore, ActionStoreError,
     UserAction, action_id,
@@ -34,13 +35,12 @@ from scripts.rebuild import need
 from scripts.review_links import page_frame, refusal_answer_index, review_items
 from scripts.review_links.for_you_rows import (
     AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
-    ActionRequesterName, CardKind, ForYouRow as ForYouRow, RebuildRequest,
+    CardKind, ForYouRow as ForYouRow, RebuildRequest, Requesters, requester_chain as requester_chain,
 )
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
 
 if TYPE_CHECKING:
-    from scripts.production.producer_map import ProducerMapSnapshot
     from scripts.review_links.change_page import DeliveryStatus
 
 
@@ -238,7 +238,7 @@ def _watch_completed_requests(watch: need.SourceWatch) -> None:
         watch.mark_incomplete()
 
 
-def action_row(record: UserAction, requester: str) -> ForYouRow:
+def action_row(record: UserAction, requester: str, *, requesters: Requesters | None = None) -> ForYouRow:
     """Show the stored action with the close line for its kind."""
     kind = action_card_kind(record)
     service = bool(kind.check)
@@ -248,37 +248,7 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
                      requester_reference=record.requested_by, card_kind=kind,
                      occurrence=f"{record.key}/{record.clear_revision()}",
                      decision=None if service else record.decision, tab="" if service else record.tab,
-                     item=record.item)
-
-
-def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
-                    producers: ProducerMapSnapshot | None = None) -> tuple[ActionRequesterName, ...]:
-    """Start a worker's action card at its unit."""
-    holder = requester
-    if requester.kind == "worker":
-        from scripts.production import investigation
-
-        unit = next((member for identity in investigation.owner_chain(requester.id, members)
-                     if (member := members.by_id(identity)) is not None and member.kind == "unit"), None)
-        if unit is None:
-            return ()
-        holder = unit
-    chain = [holder]
-    if holder.kind in ("unit", "showrunner"):
-        from scripts.production import producer_map
-
-        showrunner = producer_map.showrunner_of(holder, members)
-        if showrunner.id != holder.id:
-            chain.append(showrunner)
-        try:
-            snapshot = producer_map.read_rows() if producers is None else producers
-            producer = snapshot.producer_for(holder.id, members)
-        except conf.Unusable:
-            pass
-        else:
-            if isinstance(producer, producer_map.MappedProducer):
-                chain.append(producer.producer)
-    return tuple(ActionRequesterName(member.id, member.kind, member.name) for member in chain)
+                     item=record.item, requesters=requesters)
 
 
 def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> review_items.ReviewItem:
@@ -291,7 +261,7 @@ def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo 
         member = members.resolve_member_reference(requester)
         if isinstance(member, staff.StaffRow):
             owner = member.id
-            row = replace(row, requester_chain=requester_chain(member, members))
+            row = replace(row, requesters=Requesters(members))
     elif row.requester_reference:
         member = members.by_member_reference(row.requester_reference)
         if member is not None:
@@ -351,7 +321,7 @@ def action_clear_parts(card_id: str) -> tuple[str, str | ActionClearCheck]:
 
 def refusal_close_parts(card_id: str) -> tuple[staff.StaffId, str, str]:
     match = re.fullmatch(r"close-refusal/([A-Za-z0-9][A-Za-z0-9_.-]*)/([^/]+)/(initial|refusal:[a-f0-9]{64})", card_id)
-    if match is None or not update_registration.is_refusal_question_file(match[2]):
+    if match is None or not (update_registration.is_refusal_question_file(match[2]) or re.fullmatch(r"L[1-9][0-9]*[.]md", match[2])):
         raise ValueError("Choose a refusal question to close.")
     return staff.StaffId(match[1]), match[2], match[3]
 
@@ -420,6 +390,13 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
         try:
             if not stat.S_ISDIR(owner.stat().st_mode):
                 continue
+            if owner.name == "list-question-links":
+                sources.append(owner)
+                for links in owner.iterdir():
+                    if links.is_dir():
+                        paths.extend(update_registration.list_question_paths(staff.StaffId(links.name), sources))
+                continue
+            # List 2973 phase 5 removes the old refusal folders.
             folder = owner / "questions"
             sources.append(folder)
             paths.extend(sorted(path for path in folder.iterdir() if path.match(refusal_answer_index.SOURCE_PATTERN)))
@@ -470,7 +447,7 @@ def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.Ques
 
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
-                           question_headers_only: bool = False) -> list[ForYouRow]:
+                           requesters: Requesters | None, question_headers_only: bool = False) -> list[ForYouRow]:
     from scripts.production import the_list
 
     rows: list[ForYouRow] = []
@@ -478,8 +455,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
-            owner = path.parent.parent.name
+            owner = "" if update_registration.list_question_path(path) else path.parent.parent.name
+            # TEMPORARY: removed in List 2973 phase 4
             question = (update_registration.read_question_record(path, owner, index_only=True)
+                        # TEMPORARY: removed in List 2973 phase 4
                         if question_headers_only else update_registration.read_question_record(path, owner))
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
             unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
@@ -503,7 +482,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
             if saved is not None:
                 destination, item = saved
-                if (item.state is the_list.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
+                if (item.state is list_records.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
                         and the_list.parking_active(item.parked_until, now))):
                     continue
                 exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
@@ -519,7 +498,8 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, question_href=href, studio_filing_error=reason,
+                              requesters=requesters, requester_reference=question.asker, question_href=href,
+                              studio_filing_error=reason,
                               refusal=update_registration.refusal_card(question.item), refusal_episode=episode,
                               filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources)))
     if closed:
@@ -528,7 +508,8 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             rows.append(ForYouRow(update_registration.staff_question_source_key(question), "action", question.item["text"],
                                   "", "", "", names.get(question.asker, question.asker), question.item.get("question", ""),
                                   "", question.item["since"], "open", "automatic", "", requester_reference=question.asker,
-                                  refusal=update_registration.refusal_card(question.item), refusal_delivery=delivery))
+                                  requesters=requesters, refusal=update_registration.refusal_card(question.item),
+                                  refusal_delivery=delivery))
     return rows
 
 
@@ -780,11 +761,13 @@ def read(config: Path | None = None, *,
 
     records, actions_count = _read_actions(watch, unavailable, skipped_action,
                                           for_console=for_console, read_only=read_only)
-    rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
+    senders = Requesters(members) if for_console and include_running_revision else None
+    rows = [action_row(record, names.get(record.requested_by, record.requested_by), requesters=senders)
+            for record in records]
     sources: list[Path] = []
     refusal_failures: list[UnavailableSource] = []
     refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status,
-                                         question_headers_only=question_headers_only)
+                                         requesters=senders, question_headers_only=question_headers_only)
     unavailable.extend(refusal_failures)
     if watch is not None:
         for path in sources:
@@ -877,7 +860,7 @@ def read(config: Path | None = None, *,
             reason, "; ".join(dict.fromkeys(request.waits for request in active)) or "Not recorded",
             active[0].created_at if active else "", "open", "automatic", "", active,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
-            running_revision=running_revision, card_kind=REBUILD_CARD,
+            requesters=senders, running_revision=running_revision, card_kind=REBUILD_CARD,
             occurrence=occurrences.get(machine, "")))
     uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
     count = _open_count(actions_count, requests_count, compared_count)

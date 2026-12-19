@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from dataclasses import replace
 import io
 import json
 import os
@@ -213,6 +214,9 @@ class HerdrLaunchTests(NixFixture):
         errors = io.StringIO()
         with isolated_staff_file(self.root / "staff.json", self.env), redirect_stderr(errors):
             member = unit_membership("child", "unit")
+            parent = staff.initial_snapshot().parent_of(member)
+            assert parent is not None
+            request = replace(request, production=replace(request.production, owner=parent))
             member = staff.set_worktree(member.id, staff.PresentWorktree(local_machine(), request.worktree), expected=member.worktree)
             _ = self.continued(lambda: add_unit.launch_session(request, add_unit.DirectorAgent("opus", add_unit.DefaultEffort()),
                 "resume", accounts.NamedAccount("claude3", self.home / ".claude3")))
@@ -290,6 +294,7 @@ class ShellLaunchTests(NixFixture):
         _ = (self.scripts / "agents/models_config.sh").write_text(
             (ROOT / "scripts/agents/models_config.sh").read_text()
             + "\nagents_resolve() { AGENT_FAMILY=claude; AGENT_MODEL=fixture; AGENT_CLAUDE_ACCOUNT=workers; }\n"
+            + '_agents_resolve_task_from_table() { worker_window=""; agents_resolve "$2"; }\n'
             + "agents_claude_args() { echo '--model fixture'; }\n")
         _ = write_registry(Path(self.env["CONF_DIR"]) / "models.conf")
         self.env.update(MODELS_CONFIG_PUBLISH="0", MODELS_CONFIG_TIER_ONLY="1")

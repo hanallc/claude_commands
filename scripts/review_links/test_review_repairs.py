@@ -12,6 +12,7 @@ import unittest
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import patch
 
+from scripts.production import list_records
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -100,7 +101,7 @@ class ReviewRepairsTests(unittest.TestCase):
                 self.assertEqual(item.state,review_items.ReviewState.DONE)
                 self.assertTrue(any('Keep these words.' in entry.words for entry in item.log))
 
-    def test_investigation_feedback_uses_the_shared_retry_and_showrunner_alert(self) -> None:
+    def test_investigation_feedback_sends_once_and_alerts_the_showrunner(self) -> None:
         producer = fixture_member("producer", name="bob")
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
@@ -125,9 +126,8 @@ class ReviewRepairsTests(unittest.TestCase):
         with patch.object(change_page,'send_to_staff',side_effect=send):
             assert isinstance(delivery, change_page.MessageDelivery)
             change_page.deliver(delivery,self.case.status)
-        self.assertEqual(len(calls),4)
-        self.assertEqual(targets, [producer.id] * 3 + [runner.id])
-        self.assertEqual(len(set(keys[:3])), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(targets, [producer.id, runner.id])
         self.assertNotEqual(keys[0], keys[-1])
         self.assertIn('Check the next report.',calls[-1])
         self.assertIn('Last error: fixture send failed',calls[-1])
@@ -224,7 +224,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     elif kind == review_items.ReviewType.CHANGE:
                         key = 'page-owner/C1'
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation()
+                        report = case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()
@@ -234,23 +234,30 @@ class ReviewRepairsTests(unittest.TestCase):
                         with self.assertRaisesRegex(question_record.AnswerRefused, 'already with the showrunner'):
                             _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'FIRST_REQUEST', 'SECOND_REQUEST'
-                        expected_state = review_items.ReviewState.WAITING
+                        expected_state = review_items.ReviewState.OPEN
                     else:
                         _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'SECOND_REQUEST', 'FIRST_REQUEST'
                         expected_state = review_items.ReviewState.DONE
                     restarted = change_page.DeliveryStatus(case.root)
-                    change_page.recover_pending(restarted)
+                    with patch.object(change_page, "alert_delivery_failures") as alert:
+                        change_page.recover_pending(restarted)
                     messages = tuple(case.fixture.messages)
-                    self.assertEqual(len(messages), 1)
-                    self.assertIn(expected_text, messages[0][2])
-                    self.assertNotIn(excluded_text, messages[0][2])
+                    if kind == review_items.ReviewType.CHANGE:
+                        alert.assert_called_once()
+                        self.assertEqual(messages, ())
+                    else:
+                        self.assertEqual(len(messages), 1)
+                        self.assertIn(expected_text, messages[0][2])
+                        self.assertNotIn(excluded_text, messages[0][2])
                     assert isinstance(old, change_page.MessageDelivery)
                     change_page.deliver(old, case.status)
                     change_page.recover_pending(restarted)
                     self.assertEqual(tuple(case.fixture.messages), messages)
                     updated = next(item for item in review_items.read(case.root) if item.key == key)
                     self.assertEqual(updated.state, expected_state)
+                    if kind == review_items.ReviewType.CHANGE:
+                        self.assertEqual(updated.actions, ('question',))
                 finally:
                     case.doCleanups()
 
@@ -264,7 +271,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     if kind == review_items.ReviewType.QUESTION:
                         key = case.question()
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation()
+                        report = case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()
@@ -283,9 +290,11 @@ class ReviewRepairsTests(unittest.TestCase):
                     assert saved is not None
                     self.assertIn('--question '+identity, saved['message'])
                     restarted = change_page.DeliveryStatus(case.root)
-                    change_page.recover_pending(restarted)
-                    self.assertEqual(len(case.fixture.messages), 1)
-                    self.assertIn('--question '+identity, case.fixture.messages[0][2])
+                    with patch.object(change_page, "alert_delivery_failures") as alert:
+                        change_page.recover_pending(restarted)
+                    alert.assert_called_once()
+                    self.assertEqual(case.fixture.messages, [])
+                    self.assertTrue(change_page.review_question_failed(restarted, page, page.rows[0], slots.question))
                     self.assertEqual(case.status.slots(page, page.rows[0]).question, slots.question)
                 finally:
                     case.doCleanups()
@@ -351,7 +360,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     record = next((entry.item for entry in records if key in entry.item.reviews), None)
                     reviews = {item.key: item for item in review_items.read(case.root, members=members)}
                     owner = members.by_id(record.owner) if record is not None and not isinstance(
-                        record.owner, the_list.UnassignedOwner) else None
+                        record.owner, list_records.UnassignedOwner) else None
                     now = the_list.now()
                     detail = list_page.review_links(record, reviews, now) if record is not None else ''
                     started = list_page.report_state_time(record, now) if record is not None else ''
@@ -361,7 +370,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     self.send_header('Content-Type', 'application/json')
                     self.end_headers()
                     _ = self.wfile.write(json.dumps({
-                        'kind': record.report.kind if record is not None and isinstance(record.report, the_list.ListReport) else '',
+                        'kind': record.report.kind if record is not None and isinstance(record.report, list_records.ListReport) else '',
                         'owner': owner.name if owner is not None else '', 'detail': detail, 'verdict': verdict, 'started': started,
                     }).encode())
                     return

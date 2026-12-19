@@ -20,21 +20,22 @@ from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, session_state
 from scripts.agents import member_launch, remote, restart, shutdown, shutdown_record, stop_resume
-from scripts.astra import astra_work, design_roles
-from scripts.astra.design_role_test_support import write_empty_binding_record
+from scripts.astra import astra_work
 from scripts.direct import assign
 from scripts.hooks import codex_hooks
 from scripts.hooks.test_codex_hooks import STUB
 from scripts.agents.test_catch_up import claude_record, codex_item, codex_message
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, conf_fixture, models_registry, session_folder
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import accounts_page, console
-from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE
+from scripts.review_links.setting_controls_test_support import CLI_CONFIG_FIXTURE, MODEL_CONFIG_FIXTURE
 from scripts.whoami import agent_accounts, note_file, quota_state, run_out
 
 
@@ -75,12 +76,13 @@ class RoleFamilyPilotTests(unittest.TestCase):
                                   "codex2", test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         account_state = self.root / ".local/state/accounts"
         account_state.mkdir(parents=True)
-        _ = (account_state / "groups.json").write_text(json.dumps({**routes.groups, "test": {"claude": "claude1", "codex": "codex2"}}), encoding="utf-8")
+        groups = checked_groups_file(account_state / "groups.json")
+        _ = groups.write_text(json.dumps({**routes.groups, "test": {"claude": "claude1", "codex": "codex2"}}), encoding="utf-8")
         _ = (account_state / "accounts.json").write_text(json.dumps({"workers": routes.workers}), encoding="utf-8")
         _ = write_registry(self.registry, {"roles": {
             "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",
         }}, base_text=MODEL_CONFIG_FIXTURE)
-        _ = (config / "cli.conf").write_text("family=codex\n", encoding="utf-8")
+        _ = (config / "cli.conf").write_text(CLI_CONFIG_FIXTURE, encoding="utf-8")
         _ = (config / "review_links.conf").write_text("""# range: 1..60
 page_refresh_seconds=15
 # range: 0..60
@@ -107,11 +109,13 @@ rate.lookback_minutes=60
 # whole: 1..
 rate.last_rise_reach_minutes=120
 # whole: 1..
+rate.restart_usage_report_delay_minutes=5
+# whole: 1..
 usage_stale_minutes=10
 # whole: 1..
 github_unlock_notice_days=3
 # range: 0..100
-next_move_percent=0
+move.next_percent=0
 """, encoding="utf-8")
         _ = (config / "shutdown.conf").write_text("# range: 1..60\nstart_seconds=3\n", encoding="utf-8")
         _ = (config / "console.conf").write_text("""# range: 0..120
@@ -124,7 +128,7 @@ status.reading_delay_seconds=1
 status.accounts.age_limit_seconds=45
 """, encoding="utf-8")
         _ = (config / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
-        _ = (config / "machines.conf").write_text("aliases=natedev mac\n", encoding="utf-8")
+        _ = write_config_fixture(config / "machines.conf")
         _ = (config / "staff.conf").write_text(
             "producer_workspace=pilot-producers\n" + "# range: 1..\ndelivery_receipt_days=1\n", encoding="utf-8")
         _ = (config / "statusline.conf").write_text("", encoding="utf-8")
@@ -138,7 +142,6 @@ status.accounts.age_limit_seconds=45
         ]}), encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "PATH": os.environ.get("PATH", os.defpath),
-            "DESIGN_ROLES_STATE": str(self.root / "held-designs"),
             "CONF_DIR": str(config), "STAFF_FILE": str(self.staff_file),
             "MODELS_CONFIG_FILE": str(self.registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
             "XDG_STATE_HOME": str(self.root / "state"), "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
@@ -151,7 +154,6 @@ status.accounts.age_limit_seconds=45
             "SESSION_FORMER_ROOT": str(self.root / "former-sessions"),
         }, clear=True)))
         _ = self.enterContext(patch.object(tempfile, "tempdir", str(self.root / "tmp")))
-        _ = self.enterContext(patch.object(design_roles, "designer_instructions", return_value="Read the pilot brief."))
         _ = self.enterContext(patch.object(conf, "_read_repository", side_effect=AssertionError("Repository config read.")))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "read_role_map", return_value=routes))
@@ -263,10 +265,13 @@ status.accounts.age_limit_seconds=45
         self.install_document_hooks()
         previous: list[str] = []
         sessions: set[str] = set()
-        binding = write_empty_binding_record(checkout)
-        original_binding = binding.read_bytes()
-        for role in ("designer", "reviewer"):
-            name = f"i1716-pilot-{role}"
+        roles: tuple[tuple[staff.DocumentJobRole, staff.WorkerRole], ...] = (
+            ("designer", "astra-designer"), ("reviewer", "astra-reviewer"))
+        profiles = tuple(replace(self.document_worker(role, worker_role, "claude", self.root / ".claude1"),
+                                 name=f"pilot-document-profile-{role}") for role, worker_role in roles)
+        self.write_staff(self.unit, *profiles)
+        for (role, _), member in zip(roles, profiles, strict=True):
+            name = member.name
             settings = ["set-model", role, "opus", "high", "--member", name, "--request-id", uuid4().hex]
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(shutdown.main([*settings, "--dry-run"]), 0)
@@ -287,7 +292,6 @@ status.accounts.age_limit_seconds=45
             with self.subTest(role=role, family="codex"):
                 self.assert_document_job(checkout, role, name, "codex", previous, sessions)
         self.assertEqual(len(sessions), 4)
-        self.assertEqual(binding.read_bytes(), original_binding)
 
     def install_document_hooks(self) -> None:
         binary = self.root / "bin/codex"
@@ -299,6 +303,11 @@ status.accounts.age_limit_seconds=45
                 + "import json, os, sys\nfrom uuid import uuid4\n"
                 + "args = sys.argv[1:]\n"
                 + f"if args[-1:] == ['app-server']: os.execv({str(server)!r}, [{str(server)!r}, *args])\n"
+                + "if args[-3:] == ['mcp', 'list', '--json']:\n"
+                + "    settings = [value for flag, value in zip(args, args[1:]) if flag == '-c']\n"
+                + "    print(json.dumps([{'name': value.split('.')[1].split('=')[0], 'enabled': True}\n"
+                + "                      for value in settings if value.startswith('mcp_servers.') and '={' in value]))\n"
+                + "    sys.exit(0)\n"
                 + "native = args[args.index('--session-id') + 1] if '--session-id' in args else str(uuid4())\n"
                 + "print(json.dumps([native, args, dict(os.environ), os.getcwd()]))\n", encoding="utf-8")
             executable.chmod(0o700)
@@ -379,7 +388,7 @@ status.accounts.age_limit_seconds=45
         reply = f"{reply_text}\nDONE {job_id}"
         foreground: list[herdr.ForegroundLaunch] = []
         prompts: list[str] = []
-        pane: herdr.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
+        pane: pane_reader.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
                                     "session_id": None}
         closed = self.root / "document-pane-closed"
         closed.unlink(missing_ok=True)
@@ -406,6 +415,10 @@ status.accounts.age_limit_seconds=45
                 raise HerdrFailure("no agent", "agent_not_found")
             return {"agent": {"agent": family, "terminal_id": pane["terminal_id"], "agent_status": "idle"}}
 
+        def transcript(native: str) -> Path:
+            return (home / "sessions" / f"rollout-{native}.jsonl" if family == "codex"
+                    else home / "projects" / "documents" / f"{native}.jsonl")
+
         def run_native(command: list[str]) -> subprocess.CompletedProcess[str]:
             started = subprocess.run(command, cwd=checkout, env=shell, capture_output=True, text=True, timeout=15, check=False)
             self.assertEqual(started.returncode, 0, started.stderr)
@@ -414,7 +427,7 @@ status.accounts.age_limit_seconds=45
             self.assert_fresh_launch(family, options)
             self.assertNotEqual(native, self.unit.current_session)
             self.assertNotIn(native, sessions)
-            self.assertFalse((home / f"{native}.jsonl").exists())
+            self.assertFalse(transcript(native).exists())
             self.assertEqual(cwd, str(checkout))
             self.assertEqual(environment["CLAUDE_CONFIG_DIR" if family == "claude" else "CODEX_HOME"], str(home))
             self.assertEqual(environment[member_launch.DOCUMENT_JOB_ENV], str(folder))
@@ -426,7 +439,7 @@ status.accounts.age_limit_seconds=45
             else:
                 self.assertIn('model_reasoning_effort="xhigh"', options)
             pane["session_id"] = native
-            process = herdr.NativeAgentProcess(herdr.PaneSessionReport(native), "fixture-start", environment)
+            process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", environment)
             foreground.append(herdr.ForegroundLaunch(process, 123, cwd, options))
             return started
 
@@ -513,7 +526,9 @@ status.accounts.age_limit_seconds=45
                 {"type": "event_msg", "payload": {"type": "agent_message", "message": reply}},
                 {"type": "event_msg", "payload": {"type": "task_complete"}},
             ] if family == "codex" else [claude_record(0, "user", text), claude_record(1, "assistant", reply)])
-            _ = (home / f"{native}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
+            path = transcript(native)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
 
         def hook_settings(launch: herdr.ForegroundLaunch) -> Path:
             if family == "codex":
@@ -529,8 +544,8 @@ status.accounts.age_limit_seconds=45
         def observe(_pane: str, _family: staff.NativeFamily) -> herdr.ForegroundLaunch:
             return foreground[-1]
 
-        def pane_row(selected: str) -> herdr.PaneIdentity | herdr.NoPane:
-            return herdr.NoPane(selected) if closed.exists() else pane
+        def pane_row(selected: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
+            return pane_reader.NoPane(selected) if closed.exists() else pane
 
         args = ["--role", role, "--request-id", request, "--profile-name", profile,
                 "--prompt", str(brief), "--cwd", str(checkout), "--document", document.name]
@@ -544,15 +559,15 @@ status.accounts.age_limit_seconds=45
               patch.object(accounts, "configured_launch_account", return_value=account),
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="pilot"),
-              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(herdr.Herdr, "result", side_effect=pane_result),
-              patch.object(herdr.Herdr, "run", return_value=""),
+              patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(pane_reader.HerdrReader, "result", side_effect=pane_result),
+              patch.object(pane_reader.HerdrReader, "run", return_value=""),
               patch.object(herdr.Herdr, "run_in_pane", side_effect=run_in_pane),
               patch.object(herdr.Herdr, "command_terminal", return_value=pane["terminal_id"]),
               patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
               patch.object(herdr.Herdr, "start_command", side_effect=start_command),
-              patch.object(herdr.Herdr, "codex_launch", side_effect=herdr.CodexSessionPending),
-              patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=pane_reader.CodexSessionPending),
+              patch.object(pane_reader.HerdrReader, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "foreground_launch", side_effect=observe),
               patch.object(herdr.Herdr, "prompt", side_effect=submit)):
             result = invoke_cli(assign, assign.main, args, env, checkout)
@@ -575,7 +590,7 @@ status.accounts.age_limit_seconds=45
             (stop_command,) = self.job_hooks(hook_settings(launch), "Stop")
             _ = self.run_job_hook(stop_command, {
                 "hook_event_name": "Stop", "session_id": native, "cwd": str(checkout),
-                "transcript_path": str(home / f"{native}.jsonl"),
+                "transcript_path": str(transcript(native)),
             }, launch, stop=True)
             outcome = astra_work.read_document_job(folder).outcome
             assert isinstance(outcome, astra_work.DocumentJobOutcome), outcome
@@ -706,7 +721,7 @@ status.accounts.age_limit_seconds=45
                 destination = staff.native_id(options[options.index("--session-id") + 1])
                 self.assertEqual(Path(environment["TMPDIR"]), session_folder.folder_for(self.root / "sessions", destination))
             self.assertEqual(permission_arguments(options), expected_permissions)
-            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(destination), "fixture-start", environment.copy())
+            native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(destination), "fixture-start", environment.copy())
             foreground.append(herdr.ForegroundLaunch(native, 123, str(directory), [kind, *options]))
 
         def run_in_pane(pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
@@ -736,9 +751,9 @@ status.accounts.age_limit_seconds=45
         def observe(_pane: str, _family: staff.NativeFamily) -> herdr.ForegroundLaunch:
             return foreground[-1]
 
-        with patch.object(herdr, "herdr_binary", return_value="fixture-herdr"):
+        with patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"):
             client = herdr.Herdr("pilot")
-        pane_row: herdr.PaneIdentity = {"pane_id": "pilot-pane", "terminal_id": "pilot-terminal", "workspace_id": "w1",
+        pane_row: pane_reader.PaneIdentity = {"pane_id": "pilot-pane", "terminal_id": "pilot-terminal", "workspace_id": "w1",
                                        "session_id": None}
         with ExitStack() as patches:
             _ = patches.enter_context(patch.object(accounts, "check_profile_switch_account", return_value=account))
@@ -758,7 +773,7 @@ status.accounts.age_limit_seconds=45
             _ = patches.enter_context(patch.object(client, "composer", return_value=herdr.ComposerInput("")))
             _ = patches.enter_context(patch.object(client, "start_command", side_effect=start_command))
             _ = patches.enter_context(patch.object(client, "run_in_pane", side_effect=run_in_pane))
-            _ = patches.enter_context(patch.object(client, "codex_launch", side_effect=herdr.CodexSessionPending))
+            _ = patches.enter_context(patch.object(client, "codex_launch", side_effect=pane_reader.CodexSessionPending))
             _ = patches.enter_context(patch.object(client, "foreground_launch", side_effect=observe))
             _ = patches.enter_context(patch.object(client, "prompt", side_effect=prompt))
             _ = patches.enter_context(patch.object(client, "wait_for_prompt_input", return_value=herdr.PromptInputReady(idle=True)))

@@ -715,6 +715,11 @@ async function sendSaved() {
    check(dialog.querySelector('[data-recipients-loading]').hidden && send.disabled,
          'A failed request clears loading and leaves Send disabled.');
    dialog.querySelector('[data-cancel]').click();
+   // Both viewport tests use the same tab. Clear the practice draft before the next test.
+   await open({page:'list'});
+   check(textarea.value === 'A practice item.', 'Cancel keeps the practice draft.');
+   type('');
+   dialog.querySelector('[data-cancel]').click();
    window.fetch = originalFetch;
   }
  } catch (failure) {
@@ -809,22 +814,48 @@ OWNER_OPTIONS_PROBE = r"""
    words.value = 'Check the queue. Start Fri Jan 15 2027 13:00. Repeat Daily.';
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted;
+   let posted, release, started;
+   const originalWords = words.value;
    window.fetch = (path, options) => {
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
       posted = payload;
-      return Promise.resolve(Response.json({id:'L12', receipt:'Scheduled → cargo-liner. Producer: morty. List item 12.', readback:[
-       'Starts: Fri Jan 15 2027 13:00 PST (16:00 EST)', 'Repeats: Daily'
-      ]}));
+      started();
+      return new Promise(resolve => { release = resolve; });
      }
     }
     return sendResponse(path, options);
    };
+   async function press(label) {
+    const request = new Promise(resolve => { started = resolve; });
+    check(send.textContent === label && !send.disabled, label + ' is available.');
+    send.click();
+    check(!dialog.open, label + ' closes Scheduled at the press.');
+    await request;
+    check(!dialog.open, 'Scheduled stays closed until the reply.');
+   }
+   for (const label of ['Send', 'Retry']) {
+    await press(label);
+    const finished = new Promise(resolve => {
+     const observer = new MutationObserver(() => {
+      if (send.form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
+     });
+     observer.observe(send.form, {attributes:true, attributeFilter:['aria-busy']});
+    });
+    const reason = label + ' failed.';
+    release(Response.json({error:reason}, {status:503}));
+    await finished;
+    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').textContent === reason,
+          label + ' restores the words and the reason.');
+   }
    const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-   send.click();
+   await press('Retry');
+   release(Response.json({id:'L12', receipt:'Scheduled → cargo-liner. Producer: morty. List item 12.', readback:[
+    'Starts: Fri Jan 15 2027 13:00 PST (16:00 EST)', 'Repeats: Daily'
+   ]}));
    await saved;
+   check(dialog.open, 'The Scheduled confirmation opens.');
    check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
          'Scheduled Send has exactly the fields for a selected recipient.');
    check(posted?.recipient_id === alternate.value && posted.words === words.value &&
@@ -2651,6 +2682,14 @@ class NewItemDialogTests(unittest.TestCase):
         self.check_assignee_choice("producer")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_reload_restores_unsent_fields_and_send_clears_them(self) -> None:
+        self.check_assignee_choice("edit-send")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_cancel_keeps_an_unsent_draft_across_reload(self) -> None:
+        self.check_assignee_choice("edit-cancel")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_none_assignee_survives_reload_and_retry(self) -> None:
         self.check_assignee_choice("retry")
 
@@ -2811,9 +2850,51 @@ const chooseChip = id => {
 (async () => {
  const failures = [];
  try {
-  trigger.click();
+  const editing = scenario.startsWith('edit-');
+  const reloaded = editing && sessionStorage.getItem('reload-edit');
+  if (!reloaded || scenario === 'edit-cancel') trigger.click();
   await observe(() => !route.hidden, 'The route did not open.');
   const [none, builds] = assignees();
+  if (editing) {
+   const fields = send.form.elements;
+   const text = '  Keep my draft.\nSecond line.  ';
+   if (!reloaded) {
+    dialog.querySelector('[name="kind"][value="enhancement"]').click();
+    dialog.querySelector('[name="recipient_id"][value="release"]').click();
+    choose(none);
+    dialog.querySelector('[name="mockup"][value="none"]').click();
+    if (fields.include_page.checked) fields.include_page.click();
+    words.value = text;
+    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+    if (scenario === 'edit-cancel') {
+     dialog.querySelector('[data-cancel]').click();
+     check(!dialog.open && !posts.length, 'Cancel must close the dialog without sending.');
+    }
+    sessionStorage.setItem('reload-edit', 'yes');
+    location.reload();
+    return;
+   }
+   check(dialog.open && !words.readOnly && words.value === text && !send.disabled, 'Restore the editable words.');
+   check(fields.kind.value === 'enhancement' && fields.mockup.value === 'none' && !fields.include_page.checked,
+         'Restore the type, mockup and screenshot choices.');
+   check(checked() === none && fields.recipient_id.value === 'release', 'Restore the producer and assignee.');
+   if (scenario === 'edit-send') {
+    const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+    send.click();
+    await created;
+    check(posts.length === 1 && posts[0].words === text, 'Send the restored words once.');
+   } else {
+    words.value = '';
+    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+    dialog.querySelector('[data-cancel]').click();
+    check(!posts.length, 'Cancel must send nothing.');
+   }
+   trigger.click();
+   await observe(() => !route.hidden, 'The fresh dialog did not open.');
+   check(!words.value && fields.kind.value === 'bug' && checked()?.value === 'builds', 'Open a fresh draft.');
+   await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+   return;
+  }
   if (recovering) {
    check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
    check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');

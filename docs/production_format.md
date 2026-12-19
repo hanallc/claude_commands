@@ -466,8 +466,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    - **A fix that fails twice** (2026-10-01, measured: one bar-fit finding
      failed four times before the fifth attempt held). When the same finding
      is still open after two fixes, send no third worker pass with the same
-     approach. First find why the fixes did not hold, write it in the
-     attempts log, then dispatch once with an approach that addresses that
+     approach. First find why the fixes did not hold, write it in the List
+     item, then dispatch once with an approach that addresses that
      cause. Apply the Astra step above before that next approach (the user, 2026-10-28).
 
    Before the hard landing, everything else is fixed before the checkpoint. This is packaging under

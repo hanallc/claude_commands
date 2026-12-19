@@ -39,6 +39,7 @@ class ClaudeBerthTests(unittest.TestCase):
     head = ""
     record = staff.StaffSnapshot(())
     protected_tip = ""
+    board_status = ""
     native_status = 0
 
     @override
@@ -77,7 +78,7 @@ class ClaudeBerthTests(unittest.TestCase):
             if command[1] == "claim":
                 status, data = "claimed", acquired
             elif command[1] == "board":
-                status = "outstanding" if self.protected_tip else "active"
+                status = self.board_status or ("outstanding" if self.protected_tip else "active")
                 data = {"reservation_id": "r1", "lifecycle": {
                     "status": status, "protected_tip": self.protected_tip}}
             elif command[1] == "release":
@@ -372,6 +373,22 @@ class ClaudeBerthTests(unittest.TestCase):
         self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
         self.assertEqual((phase.directory / phase_reservation.RELEASED_FILE).read_text().strip(), self.head)
         self.assertEqual(json.loads(history.read_text()), [other])
+
+    def test_a_reservation_that_berth_released_ends_the_adhoc_record(self) -> None:
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        for status in (phase_reservation.RELEASED_WITHOUT_CHECKPOINT, *sorted(phase_reservation.CHECKPOINT_RELEASED)):
+            with self.subTest(status=status):
+                self.board_status = ""
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                phase, = phase_reservation.open_phases(self.session_dir)
+                self.map_reservation()
+                self.board_status = status
+                with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+                    self.assertEqual(phase_reservation.main(args), 0)
+                self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
+                self.assertEqual((phase.directory / phase_reservation.RELEASED_FILE).read_text().strip(), self.head)
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
 
     def test_a_checkpoint_in_another_checkout_keeps_the_invoking_checkouts_adhoc_record(self) -> None:
         self.assertEqual(self.decide(self.payload(), claude=True), 0)

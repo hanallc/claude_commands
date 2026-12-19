@@ -39,11 +39,13 @@ astra=gpt-6.2-astra
 sol=gpt-6.2-sol
 """
 
+CLI_CONFIG_FIXTURE = "interactive.family=codex\ninteractive.codex.model=sol:high\n"
+
 
 def write_model_config_fixture(folder: Path) -> None:
     """Supply the model catalog and CLI family for console tests."""
     _ = (folder / "models.conf").write_text(MODEL_CONFIG_FIXTURE, encoding="utf-8")
-    _ = (folder / "cli.conf").write_text("family=codex\n", encoding="utf-8")
+    _ = (folder / "cli.conf").write_text(CLI_CONFIG_FIXTURE, encoding="utf-8")
 
 
 def write_accounts_console_config(folder: Path) -> dict[str, str]:
@@ -60,9 +62,11 @@ rate.lookback_minutes=60
 # whole: 1..
 rate.last_rise_reach_minutes=120
 # whole: 1..
+rate.restart_usage_report_delay_minutes=5
+# whole: 1..
 usage_stale_minutes=10
 # range: 0..100
-next_move_percent=0
+move.next_percent=0
 """,
         "review_links": """# range: 1..60
 page_refresh_seconds=15

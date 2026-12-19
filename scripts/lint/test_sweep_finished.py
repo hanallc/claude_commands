@@ -6,7 +6,9 @@ import hashlib
 import fcntl
 import io
 import json
+import math
 import os
+import pwd
 import re
 import select
 import shutil
@@ -440,7 +442,7 @@ class FinishedFolderTests(unittest.TestCase):
         fixed.mkdir()
         other_fixed.mkdir()
         with (redirect_stdout(io.StringIO()) as printed,
-              mock.patch.object(sweep, "list_leftover_parts", wraps=sweep.list_leftover_parts) as parts):
+              mock.patch.object(sweep, "sweep_leftover_parts", wraps=sweep.sweep_leftover_parts) as parts):
             status = sweep.main(["--unused-folders", "--dry-run", "--repo", str(checkout)])
         self.assertEqual(status, 0, printed.getvalue())
         self.assertIn(f"{selected} (sweep, expired build folder)", printed.getvalue())
@@ -841,6 +843,12 @@ FINISHED = ("landed",)
 KEPT = ("home", "fresh", "synced", "changed", "ahead")
 
 
+def write_worktree_proof(record: Path) -> None:
+    record.parent.mkdir(parents=True, exist_ok=True)
+    names = [f"sweep-{index:032x}.jsonl" for index in range(3)]
+    _ = record.write_text(json.dumps({"removal_lists": names}))
+
+
 class FinishedWorktreeTests(unittest.TestCase):
     source: Path = Path()
     workspace: Path = Path()
@@ -866,8 +874,10 @@ class FinishedWorktreeTests(unittest.TestCase):
         ]}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, **GIT_ENVIRONMENT, "HOME": str(self.base), "STAFF_FILE": str(staff),
+            "LINT_SWEEP_STATE_DIR": str(self.base / "sweep"),
             "BUILDLOG_DIR": str(self.base / "buildlog"),
         })))
+        write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
         origin = self.base / "proof.git"
         self.git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(origin))
         self.git(self.base, "clone", "-q", str(origin), str(self.source))
@@ -941,6 +951,47 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertNotIn(f"{units / name} ", printed)
         for name in (*FINISHED, *KEPT):
             self.assertTrue((units / name / ".git").exists(), name)
+
+    def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
+        record = sweep.FINISHED_WORKTREE_RULE.path()
+        record.unlink()
+        for state in ("missing", "invalid"):
+            if state == "invalid":
+                _ = record.write_text("{}")
+            with self.subTest(state=state), mock.patch.object(worktrees, "git", wraps=worktrees.git) as git:
+                printed = self.sweep("remove")
+                self.assertIn("wait for the finished-worktree proof record", printed)
+                self.assertFalse(any(call.args[1:3] == ("worktree", "remove") for call in git.call_args_list))
+                for name in FINISHED:
+                    self.assertTrue((self.workspace / "proof/unit" / name / ".git").exists())
+
+    def test_finished_worktree_proof_requires_three_lists_with_finished_worktrees(self) -> None:
+        rule = sweep.FINISHED_WORKTREE_RULE
+        record = self.base / "sweep/finished-worktree-removal-proof.json"
+        record.unlink()
+        kind = removal_approval.RemovalKind.FINISHED_WORKTREE
+        self.assertEqual(sweep.proof_state(kind), (str(record), False))
+        lists: list[str] = []
+        for _index in range(3):
+            _ = self.sweep("report")
+            report = sweep.newest_report()
+            assert report is not None
+            lists.append(str(report))
+        other = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        _ = other.add_manual(removal_guard.Tool.BUILD, self.base / "other", self.base, 1, sweep.IDLE_REASON)
+        with redirect_stderr(errors := io.StringIO()):
+            self.assertEqual(sweep.prove_main(["finished-worktree", *lists[:2], str(other.publish())]), 1)
+        self.assertIn("it holds no finished-worktree row", errors.getvalue())
+        self.assertFalse(record.exists())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(sweep.prove_main(["finished-worktree", *lists]), 0)
+        self.assertTrue(rule.proved())
+        if sys.platform == "linux":
+            with redirect_stdout(printed := io.StringIO()):
+                self.assertEqual(sweep.first_run_main([kind.value]), 0)
+            self.assertIn(f"proof record: {record} (proved)", printed.getvalue())
+        self.assertEqual(sweep.proof_state(kind), (str(record), True))
+        self.assertEqual(json.loads(record.read_text()), {"removal_lists": sorted(Path(name).name for name in lists)})
 
     def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
         printed = self.sweep("remove")
@@ -1263,6 +1314,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = write_config_fixture(conf.path("lint"), "disk_cleanup.lock_wait_seconds=0\n")
         with lock_path.open("a") as running:
             fcntl.flock(running, fcntl.LOCK_EX)
             status, printed = self.run_sweep("remove")
@@ -1274,6 +1326,27 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         self.assertFalse(path.exists())
 
+
+    def test_a_whole_disk_sweep_waits_for_a_running_sweep_and_then_runs(self) -> None:
+        path = self.idle_copy(1)
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        running = lock_path.open("a")
+        fcntl.flock(running, fcntl.LOCK_EX)
+        waits: list[float] = []
+
+        def end_the_running_sweep(seconds: float) -> None:
+            waits.append(seconds)
+            running.close()
+
+        _ = write_config_fixture(conf.path("lint"), "disk_cleanup.lock_wait_seconds=11\ndisk_cleanup.lock_retry_seconds=3\n")
+        with mock.patch.object(time, "sleep", side_effect=end_the_running_sweep):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(waits[0], 3)
+        self.assertIn("lint sweep: another unused-folder sweep runs; this sweep waits for it\n", printed)
+        self.assertNotIn("this sweep stops", printed)
+        self.assertFalse(path.exists())
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
         (path / "target").mkdir(exist_ok=True)
@@ -1737,6 +1810,52 @@ print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
 """
+# A second process holds the publication name of the output while the sweep runs, as copies.py run does.
+HELD_NAME_PROOF = """
+from pathlib import Path
+import subprocess
+import sys
+
+checkout = sys.argv[1]
+python = str(Path(checkout) / "scripts/lib/py")
+holder = subprocess.Popen([python, "-c", (
+    "import sys\\n"
+    "from pathlib import Path\\n"
+    "sys.path.insert(0, sys.argv[1])\\n"
+    "from scripts.lib import build_folders\\n"
+    "with build_folders.hold_path_changes([Path(sys.argv[2])]):\\n"
+    "    print('held', flush=True)\\n"
+    "    sys.stdin.read()\\n"), checkout, sys.argv[2]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+assert holder.stdout is not None and holder.stdin is not None
+assert holder.stdout.readline() == "held\\n"
+result = subprocess.run([python, str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders"],
+                        capture_output=True, text=True)
+holder.stdin.close()
+_ = holder.wait()
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+# A stop signal arrives while the first part is removed; the sweep finishes that part and stops.
+SIGNAL_PROOF = """
+import os
+import signal
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import finished_output
+from scripts.lint import sweep
+
+remove = finished_output.remove_checked_entry
+
+def signaled(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+    return remove(*args, **kwargs)
+
+with patch.object(finished_output, "remove_checked_entry", side_effect=signaled):
+    raise SystemExit(sweep.main(["--unused-folders"]))
+"""
 LOCAL_CLAIM_PROOF = """
 from functools import partial
 import sys
@@ -1829,9 +1948,8 @@ class LeftoverPartProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, printed)
         listed = {PRIVATE / "live/debug/deps", PRIVATE / "live/debug/.fingerprint",
                   PRIVATE / "live/debug/incremental/proof-0abc/s-a-1-svh"}
-        for path in listed:
-            self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
-        self.assertEqual(printed.count("listed for removal: "), len(listed), printed)
+        self.assertEqual(printed.count("sweep parts of "), 1, printed)
+        self.assertIn(f"sweep parts of {PRIVATE / 'live'}: {len(listed)} listed (", printed)
         lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         self.assertEqual(len(lists), 1, printed)
         rows = [removal_guard.ListedEntry.parse(line) for line in lists[0].read_text().splitlines()]
@@ -1854,8 +1972,9 @@ class LeftoverPartProofTests(unittest.TestCase):
 
     def test_remove_mode_removes_only_the_listed_parts_and_records_them(self) -> None:
         sandbox, live, _, printed = self.run_sweep("remove")
+        self.assertIn(f"sweep parts of {PRIVATE / 'live'}: 3 listed (", printed)
+        self.assertIn(", 3 removed (", printed)
         for key in ("deps", "fingerprint", "older"):
-            self.assertIn(f"removed {str(live[key]).replace(str(sandbox.fixture), '')!r}", printed)
             self.assertFalse(live[key].exists(), key)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 3, records)
@@ -1888,6 +2007,21 @@ def unit_profile(profile: Path) -> dict[str, Path]:
     _ = (profile / ".cargo-lock").write_text("")
     return parts
 
+
+
+class OutputOwnerTests(unittest.TestCase):
+    def test_an_output_of_another_user_is_not_judged(self) -> None:
+        """List 2901: the sweep can not remove parts of a CI runner output, so it walks none of them."""
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = unit_profile(output / "debug")
+        guard = cast(removal_guard.RemovalGuard, object())
+        with (mock.patch.object(os, "geteuid", return_value=os.getuid() + 1),
+              mock.patch.object(target_leftovers, "leftovers") as judge):
+            parts, status = sweep.sweep_output_parts(output, removal_guard.ListMode.PRINT_ONLY, 0.0, guard,
+                                                     removing=True)
+        judge.assert_not_called()
+        self.assertEqual(status, 0)
+        self.assertEqual(parts.line(), f"sweep parts of {output}: not judged, owned by {pwd.getpwuid(os.getuid()).pw_name}")
 
 
 class ProfileUsesTests(unittest.TestCase):
@@ -1934,11 +2068,17 @@ class OldUnitProofTests(unittest.TestCase):
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         unused = {PRIVATE / "live/debug/incremental/proof-0aaa", PRIVATE / "live/debug/build/proof/0123456789abcdef"}
+        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
+        lists = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        listed = {row.path: row.reason for path in lists
+                  for row in map(removal_guard.ListedEntry.parse, path.read_text().splitlines())}
+        self.assertEqual(set(listed), {*unused, session}, printed)
         for path in unused:
-            self.assertIn(f"listed for removal: {path} (sweep, kind 3: ", printed)
-        self.assertIn(f"listed for removal: {PRIVATE / 'live/debug/incremental/proof-1bbb/s-a-1-svh'} (sweep, kind 2: ",
-                      printed)
-        self.assertEqual(printed.count("listed for removal: "), len(unused) + 1, printed)
+            self.assertTrue(listed[path].startswith("kind 3: "), listed[path])
+        self.assertTrue(listed[session].startswith("kind 2: "), listed[session])
+        # One line for the output, not one for each row (List 2901).
+        self.assertEqual(printed.count("sweep parts of "), 1, printed)
+        self.assertIn(f"sweep parts of {PRIVATE / 'live'}: 3 listed (", printed)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         for key in ("newest_crate", "newest_unit"):
             self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
@@ -1955,30 +2095,140 @@ class OldUnitProofTests(unittest.TestCase):
 
     def test_remove_mode_without_the_proof_record_removes_nothing(self) -> None:
         _, live, _, printed = self.run_sweep("remove", proved=False)
-        self.assertNotIn("removed ", printed)
+        self.assertIn(", 0 removed (", printed)
         for key in ("old_crate", "old_unit"):
-            self.assertIn(f"kept '{PRIVATE / 'live/debug'}", printed)
             self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
-        self.assertEqual(printed.count("kind 3 rows wait for the old-unit proof record"), 2, printed)
+        self.assertIn("; kept 2: kind 3 rows wait for the old-unit proof record", printed)
 
     def test_remove_mode_with_the_proof_record_removes_the_unused_members_under_a_held_lease(self) -> None:
         sandbox, live, _, printed = self.run_sweep("remove", proved=True)
         for key in ("old_crate", "old_unit"):
             self.assertFalse(live[key].exists(), f"{key}: {printed}")
-        self.assertEqual(len(re.findall(r"^removed '[^']+': Cargo lock held \d+\.\d\d s$", printed, re.M)), 2, printed)
         # The same held lease keeps the kind 2 session.
-        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
-        self.assertIn(f"kept '{session}': the folder or a child holds a lease", printed)
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 2 removed \([^)]+\), "
+                r"longest Cargo lock hold \d+\.\d\d s; kept 1: the folder or a child holds a lease$")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 2, records)
 
     def test_a_proved_kind_without_its_approval_removes_nothing(self) -> None:
         """List 2828: a proof record alone does not start a kind."""
         _, live, _, printed = self.run_sweep("remove", proved=True, withdraw=(removal_approval.RemovalKind.OLD_UNIT,))
-        self.assertNotIn("removed ", printed)
+        self.assertIn(", 0 removed (", printed)
         for key in ("old_crate", "old_unit"):
             self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
-        self.assertEqual(printed.count("old-unit (old build parts) waits for nate's approval"), 2, printed)
+        self.assertIn("; kept 2: old-unit (old build parts) waits for nate's approval", printed)
+
+    def test_each_output_is_listed_and_cleared_before_the_next_output_is_judged(self) -> None:
+        """List 2901: the list holds the rows of an output before their removal, and the next output is judged after it."""
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-old-unit-order-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        build = sandbox.host_path(Path("/build"))
+        for name in ("first", "second"):
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
+            _ = unit_profile(build / f"proof/unit/{name}/debug")
+        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        lists = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        rows = [row for path in lists for row in map(removal_guard.ListedEntry.parse, path.read_text().splitlines())]
+        trims = [cast(dict[str, object], json.loads(line))
+                 for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl")
+                 for line in path.read_text().splitlines()]
+        removed = {Path(str(trim["folder"])): int(str(trim["id"]).rpartition("-")[2])
+                   for trim in trims if trim.get("cause") == "leftover part"}
+        self.assertEqual(set(removed), {row.path for row in rows}, printed)
+        outputs = sorted({row.anchor for row in rows}, key=lambda output: min(
+            row.assessed_ns for row in rows if row.anchor == output))
+        self.assertEqual(set(outputs), {PRIVATE / "first", PRIVATE / "second"}, printed)
+        for output in outputs:
+            self.assertEqual(sum(row.anchor == output for row in rows), 3, printed)
+            self.assertIn(f"sweep parts of {output}: 3 listed (", printed)
+        first = [row for row in rows if row.anchor == outputs[0]]
+        second = [row for row in rows if row.anchor == outputs[1]]
+        # Each row is judged and listed before its removal.
+        for row in rows:
+            self.assertLess(row.assessed_ns, removed[row.path], row.path)
+        # The second output is judged only after each part of the first one is gone.
+        self.assertLess(max(removed[row.path] for row in first), min(row.assessed_ns for row in second), printed)
+        self.assertEqual(len(re.findall(r"^sweep parts of ", printed, re.M)), 2, printed)
+
+    def run_one_output(self, script: str, *extra: str, prepare: Callable[[dict[str, Path]], None] = lambda _live: None,
+                       ) -> tuple[RemovalSandbox, dict[str, Path], list[str], str]:
+        """Run the sweep in remove mode with the proof record on one output, with no held lease. Give its list rows."""
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-old-unit-stop-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        sandbox.host_path(sandbox.home / "worktrees/proof/unit/live").mkdir(parents=True)
+        live = unit_profile(sandbox.host_path(Path("/build")) / "proof/unit/live/debug")
+        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        prepare(live)
+        result = sandbox.python("-c", script, str(LINUX_CHECKOUT), *extra)
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        lists = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        rows = [str(row.path) for path in lists for row in map(removal_guard.ListedEntry.parse, path.read_text().splitlines())]
+        self.assertEqual(len(rows), 3, printed)
+        # One line for the output; no line for a row.
+        self.assertEqual(len(re.findall(r"^sweep parts of ", printed, re.M)), 1, printed)
+        self.assertNotIn("(kept ", printed)
+        return sandbox, live, rows, printed
+
+    def removed_parts(self, sandbox: RemovalSandbox) -> list[str]:
+        records = (cast(dict[str, object], json.loads(line))
+                   for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl")
+                   for line in path.read_text().splitlines())
+        return [str(record["folder"]) for record in records if record.get("cause") == "leftover part"]
+
+    def intact(self, live: dict[str, Path]) -> list[str]:
+        """Give the listed parts that still hold their whole content."""
+        files = {"old_crate": live["old_crate"] / "out/output", "old_unit": live["old_unit"] / "out/output",
+                 "session": live["session"] / "output"}
+        return [key for key, path in files.items() if path.is_file()]
+
+    def test_a_held_publication_name_ends_the_output_at_its_first_row(self) -> None:
+        """List 2901: one held name made 800 tries and 800 lines; now the first try ends the output."""
+        sandbox, live, _, printed = self.run_one_output(HELD_NAME_PROOF, str(PRIVATE / "live"))
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
+                r"stopped at row 1 of 3: .*the staff publication name is held; held by pid \d+ \(exclusive\)")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
+        self.assertEqual(sorted(self.intact(live)), ["old_crate", "old_unit", "session"], printed)
+        self.assertEqual(self.removed_parts(sandbox), [], printed)
+
+    def test_a_refused_write_ends_the_output_at_its_first_row(self) -> None:
+        """List 2901: a part that the sweep user can not change ends its output, with one line."""
+        def read_only(live: dict[str, Path]) -> None:
+            for key in ("old_crate", "old_unit", "session"):
+                live[key].chmod(0o555)
+                self.addCleanup(live[key].chmod, 0o755)
+
+        _, live, _, printed = self.run_one_output(LEFTOVER_PROOF, prepare=read_only)
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
+                r"stopped at row 1 of 3: \[Errno 13\] Permission denied")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
+        # The first row can lose the files below its read-only folder; the other two rows are not tried.
+        self.assertGreaterEqual(len(self.intact(live)), 2, printed)
+
+    def test_a_stop_signal_finishes_the_part_in_work_and_stops(self) -> None:
+        """List 2901: SIGTERM ends the sweep after the part in work, with its record, its line and the list."""
+        sandbox, live, rows, printed = self.run_one_output(SIGNAL_PROOF)
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 1 removed \([^)]+\)"
+                r".*; stopped at row 1 of 3: a stop signal$")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
+        self.assertIn("stopped by a signal after 1 outputs", printed)
+        self.assertRegex(printed, r"(?m)^sweep steps: judge \d+\.\d s, .*parts \d+\.\d s$")
+        removed = self.removed_parts(sandbox)
+        self.assertEqual(len(removed), 1, printed)
+        self.assertIn(removed[0], rows)
+        self.assertEqual(len(self.intact(live)), 2, printed)
 
     def test_each_kind_needs_its_own_approval(self) -> None:
         """The old-unit approval removes kind 3 rows; the kind 2 row waits for the build-output approval."""
@@ -1986,9 +2236,7 @@ class OldUnitProofTests(unittest.TestCase):
                                              withdraw=(removal_approval.RemovalKind.BUILD_OUTPUT,))
         for key in ("old_crate", "old_unit"):
             self.assertFalse(live[key].exists(), f"{key}: {printed}")
-        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
-        self.assertIn(f"kept '{session}': build-output (old build output on the build disk) waits for nate's approval",
-                      printed)
+        self.assertIn("; kept 1: build-output (old build output on the build disk) waits for nate's approval", printed)
         self.assertEqual((live["session"] / "output").read_text(), CANARY)
 
 
@@ -2023,9 +2271,8 @@ class FixedFolderPartProofTests(unittest.TestCase):
         target = PRIVATE.parent / "mac/target"
         listed = {target / "debug/deps", target / "debug/.fingerprint",
                   target / "debug/incremental/proof-0abc/s-a-1-svh"}
-        for path in listed:
-            self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
-        self.assertEqual(printed.count("listed for removal: "), len(listed), printed)
+        self.assertEqual(printed.count("sweep parts of "), 1, printed)
+        self.assertIn(f"sweep parts of {PRIVATE.parent / 'mac'}: {len(listed)} listed (", printed)
         self.assertNotIn(f"{target} (sweep, finished", printed)
         lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         rows = [removal_guard.ListedEntry.parse(line) for path in lists for line in path.read_text().splitlines()]
@@ -2051,16 +2298,16 @@ class FixedFolderPartProofTests(unittest.TestCase):
 
     def test_remove_mode_keeps_the_parts_while_a_build_holds_the_fixed_folder(self) -> None:
         _, parts, printed = self.run_sweep("remove", build_holds=True)
-        self.assertNotIn("removed ", printed)
-        self.assertIn(f"kept '{PRIVATE.parent / 'mac/target/debug/deps'}': ", printed)
+        self.assertIn(f"sweep parts of {PRIVATE.parent / 'mac'}: 3 listed (", printed)
+        self.assertIn(", 0 removed (", printed)
+        self.assertIn("; kept 3: the folder or a child holds a lease", printed)
         for key in ("deps", "fingerprint", "older"):
             self.assertEqual((parts[key] / "output").read_text(), CANARY, f"{key}: {printed}")
 
     def test_mac_remove_mode_keeps_the_parts_with_a_local_repository_claim(self) -> None:
-        sandbox, parts, printed = self.run_sweep("remove", local_claim=True)
+        _, parts, printed = self.run_sweep("remove", local_claim=True)
+        self.assertIn("; kept 3: a Mac claim protects this folder", printed)
         for key in ("deps", "fingerprint", "older"):
-            path = Path("/") / parts[key].relative_to(sandbox.fixture)
-            self.assertIn(f"kept {str(path)!r}: a Mac claim protects this folder", printed)
             self.assertEqual((parts[key] / "output").read_text(), CANARY)
 
 
@@ -2194,11 +2441,19 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedWorktreeProofTests(unittest.TestCase):
+    def test_remove_mode_keeps_the_finished_worktree_without_proof(self) -> None:
+        self.check_removal(proved=False)
+
     def test_remove_mode_removes_only_the_finished_worktree_and_keeps_gate_checkouts(self) -> None:
+        self.check_removal(proved=True)
+
+    def check_removal(self, *, proved: bool) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        if proved:
+            write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
         outside = sandbox.outside.read_bytes()
@@ -2208,9 +2463,14 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         units = sandbox.home / "worktrees/proof/unit"
-        self.assertIn(f"removed worktree {str(units / 'landed')!r}", printed)
         local = sandbox.host_path(units)
-        self.assertFalse((local / "landed").exists())
+        if proved:
+            self.assertIn(f"removed worktree {str(units / 'landed')!r}", printed)
+            self.assertFalse((local / "landed").exists())
+        else:
+            self.assertIn("wait for the finished-worktree proof record", printed)
+            self.assertTrue((local / "landed/.git").exists())
+            self.assertNotIn("removed worktree ", printed)
         self.assertTrue((local / "fresh" / ".git").exists())
         for name in ("gate", "held", "integration"):
             self.assertTrue((local / name / ".git").exists(), printed)
@@ -2293,6 +2553,7 @@ class MergeCheckoutProofTests(unittest.TestCase):
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
         git = shutil.which("git")
         assert git is not None
         result = sandbox.python("-c", MERGE_CHECKOUT_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent))
@@ -2500,6 +2761,57 @@ class LowDiskTriggerTests(unittest.TestCase):
     def test_no_build_floor_starts_nothing(self) -> None:
         self.start("sweep_free_floor_gib=300\n", 0).assert_not_called()
 
+
+class UnusedFolderLockTests(unittest.TestCase):
+    def settings(self, wait: int = 11, retry: int = 3) -> conf.ConfigRead:
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "lint.conf"
+        _ = write_config_fixture(path, f"disk_cleanup.lock_wait_seconds={wait}\ndisk_cleanup.lock_retry_seconds={retry}\n")
+        return conf.read(path)
+
+    def test_unusable_lock_times_raise_a_config_error(self) -> None:
+        _, waiting = self.held_lock()
+        for key, settings in (("lock_wait_seconds", self.settings(wait=-1)),
+                              ("lock_retry_seconds", self.settings(retry=0))):
+            with self.subTest(key=key), self.assertRaisesRegex(conf.Unusable, key):
+                _ = sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, settings)
+
+    def held_lock(self) -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-lock-")))
+        running = self.enterContext((folder / "unused-folders.lock").open("a"))
+        fcntl.flock(running, fcntl.LOCK_EX)
+        return running, self.enterContext((folder / "unused-folders.lock").open("a"))
+
+    def test_a_one_repository_sweep_does_not_wait(self) -> None:
+        _, waiting = self.held_lock()
+        scope = finished_output.RepositorySweep.__new__(finished_output.RepositorySweep)
+        with mock.patch.object(time, "sleep") as sleep, redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(sweep.take_unused_folder_lock(waiting, scope, self.settings()))
+        sleep.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+
+    def test_a_whole_disk_sweep_gives_up_after_its_wait(self) -> None:
+        _, waiting = self.held_lock()
+        wait, retry = 11, 3
+        settings = self.settings(wait, retry)
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(time, "sleep", side_effect=advance) as sleep,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertFalse(sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, settings))
+        self.assertEqual(clock[0], wait)
+        self.assertEqual(sleep.call_count, math.ceil(wait / retry))
+        self.assertEqual(output.getvalue(), "lint sweep: another unused-folder sweep runs; this sweep waits for it\n")
+
+    def test_a_free_lock_is_taken_at_once(self) -> None:
+        running, waiting = self.held_lock()
+        running.close()
+        with mock.patch.object(time, "sleep") as sleep:
+            self.assertTrue(sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, self.settings()))
+        sleep.assert_not_called()
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -53,7 +53,7 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
     if ((isinstance(account, accounts.NamedAccount) or bound_profile)
             and selected_home.resolve() != home.path.resolve()):
         raise ValueError(f"{name} runs on {account.label}; first run: agents move {native} {account.label}")
-    settings = (models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+    settings = (models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
                 if configuration is not None else models_registry.producer_launch_settings())
     if settings.kind != kind:
         raise ValueError(f"producers use {settings.kind}; this conversation uses {kind}")

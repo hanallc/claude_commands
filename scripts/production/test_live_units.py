@@ -56,7 +56,7 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
 
     def test_unit_report_keeps_unproved_pane_owners_unknown_with_the_process_callback(self) -> None:
         from scripts.agents import pane_record
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.herdr.test_herdr import codex_foreground_cases
         from scripts.message import sessions
         from scripts.production import live_units, staff_sources, unit_lookup
@@ -72,17 +72,17 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
         claude = sessions.SessionRecord(pid=457, name="child-claude", sessionId=child.current_session,
                                         procStart="1", updatedAt=1, messagingSocketPath="", tmux="", formerNames=[])
         launch = pane_record.launch(place.pane, unit.current_session, str(self.root), {}, ["codex"], kind="codex")
-        pane: herdr.PaneIdentity = {"pane_id": place.pane, "workspace_id": "w1", "session_id": unit.current_session}
+        pane: pane_reader.PaneIdentity = {"pane_id": place.pane, "workspace_id": "w1", "session_id": unit.current_session}
         with (codex_foreground_cases(self.root) as cases,
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
               mock.patch.object(herdr, "shared_session", return_value=place.session),
               mock.patch.object(herdr, "herdr_processes", return_value=processes) as scan,
-              mock.patch.object(herdr, "process_placement", return_value=place),
-              mock.patch.object(herdr, "process_environment", return_value={"CODEX_THREAD_ID": unit.current_session}),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[dict(pane)]),
-              mock.patch.object(herdr.Herdr, "result") as read,
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(unit.current_session), "1", {})),
+              mock.patch.object(pane_reader, "process_placement", return_value=place),
+              mock.patch.object(pane_reader, "process_environment", return_value={"CODEX_THREAD_ID": unit.current_session}),
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[dict(pane)]),
+              mock.patch.object(pane_reader.HerdrReader, "result") as read,
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(unit.current_session), "1", {})),
               mock.patch.object(unit_lookup, "member_sources", return_value=unit_lookup.MemberSources((launch,))),
               mock.patch.object(unit_lookup, "_claudes", return_value=(
                   {place: {457: [claude]}},
@@ -100,7 +100,7 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
                     else:
                         self.assertTrue(listing.anomalies)
             scan.return_value = []
-            foreground_test_support.write_argv(herdr.proc_root(), 456, [])
+            foreground_test_support.write_argv(pane_reader.proc_root(), 456, [])
             read.return_value = {"process_info": {"foreground_processes": [
                 {"pid": 456, "name": "node", "argv": []}]}}
             listing = live_units.read_units(fixture.name, check=staff_sources.CodexProcessThreads().check)
@@ -108,15 +108,15 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
             self.assertEqual(units[unit.name].status, "unknown")
 
     def test_unassigned_pane_proof_failure_is_visible_in_the_report(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.production import live_units, unit_lookup
 
         fixture = self.row_production()
         place = herdr.HerdrPlace("agents", "w1:p1")
         with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
               mock.patch.object(herdr, "herdr_processes", return_value=[]),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-              mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                   "foreground_processes": [{"pid": 456, "name": "node"}]}}),
               mock.patch.object(unit_lookup, "member_sources", return_value=unit_lookup.MemberSources(()))):
             listing = live_units.read_units(fixture.name)
@@ -125,7 +125,7 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
                             for line in listing.anomalies), listing.anomalies)
 
     def test_report_preserves_unknown_when_no_unit_can_take_the_observation(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions
         from scripts.production import live_units, staff_sources, unit_lookup
         from scripts.production.staff_test_support import fixture_worker
@@ -140,11 +140,11 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
             with (self.subTest(case=case),
                   mock.patch.object(herdr, "live_sessions", return_value=visible_sessions),
                   mock.patch.object(herdr, "herdr_processes", return_value=[]),
-                  mock.patch.object(herdr, "_process_environment", side_effect=PermissionError("placement denied")),
-                  mock.patch.object(herdr.Herdr, "listed", return_value=[{
+                  mock.patch.object(pane_reader, "read_process_environment", side_effect=PermissionError("placement denied")),
+                  mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{
                       "pane_id": "w1:p1", "session_id": worker.current_session if case == "worker candidate" else "",
                   }]) as listed,
-                  mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                  mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                       "foreground_processes": [{"pid": 456, "name": "node"}]}}),
                   mock.patch.object(unit_lookup, "member_sources", return_value=unit_lookup.MemberSources(())),
                   mock.patch.object(sessions, "read_registry", return_value=sessions.RegistryRead(

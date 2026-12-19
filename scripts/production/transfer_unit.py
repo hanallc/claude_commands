@@ -14,7 +14,7 @@ from typing import cast
 
 
 from scripts.production import add_unit, showrunners, staff, staff_move, staff_sources
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import Production, Refusal, read_production
 
 
@@ -59,9 +59,8 @@ def _test_transfer_parents(from_name: str, to_name: str, record: staff.StaffSnap
 def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
     record = staff.snapshot()
     selected = record.by_id(staff.StaffId(unit))
-    name = selected.name if selected is not None and base_kind(selected.kind) == "unit" else unit
-    test_role = is_test_kind(selected.kind) if selected is not None else is_test_role(name)
-    parents = _test_transfer_parents(from_name, to_name, record) if test_role else None
+    parents = (_test_transfer_parents(from_name, to_name, record)
+               if selected is None or is_test_kind(selected.kind) else None)
     recovered = None if parents is None else staff.recover_profile_transfer(parents[0].id, unit, parents[1].id)
     if recovered is None:
         with staff.supplied_snapshot(record):

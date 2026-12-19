@@ -28,7 +28,6 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 from scripts.agents import member_launch
 from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
-from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -72,7 +71,15 @@ GUARD_GROUP: dict[str, object] = {"matcher": "Bash",
 HOLD_COMMAND = '"$HOME/.claude/scripts/hooks/pre-tool-use-build-hold-guard.sh"'
 HOLD_GROUP: dict[str, object] = {"matcher": "Bash",
                                 "hooks": [{"type": "command", "command": HOLD_COMMAND, "timeout": 10}]}
-PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP]
+TRANSCRIPT_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/pre-tool-use-transcript-guard.py"'
+TRANSCRIPT_GROUP: dict[str, object] = {"matcher": "Bash",
+                                      "hooks": [{"type": "command", "command": TRANSCRIPT_COMMAND, "timeout": 10}]}
+TRANSCRIPT_PATCH_GROUP: dict[str, object] = {"matcher": "apply_patch",
+                                            "hooks": [{"type": "command", "command": TRANSCRIPT_COMMAND, "timeout": 10}]}
+PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP, TRANSCRIPT_GROUP, TRANSCRIPT_PATCH_GROUP]
+BERTH_SHELL_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-berth.py"'
+BERTH_SHELL_GROUP: dict[str, object] = {"matcher": "Bash",
+                                        "hooks": [{"type": "command", "command": BERTH_SHELL_COMMAND, "timeout": 30}]}
 STE_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/session-start-ste.py"'
 STE_GROUP: dict[str, object] = {"matcher": "*",
                                "hooks": [{"type": "command", "command": STE_COMMAND, "timeout": 10}]}
@@ -366,6 +373,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         }
         copies_config = self.root / "fixture-config/copies.conf"
         copies_config.parent.mkdir()
+        _ = (copies_config.parent / "transcript_guard.conf").write_text("# one of: on, off\nenabled=on\n")
         _ = copies_config.write_text(
             f"remote_registry={self.root / 'copy-mirrors'}\n"
             + "# range: 0.001..\ngit_timeout_seconds=30\n"
@@ -382,13 +390,10 @@ class CodexHookInstallerTests(unittest.TestCase):
         _ = self.environment.pop("STUB_REFUSE", None)
 
     def run_installer(self, action: str, cwd: Path | None = None, *,
-                      private_home: Path | None = None, check_workspace: bool = False,
-                      continuing: bool = False) -> subprocess.CompletedProcess[str]:
+                      private_home: Path | None = None) -> subprocess.CompletedProcess[str]:
         args = [action]
         if private_home is not None:
-            args.extend(("--private-continuing-home" if continuing else "--private-role-home", str(private_home)))
-        if check_workspace:
-            args.append("--check-workspace")
+            args.extend(("--private-continuing-home", str(private_home)))
         if process_boundary_for_case(self):
             return subprocess.run(
                 [sys.executable, str(INSTALLER), *args],
@@ -569,7 +574,6 @@ class CodexHookInstallerTests(unittest.TestCase):
 
     @process_boundary
     def test_private_installer_refuses_live_account_homes(self) -> None:
-        _ = self.environment.pop("HELD_DESIGN_FIXTURE_STATE_ROOT", None)
         selected_claude = self.root / "custom-claude"
         login_home = self.root / "login"
         login_home.mkdir()
@@ -614,75 +618,13 @@ raise SystemExit(codex_hooks.main())
                 for destination in (home, alias):
                     result = subprocess.run(
                         [sys.executable, "-c", audit_home_reads, str(self.root.resolve()), str(login_home),
-                         action, "--private-role-home", str(destination)],
+                         action, "--private-continuing-home", str(destination)],
                         env=self.environment, capture_output=True, text=True, check=False,
                         timeout=TEST_HANG_GUARD_SECS,
                     )
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn("cannot use a live account home", result.stderr)
                     self.assertEqual(settings.read_bytes(), original)
-
-    def test_registered_role_tool_check_replays_allow_and_denial_for_both_clients(self) -> None:
-        self.prepare_private_hooks(claude=True)
-        checked = self.run_installer("check", private_home=self.codex_home)
-        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        for role_hook in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop", "role-end"):
-            self.assertIn(f"{role_hook} codex hook: trusted", checked.stdout)
-        _ = subprocess.run(["git", "init", "--quiet", str(self.root)], env=fixture_git_environment(self.root),
-                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
-        self.environment["STUB_DISABLED_WORKSPACE"] = str(self.root)
-        role_tool = self.private_registration("PreToolUse", "role-tool codex")
-        for disabled in (False, True):
-            with self.subTest(workspace_hook_disabled=disabled):
-                self.environment["STUB_DISABLED_COMMAND"] = role_tool if disabled else ""
-                workspace = self.run_installer("check", self.root, private_home=self.codex_home, check_workspace=True)
-                self.assertIn("role-tool codex hook: trusted", workspace.stdout.splitlines())
-                self.assertEqual(workspace.returncode, int(disabled), workspace.stdout + workspace.stderr)
-                if disabled:
-                    self.assertIn("the checkout has no trusted native role hook", workspace.stderr)
-        self.assertEqual(self.private_registration("PreToolUse", "fixture-check", family="claude", matcher="Bash"),
-                         "fixture-check")
-        script = codex_hooks.PythonHookScript
-        start = [handler["command"] for group in self.private_claude_groups("SessionStart")
-                 for handler in cast(list[dict[str, object]], group["hooks"])]
-        self.assertEqual(start, [script("session-start-pane-record.py").command(),
-                                 script("session-start-pane-record.py", ("--restore-role",)).command(),
-                                 script("showrunner-compaction.py", ("--restore-role",)).command()])
-        self.assertIn("Use read-only access.", (self.codex_home / "AGENTS.md").read_text(encoding="utf-8"))
-        for family in ("claude", "codex"):
-            command = self.private_registration("PreToolUse", f"role-tool {family}", family=family)
-            unbound_env = {**self.environment, "PATH": os.environ["PATH"]}
-            _ = unbound_env.pop("HELD_DESIGN_ROLE", None)
-            unbound = subprocess.run(["sh", "-c", "exec " + command], cwd=self.root, capture_output=True,
-                                     text=True, env=unbound_env, input="{",
-                                     timeout=TEST_HANG_GUARD_SECS, check=False)
-            self.assertEqual((unbound.returncode, unbound.stdout, unbound.stderr), (0, "", ""))
-            account = {"CLAUDE_CONFIG_DIR": str(self.root / "claude-home")} if family == "claude" else {
-                "CODEX_HOME": str(self.codex_home)}
-            missing_role = subprocess.run(["sh", "-c", "exec " + command], cwd=self.root, capture_output=True,
-                text=True, env={**unbound_env, **account}, input=json.dumps({"hook_event_name": "PreToolUse",
-                    "tool_name": "Read", "tool_input": {}}), timeout=TEST_HANG_GUARD_SECS, check=False)
-            self.assertEqual((missing_role.returncode, missing_role.stderr), (0, ""))
-            denial = cast(dict[str, dict[str, str]], json.loads(missing_role.stdout))["hookSpecificOutput"]
-            self.assertEqual(denial["permissionDecision"], "deny")
-            self.assertEqual(denial["permissionDecisionReason"], "The held design role is unproved.")
-            for role in ("designer", "reviewer"):
-                env = {"HELD_DESIGN_ROLE": role, "HELD_DESIGN_ID": "", "DESIGN_BINDING_GENERATION": ""}
-                for tool in ("Read", "Write"):
-                    with self.subTest(family=family, role=role, tool=tool):
-                        result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": tool,
-                                                           "tool_input": {}, "cwd": str(self.root),
-                                                           "session_id": fixture_runtime_id(f"i1716-hook-{family}-{role}")},
-                                                  environment=env)
-                        self.assertEqual((result.returncode, result.stderr), (0, ""))
-                        if tool == "Read":
-                            self.assertEqual(result.stdout, "")
-                        else:
-                            document = cast(dict[str, dict[str, str]], json.loads(result.stdout))
-                            decision = document["hookSpecificOutput"]
-                            self.assertEqual(decision["hookEventName"], "PreToolUse")
-                            self.assertEqual(decision["permissionDecision"], "deny")
-                            self.assertTrue(decision["permissionDecisionReason"])
 
     def test_continuing_private_homes_keep_tools_after_install(self) -> None:
         shared = self.home / ".claude"
@@ -709,16 +651,10 @@ raise SystemExit(codex_hooks.main())
             with self.subTest(family=family):
                 path.parent.mkdir(exist_ok=True)
                 _ = path.write_text(json.dumps(initial))
-                fresh = self.run_installer(action, private_home=home, continuing=True)
+                fresh = self.run_installer(action, private_home=home)
                 self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
                 self.assertNotIn(f"role-tool {family}", path.read_text())
 
-                design = self.run_installer(action, private_home=home)
-                self.assertEqual(design.returncode, 0, design.stdout + design.stderr)
-                self.assertIn(f"role-tool {family}", path.read_text())
-                restored = self.run_installer(action, private_home=home, continuing=True)
-                self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
-                self.assertNotIn(f"role-tool {family}", path.read_text())
                 command = self.private_registration("PreToolUse", tool, family=family)
                 selected_home = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                 result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": "Write"},
@@ -805,9 +741,9 @@ raise SystemExit(codex_hooks.main())
         _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n", encoding="utf-8")
         _ = (configuration / "build_folders.conf").write_text(
             f"roots.session={self.root / 'sessions'}\n", encoding="utf-8")
-        models = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        models = write_registry(configuration / "models.conf", {"roles": {"producer": "codex:gpt-test:high"}})
         for family in ("claude", "codex"):
-            names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
+            names = ("producer", "showrunner", "unit", "worker")
             ids = {role: staff.native_id(fixture_runtime_id(f"{self.root.name}-{family}-{role}")) for role in names}
             sessions = {role: staff.native_id(fixture_runtime_id(f"session-{identity}")) for role, identity in ids.items()}
             run = self.root / family
@@ -830,10 +766,6 @@ raise SystemExit(codex_hooks.main())
                                       run=staff.OpenRun(run)),
                 "worker": staff.StaffRow(ids["worker"], "worker", f"{run.name}-worker", staff.ReportsTo(ids["unit"]),
                                         current_session=sessions["worker"], role=staff.KnownWorkerRole("impl")),
-                "designer": staff.StaffRow(ids["designer"], "worker", f"{run.name}-designer", staff.ReportsTo(ids["unit"]),
-                                          current_session=sessions["designer"], role=staff.KnownWorkerRole("astra-designer")),
-                "reviewer": staff.StaffRow(ids["reviewer"], "worker", f"{run.name}-reviewer", staff.ReportsTo(ids["unit"]),
-                                          current_session=sessions["reviewer"], role=staff.KnownWorkerRole("astra-reviewer")),
             }
             staff_file = run / "staff.json"
             env = {
@@ -895,12 +827,6 @@ raise SystemExit(codex_hooks.main())
                         self.assertIn("Hold at the prompt.", result)
                         self.assertNotIn(str(doc), result)
 
-                for role, expected in (("designer", "Edit only the plan files"), ("reviewer", "Use read-only access.")):
-                    with self.subTest(family=family, role=role):
-                        self.assertIn("Read the assigned document and brief.",
-                                      self.replay_staff_start(family, sessions[role], "startup", env))
-                        self.assertIn(expected, self.replay_staff_start(family, fixture_runtime_id(
-                            f"{self.root.name}-{family}-fresh-{role}"), "startup", {**env, "HELD_DESIGN_ROLE": role}))
 
     def replay_staff_start(self, family: str, session: str, source: str, env: dict[str, str]) -> str:
         if family == "claude":
@@ -1107,9 +1033,9 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.environment["CODEX_BIN"] = binary
         self.environment["PATH"] = os.environ["PATH"]
         self.prepare_private_hooks()
-        checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home, check_workspace=True)
+        checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        for name in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop", "role-end"):
+        for name in ("shell-checks", "role-start", "role-prompt", "role-stop", "role-end"):
             self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
 
     def test_private_shell_check_denies_git_stash(self) -> None:
@@ -1129,6 +1055,28 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                     output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
                     self.assertEqual(output.get("permissionDecision"), "deny")
                     self.assertIn("git stash", output.get("permissionDecisionReason", ""))
+                else:
+                    self.assertEqual(result.stdout, "")
+
+    def test_transcript_guard_denies_a_conversation_file_change_by_shell_or_patch(self) -> None:
+        self.prepare_private_hooks()
+        path = "~/.claude/projects/project/session.jsonl"
+        for tool, command, denied in (
+            ("Bash", f"rm -f {path}", True),
+            ("Bash", ["bash", "-lc", f"echo x >> {path}"], True),
+            ("Bash", f"cat {path}", False),
+            ("apply_patch", f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch\n", True),
+            ("apply_patch", "*** Begin Patch\n*** Add File: notes.md\n+a\n*** End Patch\n", False),
+        ):
+            hook = self.private_registration("PreToolUse", 'pre-tool-use-transcript-guard.py"', matcher=tool)
+            with self.subTest(tool=tool, command=command):
+                result = self.replay_hook(hook, {"hook_event_name": "PreToolUse", "tool_name": tool,
+                                                  "cwd": str(self.root), "tool_input": {"command": command}})
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                if denied:
+                    output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+                    self.assertEqual(output.get("permissionDecision"), "deny")
+                    self.assertIn("conversation file", output.get("permissionDecisionReason", ""))
                 else:
                     self.assertEqual(result.stdout, "")
 
@@ -1281,12 +1229,13 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(self.groups(), [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
+            BERTH_SHELL_GROUP,
         ])
         self.assertTrue(self.hooks_file.read_text().endswith("\n"))
         self.assertIn('\n  "hooks":', self.hooks_file.read_text())
         calls = self.calls()
         self.assertEqual([call["method"] for call in calls],
-                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * 13)
+                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * len(codex_hooks.HOOKS))
         initialize = cast(dict[str, object], calls[0]["params"])
         client = cast(dict[str, object], initialize["clientInfo"])
         capabilities = cast(dict[str, object], initialize["capabilities"])
@@ -1301,7 +1250,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(edits[0]["mergeStrategy"], "upsert")
         self.assertEqual(self.groups("PreToolUse"), PRE_GROUPS)
         trust = self.trust()
-        self.assertEqual(len(trust), 13)
+        self.assertEqual(len(trust), len(codex_hooks.HOOKS))
         self.assertIn("fn-length codex hook: trusted " + next(iter(trust)), result.stdout)
         self.assertIn(f"berth codex hook: trusted {self.hooks_file}:pre_tool_use:0:0", result.stdout)
         self.assertIn(f"scratch-guard codex hook: trusted {self.hooks_file}:pre_tool_use:1:0", result.stdout)
@@ -1342,8 +1291,9 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(self.groups()[2:], [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
+            BERTH_SHELL_GROUP,
         ])
-        self.assertEqual(len(self.groups()), 4)
+        self.assertEqual(len(self.groups()), 5)
 
     def test_install_replaces_old_prompt_commands_and_keeps_custom_trust(self) -> None:
         custom = {"type": "command", "command": "custom-prompt", "timeout": 10}
@@ -1386,9 +1336,9 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertTrue(self.hooks_file.is_symlink())
         self.assertEqual(os.readlink(self.hooks_file), original_link)
         self.assertEqual(self.hooks_file.resolve(), target)
-        self.assertEqual(self.groups(), [existing, QUEUE_GROUP])
+        self.assertEqual(self.groups(), [existing, QUEUE_GROUP, BERTH_SHELL_GROUP])
         self.assertEqual(target.read_bytes(), self.hooks_file.read_bytes())
-        self.assertEqual(len(self.trust()), 13)
+        self.assertEqual(len(self.trust()), len(codex_hooks.HOOKS))
         self.assertEqual({entry.name for entry in shared.iterdir()}, {"hooks.json"})
 
     def test_install_creates_the_temporary_hooks_file_beside_the_link_target(self) -> None:
@@ -1408,6 +1358,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(self.groups(), [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
+            BERTH_SHELL_GROUP,
         ])
 
     def _assert_existing_fn_group_keeps_trust(self, old_groups: list[dict[str, object]]) -> None:
@@ -1424,21 +1375,22 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
 
         result = self.run_installer("install")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.groups(), [*original, QUEUE_GROUP])
+        self.assertEqual(self.groups(), [*original, QUEUE_GROUP, BERTH_SHELL_GROUP])
         self.assertEqual(self.trust()[fn_key], fn_hash)
         writes = [call for call in self.calls() if call["method"] == "config/batchWrite"]
         written = [key for call in writes
                    for edit in cast(list[dict[str, object]], cast(dict[str, object], call["params"])["edits"])
                    for key in cast(dict[str, object], edit["value"])]
-        self.assertEqual(written, [f"{self.hooks_file}:pre_tool_use:{index}:0" for index in range(3)] + [
+        self.assertEqual(written, [f"{self.hooks_file}:pre_tool_use:{index}:0" for index in range(len(PRE_GROUPS))] + [
             f"{self.hooks_file}:session_start:0:0", f"{self.hooks_file}:subagent_start:0:0",
             f"{self.hooks_file}:session_start:1:0", f"{self.hooks_file}:session_start:2:0",
             f"{self.hooks_file}:post_tool_use:{len(original)}:0",
             f"{self.hooks_file}:pre_compact:0:0", f"{self.hooks_file}:user_prompt_submit:0:0",
             f"{self.hooks_file}:post_compact:0:0",
             f"{self.hooks_file}:stop:0:0",
+            f"{self.hooks_file}:post_tool_use:{len(original) + 1}:0",
         ])
-        self.assertEqual(len(self.trust()), 13)
+        self.assertEqual(len(self.trust()), len(codex_hooks.HOOKS))
 
     def test_existing_natedev_fn_group_keeps_trust(self) -> None:
         self._assert_existing_fn_group_keeps_trust([])
@@ -1501,8 +1453,8 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         writes = [call for call in self.calls() if call["method"] == "config/batchWrite"]
         self.assertEqual(len(writes), 2)
         expected = {
-            f"{self.hooks_file}:post_tool_use:2:0": custom_hashes["custom-post"],
-            f"{self.hooks_file}:pre_tool_use:3:0": custom_hashes["custom-pre"],
+            f"{self.hooks_file}:post_tool_use:3:0": custom_hashes["custom-post"],
+            f"{self.hooks_file}:pre_tool_use:{len(PRE_GROUPS)}:0": custom_hashes["custom-pre"],
         }
         cleaned = {key for key, value in trusted.items() if value in custom_hashes.values()}
         staged, final = (cast(dict[str, object], write["params"]) for write in writes)
@@ -1536,7 +1488,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.add_retired_custom_group("custom duplicate")
         self.add_retired_custom_group("custom control")
         initial = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(self.hooks_file.read_text()))
-        group = cast(list[object], initial["hooks"]["PostToolUse"][2]["hooks"])
+        group = cast(list[object], initial["hooks"]["PostToolUse"][3]["hooks"])
         group.append(group[-1])
         original_registry = json.dumps(initial)
         _ = self.hooks_file.write_text(original_registry)
@@ -1555,8 +1507,8 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
             with mock.patch.object(self, "codex_home", home):
                 entries = {entry["key"]: cast(str, entry["currentHash"]) for entry in self.listed_handlers()}
             prefix = f"{home / 'hooks.json'}:post_tool_use"
-            stale_slot, first, second = (f"{prefix}:2:{index}" for index in range(3))
-            control = f"{prefix}:3:1"
+            stale_slot, first, second = (f"{prefix}:3:{index}" for index in range(3))
+            control = f"{prefix}:4:1"
             duplicate = (first, second)[trusted_duplicate - 1]
             berth_hashes[state_file] = entries[f"{home / 'hooks.json'}:pre_tool_use:0:0"]
             initial_trust[state_file] = {
@@ -1566,13 +1518,13 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
             expected_active[state_file] = {
                 stale_slot: entries[duplicate] if trusted_duplicate == 1 else None,
                 first: entries[duplicate] if trusted_duplicate == 2 else None,
-                f"{prefix}:3:0": entries[control],
+                f"{prefix}:4:0": entries[control],
             }
 
         retired = {"type": "command", "command": RETIRED_COMMAND, "timeout": 99}
         managed = {"type": "command", "command": BERTH_COMMAND, "timeout": 29.5}
         initial["hooks"]["PreToolUse"][0]["hooks"] = [retired, managed]
-        handlers = cast(list[dict[str, object]], initial["hooks"]["PostToolUse"][3]["hooks"])
+        handlers = cast(list[dict[str, object]], initial["hooks"]["PostToolUse"][4]["hooks"])
         handlers[1]["timeout"] = 20.5
         fractional_registry = json.dumps(initial)
         fractional_trust: dict[Path, dict[str, str]] = {}
@@ -1608,7 +1560,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                         self.assertEqual(self.hooks_file.read_text(), starting_registry)
                     if stop_point in {"after normalization replacement", "after migration journal"}:
                         self.assertEqual(self.groups("PreToolUse")[0]["hooks"], [retired, {**managed, "timeout": 30}])
-                        self.assertEqual(self.groups()[3]["hooks"], [retired, {
+                        self.assertEqual(self.groups()[4]["hooks"], [retired, {
                             "type": "command", "command": "custom control", "timeout": 21}])
                     if stop_point == "before journal removal":
                         self.assert_install_migration(expected_trust)
@@ -1941,7 +1893,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
     def assert_install_migration(self, expected_active: dict[Path, dict[str, str | None]]) -> None:
         groups = self.groups()
         commands = [[cast(dict[str, object], handler)["command"] for handler in cast(list[object], group["hooks"])]
-                    for group in groups[2:]]
+                    for group in groups[3:]]
         self.assertEqual(commands, [["custom duplicate", "custom duplicate"], ["custom control"]])
         for state_file, expected in expected_active.items():
             with self.subTest(state_file=state_file.name):
@@ -1961,7 +1913,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(self.trust(), trusted)
         self.assertEqual([call["method"] for call in self.calls()].count("config/batchWrite"), 2)
         custom = next(entry for entry in self.listed_handlers() if entry["command"] == "custom-untrusted")
-        self.assertEqual(custom["key"], f"{self.hooks_file}:post_tool_use:2:0")
+        self.assertEqual(custom["key"], f"{self.hooks_file}:post_tool_use:3:0")
         self.assertEqual(custom["trustStatus"], "untrusted")
 
     def test_cleanup_does_not_restore_trust_for_disabled_custom_sibling(self) -> None:
@@ -1980,14 +1932,15 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(self.trust(), {key: value for key, value in trusted.items() if key != custom["key"]})
         self.assertEqual([call["method"] for call in self.calls()].count("config/batchWrite"), 2)
         moved = next(entry for entry in self.listed_handlers() if entry["command"] == "custom-disabled")
-        self.assertEqual(moved["key"], f"{self.hooks_file}:post_tool_use:2:0")
+        self.assertEqual(moved["key"], f"{self.hooks_file}:post_tool_use:3:0")
         self.assertEqual(moved["trustStatus"], "untrusted")
         self.assertEqual(moved["enabled"], False)
 
     def assert_custom_command_preserved(self, command: str) -> subprocess.CompletedProcess[str]:
         _ = self.hooks_file.write_text(json.dumps({"hooks": {
             "PostToolUse": [{"matcher": "apply_patch", "hooks": [FN_HANDLER]},
-                            {"matcher": "Write", "hooks": [{"type": "command", "command": command}]}, QUEUE_GROUP],
+                            {"matcher": "Write", "hooks": [{"type": "command", "command": command}]}, QUEUE_GROUP,
+                            BERTH_SHELL_GROUP],
             "PreToolUse": PRE_GROUPS,
             **LIFECYCLE_GROUPS,
         }}, indent=4))
@@ -2025,6 +1978,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             {"matcher": "Write", "hooks": [other, absolute, similar]},
             QUEUE_GROUP,
+            BERTH_SHELL_GROUP,
         ]
         original_groups = [
             {**retained_groups[0], "hooks": [retired]},
@@ -2048,7 +2002,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(installed.stderr.splitlines(), [
             f"{self.hooks_file}: remove the remaining retired script handler by hand",
         ])
-        self.assertEqual(len(self.trust()), 13)
+        self.assertEqual(len(self.trust()), len(codex_hooks.HOOKS))
         self.assertIn(f"{self.hooks_file}:post_tool_use:1:0", self.trust())
         before = self.hooks_file.read_bytes()
         modified = self.hooks_file.stat().st_mtime_ns
@@ -2069,7 +2023,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.environment["PATH"] = "bin"
         installed = self.run_installer("install", cwd=self.root)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
-        self.assertEqual(len(self.groups()), 2)
+        self.assertEqual(len(self.groups()), 3)
         self.assertEqual(self.state()["codex_home"], str(self.codex_home))
         self.environment["CODEX_BIN"] = "bin/codex"
         checked = self.run_installer("check", cwd=self.root)
@@ -2103,7 +2057,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         state = self.state()
         trust = cast(dict[str, str], state["trust"])
-        self.assertEqual(len(trust), 13)
+        self.assertEqual(len(trust), len(codex_hooks.HOOKS))
         first_key = next(key for key in trust if key.endswith(":post_tool_use:0:0"))
         second_key = first_key.replace(":0:0", ":1:0")
         trust[second_key] = trust.pop(first_key)
@@ -2115,7 +2069,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         self.assertNotIn("config/batchWrite", [call["method"] for call in self.calls()])
         self.assertEqual(self.trust(), trust)
-        self.assertEqual(len(self.groups()), 3)
+        self.assertEqual(len(self.groups()), 4)
 
     def test_same_handler_under_other_matcher_does_not_count(self) -> None:
         existing = {"matcher": "Write", "hooks": [FN_HANDLER]}
@@ -2123,7 +2077,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         result = self.run_installer("install")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.groups(), [existing,
-                         {"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP])
+                         {"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP, BERTH_SHELL_GROUP])
 
     def test_queue_drain_registers_and_trusts_both_events_with_one_adapter(self) -> None:
         installed = self.run_installer("install")
@@ -2161,7 +2115,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                 handlers = cast(list[dict[str, object]], groups[0]["hooks"])
                 self.assertIs(type(handlers[0]["timeout"]), int)
                 self.assertEqual(handlers[0]["timeout"], expected)
-                self.assertEqual(len(groups), 3)
+                self.assertEqual(len(groups), len(PRE_GROUPS))
                 user_group = self.groups()[0]
                 self.assertEqual(user_group, {"matcher": "Edit|Write", "hooks": [
                     {**user_handler, "timeout": user_expected}]})
@@ -2277,7 +2231,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn("config/batchWrite", [call["method"] for call in self.calls()])
         self.assertNotEqual(cast(dict[str, str], self.state()["trust"])[key], "stale hash")
-        self.assertEqual(len(self.groups()), 2)
+        self.assertEqual(len(self.groups()), 3)
 
     def test_only_modified_hook_is_retrusted(self) -> None:
         first = self.run_installer("install")
@@ -2306,11 +2260,13 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         fn_line = "fn-length codex hook: trusted"
         guard_line = "scratch-guard codex hook: trusted"
         hold_line = "build-hold-guard codex hook: trusted"
-        start_lines = ["ste codex hook: trusted", "ste-subagent codex hook: trusted",
+        # The transcript guards follow the build-hold guard in the handler order.
+        start_lines = ["transcript-guard codex hook: trusted", "transcript-guard-patch codex hook: trusted",
+                       "ste codex hook: trusted", "ste-subagent codex hook: trusted",
                        "queue-start codex hook: trusted", "staff-start codex hook: trusted", "queue-tools codex hook: trusted",
                        "compaction-marker codex hook: trusted", "compaction-clear-turn codex hook: trusted",
                        "compaction-clear-end codex hook: trusted",
-                       "turn-end codex hook: trusted"]
+                       "turn-end codex hook: trusted", "berth-shell codex hook: trusted"]
 
         trust = self.trust()
         berth_key = next(key for key in trust if key.endswith(":pre_tool_use:0:0"))
@@ -2347,11 +2303,13 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(absent.returncode, 1)
         self.assertEqual(absent.stdout.splitlines(),
                          [fn_line, "berth codex hook: absent", "scratch-guard codex hook: absent",
-                          "build-hold-guard codex hook: absent", "ste codex hook: absent",
+                          "build-hold-guard codex hook: absent", "transcript-guard codex hook: absent",
+                          "transcript-guard-patch codex hook: absent", "ste codex hook: absent",
                           "ste-subagent codex hook: absent", "queue-start codex hook: absent", "staff-start codex hook: absent",
                           "queue-tools codex hook: absent", "compaction-marker codex hook: absent",
                           "compaction-clear-turn codex hook: absent",
-                          "compaction-clear-end codex hook: absent", "turn-end codex hook: absent"])
+                          "compaction-clear-end codex hook: absent", "turn-end codex hook: absent",
+                          "berth-shell codex hook: absent"])
 
     def test_check_reports_absent_untrusted_modified_and_disabled(self) -> None:
         absent = self.run_installer("check")

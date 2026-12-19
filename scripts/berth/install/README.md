@@ -27,7 +27,7 @@ It skips paths the same Codex session already checked clear.
 It calls the same check as the pre-edit hook.
 A refusal stops the turn and leaves the path unchecked for the next command.
 If the ledger is unreadable, the next command checks the path again.
-The shell hook needs separate registration.
+`scripts/hooks/codex_hooks.py install` registers and trusts it as a Codex `PostToolUse` hook on `Bash`.
 
 Each wrapper checks for `cargo-berth` on PATH.
 The pre-edit wrapper honors `CARGO_BERTH_BYPASS=1` before it checks for the binary.
@@ -48,8 +48,9 @@ The command builds `cargo-berth`, installs it in
 `${CARGO_HOME:-$HOME/.cargo}/bin`, and restores the preceding engine if
 publication fails.
 
-After an install, run `cd ~/.claude/scripts && python3 -m unittest berth.tests.check_installed_hooks`.
-
+As its last step, the command runs the installed-hook check, `berth.tests.check_installed_hooks` (4 tests).
+The output shows each failed test.
+A failed check makes the command exit 1. The new engine stays installed.
 ## Registration
 
 Register the three absolute paths once, in `~/.claude/settings.json`:

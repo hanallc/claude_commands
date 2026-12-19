@@ -420,7 +420,44 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 </style>'''
 
 
+ITEM_VIEW_STYLE = '''@media(min-width:961px){
+.list-table .list-row>td{padding:13px 8px 14px}
+.list-table .list-row>td:first-child{padding-left:20px}
+.list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
+.list-table th[data-list-eta],.list-table th[data-list-eta]>button,.list-table td[data-label="ETA"]{text-align:center}
+.list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
+.list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
+ display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
+.list-table tbody[data-list-item]:has(>.list-row.open){background:var(--hover)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>tr>td{border-bottom:0}
+.list-table .list-row.open>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>[data-detail]>td{padding:4px 20px 0;border-bottom:1px solid var(--line);
+ box-shadow:inset 3px 0 0 var(--accent)}
+.list-table [data-detail] .list-panel.list-panel-column{padding:0;border-left:0}
+}
+.list-panel.list-panel-column{display:block}
+.list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
+.list-panel-column :is(p,li){text-wrap:pretty}
+'''
+
+
 DETAIL_SCRIPT = r'''
+function recordInlineView(){
+ return document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+}
+function openRecordOverlay(item,close){
+ const cell=item.querySelector('[data-detail]>td');
+ const view=recordInlineView();
+ item.openDetails=view.querySelector('[data-record-inline-detail]');
+ item.openDetails.replaceChildren(...cell.childNodes);
+ cell.append(view);
+ item.querySelector('[data-detail]').hidden=false;
+ item.querySelector('.list-row').classList.add('open');
+ const toggle=item.querySelector('.list-toggle');
+ toggle.setAttribute('aria-expanded','true');
+ toggle.setAttribute('aria-label','Hide item '+item.dataset.number);
+ toggle.addEventListener('click',close);
+}
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
 function actionNoticeStatus(item,questionKey){
  const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
@@ -704,7 +741,7 @@ let latestSubmission=0,latestActionFailure=null;
 const boundRoots=new WeakSet();
 const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 let windowEntries=[],pendingFrame=0,revealKey='';
-const inlineView=document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+const inlineView=recordInlineView();
 const viewDetail=inlineView?.querySelector('[data-record-inline-detail]');
 const detailFocus=()=>openItem?.querySelector('.list-toggle');
 const detailMissing=inlineView?.querySelector('[data-record-missing]');
@@ -738,18 +775,19 @@ const openLog=()=>recordDetails(openItem)?.querySelector('.list-log-scroll');
 // Moving or replacing the open row resets its log scroll, so hold the first visible entry for this task.
 function holdLog(){
  const log=openLog();
- if(heldLog || !log?.clientHeight || !log.scrollTop) return;
+ if(heldLog || !log?.clientHeight || !log.scrollTop) return heldLog;
  const top=log.getBoundingClientRect().top;
  const entry=[...log.querySelector('.list-log').children].find(entry=>entry.getBoundingClientRect().bottom>top);
- if(!entry) return;
+ if(!entry) return null;
  heldLog={key:openItem.dataset.key,index:entry.dataset.logIndex,offset:entry.getBoundingClientRect().top-top};
  queueMicrotask(()=>{heldLog=null;});
+ return heldLog;
 }
-function restoreLog(){
+function restoreLog(position=heldLog){
  const log=openLog();
- if(!heldLog || openItem?.dataset.key!==heldLog.key) return;
- const entry=log?.querySelector('[data-log-index="'+CSS.escape(heldLog.index)+'"]');
- if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-heldLog.offset;
+ if(!position || openItem?.dataset.key!==position.key) return;
+ const entry=log?.querySelector('[data-log-index="'+CSS.escape(position.index)+'"]');
+ if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-position.offset;
 }
 function scheduleWindow(){
  if(!options.mount || pendingFrame) return;

@@ -14,7 +14,7 @@ The status line's first row shows its current staff assignment and path; its sec
 
 The first sitting is Tuesday, November 17, 2026, at 07:00 PST.
 `login_sitting_interval_days` in `config/accounts.conf` sets the interval between sittings.
-Each sitting selects the account with the earliest unreported login end on natedev or the Mac.
+Each sitting selects the account with the earliest unreported login end on natedev.
 The reminder includes only the unreported end dates for that account.
 When all stored ends are reported or no dates are available, the sitting sends no reminder.
 If the timer misses a sitting, it processes only the latest sitting.
@@ -23,17 +23,16 @@ For the selected account, follow these steps.
 
 1. Sign out of claude.ai in the browser.
 2. Sign in as that account.
-3. On each named machine, run `/login` in a Claude session on that account.
-4. On the natedev Accounts page, click **Read now** to read the latest saved usage on each machine.
+3. On natedev, run `/login` in a Claude session on that account.
+4. On the natedev Accounts page, select **Read now** to read the latest stored dates.
 
-A new login appears after that machine's next usage read.
-In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
-On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
-A renewed login leaves the Logins part. When no login is due, the part is hidden.
-If the Mac read fails, the part shows a message while a login is due.
+A new login appears after natedev's next usage read.
+In `config/agent_notes.conf`, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+The Logins card shows the account, machine, login end, and action for each reported date.
+A renewed login leaves the Logins card. The page hides the card when no login is due.
 
 A token refresh does not extend the server end date.
-The timer records when it first sees a later stored end on each machine.
+The timer records when it first sees a later stored end on natedev.
 The new end enters the reminder list in date order.
 The time from the observation to the new end gives the remaining login lifetime at observation.
 
@@ -42,8 +41,7 @@ Only the safety push can name more than one account.
 Both reminder types respect notification silence. Silence retains each batch under its own key.
 The timer retires a reminder batch when every end date in it has changed.
 It keeps a batch with a date that still needs a reminder.
-Only natedev sends these reminders.
-It reads Mac dates at the configured interval and retains the last successful dates if the Mac is unavailable.
+Natedev runs the login reminder checks and sends the reminders.
 
 ## Trusted worktrees
 
@@ -66,6 +64,11 @@ Clone removal deletes the complete project entry for its exact recorded folder k
 
 Open Hana console, Accounts to see the accounts board.
 The page refreshes every 15 seconds.
+The **GitHub access** card shows machines that need attention.
+If a current check shows that a machine is locked, run `github-warmup` in a terminal on that machine.
+If a check is late, the card shows its age and marks access as unknown.
+A check is late when its age exceeds three GitHub read intervals. The default limit is 15 minutes.
+If access ends soon, the card shows the end time and days left.
 The board's `next` column shows the first queued account for each group.
 The terminal table shows upcoming moves under the table and before the problems.
 It uses the exact group text from `accounts.py next list`.
@@ -199,7 +202,6 @@ Codex roles are `workers` or `spare`.
 Each `role_counts` entry gives the local count for the role at the same index, as `{busy, idle, paused, exited, total}`.
 `sessions` lists each locally observed member once as `{"session": "<native session id>", "state": "busy|idle|paused|exited"}`.
 The list uses the same classified results as the local role counts, without another pane read.
-Peer caches can supply counts for `spare` accounts.
 Claude sessions use their session-record state for busy and idle counts.
 A unit or showrunner without a live session counts as exited on its selected role account.
 Absent units use the units account; absent showrunners use the showrunners account.
@@ -223,6 +225,7 @@ The default is `all`. Use `none` for an empty list.
 Use `all` and `none` alone. Saves reject mixed or invalid values.
 If the live value is invalid, the reader reports it and leaves credit use on for every account.
 The Enabled switch changes this setting for one account.
+When you disable one account under `all`, the switch saves only the remaining local Claude labels.
 
 The JSON has no login or folder fields. `--json` cannot be combined with `--detail`.
 
@@ -261,31 +264,18 @@ The board has no `in use` or `read` column or fact.
 Failed reads and old readings appear in Problems.
 The dot stays red until the account has a current reading without a read failure.
 
-Counts read local session records, saved launches, staff membership, and worker observations once per status read.
-`session-counts-read` prints live local counts without a file write.
-Status reads compute local counts without a file write.
-Every board read starts a background fetch of the other machine's counts through the shared role-map transport.
-The fetch has a 20-second limit and a five-second connection limit.
-One file lock prevents concurrent fetches.
-The board read never waits for the fetch.
-`status --stored` reads the saved peer counts with the same ten-minute age limit.
-The board uses `peer_session_counts.json` only within the existing ten-minute age limit.
-A failed fetch keeps the last good peer copy until its age limit.
-It writes the time and reason of the last failure to `peer_session_counts_failed.json`; each failure replaces that file.
-A missing, damaged, or old copy also makes the peer unavailable.
-Problems then contains one line: `<machine> unavailable: counts are <this machine> only`.
-An unreadable Claude registry in a fresh peer copy adds `<peer> Claude sessions unreadable: Claude counts are <local> only` to Problems.
+The board, `status`, and `status --stored` count only local sessions.
+Each read checks local session records, saved launches, staff membership, and worker observations once.
+The reader does not save the counts.
 
-Each JSON account has `role_counts_by_machine`, keyed by machine and then role.
-Each role value contains `busy`, `idle`, `paused`, `exited`, and `total`, in that order.
-Each assigned role appears only under the local machine key.
-The peer machine key appears only when it supplies a count for an existing `spare` row.
-The `role_counts` entry for `spare` stays null, and the display stays blank.
+For each JSON account, `role_counts_by_machine` uses the local machine name as its only key.
+That key maps each assigned role with known counts to `busy`, `idle`, `paused`, `exited`, and `total`, in that order.
+The map omits `spare` and roles with unknown counts.
 The board and text table use `role_counts` in role order.
-JSON omits peer session identities and account directories.
+For `spare`, `role_counts` contains `null` and the table leaves the count cells blank.
 
-The JSON `session_inputs` lists the files and directories that the board watches, including the peer cache.
-Each existing ten-second tick refreshes local liveness.
+The JSON field `session_inputs` lists the files and directories that the board watches.
+The board checks local processes every ten seconds.
 A dead process disappears from local counts even when no file changes.
 The reader skips damaged launch entries and retains valid entries.
 A failed refresh retains its watches and retries on the next tick.
@@ -384,9 +374,9 @@ A rerun skips completed parts until their next interval and retries failed parts
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
-Notes reuse usage reports for less than ten minutes, keeping their original
-reading times. Each notes pass refreshes session counts from the roster. Usage reports without credentials stay in
-`~/.local/state/agent-notes/timer-usage.json`.
+Notes reuse usage reports for less than ten minutes and keep their original reading times.
+Each notes pass counts sessions from the local roster only.
+Usage reports without credentials stay in `~/.local/state/agent-notes/timer-usage.json`.
 
 An explicit refresh reads at once. A queued account move on the role-map host, a
 weekly or five-hour window at or below 10% remaining on an account in use,
@@ -601,7 +591,7 @@ The ranking chooses the soonest weekly reset, then the most weekly allowance lef
 A caller can keep the current account while it has room.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py placement --explain` to see each account's readings and selection reason.
 
-Claude accounts have room until they have an unresolved provider refusal for the work's model family. A model family refusal (for example Fable) blocks only work of that family; work of an unknown family treats it as a block. The producers use the family of `producer_defaults.model` in `config/models.conf`; unit directors and showrunners use `[production.claude]`. Without an account move entry, low and zero percentages do not move a group or remove room. Readings rank accounts: units use the soonest weekly reset, breaking ties by most weekly left; showrunners use most weekly left. A group with an account move entry waits for its head; refusal fallback runs only when that group has no entry. Completing off-target members onto its already-selected account still runs; if fallback finds no destination with room, the group keeps its account and the existing no-room notice names the earliest reset. Codex still uses fresh allowance and credits.
+Claude accounts have room until they have an unresolved provider refusal for the work's model family. A model family refusal (for example Fable) blocks only work of that family; work of an unknown family treats it as a block. The `producer`, `unit`, and `showrunner` rows in `[roles]` set the default families in `config/models.conf`. Without an account move entry, low and zero percentages do not move a group or remove room. Readings rank accounts: units use the soonest weekly reset, breaking ties by most weekly left; showrunners use most weekly left. A group with an account move entry waits for its head; refusal fallback runs only when that group has no entry. Completing off-target members onto its already-selected account still runs; if fallback finds no destination with room, the group keeps its account and the existing no-room notice names the earliest reset. Codex still uses fresh allowance and credits.
 
 natedev holds the role map for both machines.
 Under `~/.local/state/accounts/`, `groups.json` holds Claude groups, `accounts.json` holds worker selection, and `roles.jsonl` records changes.
@@ -838,7 +828,7 @@ Press the arrow button on a selected Claude group line to choose its next accoun
 The menu marks the current target.
 Choose **No next move** to remove the first entry and show the next queued target, or `none`.
 The choice replaces the group's first entry or adds one.
-For a new entry, the dialog reads `next_move_percent` from `config/accounts.conf`.
+For a new entry, the dialog reads `move.next_percent` from `config/accounts.conf`.
 The default is 0%, with no hold.
 Selected Codex workers show their first target, or `auto` when no entry exists.
 Codex workers have no button; edit their moves from the command line.
@@ -870,7 +860,7 @@ The hold uses the rate shown on the Accounts page. The rate includes usage from 
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
 The window ends at the current time.
 The rate includes valid spans before and after a weekly reset. It excludes the refill span.
-After a role moves, the page uses readings since the move for its measured rate.
+The destination account’s rate excludes restart costs until `rate.restart_usage_report_delay_minutes` (5 minutes by default) after the last moved session restarts.
 For a role that moved recently, the rate can use the last known rate from its prior account.
 The Accounts page can combine these two rates.
 The Claude expiry push uses the same rule for valid spans in the whole lookback.
@@ -1023,7 +1013,7 @@ Setup creates `~/.codexN` when no home holds that account.
 `codex_credit_accounts` in `config/accounts.conf` names the Codex accounts that may spend paid credits. Every other Codex account is off. A `/tune accounts codex_credit_accounts` change is live on both machines at once, before main has it, and starts the quota pass at once; a refused main change keeps the new value live and says so. With off, an exhausted weekly or 5-hour window makes the account unavailable even with credits. At weekly 0%, workers first move to another Codex account with room when no workers entry is queued. With credits on, workers move only to included usage, and that move sends no alert. When no account has included usage left, workers use paid credits, with one phone notice and hourly forecasts. Each pass checks for included usage again. A move to that usage closes the paid episode with no alert. With credits off, workers prefer included usage, then another account using its own credits. When neither is available, the workers stay on Codex until the earliest refill, no-worker mode goes on, and the Codex workers stop. When an account has room but the move fails, no-worker mode goes on, as with no room. When the setting names the account again and it has a credit balance, no-worker mode goes off. Only the first forecast goes to the phone. See `docs/quota_alerts.md` for delivery retries and unknown forecasts.
 
 Account notes use numbered filenames such as `claude1.md` and `codex2.md`.
-Each note has a `role` list and a `sessions` count from the current roster.
+Each note has a `role` list and a `sessions` count from the local roster.
 A failed roster read reports one anomaly and sets the derived count to zero.
 Existing session rows remain under `## Session history`.
 The updater does not read them as current staff facts.

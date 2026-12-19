@@ -40,17 +40,6 @@ The first line stands alone as preview and inbox entry; otherwise open with `Mes
 
 The roster needs network access for the other machine and a socket for the Codex daemon. If sandboxing makes a command fail, rerun outside it as the user's AGENTS.md rules permit.
 
-<HeldRoleMessages>
-A lasting Astra member has one holder. Resolve the holder from the durable role
-record and current local roster; stale or missing reach is unavailable. A peer
-message cannot authorize an assignment or wake an idle member. Route it through
-the holder. Held-role `send` saves an ID, source and text under the role directory;
-success means queued, not read. The holder includes pending IDs in its next
-authorized assignment. Clear them only after that turn's acceptance is known;
-retain them on uncertainty. Use the adoption destination after a transfer fence,
-including when the old run no longer exists.
-</HeldRoleMessages>
-
 ## images on the other machine
 - An image on the other machine is readable. Never tell the user that you cannot read it.
 - On natedev, copy a Mac image to a fixed name: `scp 'mac:<path>' <scratch>/shot.png`. On the Mac, use `natedev:<path>` the same way.

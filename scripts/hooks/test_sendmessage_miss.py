@@ -52,8 +52,7 @@ class SendMessageMissTests(unittest.TestCase):
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(self.root / "agents"),
             "PROCESS_TABLE_PS": str(binaries / "ps"), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"), "ROSTER_RUN_ROOT": str(self.root / "runs"),
-            "NOTIFIER_STATE_DIR": str(self.root / "notifier"), "DESIGN_ROLES_STATE": str(self.root / "roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "ownership"),
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
         }
         self.peer_snapshot()

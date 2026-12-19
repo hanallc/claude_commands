@@ -2,6 +2,7 @@
 message sender: nothing real starts and nothing real is sent."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.checkout_test_support import write_python_tool
 
 from scripts.agents import remote
@@ -247,8 +248,11 @@ class AddShowrunnerFixture(unittest.TestCase):
         pane_shell = Path(os.environ["STUB_STATE"]) / "pane-shell"
         shell = int(pane_shell.read_text()) if pane_shell.exists() else 998040
         pane = argv[4]
+        calls = [json.loads(line) for line in Path(os.environ["FAKE_HERDR_LOG"]).read_text().splitlines()]
+        config = next(value.split("=", 1)[1] for row in reversed(calls) for value in row
+                      if row[:2] == argv[:2] and value.startswith("CLAUDE_CONFIG_DIR="))
         process(os.environ, pid, shell, ["claude", *arguments],
-                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": pane},
+                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": pane, "CLAUDE_CONFIG_DIR": config},
                 started=sessions.process_start(pid) or "1")
         with private_process_registry():
             record_fixture_claude_start(arguments)
@@ -312,7 +316,7 @@ class AddShowrunnerFixture(unittest.TestCase):
         _ = self.doc("kid")
 
     def configure_groups(self, *, units: str = "claude2", showrunners: str = "claude2") -> Path:
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": units, "showrunners": showrunners}))
         return path

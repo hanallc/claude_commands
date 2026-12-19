@@ -31,6 +31,7 @@ from enum import Enum
 from functools import cache
 from importlib import import_module
 from pathlib import Path
+from sys import platform
 from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 
 from scripts.production.development_roles import base_kind
@@ -58,7 +59,7 @@ MIN_CALIBRATION_SAMPLES = 5
 # How long a stretch with no pass or activity open still counts as phase work: the unit
 # director reviews, gates and writes the next prompt between dispatches. Past it the phase
 # waited, and an overnight wait counted in full turned a phase with an hour left into one
-# finishing the next evening (herdr-trial, 2026-10-15).
+# finishing the next evening (a trial unit, 2026-10-15).
 IDLE_GRACE_SECONDS = 30 * 60
 # A worker finished this long ago drops out of the report's worker lines.
 FINISHED_WORKER_SECONDS = 10 * 60
@@ -1906,6 +1907,7 @@ class RecordedDispatchRun:
 
 class DispatchRunNotRecorded(Enum):
     MISSING = "the worker has no dispatch state link"
+    DELETED_RUN = "the linked run folder no longer exists"
 
 
 @dataclass(frozen=True)
@@ -1928,9 +1930,12 @@ def recorded_dispatch_run(worker_id: staff.StaffId
     try:
         path = link.resolve(strict=True)
     except FileNotFoundError:
-        if link.exists(follow_symlinks=False):
-            return BrokenDispatchRunLink(link)
-        return DispatchRunNotRecorded.MISSING
+        if not link.exists(follow_symlinks=False):
+            return DispatchRunNotRecorded.MISSING
+        # A deleted run holds no dispatch. A run folder without its state stays unknown.
+        if not (link.parent / os.readlink(link)).parent.exists():
+            return DispatchRunNotRecorded.DELETED_RUN
+        return BrokenDispatchRunLink(link)
     return RecordedDispatchRun(path.parent)
 
 
@@ -3047,7 +3052,7 @@ def _stopped_pass_receipt(instance: str, fields: dict[str, object]) -> StoppedPa
                                     pass_recorder.string(receipt.get("sender_native_id")))
              if worker_id and worker_name and director_id else MissingStoppedDiagnosticRoute.UNRECORDED)
     return StoppedPassReceipt(instance, pass_recorder.string(receipt.get("line")),
-                              pass_recorder.string(receipt.get("completion_id")) or instance, pass_recorder.string(receipt.get("reply_file")),
+                              pass_recorder.string(receipt.get("completion_id")) or instance, pass_recorder.reply_file_text(receipt.get("reply_file")),
                               results, pass_recorder.string(receipt.get("worker_session")), route)
 
 
@@ -3471,7 +3476,7 @@ def load_events(event_types: Collection[str] = (), *,
     runs_dir = plan_history.history_root() / "runs"
     # A checkpoint read also reads the voids that cancel checkpoints.
     read_types = (*event_types, pass_recorder.CHECKPOINT_VOIDED) if "checkpoint" in event_types else tuple(event_types)
-    wanted = re.compile(r'"event_type"\s*:\s*"(?:' + "|".join(map(re.escape, read_types)) + r')"')
+    type_field = re.compile(r'"event_type"\s*:\s*"([a-zA-Z0-9_]+)"')
     if not runs_dir.exists():
         return events, ignored
     for path in sorted(runs_dir.glob("*.jsonl")):
@@ -3485,8 +3490,11 @@ def load_events(event_types: Collection[str] = (), *,
             continue
         run_events: list[dict[str, object]] = []
         for line in lines:
-            if event_types and not wanted.search(line):
-                continue
+            if event_types:
+                # Parse incomplete rows because they can hide a selected event.
+                field = type_field.search(line)
+                if field and field[1] not in read_types and line.find('"event_type"', field.end()) == -1:
+                    continue
             event = pass_recorder.json_object(line)
             if event is None or pass_recorder.integer(event.get("schema_version")) != pass_recorder.SCHEMA_VERSION:
                 ignored += 1
@@ -5847,6 +5855,9 @@ def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: 
     _print_unknown_phase_statuses(unknown_statuses)
     if not retry and numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
         return plan
+    # A run plan with no phase headings may start numbered phases, but says so (List 2821).
+    if not retry and numbered_phase and not phases:
+        print(f"plan: no phase heading read in {plan}; phase {phase_id} starts with no heading", file=sys.stderr)
     return None
 
 
@@ -7106,11 +7117,50 @@ def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _Finished
                           pass_recorder.string(finished.get("status")))
 
 
+def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
+                     void: bool = False, session_dir: Path | None = None, phase_working_dir: str = "") -> None:
+    dropped = event.get("event_type") == "phase_dropped"
+    if platform == "darwin" and not (void or dropped):
+        return
+    from scripts.production import checkpoint_store
+    from scripts.production.stall_watch_config import stall_watch_state_dir
+
+    unit_id = pass_recorder.string(state.get(unit_runs.OWNER_FIELD))
+    if not unit_id:
+        return
+    try:
+        directory = stall_watch_state_dir()
+        if void:
+            phase = pass_recorder.string(event.get("phase_id"))
+            commit = pass_recorder.string(event.get("checkpoint_commit"))
+            checkpoint_store.replace_void(directory, unit_id, event,
+                                          lambda: None if platform == "darwin" else
+                                          checkpoint_store.latest_checkpoint(unit_id, phase, commit))
+        elif dropped:
+            checkpoint_store.remove_phase(directory, unit_id, event)
+        else:
+            folder = checkpoint_store.event_repository(event, state, session_dir=session_dir,
+                                                       phase_working_dir=phase_working_dir)
+            _ = checkpoint_store.save(directory, checkpoint_store.from_event(unit_id, event, folder))
+    except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError) as error:
+        print("checkpoint file: " + " ".join(str(error).split()), file=sys.stderr)
+
+
+def _checkpoint_run(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Read the run without resolving staff."""
+    state = _read_state(session_dir, resolve_staff=False)
+    events = _recorded_run_events(state, record=staff.StaffSnapshot(()))
+    return state, events
+
+
 def _checkpoint(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
+    from scripts.production import checkpoint_store
+
     session_dir = pass_recorder.argument_session_dir(args)
-    state = _read_state(session_dir)
+    state, all_events = _checkpoint_run(session_dir)
+    events = pass_recorder.without_voided_checkpoints(all_events)
     commit = pass_recorder.arg_string(args, "commit")
     if COMMIT_HASH_PATTERN.fullmatch(commit) is None:
         raise SystemExit("checkpoint requires a full commit hash")
@@ -7120,7 +7170,6 @@ def _checkpoint(args: argparse.Namespace) -> None:
             raise SystemExit("checkpoint --closed requires --phase-id")
         if pass_recorder.open_phase_named(state, phase_id) is not None:
             raise SystemExit(f"Phase {phase_id} is open. Use checkpoint without --closed.")
-        events = _run_events(state)
         finished = _finished_phase(events, phase_id)
         if isinstance(finished, _NoFinishedPhase):
             raise SystemExit(f"Phase {phase_id} has no finished instance")
@@ -7129,74 +7178,58 @@ def _checkpoint(args: argparse.Namespace) -> None:
         phase = _selected_phase(state, args)
         if phase is None:
             raise SystemExit("checkpoint requires the named open phase")
-        events = _run_events(state)
+    for event in events:
+        if (event.get("event_type") == "checkpoint" and event.get("checkpoint_commit") == commit
+                and event.get("phase_instance_id") == phase.get("instance_id")):
+            _checkpoint_file(state, event, session_dir=session_dir,
+                             phase_working_dir=_recorded_phase_working_dir(events, phase))
+            print(pass_recorder.string(event.get("event_id")))
+            return
     checked: list[str] = []
     for folder in _phase_working_dirs(session_dir, state, events, phase):
-        if _is_commit(folder, commit):
+        if checkpoint_store.is_commit(folder, commit):
             break
         checked.append(str(folder))
     else:
         raise SystemExit(f"checkpoint refused: {commit} is not a commit in {' or '.join(checked)}")
-    for event in events:
-        if (event.get("event_type") == "checkpoint" and event.get("checkpoint_commit") == commit
-                and event.get("phase_instance_id") == phase.get("instance_id")):
-            print(pass_recorder.string(event.get("event_id")))
-            return
     event = pass_recorder.record_event(state, "checkpoint", pass_recorder.now_epoch(), phase_record=phase)
-    event.update(checkpoint_commit=commit, session_dir=str(session_dir))
+    try:
+        repository = git_files.locate(folder).common_dir
+    except (OSError, ValueError, RuntimeError):
+        repository = folder.absolute()
+    event.update(checkpoint_commit=commit, checkpoint_repository=str(repository), session_dir=str(session_dir),
+                 working_dir=str(folder))
     _append_event(state, event)
+    _checkpoint_file(state, event)
     print(event["event_id"])
+
+
+def _recorded_phase_working_dir(events: list[dict[str, object]], phase: dict[str, object]) -> str:
+    return next((pass_recorder.string(event.get("working_dir")) for event in events
+                 if event.get("event_type") == "phase_started"
+                 and event.get("phase_instance_id") == phase.get("instance_id")), "")
 
 
 def _phase_working_dirs(session_dir: Path, state: dict[str, object], events: list[dict[str, object]],
                         phase: dict[str, object]) -> Generator[Path]:
     """Yield the run folders before reading the saved checkout."""
-    recorded = next((pass_recorder.string(event.get("working_dir")) for event in events
-                     if event.get("event_type") == "phase_started"
-                     and event.get("phase_instance_id") == phase.get("instance_id")), "")
-    current = pass_recorder.string(state.get("working_dir"))
+    from scripts.production import checkpoint_store
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    candidates = (_recorded_phase_working_dir(events, phase), pass_recorder.string(state.get("working_dir")))
     folders: dict[Path, Path] = {}
-    for folder in (recorded, current):
-        if folder and Path(folder).is_dir():
-            _ = folders.setdefault(Path(folder).resolve(), Path(folder))
+    for folder in filter(None, candidates):
+        path = resolve_saved_path(Path(folder))
+        if path.is_dir():
+            _ = folders.setdefault(path.resolve(), path)
     yield from folders.values()
 
-    from scripts.direct import phase_reservation
-
-    phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
-    try:
-        checkout = phase_reservation.phase_worktree_override(phase_dir)
-    except (OSError, UnicodeError):
-        checkout = None
-    if checkout is not None and checkout.is_dir():
-        root = checkout.resolve()
-        if root not in folders and _checkout_has_phase_baseline(root, phase_dir / phase_reservation.BASELINE_FILE):
-            yield checkout
-            return
+    checkout = checkpoint_store.phase_checkout_override(session_dir, pass_recorder.string(phase.get("id")))
+    if checkout is not None and checkout.resolve() not in folders:
+        yield checkout
+        return
     if not folders:
         yield Path.cwd()
-
-
-def _checkout_has_phase_baseline(checkout: Path, baseline_file: Path) -> bool:
-    from scripts.direct import phase_reservation
-
-    if not baseline_file.is_file():
-        return False
-    try:
-        baseline = phase_reservation.read_baseline_file(baseline_file)
-        _ = git_files.at(checkout)
-    except (OSError, UnicodeError, git_files.GitFilesError):
-        return False
-    return (baseline is not None and COMMIT_HASH_PATTERN.fullmatch(baseline) is not None
-            and _is_commit(checkout, baseline))
-
-
-def _is_commit(working_dir: Path, commit: str) -> bool:
-    """Check that the hash names a commit object in the repository."""
-    found = subprocess.run(["git", "-C", str(working_dir), "rev-parse", "--verify", "--quiet", "--end-of-options",
-                            f"{commit}^{{commit}}"],
-                           capture_output=True, text=True, check=False)
-    return found.returncode == 0 and found.stdout.strip() == commit
 
 
 def _void_checkpoint(args: argparse.Namespace) -> None:
@@ -7206,31 +7239,35 @@ def _void_checkpoint(args: argparse.Namespace) -> None:
     if not reason:
         raise SystemExit("void-checkpoint requires a reason")
     session_dir = pass_recorder.argument_session_dir(args)
-    state = _read_state(session_dir)
+    state, events = _checkpoint_run(session_dir)
     event_id = pass_recorder.arg_string(args, "event_id")
-    events = _recorded_run_events(state)
     checkpoint = next((event for event in events if event.get("event_id") == event_id), None)
     if checkpoint is None:
         raise SystemExit(f"void-checkpoint refused: event {event_id} is not in this run")
     if checkpoint.get("event_type") != "checkpoint":
         raise SystemExit(f"void-checkpoint refused: event {event_id} is a "
                          + f"{pass_recorder.string(checkpoint.get('event_type'))} event, not a checkpoint")
-    if any(event.get("event_type") == pass_recorder.CHECKPOINT_VOIDED and event.get("voided_event_id") == event_id
-           for event in events):
-        raise SystemExit(f"void-checkpoint refused: checkpoint {event_id} is already voided")
+    previous = next((event for event in events if event.get("event_type") == pass_recorder.CHECKPOINT_VOIDED
+                     and event.get("voided_event_id") == event_id), None)
+    if previous is not None:
+        if previous.get("reason") != reason:
+            raise SystemExit(f"void-checkpoint refused: checkpoint {event_id} is already voided")
+        _checkpoint_file(state, checkpoint, void=True)
+        return
     event = pass_recorder.record_event(state, pass_recorder.CHECKPOINT_VOIDED, pass_recorder.now_epoch())
     event.update({key: checkpoint[key] for key in
                   ("phase_instance_id", "phase_id", "phase_title", "phase_started_at", "checkpoint_commit")
                   if key in checkpoint})
     event.update(voided_event_id=event_id, reason=reason, session_dir=str(session_dir))
     _append_event(state, event)
+    _checkpoint_file(state, checkpoint, void=True)
 
 
 def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
     ResolvedCheckpointPhase | UnresolvedWaitAttribution
 ):
     """Match a full checkpoint, including finished instances, across durable runs."""
-    events, ignored = load_events()
+    events, ignored = load_events(frozenset({"phase_started", "checkpoint"}))
     directory = plan_history.resolve_plan_path(working_dir, ".")
     phases = [event for event in events if event.get("event_type") == "phase_started" and event.get("phase_id") == phase_id]
     matches = [event for event in events if event.get("event_type") == "checkpoint"
@@ -7329,16 +7366,26 @@ def _record_external_wait(args: argparse.Namespace, attribution: ResolvedCheckpo
     print(event["wait_id"])
 
 
+def _wait_file_version(path: Path) -> tuple[int, int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def _finish_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
     path = _external_wait_file()
     wait_id = pass_recorder.arg_string(args, "wait_id")
+    version = _wait_file_version(path)
     wait = _waits_by_id(_external_wait_events()).get(wait_id)
     if wait is not None and wait.get("event_type") == "wait_started":
         _check_external_wait_run(wait)
     with _external_wait_lock():
-        wait = _waits_by_id(_external_wait_events()).get(wait_id)
+        if version is None or version != _wait_file_version(path):
+            wait = _waits_by_id(_external_wait_events()).get(wait_id)
         if wait is None:
             raise SystemExit("External wait was not recorded")
         if wait.get("event_type") == "wait_started":
@@ -7521,20 +7568,106 @@ def _read_postmaster_reply_record(path: Path) -> PostmasterReplyRecord:
     return PostmasterReplyRecord.from_fields(fields)
 
 
+def _numbered_replies(content: str) -> Iterable[tuple[str, str]]:
+    header = r"\d+\. [^\n]+\n(?:   Sent: [^\n]+\n)?   Sender native id: ([^\n]+)\n"
+    for item in content.split("\n\n"):
+        match = re.match(header, item)
+        if match:
+            yield match[1], item[match.end():]
+
+
+def _stamped_replies(body: str) -> Iterable[tuple[str, str]]:
+    """Read the transport headers. send.py quotes sender lines in caller text."""
+    preview, _, rest = body.partition("\n")
+    stamp, _, content = rest.partition("\n")
+    if not stamp.startswith("Sender native id: "):
+        return
+    native = stamp.removeprefix("Sender native id: ")
+    if native != "unavailable":
+        yield native, body
+        return
+    title = preview.removeprefix("URGENT: ")
+    if title in ("Grouped messages", "send.py: Grouped messages"):
+        yield from _numbered_replies(content)
+    elif title == "send.py: Kept messages" or re.fullmatch(r"\d+ kept messages", title):
+        header = r"(?:URGENT: )?Queued message \d+ of \d+, from [^\n]+ at [^\n]+:\nSender native id: ([^\n]+)\n"
+        for item in re.split(r"\n\n(?=(?:URGENT: )?Queued message )", content):
+            match = re.match(header, item)
+            if match:
+                text = item[match.end():]
+                first, _, entries = text.partition("\n\n")
+                if match[1] == "unavailable" and first.split("\n")[-1] == "Grouped messages":
+                    yield from _numbered_replies(entries)
+                else:
+                    yield match[1], text
+
+
+def _supplier_native_ids(identity: str) -> tuple[str, ...]:
+    """Resolve a supplier once for all the entries in a batch."""
+    if identity.startswith("uds:/"):
+        from scripts.message import sessions
+
+        return tuple("session:" + record["sessionId"] for record in sessions.live_sessions()
+                     if "uds:" + record["messagingSocketPath"] == identity)
+    if identity.startswith("worker:"):
+        worker = _supplier_address(identity)
+        return (worker.address,) if isinstance(worker, NamedSupplier) else ()
+    if identity.startswith("codex:"):
+        return (identity,)
+    membership = staff.local_snapshot()
+    if identity.startswith("showrunner:"):
+        production = identity.removeprefix("showrunner:")
+        rows = [row for row in staff.active(membership, "showrunner") if row.name == production]
+        if len(rows) != 1:
+            return ()
+        session = rows[0].current_session
+        return ("session:" + session, "codex:" + session)
+    if identity.startswith("session:"):
+        member = membership.by_member_reference(identity.removeprefix("session:"))
+        return (identity,) if member is None else ("session:" + member.current_session,)
+    member = membership.resolve_member_reference(identity)
+    if isinstance(member, staff.StaffRow):
+        return ("session:" + member.current_session, "codex:" + member.current_session)
+    return ()
+
+
+def _stamped_supplier(identity: str, body: str) -> VerifiedSupplierMessage | UnverifiedSupplierMessage:
+    """Match only transport stamps, even after the relay closes."""
+    entries = tuple(_stamped_replies(body))
+    if entries:
+        expected = _supplier_native_ids(identity)
+        for native, text in entries:
+            if native in expected:
+                return VerifiedSupplierMessage(text)
+    return UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_ORIGIN)
+
+
 def _supplier_message(identity: str, prompt: str, owner_session: str) -> VerifiedSupplierMessage | UnverifiedSupplierMessage:
-    """Verify direct origin, or the postmaster's pre-forward origin and target record."""
-    wrapper = re.fullmatch(r'\s*<cross-session-message\b([^>]*)>(.*)</cross-session-message>\s*', prompt, re.DOTALL)
+    """Verify the sender or the postmaster's record of the reply and its targets."""
+    text = prompt.strip()
+    prefix = "Another Claude session sent a message:\n"
+    if text.startswith(prefix):
+        text = text.removeprefix(prefix)
+        envelope, separator, _ = text.rpartition("</cross-session-message>")
+        text = envelope + separator
+    elif not text.startswith("<cross-session-message"):
+        return _stamped_supplier(identity, text)
+    wrapper = re.fullmatch(r'<cross-session-message\b([^>]*)>(.*)</cross-session-message>', text, re.DOTALL)
     if wrapper is None:
         return UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_ORIGIN)
     pairs = cast(list[tuple[str, str]], re.findall(r'([\w-]+)="([^"]*)"', wrapper[1]))
     attributes = dict(pairs)
     if len(pairs) != len(attributes):
         return UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_ORIGIN)
+    body = wrapper[2]
+    origin = attributes.get("from", "")
+    if origin.startswith("uds:/") and attributes.get("from-name", "").startswith("relay/"):
+        reply = _stamped_supplier(identity, body.strip())
+        if isinstance(reply, VerifiedSupplierMessage):
+            return reply
     address = _supplier_address(identity)
     if isinstance(address, NoNamedSupplier):
         return UnverifiedSupplierMessage(SupplierMessageRejection.SUPPLIER_UNAVAILABLE)
-    body = wrapper[2]
-    origin = attributes.get("from", "")
     if origin == address.address:
         return VerifiedSupplierMessage(body.strip())
 
@@ -7697,9 +7830,12 @@ def finish_turn_wait(session_dir: Path, owner_session: str, *, source: str, prom
             marker = pass_recorder.json_object(_read_run_artifact(marker_path)) or {}
         except FileNotFoundError:
             return
-        if marker.get("owner_session") != owner_session:
-            return
         state = _read_state(session_dir)
+        if marker.get("owner_session") != owner_session:
+            # staff_directory resolves the fixed run owner to its current session.
+            director = pass_recorder.object_dict(state.get("main_agent")) or {}
+            if not state.get(unit_runs.OWNER_FIELD) or director.get("session_id") != owner_session:
+                return
         waits = [wait for wait in _turn_waits_for_marker(marker, _waits_by_id(_run_events(state)))
                  if wait.get("event_type") == "wait_started"]
         if not waits:
@@ -8006,23 +8142,31 @@ def _paused_seconds(waits: Iterable[dict[str, object]], instance_id: str,
     return total
 
 
-def _finish_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
-    session_dir = pass_recorder.argument_session_dir(args)
-    state = _read_state(session_dir)
-    # The run lock is held. Keep the wait lock through the scan and finish event.
-    with _external_wait_lock():
-        return _finish_phase_with_wait_lock(args, session_dir, state)
-
-
-def _finish_phase_with_wait_lock(
-    args: argparse.Namespace, session_dir: Path, state: dict[str, object],
-) -> InterruptedWorkerPasses:
-    """Close only the selected phase and its work."""
+def _finish_phase(args: argparse.Namespace, *, defer_release: bool = False) -> InterruptedWorkerPasses:
     from scripts.direct import phase_reservation
 
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
     phase = _selected_phase(state, args)
     if phase is None:
         return InterruptedWorkerPasses(session_dir)
+    # Keep the run lock during release. Free the wait lock before Berth runs.
+    with _external_wait_lock():
+        passes = _finish_phase_with_wait_lock(args, session_dir, state, phase)
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
+        if phase["status"] == "completed":
+            phase_reservation.finish_completed(phase_dir)
+        elif phase["status"] == "stopped" and not defer_release:
+            phase_reservation.release_stopped(phase_dir)
+    _refresh_phase_table(session_dir)
+    return passes
+
+
+def _finish_phase_with_wait_lock(
+    args: argparse.Namespace, session_dir: Path, state: dict[str, object], phase: dict[str, object],
+) -> InterruptedWorkerPasses:
+    """Close only the selected phase and its work."""
     now = pass_recorder.now_epoch()
     finished_at = _optional_epoch(args, "finished_at", "--finished-at", now)
     started_at = pass_recorder.number(phase.get("started_at"), finished_at)
@@ -8058,14 +8202,6 @@ def _finish_phase_with_wait_lock(
     state[OPEN_PHASES_KEY] = [record for record in recorder_state.open_phases(state) if record is not phase]
     state["phase"] = phase
     _write_state(session_dir, state)
-    # A completed phase's state that owns no reservation ends with it. Active and a pending
-    # release stay: only the checkpoint and its confirmed release clear them.
-    if status == "completed" and isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
-        phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
-        state_kind = pass_recorder.string(phase_reservation.read_state(phase_dir).get("kind"))
-        if state_kind in phase_reservation.BOARD_STATES.values():
-            _ = phase_reservation.clear(phase_dir)
-    _refresh_phase_table(session_dir)
     return InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys(interrupted)))
 
 
@@ -8079,7 +8215,8 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
     phase_id = pass_recorder.arg_string(args, "phase_id")
     passes = InterruptedWorkerPasses(session_dir)
     if pass_recorder.open_phase_named(state, phase_id) is not None:
-        passes = _finish_phase(argparse.Namespace(session_dir=str(session_dir), phase_id=phase_id, status="stopped"))
+        finish = argparse.Namespace(session_dir=str(session_dir), phase_id=phase_id, status="stopped")
+        passes = _finish_phase(finish, defer_release=True)
         args.interrupted_worker_passes = passes
         state = _read_state(session_dir)
     events = _run_events(state)
@@ -8092,11 +8229,18 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
                      if event.get("event_type") == "phase_dropped" and event.get("phase_instance_id") == phase.instance_id),
                     None)
     if previous is not None and previous.get("reason") == reason:
-        return passes
-    event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(), phase_record=phase.phase_record())
-    event["reason"] = reason
-    _append_event(state, event)
-    _refresh_phase_table(session_dir)
+        _checkpoint_file(state, previous)
+    else:
+        event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(),
+                                           phase_record=phase.phase_record())
+        event["reason"] = reason
+        _append_event(state, event)
+        _checkpoint_file(state, event)
+        _refresh_phase_table(session_dir)
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun) and not getattr(args, "ledger_release", False):
+        from scripts.direct import phase_reservation
+
+        phase_reservation.release_stopped(phase_reservation.phase_directory(session_dir, phase_id))
     return passes
 
 
@@ -8694,6 +8838,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = drop_phase.add_argument("--session-dir", required=True)
     _ = drop_phase.add_argument("--phase-id", "--phase", required=True)
     _ = drop_phase.add_argument("--reason", required=True)
+    _ = drop_phase.add_argument("--ledger-release", action="store_true", help=argparse.SUPPRESS)
     drop_phase.set_defaults(handler=_drop_phase)
 
     finish_run = subparsers.add_parser("finish-run")
@@ -8738,11 +8883,14 @@ def _run_recorder_command(args: argparse.Namespace) -> None:
         _ = handler(args)
         return
     session_dir = Path(session_text).expanduser().absolute()
+    checkpoint_command = pass_recorder.arg_string(args, "command") in ("checkpoint", "void-checkpoint")
+    if checkpoint_command and os.environ.get(PROBE_ENV) == "1":
+        return
     result: object = None
     director = (pass_recorder.arg_string(args, "main_session_id") or staff.runtime_id()
                 if pass_recorder.arg_string(args, "command") == "start-run" else "")
     try:
-        with _recorder_lock(session_dir, create_run=True, director=director) as lock:
+        with _recorder_lock(session_dir, create_run=not checkpoint_command, director=director) as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 result = handler(args)

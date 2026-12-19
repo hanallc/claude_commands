@@ -1,6 +1,7 @@
 """Registration behavior against a private seeded fixture."""
 
 from __future__ import annotations
+from scripts.production.question_test_support import legacy_question_store
 from scripts.lint.memory_test_support import config_environment, copy_config_fixture
 
 import json
@@ -26,7 +27,7 @@ from scripts.agents import shutdown
 from scripts.agents import remote
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.cli_fixture import production_paths
-from scripts.production.staff_test_support import fixture_member, showrunner_relationship
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, showrunner_relationship
 from scripts.production.update_registration_test_support import RegistrationFixture, review, registration
 from scripts.console_text.test_support import ConsoleEditingReviewer, real_review_question, rewriting_reader, using_console_reviewer
 
@@ -54,7 +55,7 @@ class ProducerQuestionTests(RegistrationFixture):
         config = self.root / "config"
         _ = copy_config_fixture(Path(__file__).parents[2] / 'config', config)
         settings = config / "review_links.conf"
-        _ = write_config_fixture(settings, "delivery_pause_seconds=0\ndelivery_tries=3\n")
+        _ = write_config_fixture(settings)
         self.env.update({"CLAUDE_CODE_SESSION_ID": self.producer.current_session, "CODEX_THREAD_ID": "",
                          "CHANGE_REVIEW_DIR": str(self.root / "reviews"), "REVIEW_LINKS_ROOT": str(self.root / "links"),
                          "CONF_DIR": str(config)})
@@ -67,6 +68,7 @@ class ProducerQuestionTests(RegistrationFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_producers_file_reviewed_questions_without_a_production(self) -> None:
+        self.env["USER_ZONE"] = "Asia/Taipei"
         for name in ("dwight", "morty", "brain"):
             with self.subTest(name=name):
                 self.producer = fixture_member("producer", name=name)
@@ -78,8 +80,9 @@ class ProducerQuestionTests(RegistrationFixture):
                 self.assertEqual(len(records), 1)
                 question = records[0]
                 self.assertEqual((question.owner, question.asker), (self.producer.id, self.producer.id))
-                self.assertEqual(question.path.parent, self.state / "showrunner" / self.producer.id / "questions")
+                self.assertTrue(registration.list_question_path(question.path))
                 self.assertEqual(question.item.get("reviewed"), name + "?")
+                self.assertTrue(question.item["since"].endswith("+00:00"))
                 self.assertFalse(list((self.root / "issues").glob("question-*.md")))
 
     def test_producer_questions_use_the_existing_review_and_caller_rules(self) -> None:
@@ -197,10 +200,11 @@ class ProducerQuestionTests(RegistrationFixture):
         question = prepared.questions[0].record
         self.assertIn(question.path, sources)
         self.assertIn("Choose the next project?", next_item.show("question", urgency.URGENT, None))
+        _ = fixture_list_producer()
         _ = staff.rename(self.producer.id, "renamed-dwight")
         self.assertEqual([question.tab for question in change_browser.prepare(browser, status).questions], ["renamed-dwight"])
 
-    def test_producer_answers_retry_the_current_session_and_recover_after_restart(self) -> None:
+    def test_producer_answers_use_the_current_session_and_recover_after_restart(self) -> None:
         for recovery in (False, True):
             with self.subTest(recovery=recovery):
                 title = f"Project choice {recovery}"
@@ -223,15 +227,13 @@ class ProducerQuestionTests(RegistrationFixture):
                     del name
                     self.assertEqual((key, recipient_key), (delivery_key, self.producer.id))
                     calls.append((recipient, message))
-                    if len(calls) == 1:
-                        raise RuntimeError("fixture sender unavailable")
 
                 with mock.patch.object(change_page, "send_message", side_effect=sender):
                     if recovery:
                         change_page.recover_question_answers(change_page.DeliveryStatus(self.root / "links"))
                     else:
                         change_page.deliver(delivery, status)
-                self.assertEqual([recipient for recipient, _ in calls], [f"session:{replacement}"] * 2)
+                self.assertEqual([recipient for recipient, _ in calls], [f"session:{replacement}"])
                 self.assertTrue(all("Choose the first project." in message for _, message in calls))
                 self.assertEqual(status.slots(delivery.page, delivery.row).intents(), ())
                 self.assertEqual(registration.question_records_for_document(self.producer, registration.QuestionStaff.read())[-1].status,
@@ -263,10 +265,9 @@ class ProducerQuestionTests(RegistrationFixture):
 
         with mock.patch.object(change_page, "send_message", side_effect=sender):
             change_page.deliver(delivery, status)
-        self.assertEqual(len(calls), 4)
-        self.assertEqual(len(set(keys[:3])), 1)
+        self.assertEqual(len(calls), 2)
         self.assertNotEqual(keys[0], keys[-1])
-        self.assertIn("Tries: 3", calls[-1])
+        self.assertIn("Tries: 1", calls[-1])
         self.assertIn("Choose the first project.", calls[-1])
 
 
@@ -396,7 +397,7 @@ class RegistrationTests(RegistrationFixture):
 
         row = staff.by_id(self.owner_id)
         assert row is not None
-        owner = staff.rename(use_test_tree(row).id, f"i1716-{uuid4().hex[:8]}-1-showrunner")
+        owner = staff.rename(use_test_tree(row).id, f"fixture-{uuid4().hex[:8]}-showrunner")
         environment = {**self.env, "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": owner.current_session}
         result = self.run_command("register", env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -407,7 +408,7 @@ class RegistrationTests(RegistrationFixture):
         calls = self.notifier_calls()
         updates = next(call for call in calls if call[:2] == ["new", f"showrunner-{owner.id}"])
         self.assertEqual(updates[updates.index("--to") + 1], f"session:{owner.id}")
-        self.assertEqual(updates[updates.index("--test-role") + 1], owner.name)
+        self.assertEqual(updates[updates.index("--test-role") + 1], owner.kind)
         self.assertIn(["stop", f"showrunner-{owner.id}"], calls)
 
     def test_register_refuses_dirty_production_doc_without_side_effects(self) -> None:
@@ -474,16 +475,10 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertTrue(rows, "The filed question needs a canonical record")
         self.assertEqual(rows[-1]["asked_by"], self.asker_id)
 
-    def question_rows(self) -> list[dict[str, object]]:
-        rows: list[dict[str, object]] = []
-        for path in sorted(self.issues.glob("*.md")):
-            lines = path.read_text(encoding="utf-8").splitlines()
-            if "record_type: question" not in lines or "status: open" not in lines:
-                continue
-            saved = next(line.removeprefix("registration: ") for line in lines
-                         if line.startswith("registration: "))
-            rows.append(cast(dict[str, object], json.loads(saved)))
-        return rows
+    def question_rows(self, name: str = "example") -> list[dict[str, object]]:
+        with mock.patch.dict(os.environ, self.env), production_paths(self.env):
+            records = registration.question_records(read_production(name), registration.QuestionStaff.read())
+            return [dict(record.item) for record in records if record.status == "open"]
 
     @contextmanager
     def forbid_legacy_question_access(self) -> Generator[None]:
@@ -509,6 +504,7 @@ class QuestionIdentityTests(RegistrationFixture):
             self.assertEqual(json.loads(path.read_text()), [])
             path.unlink()
 
+    @legacy_question_store()
     def test_migrated_question_commands_never_access_the_legacy_list(self) -> None:
         self.file_question()
         self.migrate()
@@ -537,6 +533,7 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertEqual(after.entries[0].item,
                          "example [user], since Tue Oct 06 08:00, asked by alpha: Keep the layout?")
 
+    @legacy_question_store()
     def test_footer_counts_read_migrated_records_without_the_legacy_list(self) -> None:
         self.file_question()
         self.migrate()
@@ -550,6 +547,7 @@ class QuestionIdentityTests(RegistrationFixture):
             self.assertIn(record, sources)
 
 
+    @legacy_question_store()
     def test_showrunner_footer_reads_migrated_records_without_the_legacy_list(self) -> None:
         self.file_question()
         self.migrate()
@@ -558,6 +556,7 @@ class QuestionIdentityTests(RegistrationFixture):
         with self.forbid_legacy_question_access():
             self.assertEqual(showrunner_footer.open_questions([production]), 1)
 
+    @legacy_question_store()
     def test_rename_state_keeps_a_migrated_question_and_its_fixed_asker(self) -> None:
         self.file_question()
         self.migrate()
@@ -569,16 +568,19 @@ class QuestionIdentityTests(RegistrationFixture):
         row = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), removed),
                                  expected=row.worktree)
         displays = RenameDisplays(row, live=False)
-        with (self.forbid_legacy_question_access(),
-              displays.installed(), redirect_stdout(io.StringIO())):
+        # A real send starts a detached delivery that writes under the fixture home after the test ends.
+        with (self.forbid_legacy_question_access(), displays.installed(), redirect_stdout(io.StringIO()),
+              mock.patch.object(shutdown, "rename_send_notice") as notice):
             _ = shutdown.rename_apply(str(self.asker_id), "renamed")
             renamed = staff.by_id(self.asker_id)
             assert renamed is not None
             self.assertEqual((renamed.id, renamed.name), (self.asker_id, "renamed"))
             _ = shutdown.rename_apply(str(self.asker_id), "renamed")
+        notice.assert_called_once()
         self.assertEqual({path: path.read_bytes() for path in self.issues.glob("*.md")}, before)
         self.assertEqual(self.question_rows()[0]["asked_by"], self.asker_id)
 
+    @legacy_question_store()
     def test_tidy_removes_only_the_wrapped_productions_open_questions(self) -> None:
         self.file_question()
         self.migrate()
@@ -865,6 +867,7 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertNotIn(words, question.read_text())
         self.assertIn(other_reply, question.read_text())
 
+    @legacy_question_store()
     def test_selected_reply_refuses_an_unreadable_question_before_and_after_review(self) -> None:
         self.file_question()
         title = "Choose the layout"
@@ -984,7 +987,7 @@ class QuestionIdentityTests(RegistrationFixture):
         ]), encoding="utf-8")
         proposal_before = proposal.read_bytes()
         self.file_question()
-        records = [path for path in self.issues.glob("*.md") if path != proposal]
+        records = [self.question_record_path("Choose the layout")]
         self.assertEqual(len(records), 1)
         stored = records[0].read_text(encoding="utf-8")
         self.assertIn(str(self.asker_id), stored)
@@ -1364,7 +1367,7 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertIn("Keep the layout?", listed.stdout)
         answered = self.run_command("answer", "--item", "Choose the layout")
         self.assertEqual(answered.returncode, 0, answered.stdout + answered.stderr)
-        self.assertEqual(self.question_rows(), [])
+        self.assertEqual(self.question_rows("different-display-name"), [])
         self.assertFalse(timer.exists())
         self.assertFalse((self.state / "showrunner/outstanding/example.json").exists())
 

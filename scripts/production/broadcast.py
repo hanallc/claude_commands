@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Send roster groups a message, with one concurrent delivery per recipient.
 
-  broadcast.py [--here] [--announcement] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
+  broadcast.py [--here] [--announcement [--unpause]] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
                            --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...
 
 Overlapping groups receive the text of the last selecting flag. The sender is
 left out by session or Codex thread identity. Every message names its groups so
 recipients know it was sent directly. Use --announcement for a message from
 the user. The send passes through pause, batch and review holds. The report
-names each session the announcement did not reach.
+names each session the announcement did not reach. Add --unpause when the user
+announces an unpause of all work: each paused or exited producer, showrunner and
+unit director restarts before the send. --unpause refuses --production and --of.
 """
 from __future__ import annotations
 try:
@@ -36,16 +38,20 @@ from uuid import uuid4
 MESSAGE = Path(__file__).resolve().parent.parent / "message"
 from scripts.message import roster  # noqa: E402
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa: E402
+from scripts.lib import atomic_file, file_lock, names as display_names, peer_reach  # noqa: E402
 from scripts.message import send_result, session_send, sessions, unit_labels
 from scripts.message.review_hold import SessionMessageKind
-from scripts.production import staff
-from scripts.production.development_roles import TEST_KINDS, is_test_kind, is_test_role
+from scripts.production import investigation, staff
+from scripts.production.development_roles import TEST_KINDS, is_test_kind
 
 SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
+AGENTS = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+UNPAUSE_WHY = "nate announced an unpause"
 RETRY_LINE = "Retry with: "
+PEER_NOTICE = "BROADCAST_NOTICE="
+PEER_REPORT_END = "BROADCAST_REPORT_END="
 PEER_RETRY_PROOF = "BROADCAST_RETRYABLE="
-USAGE = ("usage: broadcast.py [--here] [--announcement] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
+USAGE = ("usage: broadcast.py [--here] [--announcement [--unpause]] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
          + " | --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...")
 # One relay peaked at 272 MB when measured (2026-10-07), so this many together hold about 6.5 GB.
 AT_ONCE = 24
@@ -84,7 +90,7 @@ class ProductionTargetOnPeer:
 
 @dataclass(frozen=True)
 class Agents:
-    """Every worker and freestanding session, Claude or Codex."""
+    """Every worker, staff session, and freestanding session."""
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,7 @@ class PeerOutput:
     delivery_id: str = ""
     recovered_proof: bool = False
     session: str = ""
+    recover_notices: bool = False
 
 
 @dataclass(frozen=True)
@@ -173,12 +180,14 @@ class SendAttempt(NamedTuple):
     detail: str
     failed_before_submission: bool = False
     staff_problem: str = ""
+    reader_notice: bool = False
 
 
 class DeliveryAttempt(NamedTuple):
     delivery: Delivery
     failed_before_submission: bool = False
     staff_problem: str = ""
+    reader_notice: bool = False
 
 
 def _broadcast_membership(
@@ -240,13 +249,8 @@ def _native_id(entry: roster.RosterEntry) -> str:
 
 def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions: Collection[str] = (), *,
             membership: staff.StaffSnapshot | None = None) -> bool:
-    if entry.role in TEST_KINDS or entry.test_role:
+    if _test_recipient(entry, membership):
         return False
-    if membership is not None:
-        row = (membership.by_id(staff.StaffId(entry.staff_address.removeprefix("staff:")))
-               if entry.staff_address else membership.by_current_session(_native_id(entry)))
-        if row is not None and is_test_kind(row.kind):
-            return False
     match group:
         case AllRoles():
             return True
@@ -271,7 +275,7 @@ def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions:
         case ProductionTargetOnPeer():
             return False
         case Agents():
-            return entry.role in ("worker", "freestanding")
+            return entry.role in ("worker", "session", "freestanding")
         case Workers():
             return entry.role == "worker"
         case WorkersOfUnit(address, native_address=native_address):
@@ -314,6 +318,7 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
         capture_output=True, text=True, check=False,
     )
     result = send_result.send_outcome(done.returncode, done.stdout)
+    reader_notice = "--broadcast-notice" in options and "BROADCAST_NOTICE" in done.stderr.splitlines()
     announcement = "--announcement" in options
     qualified = "--delivery-id" in options
     if isinstance(result, send_result.ConfirmedSendOutcome):
@@ -340,7 +345,7 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
                 detail = detail.removeprefix(address_prefix).partition(";")[0]
             if announcement:
                 return SendAttempt("not reached", " ".join(f"kept: {detail}".split()))
-            return SendAttempt("kept", detail)
+            return SendAttempt("kept", detail, reader_notice=reader_notice)
         if announcement:
             # A FAILED result can follow submission. Retry only with proof that submission did not start.
             failed_before_submission = outcome in ("absent", "closed", "refused") or (
@@ -357,12 +362,12 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
         return SendAttempt("not reached", f"{reason}: {detail}" if detail else reason, failed_before_submission)
     if SEND != session_send.SEND_SCRIPT and done.returncode == 0 and not done.stdout.strip():
         return SendAttempt("sent", "")
-    return SendAttempt("NOT sent", (done.stdout or done.stderr).strip() or f"exit {done.returncode}")
+    return SendAttempt("NOT sent", (done.stdout or done.stderr).strip() or f"exit {done.returncode}", reader_notice=reader_notice)
 
 
 def send(session: str, sender: str, text: str, *options: str) -> str:
     """Return a delivery error or an empty string for an accepted message."""
-    outcome, detail, _, _ = _send_message(session, sender, text, *options)
+    outcome, detail, _, _, _ = _send_message(session, sender, text, *options)
     return (detail or outcome) if outcome in ("skipped", "NOT sent", "not reached") else ""
 
 
@@ -372,12 +377,22 @@ def _unreachable(entry: roster.RosterEntry, reach: roster.CannotReceiveMessages)
     return f"send.py: {roster.cannot_receive_message_text(entry)}"
 
 
-def _recorded_test_recipient(entry: roster.RosterEntry) -> bool:
-    return bool(entry.staff_address) and is_test_role(entry.name)
+def _test_recipient(entry: roster.RosterEntry, membership: staff.StaffSnapshot | None) -> bool:
+    if membership is not None:
+        if entry.staff_address:
+            row = membership.by_id(staff.StaffId(entry.staff_address.removeprefix("staff:")))
+        elif native := _native_id(entry):
+            row = membership.by_current_session(native)
+        else:
+            named = membership.resolve_member_reference(entry.name)
+            row = named if isinstance(named, staff.StaffRow) else None
+        if row is not None:
+            return is_test_kind(row.kind)
+    return entry.role in TEST_KINDS or entry.test_role
 
 
-def _held_design_role(entry: roster.RosterEntry) -> bool:
-    return entry.role in ("astra-designer", "astra-reviewer") or isinstance(entry.assignment, roster.HeldDesignRole)
+def _recorded_test_recipient(entry: roster.RosterEntry, membership: staff.StaffSnapshot | None) -> bool:
+    return bool(entry.staff_address) and _test_recipient(entry, membership)
 
 
 def _worker_stopped(entry: roster.RosterEntry) -> bool:
@@ -391,7 +406,7 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
     if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
         if producer or entry.role in ("showrunner", "unit director"):
             return True
-        if _held_design_role(entry) or roster.is_closed_worker(entry):
+        if roster.is_closed_worker(entry):
             return False
         if isinstance(entry.reach, roster.Messageable):
             return bool(entry.reach.address)
@@ -408,15 +423,13 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
     return entry.role != "worker" or isinstance(entry.reach, roster.Messageable)
 
 
-def _session_key(entry: roster.RosterEntry) -> tuple[str, str]:
+def _session_key(entry: roster.RosterEntry, *, recorded_test: bool) -> tuple[str, str]:
     address = entry.reach.address if isinstance(entry.reach, roster.Messageable) else ""
-    return entry.kind, (entry.staff_address if _recorded_test_recipient(entry) else _native_id(entry)) or address
+    return entry.kind, (entry.staff_address if recorded_test else _native_id(entry)) or address
 
 
 def _worker_key(entry: roster.RosterEntry) -> tuple[str, ...]:
     assignment = entry.assignment
-    if isinstance(assignment, roster.HeldDesignRole):
-        return entry.kind, assignment.run, assignment.role
     run = assignment.session_dir if isinstance(assignment, roster.WorkerAssignment) else ""
     address = entry.reach.address if isinstance(entry.reach, roster.Messageable) else ""
     name = entry.name or (assignment.slot if isinstance(assignment, roster.WorkerAssignment) else "")
@@ -460,6 +473,34 @@ def _peer_proof_path(delivery_id: str, *, origin: bool = False) -> Path:
     return folder / (f"{delivery_id}.origin.json" if origin else f"{delivery_id}.json")
 
 
+def completed_peer_notices(identifier: str) -> list[str]:
+    path = _peer_proof_path(identifier).with_suffix(".notices.complete.json")
+    lines = cast(list[str], json.loads(path.read_text()))
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        raise ValueError("Invalid peer report.")
+    return lines
+
+
+def save_peer_notices(identifier: str, lines: list[str], *, complete: bool = False) -> list[str]:
+    """Keep each failed send available to the origin even if the peer stops."""
+    path = _peer_proof_path(identifier).with_suffix(".notices.json")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        try:
+            saved = cast(list[str], json.loads(path.read_text()))
+        except FileNotFoundError:
+            saved = []
+        if not isinstance(saved, list) or not all(isinstance(line, str) for line in saved):
+            raise ValueError("Invalid peer report.")
+        combined = list(dict.fromkeys([*saved, *lines]))
+        # The final snapshot is its own completion marker, even for an empty report.
+        if complete:
+            atomic_file.write_text_atomic(path.with_suffix(".complete.json"), json.dumps(combined))
+        elif combined != saved or not path.exists():
+            atomic_file.write_text_atomic(path, json.dumps(combined))
+        return combined
+
+
 def _peer_request(sender: str, texts: Mapping[BroadcastGroup, str], kind: SessionMessageKind) -> str:
     return hashlib.sha256(json.dumps(_remote_arguments(sender, texts, kind)).encode()).hexdigest()
 
@@ -476,8 +517,8 @@ def _read_peer_proof(delivery_id: str, *, origin: bool = False) -> PeerBroadcast
 
 
 def _save_peer_proof(delivery_id: str, request: str, chosen: Sequence[tuple[roster.RosterEntry, str, bool, str]],
-                     closing: str, *, origin: bool = False, extend: bool = False) -> bool:
-    if not origin and any(is_test_role(entry.name) and not receipt for entry, _, _, receipt in chosen):
+                     closing: str, *, membership: staff.StaffSnapshot | None, origin: bool = False, extend: bool = False) -> bool:
+    if not origin and any(not receipt and _test_recipient(entry, membership) for entry, _, _, receipt in chosen):
         return False
     recipients = {entry.staff_address: f"{text}\n\n{closing}" for entry, text, _, receipt in chosen if receipt}
     if not recipients:
@@ -511,7 +552,7 @@ def _retry_peer_proof(sender: str, kind: SessionMessageKind, delivery_id: str,
             options = ("--delivery-id", f"broadcast:{delivery_id}:{address}", "--broadcast-retry")
             if isinstance(scope, roster.ThisMachine) and not os.environ.get("BROADCAST_CLOSING_MACHINES"):
                 options = (*options, "--here")
-            outcome, detail, _, staff_problem = _send(address, sender, text, kind, *options)
+            outcome, detail, _, staff_problem, _ = _send(address, sender, text, kind, *options)
             if staff_problem:
                 staff_problems[staff_problem] = None
         except OSError as error:
@@ -544,7 +585,7 @@ def _broadcast(
     sender: str, texts: Mapping[BroadcastGroup, str], entries: Sequence[roster.RosterEntry],
     scope: roster.RosterScope, producer_names: Mapping[str, str], message_kind: SessionMessageKind, delivery_id: str,
     identity: roster.SenderIdentity, *, retry_only: bool = False, membership: staff.StaffSnapshot | None = None,
-    roster_problems: Sequence[str] = (),
+    roster_problems: Sequence[str] = (), failures: dict[str, list[str]],
 ) -> list[Delivery]:
     if not texts:
         return []
@@ -591,6 +632,7 @@ def _broadcast(
                     omitted_sessions.add(key)
                 continue
             groups_with_recipients.update(groups)
+            recorded_test = _recorded_test_recipient(entry, membership)
             if announcement:
                 if entry.role == "worker":
                     worker = _worker_key(entry)
@@ -598,12 +640,11 @@ def _broadcast(
                     if started_during_send and worker in selected_workers:
                         continue
                     selected_workers.add(worker)
-                session = _session_key(entry)
+                session = _session_key(entry, recorded_test=recorded_test)
                 if session in seen_sessions:
                     continue
                 if session[1]:
                     seen_sessions.add(session)
-            recorded_test = _recorded_test_recipient(entry)
             if entry.staff_address and not recorded_test:
                 entry = replace(entry, staff_address="")
             is_producer = Producers() in groups
@@ -624,7 +665,7 @@ def _broadcast(
 
     def save_proof(chosen: Sequence[tuple[roster.RosterEntry, str, bool, str]], *, extend: bool = False) -> bool:
         try:
-            return _save_peer_proof(delivery_id, request, chosen, last, origin=not peer, extend=extend)
+            return _save_peer_proof(delivery_id, request, chosen, last, membership=membership, origin=not peer, extend=extend)
         except (OSError, ValueError) as error:
             proof_failure.append(Delivery(Recipient("broadcast recipient proof"), "NOT sent", str(error)))
             return False
@@ -660,7 +701,10 @@ def _broadcast(
                         options = ("--delivery-id", receipt)
                         if isinstance(scope, roster.ThisMachine) and not os.environ.get("BROADCAST_CLOSING_MACHINES"):
                             options = (*options, "--here")
-                    outcome, detail, failed_before_submission, staff_problem = _send(
+                    elif not announcement:
+                        digest = hashlib.sha256(text.encode()).hexdigest()
+                        options = (*options, "--broadcast-notice", f"broadcast:{delivery_id}:{digest}")
+                    outcome, detail, failed_before_submission, staff_problem, reader_notice = _send(
                         address, sender, f"{text}\n\n{last}", message_kind, *options)
                 except OSError as error:
                     if announcement:
@@ -668,8 +712,8 @@ def _broadcast(
                     return DeliveryAttempt(Delivery(recipient, "NOT sent", str(error)))
                 if outcome == "kept" and is_producer:
                     producer = Recipient(producer_names[_native_id(entry)], address, recipient.delivery_id)
-                    return DeliveryAttempt(Delivery(producer, "held", detail))
-                return DeliveryAttempt(Delivery(recipient, outcome, detail), failed_before_submission, staff_problem)
+                    return DeliveryAttempt(Delivery(producer, "held", detail), reader_notice=reader_notice)
+                return DeliveryAttempt(Delivery(recipient, outcome, detail), failed_before_submission, staff_problem, reader_notice)
 
     refreshed: list[tuple[roster.RosterEntry, str, bool, str]] = []
     late_results: list[Delivery] = []
@@ -678,6 +722,9 @@ def _broadcast(
     staff_problems = dict.fromkeys(problem for problem in roster_problems if problem.startswith(STAFF_PROBLEM))
     with ThreadPoolExecutor(max_workers=AT_ONCE) as pool:
         attempts = list(pool.map(deliver, chosen))
+        for (entry, body, _, _), attempt in zip(chosen, attempts, strict=True):
+            if attempt.reader_notice and isinstance(entry.reach, roster.Messageable):
+                failures.setdefault(body, []).append(entry.reach.address)
         results = [attempt.delivery for attempt in attempts]
         if refresh_workers:
             workers_without_retry.update(
@@ -722,12 +769,13 @@ def _broadcast(
 
 def broadcast(
     sender: str, texts: Mapping[BroadcastGroup, str], *, scope: roster.RosterScope = roster.ALL_MACHINES,
+    delivery_id: str = "",
 ) -> list[Delivery]:
-    """The same local and peer orchestration used by the command line."""
+    """The same local and peer orchestration used by the command line; one delivery id keys every send."""
     identity = roster.sender_identity(os.environ)
     membership = _broadcast_membership(any(isinstance(group, (Producers, UnitsOfProduction)) for group in texts))
     return _orchestrate(sender, texts, recipients(membership), identity, scope, membership,
-                        SessionMessageKind.ORDINARY, uuid4().hex)
+                        SessionMessageKind.ORDINARY, delivery_id or uuid4().hex)
 
 
 def report(deliveries: list[Delivery]) -> bool:
@@ -993,12 +1041,14 @@ def _peer_outcome(line: str) -> Outcome:
 
 
 def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind,
-                      delivery_id: str, *, retry_only: bool = False, initiator_staff_failure: str = "") -> list[Delivery]:
+                      delivery_id: str, *, notice_id: str = "", retry_only: bool = False, initiator_staff_failure: str = "") -> list[Delivery]:
     host = roster.remote.other_machine()
     here = roster.machine_name()
     environment = ["env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID"]
     if delivery_id:
         environment.append(f"BROADCAST_DELIVERY_ID={delivery_id}")
+    if notice_id:
+        environment.append(f"BROADCAST_NOTICE_ID={notice_id}")
     if retry_only:
         environment.append("BROADCAST_RETRY_ONLY=1")
         if os.environ.get("BROADCAST_REQUIRE_PROOF") == "1":
@@ -1020,6 +1070,9 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
 
     def lost_reply(why: str) -> list[Delivery]:
         failed = _machine_not_sent(host, why, message_kind)
+        assert isinstance(failed.recipient, PeerOutput)
+        if notice_id and not peer_reach.NOT_CONNECTED.search(why) and why.lower() != "ssh: connection refused":
+            failed = failed._replace(recipient=replace(failed.recipient, recover_notices=True))
         if not delivery_id:
             return [failed]
         probe = shlex.join([*environment, "BROADCAST_RECOVER_PROOF=1"]) + script + arguments
@@ -1035,6 +1088,11 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         except (OSError, subprocess.TimeoutExpired, KeyError, ValueError):
             return [failed]
         warnings = [Delivery(PeerOutput(host, line), _peer_outcome(line), "") for line in legacy]
+        assert isinstance(failed.recipient, PeerOutput)
+        if fields.get("notices_saved"):
+            failed = failed._replace(recipient=replace(failed.recipient, recover_notices=False))
+        if not fields.get("proof", True):
+            return [failed, *warnings]
         assert isinstance(failed.recipient, PeerOutput)
         return [failed._replace(recipient=replace(failed.recipient, delivery_id=delivery_id, recovered_proof=True)), *warnings]
 
@@ -1102,11 +1160,20 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         deliveries.append(Delivery(PeerOutput(origin, line, receipt), outcome, ""))
     if announcement:
         deliveries.append(Delivery(PeerAnnouncementSent(host, sent), "no live session", ""))
+    complete = False
     for line in stderr.splitlines():
+        if notice_id and line == PEER_REPORT_END + notice_id:
+            complete = True
+            continue
         if not peer_id or line != PEER_RETRY_PROOF + peer_id:
             deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
     if returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
         deliveries.append(_machine_not_sent(host, f"exit {returncode}", message_kind))
+    if returncode != 0 and notice_id and not complete:
+        # A peer can stop after it saves a failure and before it prints the report.
+        first = deliveries[0]
+        assert isinstance(first.recipient, PeerOutput)
+        deliveries[0] = first._replace(recipient=replace(first.recipient, recover_notices=True))
     return deliveries
 
 
@@ -1164,6 +1231,9 @@ def _orchestrate(
 ) -> list[Delivery]:
     if not texts:
         return []
+    failures: dict[str, list[str]] = {}
+    recover_notices = False
+    pending_reports: dict[str, str] = {}
     here_texts = _machine_texts(texts, here=True)
     peer_texts = _machine_texts(texts, here=False)
     deliveries: list[Delivery] = []
@@ -1175,17 +1245,30 @@ def _orchestrate(
     record = membership if isinstance(membership, staff.StaffSnapshot) else None
     if record is not None:
         producer_names = {row.current_session: row.name for row in record.find(kind="producer")}
+    elif not retry_only:
+        try:
+            record = staff.local_snapshot()
+        except staff.StaffUnreadable:
+            pass
     with ThreadPoolExecutor(max_workers=2) as pool:
         peer = None
         if host and peer_texts and host not in machine_failures:
             share_id = retry_only or _peer_has_recorded_tests(host, membership) or any(
-                _recorded_test_recipient(entry) and not roster.is_sender(entry, identity)
+                _recorded_test_recipient(entry, record) and not roster.is_sender(entry, identity)
                 and _eligible_recipient(entry, message_kind, producer=_native_id(entry) in producer_names)
                 and any(selects(group, entry, producer_names, membership=record) for group in here_texts)
                 for entry in entries
             )
+            if message_kind is SessionMessageKind.ORDINARY and not retry_only:
+                from scripts.message import send as message_send
+                for body in dict.fromkeys(peer_texts.values()):
+                    digest = hashlib.sha256(body.encode()).hexdigest()
+                    pending_reports[body] = f"broadcast:{delivery_id}:{digest}"
+                    message_send.save_broadcast_failure("", sender, body, pending_reports[body],
+                                                        reason=message_send.REMOTE_BROADCAST)
             peer = pool.submit(_remote_broadcast, sender, peer_texts, message_kind,
                                delivery_id if share_id else "", retry_only=retry_only,
+                               notice_id=delivery_id if message_kind is SessionMessageKind.ORDINARY and not retry_only else "",
                                initiator_staff_failure=machine_failures.get(here, ""))
         if here not in machine_failures:
             if isinstance(membership, staff.StaffUnreadable):
@@ -1200,18 +1283,50 @@ def _orchestrate(
                                 "the roster cannot identify recipients while staff membership is unreadable"))
             deliveries.extend(_broadcast(sender, here_texts, entries, scope, producer_names, message_kind,
                                          delivery_id, identity, retry_only=retry_only, membership=record,
-                                         roster_problems=roster_problems))
+                                         roster_problems=roster_problems, failures=failures))
         if peer is not None:
             staff_failure_prefix = f"NOT sent: {STAFF_PROBLEM}"
             for delivery in peer.result():
                 recipient = delivery.recipient
                 if isinstance(recipient, PeerOutput):
+                    recover_notices |= recipient.recover_notices
+                    if recipient.host == host and recipient.line.startswith(PEER_NOTICE):
+                        digest, _, address = recipient.line.removeprefix(PEER_NOTICE).partition(" ")
+                        body = next((text for text in peer_texts.values() if hashlib.sha256(text.encode()).hexdigest() == digest), None)
+                        if body is not None and address:
+                            failures.setdefault(body, []).append(f"{host} {address}")
+                            continue
                     if recipient.host == here:
                         reported_here = True
                     elif recipient.host == host and recipient.line.startswith(staff_failure_prefix):
                         _ = machine_failures.setdefault(host, recipient.line.removeprefix("NOT sent: "))
                         continue
                 deliveries.append(delivery)
+    if recover_notices:
+        from scripts.message import send as message_send
+        for body, receipt in pending_reports.items():
+            message_send.defer_broadcast_notice(", ".join(failures.pop(body, [])), sender, body, receipt)
+    else:
+        for body in pending_reports:
+            _ = failures.setdefault(body, [])
+    if notice_id := os.environ.get("BROADCAST_NOTICE_ID"):
+        lines = [f"{PEER_NOTICE}{hashlib.sha256(body.encode()).hexdigest()} {address}"
+                 for body, addresses in failures.items() for address in addresses]
+        try:
+            lines = save_peer_notices(notice_id, lines, complete=True)
+        except (OSError, ValueError) as error:
+            if failures:
+                print(f"Cannot save the peer notice. A local reader gets the notice. {error}", file=sys.stderr)
+        else:
+            for line in lines:
+                print(line, file=sys.stderr)
+            print(PEER_REPORT_END + notice_id, file=sys.stderr)
+            failures.clear()
+    for body, addresses in failures.items():
+        from scripts.message import send as message_send
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        _ = message_send.finish_broadcast_notice(", ".join(addresses), sender, body, f"broadcast:{delivery_id}:{digest}",
+                                                 record or staff.StaffSnapshot(()))
     for machine, reason in machine_failures.items():
         if machine != here or not reported_here:
             deliveries.extend(_machine_failure_deliveries(
@@ -1219,13 +1334,77 @@ def _orchestrate(
     return deliveries
 
 
+@dataclass(frozen=True)
+class DirectorRestart:
+    """The result of one resume of a stopped unit director."""
+
+    name: str
+    code: int
+    output: str
+
+
+DIRECTOR_ORDER: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
+
+
+def _stopped(row: staff.StaffRow) -> bool:
+    return (isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited)
+            or isinstance(row.resume_pending, staff.ResumePending))
+
+
+def stopped_directors(record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    """Current producers, showrunners and unit directors that a hold stops, each parent before its members."""
+    return tuple(sorted((row for kind in DIRECTOR_ORDER for row in staff.active(record, kind) if _stopped(row)),
+                        key=lambda row: (DIRECTOR_ORDER.index(row.kind), len(investigation.owner_chain(row.id, record)))))
+
+
+def restart_stopped_directors() -> list[DirectorRestart]:
+    """Resume each stopped director through the agents resume path (List 2695).
+
+    A parent resume also resumes the paused members of its tree, so each row is read again before its own resume.
+    """
+    try:
+        record = staff.initial_snapshot()
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        return [DirectorRestart("directors", 1, f"staff read failed: {' '.join(str(error).split())}")]
+    restarts: list[DirectorRestart] = []
+    for row in stopped_directors(record):
+        try:
+            current = staff.initial_snapshot().by_id(row.id)
+        except (OSError, ValueError, staff.StaffRefused):
+            current = row
+        if current is None or not _stopped(current):
+            continue
+        done = subprocess.run([str(session_send.PYTHON_LAUNCHER), str(AGENTS), "resume", f"--why={UNPAUSE_WHY}",
+                               "--", str(row.id)], capture_output=True, text=True, check=False)
+        restarts.append(DirectorRestart(row.name, done.returncode, " ".join(f"{done.stdout}\n{done.stderr}".split())))
+    return restarts
+
+
+def _report_restarts(restarts: Sequence[DirectorRestart]) -> bool:
+    for restart in restarts:
+        if restart.code:
+            _terminal_line(f"{restart.name}: restart failed: {restart.output or f'exit {restart.code}'}", "1;91")
+        else:
+            _terminal_line(f"Restarted {restart.name}.", "1")
+    if not restarts:
+        _terminal_line("No director was paused or exited.", "1")
+    return not any(restart.code for restart in restarts)
+
+
 def main(arguments: list[str]) -> int:
+    if len(arguments) == 2 and arguments[0] == "--read-notices":
+        try:
+            print(json.dumps(completed_peer_notices(arguments[1])))
+        except (OSError, ValueError):
+            return 1
+        return 0
     started = time.monotonic()
     pairs: list[tuple[str, str]] = []
     sender = ""
     scope: roster.RosterScope = roster.AllMachines()
     message_kind = SessionMessageKind.ORDINARY
     production_pending = False
+    unpause = False
     index = 0
     while index < len(arguments):
         flag = arguments[index]
@@ -1235,6 +1414,10 @@ def main(arguments: list[str]) -> int:
             continue
         if flag == "--announcement":
             message_kind = SessionMessageKind.USER_ANNOUNCEMENT
+            index += 1
+            continue
+        if flag == "--unpause":
+            unpause = True
             index += 1
             continue
         if index + 1 >= len(arguments) or flag not in FLAGS.keys() | {
@@ -1251,19 +1434,31 @@ def main(arguments: list[str]) -> int:
             elif flag == "--units":
                 production_pending = False
         index += 2
-    if not sender or not any(flag in FLAGS for flag, _ in pairs) or production_pending:
+    if (not sender or not any(flag in FLAGS for flag, _ in pairs) or production_pending
+            or (unpause and (message_kind is not SessionMessageKind.USER_ANNOUNCEMENT
+                             or any(flag in ("--production", "--of") for flag, _ in pairs)))):
         print(USAGE, file=sys.stderr)
         return 2
     if os.environ.get("BROADCAST_RECOVER_PROOF") == "1" and (saved_id := os.environ.get("BROADCAST_DELIVERY_ID")):
         proof = _read_peer_proof(saved_id)
-        if proof is None:
-            return 1
         try:
-            dispositions = cast(list[str], json.loads(_peer_proof_path(saved_id).with_suffix(".results.json").read_text()))
+            notices = completed_peer_notices(saved_id)
+            notices_saved = True
         except (OSError, ValueError):
-            dispositions = [f"{name} - legacy delivery outcome is unknown" for name in proof.legacy]
-        print(json.dumps({"id": saved_id, "dispositions": dispositions}))
+            notices = []
+            notices_saved = False
+        if proof is None and not notices_saved:
+            return 1
+        dispositions: list[str] = []
+        if proof is not None:
+            try:
+                dispositions = cast(list[str], json.loads(_peer_proof_path(saved_id).with_suffix(".results.json").read_text()))
+            except (OSError, ValueError):
+                dispositions = [f"{name} - legacy delivery outcome is unknown" for name in proof.legacy]
+        print(json.dumps({"id": saved_id, "proof": proof is not None, "notices_saved": notices_saved,
+                          "dispositions": dispositions + notices}))
         return 0
+    restarted = _report_restarts(restart_stopped_directors()) if unpause else True
     identity = roster.sender_identity(os.environ)
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
     producer_group_selected = any(flag == "--producers" for flag, _ in pairs)
@@ -1372,7 +1567,7 @@ def main(arguments: list[str]) -> int:
     supplied_id = os.environ.get("BROADCAST_DELIVERY_ID")
     peer = bool(os.environ.get("BROADCAST_CLOSING_MACHINES"))
     retry_only = bool(supplied_id) and (not peer or os.environ.get("BROADCAST_RETRY_ONLY") == "1")
-    delivery_id = supplied_id or uuid4().hex
+    delivery_id = supplied_id or os.environ.get("BROADCAST_NOTICE_ID") or uuid4().hex
     deliveries = _orchestrate(sender, texts, entries, identity, scope, membership, message_kind, delivery_id,
                               retry_only=retry_only, resolution_entries=unit_entries,
                               machine_failures=machine_failures, roster_problems=roster_problems)
@@ -1396,7 +1591,7 @@ def main(arguments: list[str]) -> int:
         saved = f", {kept} kept for later delivery" if kept else ""
         print(f"{sent} sent{saved} in {time.monotonic() - started:.0f} s")
         print(ending(texts, scope))
-    return 0 if every else 1
+    return 0 if every and restarted else 1
 
 
 if __name__ == "__main__":

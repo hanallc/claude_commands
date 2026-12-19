@@ -229,12 +229,6 @@ def reserved_test_label(test: TestAccounts | MalformedTestAccounts, family: Lite
     return parsed.label if isinstance(parsed, NumberedAccountLabel) else ""
 
 
-def check_live_account(test: TestAccounts | MalformedTestAccounts, label: str) -> None:
-    parsed = parse_account_label(label)
-    if isinstance(parsed, NumberedAccountLabel) and parsed.label == reserved_test_label(test, parsed.tool):
-        raise RoleMapWriteRefused(f"{parsed.label}: the {parsed.tool} test route uses this account")
-
-
 @dataclass(frozen=True)
 class RoleMap:
     groups: StoredGroupSelections
@@ -1071,9 +1065,6 @@ def _write_role_changes(changes: tuple[RoleMapChange, ...], description: str,
             path = state.file if workers else groups_file()
             previous = path.read_text(encoding="utf-8") if path.exists() else None
             values = _object(path) if previous else {}
-            test = test_accounts(_group_document() if workers else values)
-            for change in changes:
-                check_live_account(test, change.label)
             _recover_locked_role_history(history)
             size = history.stat().st_size if history.exists() else -1
             if workers:
@@ -1156,7 +1147,6 @@ def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:
                 stored = _object(path) if path.exists() else {}
                 values = worker_names.configuration(stored)
                 if isinstance(change.account, NamedWorkersClaudeAccount):
-                    check_live_account(test_accounts(_group_document()), change.account.label)
                     values["workers_claude"] = {"label": change.account.label, "until": change.account.until.isoformat()}
                 else:
                     _ = values.pop("workers_claude", None)

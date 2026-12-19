@@ -66,6 +66,18 @@ class CleanupTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(base / "missing-proc")))
         _ = self.enterContext(mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
 
+    def test_archive_has_a_mask_and_cleanup_cannot_enter_it(self) -> None:
+        archive = self.build / "archive"
+        (archive / "x").mkdir(parents=True)
+        with (self.configuration.parent / "build_folders.conf").open("a") as settings:
+            _ = settings.write(f"{build_folders.ARCHIVE_ROOT_KEY}={archive}\n")
+        self.assertEqual(cleanup_old_folders.protected_mounts(self.home, self.build), (archive,))
+        bounds = cleanup_old_folders.CleanupBounds(self.home, self.build, frozenset())
+        for path in (archive, archive / "x", archive / "x/file"):
+            self.assertTrue(bounds.forbids_walk(path))
+            self.assertTrue(bounds.protects(path))
+        self.assertFalse(bounds.protects(self.build / "other"))
+
     def write_settings(self, dead: str) -> None:
         _ = self.configuration.write_text(
             f"[cleanup]\ncleanup.dead.natedev={dead}\ncleanup.dead.mac={dead}\n"

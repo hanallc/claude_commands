@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import unittest
 
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 
 
-class VerifyStepRoutesTests(VerifyStepRoutesFixture):
+class VerifyStepRoutesTests(StepSequenceFixture):
     def test_hold_after_local_fix_keeps_fmt_probe_and_metadata_running(self) -> None:
         self.hold_after_local_mend(0)
         result = self.run_verify("lint", "sample")

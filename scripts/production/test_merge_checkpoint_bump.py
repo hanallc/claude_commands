@@ -15,6 +15,7 @@ from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.message import sessions
 from scripts.production import staff
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import (
     BumpGateObservation, MergeCheckpointFixture, STUB, configure_test_environment,
 )
@@ -22,6 +23,7 @@ from scripts.production.merge_checkpoint_test_support import (
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 class InterruptedBeforePush(BaseException):
@@ -333,7 +335,8 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         log = self.notice_log(self.notice_text(notices[0]))
         self.assertIn("fixture send failed", log.read_text())
 
-    def test_slot_failure_before_the_first_step_is_red_for_both_recipients(self) -> None:
+    def test_slot_failure_before_the_first_step_is_blocked_for_both_recipients(self) -> None:
+        # L2915: a gate that ends before its first test step ran no test, so it is blocked and can run once more.
         self.prepare_bump_gate()
         self.refuse_bump_slot()
         checkpoint = self.checkpoint()
@@ -341,7 +344,7 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         tip = self.assert_pushed(checkpoint)
         record = self.wait_bump_result(tip)
-        self.assertEqual(record["result"], "red")
+        self.assertEqual((record["result"], record.get("tests_started")), ("blocked", False))
         self.assertEqual(self.bump_gate_runs(), [])
         self.assertEqual(self.events("checkpoint-test"), [])
         notices = self.bump_notices()

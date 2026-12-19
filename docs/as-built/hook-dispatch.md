@@ -14,7 +14,7 @@ Claude registers `pre_tool_use`, `post_tool_use`, and `stop`.
 Private Codex accounts also register `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, and `codex_stop`.
 The private Codex shell dispatcher checks Bash calls.
 The private Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
-Both private clients register the PreToolUse role check through `codex_hooks.py role-tool`.
+Document jobs use `codex_hooks.py job-tool <claude|codex>` for the PreToolUse check of their client family.
 The dispatcher reads stdin once and starts the matching hooks in table order.
 Each hook runs in a child process.
 The dispatcher reports an invalid deadline or result frame as a hook error.
@@ -36,9 +36,31 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
    before the first commit. `make_worktree.sh` makes the same check.
    `config/origin_branches.conf` sets the time for the origin reads; a slower origin allows the branch.
 
+transcript-guard (`scripts/hooks/transcript_guard.py`, List 922) denies a change to a
+conversation file: a `.jsonl` file under a `~/.claude*/projects` folder. It denies Write,
+Edit and MultiEdit on such a file. In Bash it denies a redirection, `tee`, `rm`, `mv`,
+`truncate`, a copy to one, `sed -i`, `dd of=`, `find -delete`, and inline program text that
+writes while it names a projects folder. Inline Python (`-c` text or a here-document) passes when
+the code proves that each write target is another file: a target built only from text, safe path
+calls and plainly assigned names, that names no projects folder or only a memory file. The checks
+follow a `cd` or `pushd` that the text fixes; for the Python proof, a folder change that the text
+does not fix counts as a move into a projects folder. It also denies a move or removal of a folder that
+holds a conversation file. Reads and memory files stay allowed. The check reads command
+text, so a script that builds the path at run time gets past it.
+The same hook also denies a write to a memory file (`~/.claude*/projects/*/memory`) by a unit director
+or a worker (List 3192). It reads the staff row of the session only when the payload names a memory folder.
+The memory check runs the same Write, Edit, Bash and `apply_patch` checks with a memory path counted as a
+conversation file. The refusal tells the agent to put the note in its List item or send it to its showrunner.
+Producers, showrunners and sessions with no staff row still write memory files.
+Codex runs the same guard in every account home through its own `transcript-guard` handlers on `Bash` and `apply_patch` (`codex_hooks.py`). It reads a Codex command word list, its `workdir`, and each path an `apply_patch` text adds, changes, deletes or moves to. A shell flag group such as `bash -lc` counts as `-c`.
+Each refusal appends one line to `~/.local/state/transcript-guard/refusals.log`: UTC time, session name,
+tool and the refused form, with no file content. `config/transcript_guard.conf` `enabled=off`
+turns the hook off; it reads the switch only for a refusal, and any other value keeps it on.
+
 | Event | Hooks, in order | Matcher |
 | --- | --- | --- |
 | `pre_tool_use` | heredoc-guard, tool-output-read, procfd-guard (5 s), showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
+| | transcript-guard (10 s) | `Bash\|Write\|Edit\|MultiEdit\|NotebookEdit` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |
@@ -48,12 +70,14 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
 
 `settings.json` has one dispatcher entry per event:
 
-- PreToolUse uses `Bash|Write|NotebookEdit` and a 3050 s timeout.
+- PreToolUse: matcher `Bash|Write|Edit|MultiEdit|NotebookEdit`, timeout 3060 s.
 - PostToolUse: no matcher, timeout 2430 s.
 - Stop: no matcher, timeout 1850 s.
 
 Each outer timeout covers the largest sum of hook budgets that match one tool.
 It also covers 30 s of dispatcher overhead.
+`permissions.deny` also holds `Write(~/.claude*/projects/**/*.jsonl)` and `Edit(~/.claude*/projects/**/*.jsonl)`.
+It also holds `Write(~/.local/state/prompt-ledger/**)` and `Edit(~/.local/state/prompt-ledger/**)` for the prompt record (List 923, `worker-holds.md`).
 The PostToolUse and Stop timeouts each retain 600 s from a retired hook.
 
 `scripts/hooks/test_hook_dispatch.py` checks that the tables match

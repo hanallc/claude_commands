@@ -19,6 +19,7 @@ import tempfile
 import tokenize
 import unittest
 from contextlib import nullcontext
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -200,7 +201,11 @@ def _holds(text: str, names: Sequence[str]) -> bool:
 
 def python_places(path: str, source: str, names: Sequence[str]) -> list[Place]:
     """Find name and string tokens that hold a refused name; comments and docstrings pass."""
-    tokens = [token for token in tokenize.generate_tokens(io.StringIO(source).readline)]
+    tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+    if not _holds(source, names):
+        # Preserve tokenizer errors without storing tokens that cannot match.
+        _ = deque(tokens, maxlen=0)
+        return []
     significant = [token for token in tokens if token.type not in SKIPPED_TOKENS]
     found: list[Place] = []
     for index, token in enumerate(significant):
@@ -403,6 +408,10 @@ class MachineNamesFromConfigTests(unittest.TestCase):
         holding = {place.path for place in repository_places()}
         self.assertEqual([], sorted(OPEN_FILES - holding), "remove these files from OPEN_FILES in this test")
 
+    def test_incomplete_python_without_a_machine_name_raises(self) -> None:
+        with self.assertRaises(tokenize.TokenError):
+            _ = python_places("scripts/fixture.py", "x = (", ("home-box",))
+
     def test_python_names_and_strings_fail_and_comments_and_docstrings_pass(self) -> None:
         names = ("home-box",)
         source = ('"""Runs on home-box."""\n'
@@ -453,8 +462,7 @@ class GateRegistryContractTests(unittest.TestCase):
                 + "lanes.fixture-guest.claude_commands=1\n")
             _ = write_config_fixture(fixture.root / "fixture-guest.conf",
                 "ssh.hops=fixture-mac fixture-linux\nguest.user=fixture\n", template="mac_linux")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude")):
+            with (mock.patch.object(build_folders, "repo_word", return_value="claude")):
                 selected = first_step.gate_targets(("gate.py", "--tests-only"), fixture.root)
             self.assertEqual(selected.names, ("fixture-guest", "natedev"))
 
@@ -466,8 +474,7 @@ class GateRegistryContractTests(unittest.TestCase):
                 + "lanes.fixture-guest.claude_commands=1\n")
             _ = write_config_fixture(fixture.root / "fixture-guest.conf",
                 "ssh.hops=fixture-mac fixture-linux\nguest.user=fixture\ntest.jobs=0\n", template="mac_linux")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude"),
+            with (mock.patch.object(build_folders, "repo_word", return_value="claude"),
                   self.assertRaises(first_step.FirstStepRefused)):
                 _ = first_step.gate_targets(("gate.py", "--tests-only"), fixture.root)
 
@@ -502,8 +509,7 @@ class GateRegistryContractTests(unittest.TestCase):
                 + "settings.fixture-scaler=cloud_gate.conf\nlanes.fixture-scaler.claude_commands=1\n"
                 + "needs.fixture-scaler.claude_commands=cpu\ncap.fixture-scaler.claude_commands=0.25\n")
             _ = write_config_fixture(fixture.root / "cloud_gate.conf")
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="claude")):
+            with (mock.patch.object(build_folders, "repo_word", return_value="claude")):
                 selected = first_step.gate_targets(("gate.py", "--tests-only"), fixture.root)
             self.assertEqual(selected.names, ("fixture-scaler", "natedev"))
 
@@ -534,8 +540,7 @@ class GateRegistryContractTests(unittest.TestCase):
             args = gate.GateArguments(repo=str(fixture.root), tests_only=True, prepared_copy=True,
                                       command=("gate.py", "--tests-only"))
             result = gate.GateRun((), 0, 0, tests_reused=True)
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
-                  mock.patch.object(build_folders, "repo_word", return_value="hana"),
+            with (mock.patch.object(build_folders, "repo_word", return_value="hana"),
                   mock.patch.object(gate, "current_gate_placement", return_value=gate.NO_GATE_ASSIGNMENT),
                   mock.patch.object(cloud_gate_run, "working_tree", return_value=("tree", set())),
                   mock.patch.object(first_step, "admitted_run") as admit,

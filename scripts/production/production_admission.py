@@ -404,9 +404,6 @@ def verify_document_change(identity: staff.StaffId, source: DocumentBinding,
             paths = receipt.paths()
             if isinstance(destination, staff.WrappedDoc) and destination_path == source_path and source_path in paths:
                 return
-            if (isinstance(source, staff.LiveDoc) and isinstance(destination, staff.LiveDoc)
-                    and len(paths) == 2 and {source_path, destination_path} == set(paths)):
-                return
     except (OSError, ValueError, Refusal) as error:
         raise staff.StaffRefused(f"{identity}: cannot verify the document change: {error}") from error
     raise staff.StaffRefused(f"{identity}: an admitted document change requires a prepared move")
@@ -448,19 +445,3 @@ def require_admission(production: Production) -> None:
     with _locked_receipt(production.owner.id) as path:
         _ = _admit(production, binding.machine, path)
 
-
-def record_verified_move(production: Production, destination: Path) -> None:
-    """Record the verified destination and retain the source for rollback."""
-    binding = _local_document(production)
-    with _locked_receipt(production.owner.id) as path:
-        receipt = _admit(production, binding.machine, path)
-        if receipt.basis != "rollout inventory":
-            raise Refusal(f"{production.doc}: the move requires a legacy admission")
-        if isinstance(receipt.moved_document, Path) and receipt.current_path(receipt.moved_document) == destination:
-            return
-        if isinstance(receipt.moved_document, Path):
-            raise Refusal(f"{production.doc}: the receipt already names {receipt.moved_document}")
-        before = path.read_bytes()
-        if _parse_receipt(cast(object, json.loads(before)), path) != receipt:
-            raise Refusal(f"{path}: the receipt changed during the move")
-        _write_receipt(path, before, replace(receipt, moved_document=destination))

@@ -44,7 +44,11 @@ class JobLaunchLocation:
 
 @dataclass(frozen=True)
 class JobLaunchUnproved(JobLaunchLocation):
-    """The launcher may have started a native pane."""
+    """A move keeps its terminal until the new client proves its identity."""
+
+    pane: str = ""
+    terminal: str = ""
+    not_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,11 +155,6 @@ def job_folder(job_id: str) -> Path:
     return document_jobs_root() / job_id
 
 
-def document_job_stop_path(job_id: str) -> Path:
-    folder = job_folder(job_id)
-    return folder.parent / "stop-requests" / folder.name
-
-
 def job_path(checkout: Path, value: str) -> Path:
     source = Path(value)
     absolute = (checkout / source).absolute()
@@ -218,6 +217,9 @@ def read_document_job(folder: Path) -> DocumentJob:
                     _text(launch_fields, "herdr_session"), _text(launch_fields, "account_home"))
             if state == "unproved":
                 launch = JobLaunchUnproved(*base)
+                if launch_fields.get("pane"):
+                    launch = JobLaunchUnproved(*base, _text(launch_fields, "pane"), _text(launch_fields, "terminal"),
+                                               launch_fields.get("not_sent") is True)
             else:
                 client_state = JobBriefSubmitting if state == "submitting" else JobLaunchProved
                 launch = client_state(*base, _text(launch_fields, "native_id"), _text(launch_fields, "pane"),

@@ -484,6 +484,7 @@ class RoleArrival:
     source: NumberedAccountLabel | UnknownMoveSource
     destination: NumberedAccountLabel
     at: datetime
+    restart_until: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -612,20 +613,30 @@ def observed_quota_rate(stored: Sequence[Reading], current: Reading, now: dateti
 
 def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now: datetime, *, lookback: timedelta,
                     last_rise_reach: timedelta, histories: Mapping[str, list[Reading]], current_reset: datetime | NoResetKnown,
-                    arrivals: Sequence[RoleArrival]) -> PageUsageRate:
+                    arrivals: Sequence[RoleArrival], departure: datetime | None = None) -> PageUsageRate:
     """Estimate the page rate from this account and the roles that moved onto it."""
     cutoff = now - lookback
-    recent = [arrival for arrival in arrivals if cutoff < arrival.at <= now]
+    recent = [arrival for arrival in arrivals if arrival.at <= now and cutoff < (arrival.restart_until or arrival.at)]
+    stored = histories.get(label, [])
+    if departure is not None and cutoff < departure <= now and all(move.at <= departure for move in recent):
+        if not is_current_weekly_reading(current, now, current_reset) or current.at <= departure:
+            return NoUsageRate()
+        readings = [reading for reading in stored if departure < reading.at < current.at]
+        readings.append(current)
+        usage = _partial_window_usage(readings, departure, now)
+        if isinstance(usage, ObservedUsage) and usage.used > 0:
+            return PartialWindowRate(departure, usage, lookback, NoUsageRate())
+        return NoUsageRate()
+
     sources = tuple(rate for arrival in recent
                     if isinstance(rate := _rate_before_move(arrival, histories, lookback), LastKnownRoleRate))
     prior = LastKnownRate(sources) if sources else NoUsageRate()
-    stored = histories.get(label, [])
     if not recent:
         if not is_current_weekly_reading(current, now, current_reset):
             return prior
         return observed_quota_rate(stored, current, now, lookback=lookback, last_rise_reach=last_rise_reach)
 
-    since = max(arrival.at for arrival in recent)
+    since = max(arrival.restart_until or arrival.at for arrival in recent)
     readings = [*stored, current] if isinstance(current, Reading) else stored
     partial = _partial_window_usage(readings, since, now)
     return PartialWindowRate(since, partial, lookback, prior) if isinstance(partial, ObservedUsage) else prior
