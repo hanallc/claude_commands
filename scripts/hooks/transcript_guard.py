@@ -59,6 +59,7 @@ SAFE_PATH_ATTRIBUTES = frozenset({"parent", "name", "stem", "suffix"})
 RUNNERS_OF_CODE = frozenset({"exec", "eval", "compile", "__import__", "getattr", "os.system", "os.popen",
                              "importlib.import_module", "runpy.run_path", "runpy.run_module"})
 PROOF_DEPTH = 8
+FOLDER_CHANGERS = frozenset({"cd", "pushd"})
 OPEN_WRITE_MODE = re.compile(r"[wax+]")
 # Inline program text that writes, moves or removes a file.
 WRITE_CODE = re.compile("|".join((
@@ -273,7 +274,13 @@ def python_writes_conversation(source: str, text: str, cwd: Path, roots: Sequenc
     except (SyntaxError, ValueError):
         return True
     proof = PythonPaths(tree)
-    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    for call in calls:
+        if dotted(call.func).rsplit(".", 1)[-1] in ("chdir", "fchdir"):
+            folder = proof.text(call.args[0]) if call.args else None
+            if folder is None or ".claude" in folder or "projects" in folder:
+                cwd = unknown_folder(roots)
+    for call in calls:
         name = dotted(call.func)
         if name in RUNNERS_OF_CODE or name.split(".")[0] == "subprocess" or name.startswith(("os.exec", "os.spawn")):
             if WRITE_CODE.search(text):
@@ -287,12 +294,14 @@ def python_writes_conversation(source: str, text: str, cwd: Path, roots: Sequenc
 
 
 def other_file(named: str, cwd: Path, roots: Sequence[Path]) -> bool:
-    """Whether a proved target text names a file outside the conversation files."""
-    if CONVERSATION_SUFFIX in named and any(under(cwd, root) for root in roots):
-        return False
-    if "projects" not in named:
-        return True
-    return "/memory/" in named and ".." not in named and CONVERSATION_SUFFIX not in named
+    """Whether a proved target text names a file outside the conversation files.
+
+    Inside a projects folder, a relative target is another file only when it is a memory file.
+    """
+    memory_only = "/memory/" in f"/{named}" and ".." not in named and CONVERSATION_SUFFIX not in named
+    if not named.startswith(("/", "~", "$")) and any(under(cwd, root) for root in roots):
+        return memory_only
+    return "projects" not in named or memory_only
 
 
 def dotted(node: ast.expr) -> str:
@@ -382,7 +391,8 @@ def write_targets(call: ast.Call) -> list[ast.expr]:
     if module in ("os", "shutil") or (owner is None and leaf in FILE_FUNCTIONS):
         if module == "shutil" and leaf in COPY_FUNCTIONS:
             return [*call.args[1:], *paths]
-        if leaf in FILE_FUNCTIONS:
+        # Each shutil function can write; one that the guard does not know counts each argument as a target.
+        if leaf in FILE_FUNCTIONS or module == "shutil":
             return [*call.args, *paths]
         if module in ("os", "shutil") and leaf in ("open", "makedirs", "mkdir"):
             return [*call.args[:1], *paths]
@@ -454,9 +464,31 @@ def bash_refusal(command: str, cwd: Path, roots: Sequence[Path]) -> str:
             continue
         program = shell_word_text(plain[position]).rsplit("/", 1)[-1]
         words = [text for word in plain[position + 1:] if (text := shell_word_text(word))]
-        if reason := command_refusal(program, words, command, cwd, roots):
+        if program in FOLDER_CHANGERS:
+            cwd = changed_folder(arguments(words), cwd, roots)
+        elif reason := command_refusal(program, words, command, cwd, roots):
             return reason
     return ""
+
+
+def changed_folder(words: Sequence[str], cwd: Path, roots: Sequence[Path]) -> Path:
+    """The folder after a cd or pushd. A folder the text does not fix counts as a projects folder.
+
+    Inside a projects folder the folder stays, because a subshell can keep it.
+    """
+    if any(under(cwd, root) for root in roots):
+        return cwd
+    if not words:
+        return HOME
+    word = words[0]
+    if word == "-" or GLOB.search(word) or any(mark in word.replace("${HOME}", "").replace("$HOME", "") for mark in "$`"):
+        return unknown_folder(roots)
+    return expanded(word, cwd)
+
+
+def unknown_folder(roots: Sequence[Path]) -> Path:
+    """A stand-in folder inside a projects folder, for a folder change the text does not fix."""
+    return (roots[0] if roots else HOME / ".claude/projects") / "unknown-folder"
 
 
 def refusal(raw: str) -> str:

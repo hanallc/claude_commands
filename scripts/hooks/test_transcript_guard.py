@@ -109,12 +109,15 @@ class TranscriptGuardTests(unittest.TestCase):
             f"Path.write_text(Path('{path}'), 'x')",
             f"from os import unlink\nunlink('{path}')",
             f"import shutil\nshutil.rmtree('~/.claude/projects/{PROJECT}/memory/..')",
+            f"import os\nos.chdir('~/.claude/projects/{PROJECT}')\nopen('session.jsonl', 'a').write('x')",
+            f"import shutil\nshutil.unpack_archive('/tmp/a.zip', '~/.claude/projects/{PROJECT}')",
         ):
             with self.subTest(code=code):
                 self.assertNotEqual(self.bash(f"python3 - <<'PY'\n{code}\nPY"), "")
         for command in (f"python3 -W ignore -c \"open('{path}', 'a').write('x')\"",
                         f"python3 -X dev -c \"open('{path}', 'a').write('x')\"",
-                        f"python3 /dev/stdin <<'PY'\nopen('{path}', 'a').write('x')\nPY"):
+                        f"python3 /dev/stdin <<'PY'\nopen('{path}', 'a').write('x')\nPY",
+                        f"cd ~/.claude/projects/{PROJECT} && python3 -c \"open('session.jsonl', 'a').write('x')\""):
             with self.subTest(command=command):
                 self.assertNotEqual(self.bash(command), "")
 
@@ -132,6 +135,7 @@ class TranscriptGuardTests(unittest.TestCase):
                 self.assertEqual(self.bash(f"python3 - <<'PY'\n{code}\nPY"), "")
         self.assertEqual(self.bash(f"python3 -c \"open('/tmp/x', 'w').write('{path}')\""), "")
         self.assertEqual(self.bash(f"py - <<'PY'\nPath('t.py').write_text('{path}')\nPY\npy -m unittest t"), "")
+        self.assertEqual(self.bash(f"cd /tmp/worktree && py - <<'PY'\nPath('out.txt').write_text('{path}')\nPY"), "")
         self.assertNotEqual(self.bash(f"printf \"open('{path}', 'w')\" | python3 -"), "")
 
     def test_bash_refuses_a_relative_path_inside_a_projects_folder(self) -> None:
