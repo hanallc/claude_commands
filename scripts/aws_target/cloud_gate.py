@@ -2296,7 +2296,7 @@ class GateWorker:
                         prices = pool.submit(self.live_spot_prices, candidates)
                         credentials = pool.submit(self._credentials)
                     return _LaunchInputs(candidates, prices.result(), credentials.result())
-                if request.get('placement_claim') is None or not self.book.requires_gate_history():
+                if request.get('placement_claim') is None:
                     self.upload_all(bucket, self._uploads(folder, request))
         return 'serial'
 
@@ -2436,9 +2436,9 @@ class GateWorker:
                         with step('charges'):
                             booking.saved_charges(self.settings_path)
                     # The compact ledger releases its reservation lock before this check.
-                    start.uploads_pending = self.book.requires_gate_history()
+                    start.uploads_pending = True
                     parallel = (not paired and not self.cpu_trial_type and 'retry_launch' not in request
-                                and not saved_pin(request).pinned and start.uploads_pending)
+                                and not saved_pin(request).pinned and self.book.requires_gate_history())
                     with ExitStack() as work:
                         preparation = None
                         if parallel:

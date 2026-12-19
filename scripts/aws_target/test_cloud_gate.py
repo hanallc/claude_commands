@@ -467,6 +467,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             # The uploads run at the same time; one of them lowers the cap.
             if 'put-object' in arguments and lowered.acquire(blocking=False):
                 numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
+                # The upload consumes the first size's launch window. The next size must check the lower cap.
+                self.advance(900)
             return reply
 
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
@@ -479,7 +481,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 event, = self.book.read_snapshot().events
                 self.assertEqual(event.event_id, 'daily:2026-01-15')
 
-        with mock.patch.object(self.book, 'start_limit_notice_delivery', side_effect=dispatch_notice) as dispatch:
+        limits = [gate_record.GateTimeLimit(800, 2.0), gate_record.GateTimeLimit(200, 2.0)]
+        with (mock.patch.object(gate_record, 'read_time_limit', side_effect=limits),
+              mock.patch.object(self.book, 'start_limit_notice_delivery', side_effect=dispatch_notice) as dispatch):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
                              {'status': 'fallback', 'reason': 'daily_limit'})
         dispatch.assert_called_once()
@@ -5338,9 +5342,36 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(int(self.now)))
 
     def test_fallback_after_launch_preparation_releases_the_daily_reserve(self) -> None:
-        for final_check in (False, True):
-            with self.subTest(final_check=final_check):
-                self.assert_booking_refusal_before_upload(final_check)
+        for ledger_format, final_check in (('compact', False), ('compact', True), ('legacy', True)):
+            with self.subTest(ledger_format=ledger_format, final_check=final_check):
+                if ledger_format == 'legacy':
+                    self.assert_legacy_booking_refusal_before_upload()
+                else:
+                    self.assert_booking_refusal_before_upload(final_check)
+
+    def assert_legacy_booking_refusal_before_upload(self) -> None:
+        book = ledger.CostLedger(self.state)
+        folder = self.root / 'legacy'
+        folder.mkdir()
+        request = {**self.request, 'attempt': folder.name, 'placement_claim': folder.name}
+        cloud_gate.save(folder / 'request.json', request)
+        _ = (folder / 'source.bundle').write_bytes(b'private bundle')
+        fake = FakeGateAws()
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'export-credentials' in arguments:
+                numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
+            return fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            book, self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(folder, request, self.deployment),
+                         {'status': 'fallback', 'reason': 'daily_limit'})
+        self.assertTrue(any('export-credentials' in command for command in fake.commands))
+        self.assertFalse(any('put-object' in command for command in fake.commands))
+        self.assertFalse(fake.launches)
+        booking, = book.gate_claim_reservations(folder.name)
+        self.assertEqual(booking.state, ledger.GateAbsent(int(self.now)))
 
     def assert_booking_refusal_before_upload(self, final_check: bool) -> None:
         self.costs({'daily_limit_usd': '0.50'})

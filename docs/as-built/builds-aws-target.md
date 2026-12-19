@@ -1546,7 +1546,7 @@ An `UnauthorizedOperation` refusal skips that type for the rest of the launch wh
 `launch.json` saves the skipped types in `unauthorized_types`.
 For a new unpinned CPU gate, the assigned worker reserves costs before it uploads the inputs.
 With the compact ledger, it checks the booking while it reads Spot prices and exports credentials.
-It uploads the inputs in parallel only after the final booking check passes.
+With either ledger, the assigned worker uploads the inputs in parallel only after the final booking check passes.
 The worker saves `uploads_pending` in `launch.json` so a restart can complete the uploads before launch.
 Trials and retries keep the serial order.
 Before its first ranking, it reads live Spot prices in parallel from each deployed region.
