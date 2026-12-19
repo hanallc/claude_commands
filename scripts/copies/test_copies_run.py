@@ -141,15 +141,19 @@ class HandGatePlacementTests(unittest.TestCase):
                               ["-C", origin, "fetch", str(repo), "HEAD:refs/heads/main"]):
                     _ = subprocess.run(["git", *words], cwd=repo, env=environment, check=True,
                                        capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-                program = dedent("""\
+                # The gate reads the owner command from /proc to verify the placement.
+                supervisor = fixture.root / "copies.py"
+                _ = supervisor.write_text(dedent(f"""\
+                    import sys
+                    sys.path.insert(0, {str(REPOSITORY)!r})
                     from scripts.copies import copies
                     from scripts.production import nightly_run
                     from unittest import mock
                     from scripts.production.nightly_test_support import nightly_cgroup
                     with nightly_cgroup(), mock.patch.object(nightly_run, "tell_not_run"):
                         raise SystemExit(copies.main())
-                    """)
-                command = ["-c", program, "basedpyright", "--repo", str(repo), "--production", "fixture",
+                    """))
+                command = [str(supervisor), "basedpyright", "--repo", str(repo), "--production", "fixture",
                            "--owner", "fixture", "--item", "L3148"]
             elif external:
                 command = [str(REPOSITORY / "scripts/copies/copies.py"), "run", "--repo", str(repo),
