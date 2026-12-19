@@ -3836,6 +3836,7 @@ class SendTests(SendFixture):
         send.enqueue(send.Message(owner, "fixture", "", "Read this.", None), "busy", send.now(),
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        self.staff_member("supervisor", "Supervisor")
         reader = self.staff_rows["supervisor"]
         with (redirect_stderr(io.StringIO()), mock.patch.object(staff, "require_duty_holder", return_value=reader)):
             self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
@@ -3960,7 +3961,7 @@ class SendTests(SendFixture):
         member = self.staff_rows["recipient"]
         owner = send.staff_queue_key(member.id)
         at = send.now()
-        send.enqueue(send.Message(owner, "send.py", "", "Timer report.", None), "busy", at,
+        send.enqueue(send.Message(owner, "send.py", "", "Timer report.", "group-delay:timer"), "busy", at,
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         folder = review_hold.release_inbox()
         with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
@@ -5747,7 +5748,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             redirect_stderr(errors),
         ):
             _ = send.main(["--here",
-                "--to", "duplicate", "--from", "test", "--text", "hello",
+                "--to", "duplicate", "--from", "session:test", "--text", "hello",
             ])
 
         self.assertEqual(raised.exception.code, 2)
@@ -5889,7 +5890,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             errors = io.StringIO()
             with (mock.patch.object(roster, "roster", return_value=unavailable),
                   redirect_stderr(errors), self.assertRaises(SystemExit) as stopped):
-                _ = send.send(local_options(["--to", target, "--text", "hello"]))
+                _ = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello"]))
             self.assertEqual(stopped.exception.code, 2)
             self.assertNotIn("cannot read the worker root", errors.getvalue())
             self.assertIn("roster problems omitted: 1; run ~/.claude/scripts/lib/py "

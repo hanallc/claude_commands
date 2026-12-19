@@ -1817,8 +1817,6 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         reader = queued_reader(entry, membership)
         if reader.startswith(STAFF_PREFIX):
             entry["sender_staff_id"] = staff.StaffId(reader.removeprefix(STAFF_PREFIX))
-        elif not reader:
-            entry["sender_native_id"] = "unavailable"
     else:
         sender = _relay_sender_row(message.stamp, membership)
         if isinstance(sender, staff.StaffRow):
@@ -9278,8 +9276,11 @@ def program_sender(options: Options, membership: staff.StaffSnapshot) -> bool:
             or not isinstance(options.selection, RosterLookup) or options.no_accounting):
         return False
     # A program can inherit the thread ID of the agent that started it.
-    native = sender_native_id(sender_stamp())
-    return not reader_address(options.sender or native, membership, native)
+    if options.sender:
+        return not reader_address(options.sender, membership)
+    origin = options.sender_origin
+    stamp = origin.stamp if isinstance(origin, ForwardedSender) else sender_stamp()
+    return isinstance(stamp, UnavailableSender)
 
 
 def archive_program_message(target: str, sender: str, body: str, reason: str, receipt: str) -> Result:
@@ -9331,7 +9332,10 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         if director == target:
             director = None
     receipt = text_hash(repr((options.to, message.sender, options.key, text))) if options.once_per_key else uuid.uuid4().hex
-    result = keep_for_reader(options.to, message.sender, text, result.detail, receipt, membership, director)
+    saved = keep_for_reader(options.to, message.sender, text, result.detail, receipt, membership, director)
+    # An archive has no reader. Preserve the original transport evidence and exit code.
+    if saved.outcome == "kept":
+        result = saved
     log(message, result, started, route)
     return result
 

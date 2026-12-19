@@ -1510,7 +1510,7 @@ class SendTests(SendFixture):
 
     def test_local_announcement_reaches_the_live_session_when_staff_cannot_be_read(self) -> None:
         self.session("recipient", "Recipient")
-        args = ["--here", "--to", "session:recipient", "--from", "test", "--text", "Read the report."]
+        args = ["--here", "--to", "session:recipient", "--from", "session:test", "--text", "Read the report."]
         unreadable = staff.StaffUnreadable("unreadable staff")
         with (mock.patch.object(staff, "snapshot", side_effect=unreadable),
               mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
@@ -1792,7 +1792,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             try:
-                status = registered_main(["--to", to, "--from", "fixture sender", *options, "--text", text])
+                status = registered_main(["--to", to, "--from", "session:fixture-sender", *options, "--text", text])
             except SystemExit as error:
                 status = int(cast(int, error.code))
         return status, output.getvalue(), errors.getvalue()
@@ -2183,7 +2183,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertNotIn("not reached", errors)
                     self.assertEqual(output, f"FAILED: recipient lookup failed for {target!r}\n")
                     report.assert_called_once()
-                    self.assertEqual(cast(tuple[str, ...], report.call_args.args)[:2], ("fixture sender", target))
+                    self.assertEqual(cast(tuple[str, ...], report.call_args.args)[:2], ("session:fixture-sender", target))
                 elif target == "only peer":
                     self.assertTrue(output.startswith("KEPT:"), output)
                     start.assert_called_once()
@@ -2194,7 +2194,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                     reason = f"send.py: no staff row or live session for {target!r}"
                     self.assertEqual(output, "")
                     self.assertEqual(errors, reason + "\n")
-                    report.assert_called_once_with("fixture sender", target, reason)
+                    report.assert_called_once_with("session:fixture-sender", target, reason)
                 else:
                     notice.assert_not_called()
                     report.assert_not_called()
@@ -2727,6 +2727,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         options = send.parse(["--here", "--to", worker.id, "--from", "detached-runs",
                               "--text", "Run complete.", "--key", "detached-run:lost", "--once-per-key"])
         with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
               mock.patch.object(staff.StaffSnapshot, "parent_of", return_value=None),
               mock.patch.object(review_hold, "start_kept_delivery")):
             result = send.send(options)
@@ -2778,7 +2779,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
         entry, = send.read_queue(send.queue_for(address))
         self.assertNotIn("sender_staff_id", entry)
-        self.assertEqual(entry.get("sender_native_id"), "unavailable")
+        self.assertEqual(send.queued_reader(entry, membership), "")
         # Old queue rows can contain the identity of the agent that started the program.
         entry["sender_staff_id"] = self.row.id
         entry["sender_native_id"] = f"codex:{self.row.current_session}"

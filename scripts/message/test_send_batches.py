@@ -1401,7 +1401,7 @@ class SendTests(SendFixture):
                 with mock.patch.object(roster, "roster", return_value=roster.Roster([entry, director], [])):
                     errors = io.StringIO()
                     with redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
-                        _ = send.send(local_options(["--to", target, "--text", "hello", "--key", key]))
+                        _ = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello", "--key", key]))
                     self.assertEqual(stopped.exception.code, 2)
                     self.assertIn(target, errors.getvalue())
                     self.assertEqual(self.relayed, before)

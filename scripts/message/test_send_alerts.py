@@ -1434,14 +1434,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 errors = io.StringIO()
                 if target == "registry-only":
                     with redirect_stderr(errors):
-                        result = send.send(local_options(["--to", target, "--text", "anyone there"]))
+                        result = send.send(local_options(["--to", target, "--from", "session:test", "--text", "anyone there"]))
                     self.assertEqual(result.outcome, "sent")
                     self.assertEqual(errors.getvalue(), "")
                     self.assertEqual(self.relayed[-1].to, f"uds:{self.root / 'unowned.sock'}")
                     self.assertEqual({path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}, before)
                     continue
                 with self.assertRaises(SystemExit) as stopped, redirect_stderr(errors):
-                    _ = send.send(local_options(["--to", target, "--text", "anyone there"]))
+                    _ = send.send(local_options(["--to", target, "--from", "session:test", "--text", "anyone there"]))
                 self.assertEqual(stopped.exception.code, 2)
                 self.assertEqual(errors.getvalue(), f"send.py: no staff row or live session for {target!r}\n")
                 self.assertEqual({path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}, before)
@@ -1455,7 +1455,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([], [])))
         errors = io.StringIO()
         with self.assertRaises(SystemExit) as stopped, redirect_stderr(errors):
-            _ = send.send(local_options(["--to", "oldname", "--text", "anyone there"]))
+            _ = send.send(local_options(["--to", "oldname", "--from", "session:test", "--text", "anyone there"]))
         self.assertEqual(stopped.exception.code, 2)
         self.assertEqual(errors.getvalue(), "send.py: oldname is now newname; send to newname\n")
         self.assertEqual(self.relayed, [])
