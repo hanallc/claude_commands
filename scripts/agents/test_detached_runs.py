@@ -187,6 +187,7 @@ class DetachedRunsTests(unittest.TestCase):
                                                         "HOME": str(self.root),
                                                         "XDG_STATE_HOME": str(self.root / "state"),
                                                         "UNIT_RUN_DIR": str(self.session),
+                                                        "BUILDLOG_DIR": str(self.root / "buildlog"),
                                                         "BUILDLOG_SCOPE": "0",
                                                         "BUILDLOG_ITEM": "L2467",
                                                         "BUILDLOG_ITEM_SOURCE": "STANDING"}))
@@ -1074,6 +1075,32 @@ class DetachedRunsTests(unittest.TestCase):
         stale = time.time() - keep - 60
         os.utime(unstamped, (stale, stale))
         self.assertEqual(detached_runs.prune_finished(runs), [unstamped.stem])
+
+    def test_prune_keeps_the_finished_log_in_buildlog(self) -> None:
+        path = self.finished_run("finished@worker")
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+        notice = detached_runs.result_text(record, detached_runs.CompletedCommand(0))
+        kept = self.root / "buildlog" / "detached_runs" / "finished@worker.log"
+
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertEqual(self.run_files(path.stem), [])
+        self.assertEqual(kept.read_bytes(), b"output")
+        self.assertIn(str(kept), notice)
+
+    def test_failed_log_move_keeps_the_run_for_retry(self) -> None:
+        path = self.finished_run("retry")
+        files = self.run_files(path.stem)
+        blocked = self.root / "buildlog" / "detached_runs"
+        blocked.parent.mkdir(exist_ok=True)
+        blocked.touch()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertIn(str(path), errors.getvalue())
+        self.assertIn(str(blocked), errors.getvalue())
+        self.assertEqual(self.run_files(path.stem), files)
+        blocked.unlink()
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertEqual((blocked / "retry.log").read_bytes(), b"output")
 
     def test_prune_waits_for_the_matching_stop_notice_acknowledgment(self) -> None:
         path = self.finished_run("stop-notice", staff_id="retired-worker", stop_notice_id="notice",
