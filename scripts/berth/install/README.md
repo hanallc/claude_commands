@@ -51,8 +51,6 @@ publication fails.
 As its last step, the command runs the installed-hook check, `berth.tests.check_installed_hooks` (4 tests).
 The output shows each failed test.
 A failed check makes the command exit 1. The new engine stays installed.
-To run the check alone, run `cd ~/.claude/scripts && ./lib/py -m unittest berth.tests.check_installed_hooks`.
-
 ## Registration
 
 Register the three absolute paths once, in `~/.claude/settings.json`:
