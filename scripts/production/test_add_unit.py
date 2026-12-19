@@ -1392,7 +1392,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
         self.assert_director_flags("opus", "xhigh")
 
-    def test_branch_takes_the_production_name_and_the_stub_sits_beside_the_production_doc(self) -> None:
+    def test_unit_branch_takes_the_unit_name_and_the_stub_sits_beside_the_production_doc(self) -> None:
         _ = self.git("checkout", "-b", "init/catalyst")
         self.doc = self.checkout / "docs/hana/tool-based-ui-production.md"
         _ = self.doc.parent.mkdir(parents=True)
