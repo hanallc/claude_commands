@@ -32,9 +32,11 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import (
-    answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions, send_hold,
+    answer_sources, change_page, for_you, for_you_page, item_links, list_page, page_frame, review_submissions,
+    send_hold, staff_names,
 )
-from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
+from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters
+from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
 from scripts.review_links.test_page_frame import window_probe_results
 from scripts.statusline import rebuild_row
 
@@ -380,6 +382,56 @@ class ForYouStudioTests(ListPageFixture):
              update_registration.RefusalAnswer("Keep the hold", "The queued merges stay paused.")),
             "Release the merge hold?", tool="Bash")
         return update_registration.file_refusal_question(unit, NOW, draft)
+
+    def test_sender_and_item_on_each_card(self) -> None:
+        unit = replace(OTHER, kind="unit", name="Workshop", parent=staff.ReportsTo(OWNER.id))
+        names = staff_names.StaffNames(staff.StaffSnapshot((unit, OWNER, MORTY)), read_colors=False)
+        _ = write_config_fixture(conf.path("producer_map"), f"{OWNER.id}={MORTY.id}\n")
+        requesters = Requesters(names.members)
+        item = self.add("Check the report", number=3184)
+        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(MORTY.id, item.number, only_item=True)
+        question = for_you.ForYouRow("question/fixture/L3184.md", "action", "Check the report?", "", "", "",
+                                     unit.name, "Check the totals.", "", "", "open", "automatic", "", question_href=href)
+        refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
+        action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
+        target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
+        ask = list_records.Ask("A1", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
+        go = list_page.GoCard(list_page.ListRecord(MORTY.id, item), ask, False)
+        for kind, row in (
+            ("manual", action),
+            ("GitHub", replace(action, card_kind=for_you.GITHUB_ACCESS_CARD)),
+            ("word", replace(action, tab="Release", command="Go")),
+            ("legacy", question),
+            ("pending", replace(question, question_href="", refusal=refusal)),
+            ("refusal", replace(question, refusal=refusal)),
+            ("Go", list_page.go_request_row(go, requesters)),
+        ):
+            with self.subTest(kind=kind):
+                card = for_you_page.card(row, names=names, requesters=requesters, targets={3184: target})
+                for role, member in (("Unit", unit), ("Showrunner", OWNER), ("Producer", MORTY)):
+                    self.assertIn(f"<dt>{role}</dt><dd>{member.name}</dd>", card)
+                self.assertEqual(card.count("<dt>Item</dt>"), 1)
+                self.assertEqual(card.count('class="for-you-requesters"'), 1)
+                self.assertIn(">#3184</a>", card)
+                self.assertIn(href.replace("&", "&amp;"), card)
+        with self.subTest(kind="AWS"):
+            service = replace(action, card_kind=AWS_PRICE_CARD, requested_by="price-service")
+            self.assertIn("<dt>Requester</dt><dd>price-service</dd>", for_you_page.card(service, names=names))
+        with self.subTest(kind="rebuild"):
+            request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
+            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
+            rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
+                                       "", "open", "automatic", "", requests=(request, request, other))
+            comparison = replace(rebuild, requests=())
+            self.assertIn("<dt>Requester</dt><dd>Found by the system check</dd>", for_you_page.card(comparison))
+            card = for_you_page.card(rebuild, names=names, requesters=requesters)
+            self.assertEqual(card.count("<dt>Unit</dt><dd>Workshop</dd>"), 1)
+            self.assertIn(f"<dt>Showrunner</dt><dd>{OWNER.name}</dd>", card)
+            self.assertEqual(card.count(f"<dt>Producer</dt><dd>{MORTY.name}</dd>"), 2)
+        with self.subTest(kind="Studio Go"):
+            markup = list_page.go_box([go], "fixture", names, NOW)
+            self.assertIn(f"Producer {MORTY.name}", markup)
+            self.assertIn("Item 3184", markup)
 
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()
@@ -807,7 +859,8 @@ return {
                 browser.wait_for_load(url)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": "", "links": [["Ask question", page_frame.STUDIO_PAGE_PATH],
-                                           ["Later", page_frame.STUDIO_PAGE_PATH]],
+                                           ["Later", page_frame.STUDIO_PAGE_PATH],
+                                           ["#1", page_frame.STUDIO_PAGE_PATH]],
                 })
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
