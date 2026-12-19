@@ -8,12 +8,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Literal, Required, TypedDict, cast
+from typing import Literal, NewType, Required, TypedDict, cast
 
 from scripts.production.development_roles import TEST_KINDS, BaseKind, TestKind, base_kind
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 OWNER_MACHINE = "natedev"
+# Defined here, not in staff, so a reader of records can name it without the staff import (L643).
+StaffId = NewType("StaffId", str)
 
 GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows", "completeness"))
 GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "retired_test_model_keys",
