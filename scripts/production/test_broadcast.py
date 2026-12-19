@@ -55,6 +55,10 @@ deadline = time.monotonic() + TEST_HANG_GUARD_SECS
 while len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]) and time.monotonic() < deadline:
     time.sleep(0.01)
 (root / ("send-" + uuid.uuid4().hex + ".json")).write_text(json.dumps(args))
+if "--broadcast-notice" in args and to in os.environ.get("NOTICE_FOR", "").split():
+    print("BROADCAST_NOTICE", file=sys.stderr)
+    print(f"KEPT: Saved the message for {to}. Offline.")
+    raise SystemExit(0)
 if to == os.environ.get("FAILED_FOR"):
     print("FAILED: fixture unavailable")
     raise SystemExit(3)
@@ -293,7 +297,11 @@ class BroadcastTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(command[:1], ["--to"])
             self.assertEqual(command[2:4], ["--from", "natedev"])
-            self.assertIn(command[4:-2], (["--here"], ["--here", "--announcement"]))
+            if "--announcement" in command[4:-2]:
+                self.assertEqual(command[4:-2], ["--here", "--announcement"])
+            else:
+                self.assertEqual(command[4:-3], ["--here", "--broadcast-notice"])
+                self.assertRegex(command[-3], r"^broadcast:[0-9a-f]{32}:[0-9a-f]{64}$")
             self.assertEqual(command[-2], "--text")
         return commands
 
@@ -506,6 +514,20 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(result, 0, output + errors)
         self.assertEqual(len(self.sends()), 5)
         self.assertEqual(errors.splitlines(), ["broadcast: roster: sessions/broken.json: invalid JSON"])
+
+    def test_one_reader_notice_per_body_lists_failures_on_both_machines(self) -> None:
+        self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]
+        with patch.object(send, "keep_for_reader") as notice:
+            result, output, errors = self.run_main(
+                "--all", "Update.", "--units", "Units.", here=False,
+                NOTICE_FOR="session:id-hana session:id-trunk session:id-ups session:peer",
+                KEPT_FOR="worker:run-a/fps-impl")
+        self.assertEqual((result, errors), (0, ""), output)
+        self.assertNotIn("BROADCAST_NOTICE", output)
+        self.assertEqual(notice.call_count, 2)
+        targets = {call.args[2]: set(call.args[0].split(", ")) for call in notice.call_args_list}
+        self.assertEqual(targets, {"Update.": {"session:id-hana", "session:id-ups", "mac session:peer"},
+                                   "Units.": {"session:id-trunk"}})
 
     def test_kept_messages_report_storage_without_increasing_the_sent_count(self) -> None:
         peer = replace(entry("Mac Claude", "session:mac-claude"), machine="mac")
@@ -849,6 +871,7 @@ class BroadcastTests(unittest.TestCase):
             _ = write_config_fixture(config_dir / f"{config}.conf")
         _ = write_config_fixture(config_dir / "staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
         _ = write_config_fixture(config_dir / "send_repeat_guard.conf", "# whole: 3..\nrepeat_count=10\n")
+        _ = fixture_member("test_showrunner", name="natedev")
         row = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=datetime.now(timezone.utc))
         ready = fixture_member("test_showrunner", name=f"{prefix}-ready")
@@ -1066,6 +1089,30 @@ class BroadcastTests(unittest.TestCase):
         for args in commands:
             if args[1] != legacy:
                 self.assertEqual(args[args.index("--delivery-id") + 1], f"broadcast:{delivery_id}:{args[1]}")
+
+    def test_lost_peer_reply_recovers_the_combined_notice_without_another_send(self) -> None:
+        self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]
+        run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        def lose_reply(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            result = run_process(command, **options)
+            if command[0] == "ssh" and "BROADCAST_NOTICE=" in result.stderr:
+                return subprocess.CompletedProcess(command, 255, "", "ssh: fixture lost the reply")
+            return result
+
+        with (patch.object(subprocess, "run", side_effect=lose_reply),
+              patch.object(send, "defer_broadcast_notice") as defer):
+            result, output, errors = self.run_main("--all", "Report.", here=False, NOTICE_FOR="session:id-ups session:peer")
+        self.assertEqual((result, errors), (1, ""), output)
+        self.assertNotIn(broadcast.RETRY_LINE, output)
+        self.assertEqual(len(self.ssh_calls()), 1)
+        defer.assert_called_once()
+        self.assertEqual(defer.call_args.args[:3], ("session:id-ups", "natedev", "Report."))
+        _, identifier, digest = defer.call_args.args[3].split(":")
+        with redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(broadcast.main(["--read-notices", identifier]), 0)
+        self.assertEqual(json.loads(report.getvalue()), [f"BROADCAST_NOTICE={digest} session:peer"])
+        self.assertEqual(len(self.peer_sends()), 1)
 
     def test_lost_sole_peer_reply_keeps_the_recorded_retry_ids(self) -> None:
         self.assert_peer_retry_after_lost_reply(include_legacy=False)
@@ -1421,7 +1468,9 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((result, errors), (0, ""), output)
         call, = self.ssh_calls()
         self.assertEqual(call[:5], [*peer_reach.ssh_options(), "mac"])
-        self.assertEqual(shlex.split(call[-1]), [
+        command = shlex.split(call[-1])
+        self.assertRegex(command.pop(5), r"^BROADCAST_NOTICE_ID=[a-f0-9]{32}$")
+        self.assertEqual(command, [
             "env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID",
             f"BROADCAST_SEND={self.root / 'send.py'}", "BROADCAST_CLOSING_MACHINES=fixture and mac",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/production/broadcast.py",

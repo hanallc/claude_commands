@@ -505,8 +505,6 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
     fields: dict[str, object] = {**current, **record}
     if current["status"] == "finished" and record["status"] == "running":
         fields.update(current)
-    if delivery := current.get("delivery"):
-        fields["delivery"] = delivery
     saved_fields = ("stop_reason", "hold_stop_requests", "stop_pass_requested", "self_stop")
     if _has_saved_cgroup(current):
         saved_fields += ("scope_error", "slice_leftovers", "slice_cleanup_pending", "stop_notice_id",
@@ -1330,23 +1328,16 @@ class OrphanReapResult:
     """Keep reaped run IDs and the completion events that must follow the admission lock."""
 
     run_ids: list[str] = field(default_factory=list)
-    pending_completions: dict[Path, str] = field(default_factory=dict)
-    stopped_passes: dict[Path, RunRecord] = field(default_factory=dict)
+    pending_completions: list[Path] = field(default_factory=list)
 
     def complete(self) -> None:
-        for path, text in self.pending_completions.items():
+        for path in self.pending_completions:
             try:
                 record = _read_record_if_present(path)
                 if record:
-                    _send_result(path, record, text)
+                    _send_result(path, record)
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot send the result: {error}", file=sys.stderr)
-        for path, stopped in self.stopped_passes.items():
-            try:
-                _complete_stopped_run(path, stopped)
-            except (Exception, SystemExit) as error:
-                detail = " ".join(str(error).splitlines())
-                print(f"detached_runs: {path.stem}: cannot end the stopped pass: {detail}", file=sys.stderr)
 
 
 def reap_orphan(path: Path) -> None:
@@ -1389,18 +1380,11 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     return result.run_ids
 
 
-def _stop_canceled_before_receipt(record: RunRecord) -> bool:
-    """An older sender deferred or failed submission before the worker stopped."""
-    linked = record.get("pane_dispatch_id")
-    delivery = record.get("delivery", "")
-    return bool(record.get("stop_reason") and isinstance(linked, str) and linked
-                and not record.get("self_stop") and not record.get("scope_error")
-                and "delivered_at" not in record and not record.get("worker_park_confirmed")
-                and delivery.startswith(("deferred: ", "submission failed: "))
-                and delivery != "deferred: the supervisor ended before delivery")
+def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord:
+    """The queue must own the result before the run can finish."""
+    from scripts.message import send
 
-
-def _finish_record_locked(path: Path, record: RunRecord) -> RunRecord:
+    send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -1465,11 +1449,8 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
                     record["exit_code"] = exit_code
                 record["ended"] = "supervisor gone"
                 text = _worker_result_message(record, command_result(record))
-                record = _finish_record_locked(path, record)
-            if not _stop_canceled_before_receipt(record):
-                result.pending_completions[path] = text
-            elif _cancels_pass(record):
-                result.stopped_passes[path] = record
+                record = _finish_record_locked(path, record, text)
+            result.pending_completions.append(path)
             result.run_ids.append(record["run_id"])
             path.with_suffix(".exit").unlink(missing_ok=True)
         except (OSError, ValueError, SystemExit) as error:
@@ -2669,10 +2650,6 @@ def result_submission_pass(passed: dict[str, object]) -> ResultSubmissionPass | 
     return ResultSubmissionPass(instance, completion) if completion else UnknownResultStage.UNKNOWN
 
 
-def _result_delivery_accepted(delivery: str) -> bool:
-    return delivery.startswith(("sent: ", "queued: ", "skipped: ", "kept: ", "already delivered: "))
-
-
 def _delivery_lock_path(runs: Path, run_id: str) -> Path:
     return runs / f".{run_id}.delivery.lock"
 
@@ -2706,16 +2683,16 @@ def guard_worker_park(run: Path, run_ids: tuple[str, ...]) -> Generator[bool]:
 def confirm_worker_park(run: Path, worker: staff.StaffRow, passed: dict[str, object]) -> None:
     """Save the confirmed close for each pending run under the worker lock."""
     runs = run / DETACHED_RUNS_DIR
+    # A stop can save the result while the worker still holds the lock to park.
     for saved in _registered_runs(runs, worker.id):
-        if (saved.get("worker_park_confirmed") or _result_delivery_accepted(saved.get("delivery", ""))
+        if (saved.get("worker_park_confirmed") or (saved["status"] == "finished" and not _cancels_pass(saved))
                 or result_pass_ownership(saved, worker, run, passed) is not ResultPassOwnership.CURRENT):
             continue
         path = runs / f"{saved['run_id']}.json"
         with record_lock(path):
             record = _read_record_if_present(path)
             if (record is None or record["run_id"] != saved["run_id"] or record.get("worker_park_confirmed")
-                    or "delivered_at" in record
-                    or _result_delivery_accepted(record.get("delivery", ""))
+                    or (record["status"] == "finished" and not _cancels_pass(record))
                     or result_pass_ownership(record, worker, run, passed) is not ResultPassOwnership.CURRENT):
                 continue
             record["worker_park_confirmed"] = True
@@ -2775,12 +2752,9 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
     return f"Detached run: {record['run_id']}\n" + result_message(record, result)
 
 
-def _send_result(path: Path, record: RunRecord, text: str) -> None:
-    from scripts.message import send, session_send
+def _send_result(path: Path, record: RunRecord) -> None:
+    from scripts.message import review_hold
 
-    key = ("--key", f"detached-run:{record['run_id']}", "--once-per-key")
-    options = send.parse(session_send.send_arguments(
-        "--to", record["staff_id"], "--from", "detached-runs", "--text", text, *key, urgent=False))
     with contextlib.ExitStack() as locks:
         if record.get("pane_dispatch_id"):
             try:
@@ -2794,18 +2768,9 @@ def _send_result(path: Path, record: RunRecord, text: str) -> None:
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
         try:
-            sent = send.send(options)
+            review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
         except (Exception, SystemExit) as error:
-            detail = " ".join(str(error).splitlines())
-            print(f"detached_runs: {record['run_id']}: result send raised: {detail}", file=sys.stderr)
-            sent = None
-    if sent is not None:
-        with record_lock(path):
-            record = _read_record(path)
-            record["delivery"] = f"{sent.outcome}: {sent.detail}"
-            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-            if sent.outcome in ("closed", "absent", "refused"):
-                print(f"detached_runs: {path.stem}: {sent.outcome}", file=sys.stderr)
+            print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
     if _cancels_pass(record):
         _complete_stopped_run(path, record)
 
@@ -3056,11 +3021,12 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
         if record["status"] == "finished":
             return 0
         text = _worker_result_message(record, command_result(record))
-        record = _finish_record_locked(path, record)
-    if not _stop_canceled_before_receipt(record):
-        _send_result(path, record, text)
-    elif _cancels_pass(record):
-        _complete_stopped_run(path, record)
+        try:
+            record = _finish_record_locked(path, record, text)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
+            return FINISH_RETRY
+    _send_result(path, record)
     return 0
 
 
