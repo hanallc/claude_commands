@@ -2100,7 +2100,8 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
             row.resume_message is moves.MoveResumeMessage.UNCONFIRMED
             or (row.resume_message is moves.MoveResumeMessage.PENDING and (ended if row.writer_ended is None else row.writer_ended))
         ):
-            status = '<strong>Runs.</strong> The resume message is not confirmed.'
+            account = f" on {html.escape(state.target)}" if isinstance(state.target, str) else ""
+            status = f'<strong>Moved and running{account}.</strong> Resume message delivery is unknown.'
         elif isinstance(state, moves.MemberMoveFailed):
             detail = move_failure_text(state.failure_kind, member.name, source="move row")
             if state.failure_kind is moves.MoveFailureKind.ROW_HELD and row.waited_for:

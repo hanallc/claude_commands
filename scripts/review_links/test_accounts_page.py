@@ -269,7 +269,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertNotIn("mv-attention", live)
         with patch.object(moves, "_claim_owner_is_live", return_value=False):
             dead = accounts_page.moves_board(moves.read_move_progress(), AT, timezone.utc)
-        self.assertIn("Runs.</strong> The resume message is not confirmed.", dead)
+        self.assertIn("Moved and running on claude1.</strong> Resume message delivery is unknown.", dead)
 
     def test_interrupted_moves_show_unfinished_units_as_failures(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -369,7 +369,7 @@ class MovesBoardTests(unittest.TestCase):
                                   (replace(retry, members=(replace(row, resume_message=moves.MoveResumeMessage.SENT),)), 0)):
             history = accounts_page.join_move_retries((attempt, old))
             card = accounts_page.moves_board(history, at, timezone.utc)
-            self.assertEqual(card.count("The resume message is not confirmed."), warnings)
+            self.assertEqual(card.count("Resume message delivery is unknown."), warnings)
             self.assertIn('aria-label="2 running"', card)
         other = replace(retry, batch_id="f" * 32, started=at + timedelta(seconds=1), ended_at=at + timedelta(seconds=2),
                         members=(old.members[0],))
@@ -461,6 +461,22 @@ class MovesBoardTests(unittest.TestCase):
             self.assertNotIn(name, board)
         self.assertNotIn("Earlier moves", board)
 
+    def test_confirmed_units_show_the_move_result_separately_from_message_delivery(self) -> None:
+        start = datetime.fromisoformat("2026-12-19T08:52:55+07:00")
+        results = (("linus/builds/aws", 22), ("linus/sdlc/devtools", 31),
+                   ("linus/builds/queue", 133), ("linus/builds/resources", 165))
+        rows = tuple(moves.MoveMemberProgress(
+            moves.MoveMember(name, name), moves.MemberMoved(start + timedelta(seconds=elapsed),
+                                                           timedelta(seconds=5), target="claude4"),
+            resume_message=moves.MoveResumeMessage.UNCONFIRMED) for name, elapsed in results)
+        move = replace(move_progress_fixture(), started=start, target="claude4", members=rows)
+        for view in (accounts_page.moves_board((move,), start + timedelta(minutes=4), timezone.utc),
+                     accounts_page.moves_dialog((move,), timezone.utc)):
+            self.assertIn('data-move-stage="running">4</b> running', view)
+            for name, _ in results:
+                self.assertIn(f'<td class="left">{name}</td><td class="left"><strong>Moved and running on claude4.</strong>', view)
+            self.assertEqual(view.count("Resume message delivery is unknown."), 4)
+
     def test_saved_unconfirmed_resume_message_keeps_the_member_in_the_running_count(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
@@ -488,7 +504,7 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn("<summary>2 units need attention</summary>", view)
             for name in ("builds/aws", "builds/pending"):
                 self.assertIn(f'<td class="left">{name}</td>'
-                              + '<td class="left"><strong>Runs.</strong> The resume message is not confirmed.</td>'
+                              + '<td class="left"><strong>Moved and running on claude1.</strong> Resume message delivery is unknown.</td>'
                               + f'<td class="left">{end:%H:%M:%S}</td>', view)
             self.assertNotIn('<td class="left">lfo</td>', view)
             self.assertNotIn('<td class="left">builds/queue</td>', view)
