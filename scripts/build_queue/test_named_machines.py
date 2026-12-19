@@ -23,7 +23,7 @@ from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_client as client
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
-from scripts.build_queue import execution_identity, named_machines, placement
+from scripts.build_queue import execution_identity, machine_pin_client, named_machines, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
 from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac,
@@ -1019,6 +1019,16 @@ class MachinePermissionTests(unittest.TestCase):
             reply = client.allow_machine("builds", "mac", until, "Mac proof for List 2602")
         self.assertEqual(reply, wire.MachinePermissionGranted("builds", "mac", until))
         self.assertIn(service.permission_key(str(self.showrunner.id), "mac"), self.case.fixture.server.machine_permissions)
+
+    def test_the_lean_client_reads_the_pin_that_verify_applies(self) -> None:
+        # L643: verify.sh reads the pin through machine_pin_client, which imports only the wire format.
+        _ = self.allow()
+        self.as_showrunner()
+        with self.case.fixture.serving(), redirect_stderr(io.StringIO()):
+            pin = machine_pin_client.machine_pin()
+        self.assertEqual(pin, wire.MachinePin("mac", "bob", "Mac proof for List 2602"))
+        self.assertIsInstance(self.case.fixture.server.machine_permissions[service.permission_key(str(self.showrunner.id), "mac")].run,
+                              wire.NoRun, "a pin read binds no run")
 
     def test_a_repeat_send_passes_as_the_first_send_and_takes_no_permission_again(self) -> None:
         # bob 00:54, point 2: the repeat send keeps the pinned route and candidates of the first send.
