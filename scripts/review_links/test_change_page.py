@@ -39,7 +39,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
 from scripts.review_links.browser_test_support import (
-    UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    UNDO_ACTION_SCRIPT, source_retry_results, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
 )
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
@@ -6110,12 +6110,57 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
+        markup = self.browser()[2].replace(
+            '<div data-showrunner-filter>', '<p role="status">Source unavailable. '
+            '<button type="button" data-retry-review-read>Retry</button></p><div data-showrunner-filter>')
+        self.assertEqual(source_retry_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_undo_offers_the_card_before_the_reply(self) -> None:
+        _ = self.file_user_question("First question")
+        _ = self.file_user_question("Second question")
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),respond=window.fetch,failures=[];
+ let release;
+ window.fetch=(url,options)=>String(url).endsWith('/undo') ?
+  new Promise(resolve=>{release=()=>resolve(respond(url,options));}) : respond(url,options);
+ try{
+  for(const action of kind==='questions' ? ['answer','followup'] : ['feedback']){
+   const row=current,form=row.querySelector('form');
+   form.elements.feedback.value='Keep my words.';
+   const saving=save(row,form,action),next=current;
+   const button=()=>top.document.querySelector('[data-send-undo] button');
+   await until(button,'Undo did not appear.');
+   button().click();
+   const open=saveNotice.querySelector('button');
+   if(!release || !next || next===row || next!==current || !waiting().includes(row) || open?.textContent!=='Open it')
+    failures.push(action+' must offer Open it before the Undo reply.');
+   open?.click();
+   if(current!==row || form.hidden || form.elements.feedback.value!=='Keep my words.')
+    failures.push(action+' must restore the draft.');
+   release();await saving;await motion.settled();
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_browser_undo_restores_the_skipped_question(self) -> None:
         _ = self.file_user_question("Pick the first choice")
         _ = self.file_user_question("Pick the second choice")
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
- const {realFetch,posts,until,undo}=fixtureUndo();
+ const {realFetch,posts,until,undo}=fixtureUndo(),respond=window.fetch;
+ let release;
+ window.fetch=(url,options)=>String(url).endsWith('/undo') ?
+  new Promise(resolve=>{release=()=>resolve(respond(url,options));}) : respond(url,options);
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
   const row=current,form=row.querySelector('form'),words=form.querySelector('textarea');
@@ -6124,7 +6169,10 @@ class ChangePageTests(unittest.TestCase):
   words.value='Keep this answer.';
   form.querySelector('[value="skip"]').click();
   check(current!==row && !waiting().includes(row),'Skip advances at once.');
-  await undo();
+  const done=undo();
+  await until(()=>release,'Undo did not start.');
+  check(current===row && waiting().includes(row) && !form.hidden,'Undo restores the question before the reply.');
+  release();await done;
   await until(()=>current===row && !row.hidden && !form.hidden,'Undo did not restore the open question.');
   check(location.hash===place && order()===previous,'Undo restores the question order and location.');
   check(words.value==='Keep this answer.','Undo keeps the draft.');

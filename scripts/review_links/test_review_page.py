@@ -46,7 +46,7 @@ from scripts.review_links import (
     review_later, review_submissions,
 )
 from scripts.review_links.refusal_answer_index import RefusalAnswerSending
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results, source_retry_results
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import (
     unpack_index as unpack_index, BODY_READY_SCRIPT as BODY_READY_SCRIPT,
@@ -1068,6 +1068,13 @@ window.fetch=(url,options)=>{
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
+        markup = browser_markup(self.root).replace(
+            '<ul data-review-source-notices hidden></ul>', '<ul data-review-source-notices><li>Source unavailable.</li></ul>'
+        ).replace('data-retry-review-read hidden', 'data-retry-review-read')
+        self.assertEqual(source_retry_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_response_followup_hides_the_card_before_undo_shows(self) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
@@ -1077,9 +1084,10 @@ window.fetch=(url,options)=>{
  const {realFetch,posts,until}=fixtureUndo(),failures=[];
  const check=(ok,message)=>{if(!ok) failures.push(message);};
  const respond=window.fetch;
- let releaseHold;
+ let releaseHold,releaseUndo;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && !String(url).endsWith('/undo'))
+  if(String(url).endsWith('/undo')) return new Promise(resolve=>{releaseUndo=()=>resolve(respond(url,options));});
+  if(options?.method==='POST')
    return new Promise(resolve=>{releaseHold=()=>resolve(respond(url,options));});
   return respond(url,options);
  };
@@ -1101,6 +1109,8 @@ window.fetch=(url,options)=>{
   check(toast().getAnimations().some(animation=>animation.effect.getKeyframes().at(-1).opacity==='0'),
    'The toast fades out.');
   toast().querySelector('button').click();
+  check(releaseUndo && row() && recordIsOpen(row()),'Undo must restore the Response before the reply.');
+  releaseUndo();
   await until(()=>recordIsOpen(row()) && !toast(),'Undo did not return the Response.');
   const restored=await readyReviewCard(row());
   check(restored.elements.feedback.value===words && posts.length===1 && posts[0].get('outcome')==='question',

@@ -3400,6 +3400,8 @@ class ReviewPageFixture(unittest.TestCase):
    document.querySelector('[data-review-draft-toggle]').click();
    const button=entry.querySelector('button');
    if(button.disabled) failures.push('Got it remains enabled for the closed Response.');
+   row().querySelector('.list-toggle').click();
+   await until(()=>!row() || !recordIsOpen(row()),'The Response stayed open.');
    const originalReport=reported;
    report=null;
    button.click();
@@ -3410,8 +3412,9 @@ class ReviewPageFixture(unittest.TestCase):
     retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
     failures.push('Got it retries the signed delivery without submitting the feedback again.');
    await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!=='Not saved.')
-    failures.push('Clear the old alert when the retry fails.');
+   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!==retryFailure ||
+      entry.querySelector('textarea').value!==words)
+    failures.push('Show the new failure and keep the words before the report arrives.');
    report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
     retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));
    await until(()=>!reviewSaveReports.active,'The retry report did not finish.');

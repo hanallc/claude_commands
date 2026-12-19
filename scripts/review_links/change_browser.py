@@ -1245,11 +1245,12 @@ function bindPage(){
  next=content.querySelector('[data-next]');empty=content.querySelector('[data-empty]');
  saveNotice=content.querySelector('[data-save-notice]');
  content.querySelector('[data-retry-review-read]')?.addEventListener('click',async event=>{
-  const button=event.currentTarget;
+  const button=event.currentTarget,notice=button.parentElement;
+  notice.hidden=true;
   button.disabled=true;
   button.setAttribute('aria-busy','true');
   try{await pageRefresh.refresh(true);}
-  finally{button.disabled=false;button.removeAttribute('aria-busy');}
+  finally{notice.hidden=false;button.disabled=false;button.removeAttribute('aria-busy');}
  });
  runnerMenu.addEventListener('change',()=>{tab=runnerMenu.value;go(remembered.get(tab));});
  next.addEventListener('click',()=>advance(current));
@@ -1325,27 +1326,7 @@ async function save(row,form,outcome){
  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
  else show();
  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
- try{
-  const options={method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
-  const response=await heldFetch(form.action,options,receiver);
-  const reply=await response.json();
-  if(!response.ok){
-   changedReceiver=reply.reason==='This item changed. Check it again before saving.';
-   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
-  }
-  saved=true;
-  if(skip){
-   const stillNext=navigation===position+1;
-   rows=rows.filter(card=>card!==row);rows.push(row);
-   row.dataset.pending='true';form.hidden=false;
-   if(!current && stillNext) go(row.dataset.key);
-   else show();
-   if(stillNext) showActionFailure(saveNotice,'Skipped.');
-  }
- }catch(error){
-  const undone=error instanceof SendUndone;
-  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
-  const unknown=saveTimeoutWords(error);
+ function restore(undone,reason,unknown=''){
   showActionFailure(state,undone ? reason : unknown || 'Not saved: '+reason);
   row.dataset.pending='true';form.hidden=false;
   if(skip && undone){
@@ -1366,6 +1347,42 @@ async function save(row,form,outcome){
    saveNotice.dataset.key=row.dataset.key;
    saveNotice.append(' ',open);
   }
+ }
+ let restored=false;
+ function onUndo(){
+  restored=true;
+  restore(true,new SendUndone().message);
+  return message=>{
+   restored=false;
+   row.dataset.pending='false';
+   form.hidden=true;
+   if(current===row) advance(row);
+   else show();
+   showActionFailure(saveNotice,message);
+  };
+ }
+ try{
+  const options={onUndo,method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
+  const response=await heldFetch(form.action,options,receiver);
+  const reply=await response.json();
+  if(!response.ok){
+   changedReceiver=reply.reason==='This item changed. Check it again before saving.';
+   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
+  }
+  saved=true;
+  if(skip){
+   const stillNext=navigation===position+1;
+   rows=rows.filter(card=>card!==row);rows.push(row);
+   row.dataset.pending='true';form.hidden=false;
+   if(!current && stillNext) go(row.dataset.key);
+   else show();
+   if(stillNext) showActionFailure(saveNotice,'Skipped.');
+  }
+ }catch(error){
+  const undone=error instanceof SendUndone;
+  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
+  const unknown=saveTimeoutWords(error);
+  if(!undone || !restored) restore(undone,reason,unknown);
  }finally{
   if(changedReceiver) await refreshReceivers(row,form).catch(()=>{});
   form.dataset.saving='false';activeSaves--;pageRefresh.changed();

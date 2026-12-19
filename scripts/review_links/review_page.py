@@ -5630,10 +5630,15 @@ function bindForm(row){
 function bind(){view.replace(false);}
 content.addEventListener('click',event=>{
  if(event.target.matches('[data-retry-review-read]')){
-  const button=event.target;
+  const button=event.target,notices=content.querySelector('[data-review-source-notices]');
+  notices.hidden=true;
   button.disabled=true;
   button.setAttribute('aria-busy','true');
-  void pageRefresh.refresh(true).finally(()=>{button.disabled=false;button.removeAttribute('aria-busy');});
+  void pageRefresh.refresh(true).finally(()=>{
+   notices.hidden=!notices.children.length;
+   button.disabled=false;
+   button.removeAttribute('aria-busy');
+  });
   return;
  }
  const chip=event.target.closest('[data-filter-row="type"] [data-filter-value][aria-pressed="false"]');
@@ -5833,7 +5838,7 @@ function renderReviewDrafts(){
   entry.message.hidden=delivering;
   if(delivering) entry.row.setAttribute('aria-busy','true');
   else entry.row.removeAttribute('aria-busy');
-  const failure=record.saveFault || saveFailureMessage;
+  const failure=record.saveFault || (record.deliveryRetry && record.message) || saveFailureMessage;
   if(entry.message.textContent!==failure) entry.message.textContent=failure;
   const words=record.edit.draft.feedback;
   if(entry.words.value!==words) entry.words.value=words;
