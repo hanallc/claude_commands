@@ -90,7 +90,7 @@ waiter=$$
     eval "exec $watch<&-"
     while kill -0 "$waiter" 2>/dev/null; do
         if [ -r "/proc/$waiter/stat" ]; then
-            IFS= read -r row < "/proc/$waiter/stat" || break
+            { IFS= read -r row < "/proc/$waiter/stat"; } 2>/dev/null || break
             case ${row##*) } in Z\ *) break ;; esac
         fi
         sleep "$delay"

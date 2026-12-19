@@ -171,9 +171,10 @@ def conversation_move(session: str, launch: Path) -> ConversationMove:
     steps: list[ConversationStep] = []
     for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
         destination = projects / target
+        resolved_destination = destination.resolve()
         planned = False
         for project in sorted({path.parent for path in transcript_paths(projects, f"*/{session}.jsonl")}):
-            if project == destination:
+            if project.resolve() == resolved_destination:
                 continue
             if not planned and not os.path.lexists(destination):
                 steps.append(CreatedFolder(destination))

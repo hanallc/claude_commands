@@ -3241,12 +3241,17 @@ Each card shows:
 6. The wait time: “waits <n> min”, “waits <n> h” or “waits <n> days”.
 7. The Go and No buttons, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
 
-Go sends a signed POST to `/console/list-go`, as the row Go did. The card changes to the “Go sent to” line.
-A press shows “Sending your Go…” (or “Sending your No…”) at once, until the server answers.
+Page actions must update the view immediately. Save and send in the background.
+A Go or No press removes the request and updates the count before the server answers.
+For you opens Studio for a `list-go` row. For you takes the matching request and closes the dialog.
+Both pages use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
+A failed save restores the request and shows “Not sent: <reason>”.
+A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
-The card changes to “No sent to <agent>. The team drops this step.” The next refresh drops the card.
+For requests without words, the pages ask for the delivery result with `X-Review-Delivery-Result: go`.
+Requests with words keep the separate delivery check.
 The Show line says “Go requests are not counted here and do not show in this list.” while a request is open.
 The List projection keeps What and Why of an open Go request, so the box needs no full read of the record.
 The console menu has a **Go** entry with the open Go count on every console page. It hides at zero.
@@ -3307,7 +3312,7 @@ An accepted click does these steps in this order:
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At each server start, the server reads the item of each kept record. It removes the record when no ask holds its go id, and keeps it when the read fails.
 3. The page applies the saved marks. The row can leave Needs me.
-   A Go card in the Studio Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
+   The item log shows the recipient of the Go.
    An Approved box goes away.
 4. The server sends the Go to the ask target through the List Tell sender.
    The `go-copies` duty holder gets a copy when the holder differs from the target.
@@ -3603,11 +3608,15 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
 
 Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
+The switch changes at the press. No press disables another switch.
+The server runs one command at a time, so the page sends the presses in order.
 The column shows a count and a progress bar while the command runs.
-Each switch changes when the command reports that member's state.
+The other switches of the tree change when the command reports each member's state.
+A failed command puts its switch back and shows the reason above the chart.
 A paused member appears grey. A member paused with its parent has a disabled switch.
 
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
+The old queue closes at the press. A failed read opens the old queue again and shows the reason above the chart.
 The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
 It has three parts in this order: Working, Queued and New. An empty part does not show.
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
@@ -3622,7 +3631,8 @@ Each action posts the signed List action body with one of the actions `queue-bot
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
-A failed save shows its reason in the queue head and reads the queue again.
+Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
+A failed save puts the row back, shows its reason in the queue head and reads the queue again.
 
 #### Move question history on a copy
 
@@ -4692,7 +4702,6 @@ Review calls `send.py` once per recipient for each delivery, including new quest
 It does not retry an ordinary failure.
 The `delivery_tries` limit in `config/review_links.conf` defaults to three attempts, including the first send.
 Later attempts check the receipt without another relay.
-Review does not use `delivery_pause_seconds`.
 Review uses the record and saved attempt to identify each message.
 Retries and recovery use the same key for each staff recipient.
 List feedback uses its saved request ID.
@@ -5242,7 +5251,7 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `delivery_tries` limits relay attempts in `send.py`. Review makes one call per recipient.
 For each final failure in `send_once`, `review_links/delivery_stops.py` writes one line to the shared limit record (List 1124).
 Use `limit_stops.py --since` to read the record.
-The server records each failed scheduled notice separately. A queued notice is not a failure. A kept notice is a failure.
+The server records each failed scheduled notice separately. A queued notice is not a failure. A kept notice is a failure. A notice uses the urgent route, so KEPT means that it did not pass the review hold (List 680).
 The server tries each alert even if an earlier alert fails.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
