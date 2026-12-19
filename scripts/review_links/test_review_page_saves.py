@@ -288,11 +288,6 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
    form.querySelector('[data-later-toggle]').click();
    form.querySelector('[data-later-preset="soon"]').click();
   }else form.requestSubmit(form.querySelector('button[value="'+action+'"]'));
-  if(action==='question' || action==='feedback'){
-   check(posts[0]===action && row.isConnected && recordIsOpen(row),'The action posts and keeps the row open for the reply.');
-   await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-   return;
-  }
   check(posts[0]===action && !row.isConnected,'The action posts and removes the record.');
   const motion=()=>document.querySelector('[data-record-motion]');
   if(REDUCED){
@@ -869,6 +864,7 @@ window.fetch=async(url,options)=>{
   words.dispatchEvent(new Event('input',{bubbles:true}));
   await until(()=>retry() && !document.querySelector('[data-record-motion]'),'The card did not settle.');
   retry().click();
+  if(row.isConnected) failures.push('Retry did not remove the row at once.');
   await until(()=>posts.length===2 && !form.dataset.sending,'Retry did not finish.');
   if(posts[1].get('feedback_retry')!=='1') failures.push('Retry did not use the words delivery path.');
   if(posts[1].get('feedback')!=='Send these words.') failures.push('Retry changed the original words.');
@@ -994,6 +990,7 @@ window.fetch=async(url,options)=>{
    const form=await readyReviewCard(row());
    form.elements.feedback.value=words;
    form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
+   check(!row(),outcome+' removes the row before the hold reply.');
    const toast=()=>host.querySelector('[data-send-undo]:has(button)');
    await until(toast,'The Undo toast did not show.');
    const motion=document.querySelector('[data-record-motion-key="'+CSS.escape(key)+'"]');
@@ -1960,9 +1957,9 @@ window.fetch=async(_url,options={})=>{
   const initialCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
   const questionResponse=holdPost();
   pendingForm.requestSubmit(pendingForm.querySelector('[value="question"]'));
-  check(window.posts.at(-1).get('outcome')==='question' && recordIsOpen(pending) &&
+  check(window.posts.at(-1).get('outcome')==='question' && !pending.isConnected &&
     Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent)===initialCount-1,
-    'Ask question keeps the row open and updates the count before the response');
+    'Ask question removes the row and updates the count before the response');
   const heldRefresh=showReview().then(()=>false,error=>error.message==='The requested Review refresh did not apply.');
   refreshed=nextSaveRefresh();questionResponse.save();await refreshed;
   check(await heldRefresh,'A later save refresh does not satisfy the refresh that the pending save held.');

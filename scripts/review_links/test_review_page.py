@@ -1068,7 +1068,7 @@ window.fetch=(url,options)=>{
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_response_followup_hides_the_card_when_undo_shows(self) -> None:
+    def test_response_followup_hides_the_card_before_undo_shows(self) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
         _ = self.file_response(owner.id)
@@ -1092,7 +1092,7 @@ window.fetch=(url,options)=>{
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
-  check(row()?.isConnected && recordIsOpen(row()),'The Response stays open until the Undo toast shows.');
+  check(!row(),'The Response leaves before the hold reply.');
   releaseHold();
   const toast=()=>window.top.document.querySelector('[data-send-undo]');
   await until(()=>toast()?.querySelector('button'),'The follow-up Undo toast did not show.');

@@ -6076,6 +6076,40 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_actions_advance_before_the_reply_and_restore_the_draft_on_failure(self) -> None:
+        _ = self.file_user_question("Pick a size")
+        probe = r"""<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ try{
+  const actions=kind==='questions' ? ['answer','followup'] : ['question','feedback','validate'];
+  for(const action of actions){
+   const row=current,form=row.querySelector('form'),field=form.elements.feedback;
+   field.value='Keep my words.';
+   let reply;
+   window.fetch=()=>new Promise(resolve=>{reply=resolve;});
+   const saving=save(row,form,action);
+   if(current===row || waiting().includes(row)) failures.push(action+' did not advance at once.');
+   await motion.settled();
+   reply(Response.json({reason:'Try again.'},{status:400}));
+   await saving;
+   if(current!==row) saveNotice.querySelector('button').click();
+   await motion.settled();
+   if(current!==row || row.hidden || form.hidden || !waiting().includes(row) ||
+      field.value!=='Keep my words.' || row.querySelector('[data-save-state]').textContent!=='Not saved: Try again.')
+    failures.push(action+' did not restore the card, words and reason.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_browser_undo_restores_the_skipped_question(self) -> None:
         _ = self.file_user_question("Pick the first choice")
         _ = self.file_user_question("Pick the second choice")

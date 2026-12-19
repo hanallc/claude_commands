@@ -3403,12 +3403,14 @@ class ReviewPageFixture(unittest.TestCase):
    const originalReport=reported;
    report=null;
    button.click();
+   if(!button.disabled || !entry.querySelector('p').hidden || entry.getAttribute('aria-busy')!=='true')
+    failures.push('Got it must hide the old failure while delivery starts.');
    await until(()=>retried,'Got it did not retry delivery.');
    if(retried.get('row')!==originalReport.get('row') || retried.get('token')!==originalReport.get('token') ||
     retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
     failures.push('Got it retries the signed delivery without submitting the feedback again.');
    await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!=='Not saved.')
+   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!=='Not saved.')
     failures.push('Clear the old alert when the retry fails.');
    report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
     retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));

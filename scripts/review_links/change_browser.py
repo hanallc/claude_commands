@@ -1244,7 +1244,13 @@ function bindPage(){
  showrunners=content.querySelector('[data-showrunner-filter]');runnerMenu=showrunners.querySelector('select');
  next=content.querySelector('[data-next]');empty=content.querySelector('[data-empty]');
  saveNotice=content.querySelector('[data-save-notice]');
- content.querySelector('[data-retry-review-read]')?.addEventListener('click',()=>void pageRefresh.refresh(true));
+ content.querySelector('[data-retry-review-read]')?.addEventListener('click',async event=>{
+  const button=event.currentTarget;
+  button.disabled=true;
+  button.setAttribute('aria-busy','true');
+  try{await pageRefresh.refresh(true);}
+  finally{button.disabled=false;button.removeAttribute('aria-busy');}
+ });
  runnerMenu.addEventListener('change',()=>{tab=runnerMenu.value;go(remembered.get(tab));});
  next.addEventListener('click',()=>advance(current));
  rows.forEach(row=>{
@@ -1315,14 +1321,10 @@ async function save(row,form,outcome){
  if(skip) data.set('feedback','');
  form.querySelectorAll('button[name=outcome]').forEach(b=>b.setAttribute('aria-pressed',String(b.value===outcome)));
  showActionFailure(state);
- const moveOn=()=>{
-  row.dataset.pending='false';
-  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
-  else show();
-  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
- };
- const early=skip || kind!=='questions' && (outcome==='works' || outcome==='not works');
- if(early) moveOn();
+ row.dataset.pending='false';
+ if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
+ else show();
+ motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
  try{
   const options={method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
@@ -1339,24 +1341,22 @@ async function save(row,form,outcome){
    if(!current && stillNext) go(row.dataset.key);
    else show();
    if(stillNext) showActionFailure(saveNotice,'Skipped.');
-  }else if(!early) moveOn();
+  }
  }catch(error){
   const undone=error instanceof SendUndone;
   const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
   const unknown=saveTimeoutWords(error);
   showActionFailure(state,undone ? reason : unknown || 'Not saved: '+reason);
-  if(early){
-   row.dataset.pending='true';form.hidden=false;
-   if(skip && undone){
-    form.querySelectorAll('button[name=outcome]').forEach(button=>button.removeAttribute('aria-pressed'));
-    if(navigation===position+1){
-     go(row.dataset.key);
-     showActionFailure(saveNotice,'Undone.');
-     return;
-    }
+  row.dataset.pending='true';form.hidden=false;
+  if(skip && undone){
+   form.querySelectorAll('button[name=outcome]').forEach(button=>button.removeAttribute('aria-pressed'));
+   if(navigation===position+1){
+    go(row.dataset.key);
+    showActionFailure(saveNotice,'Undone.');
+    return;
    }
-   show();
   }
+  show();
   if(current!==row){
    const open=document.createElement('button');open.type='button';open.textContent='Open it';
    open.addEventListener('click',()=>go(row.dataset.key));
