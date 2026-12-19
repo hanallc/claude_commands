@@ -65,11 +65,12 @@ class MergeCheckpointTests(MergeCheckpointFixture):
               mock.patch.object(checkpoint_gate, "tool", return_value="send.py"),
               mock.patch.object(merge_checkpoint, "child_runner", return_value="session:test"),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            environment = gate.notice_environment()
             self.assertTrue(merge_checkpoint.send_showrunner_message("example", "unit", "published", "notice", urgent=True))
         run.assert_called_once_with(
             [str(merge_checkpoint.PYTHON), "send.py", "--to", "session:test", "--from", "unit",
              "--text", "published", "--timeout", "27", "--urgent"],
-            capture_output=True, text=True, check=False, timeout=33,
+            capture_output=True, text=True, check=False, timeout=33, env=environment,
         )
 
     def test_checkpoint_promotes_from_the_enrolled_integration_checkout(self) -> None:
