@@ -44,12 +44,108 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Protocol
 import unittest
 import unittest.case as unittest_case
 
-from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
+from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent, measure_python_child
 
 if TYPE_CHECKING:
     from scripts.lib import conf
     from scripts.lib.testing_folders import PreparedTestRunsParent
-    from scripts.test_times.gate_record import TestStatus, TestTime
+    from scripts.test_times.gate_record import TestStatus
+
+
+def program_key(argv: Sequence[str | bytes]) -> str:
+    program = os.path.basename(os.fsdecode(argv[0]))
+    python = program.startswith(("python", "pypy"))
+    if not python and program not in ("bash", "sh"):
+        return program
+    if python and len(argv) > 5 and argv[3] == "-c" and argv[4] == guardian_code:
+        return f"{program} {os.fsdecode(argv[5])}"
+    args = iter(argv)
+    _ = next(args)
+    for raw in args:
+        arg = os.fsdecode(raw)
+        if arg == "--":
+            return f"{program} {os.fsdecode(next(args, ''))}".rstrip()
+        if not arg.startswith("-") or arg == "-":
+            return f"{program} {arg}"
+        if arg.startswith("--"):
+            continue
+        if arg.endswith("c"):
+            return f"{program} -c" if python else program
+        if python and arg.endswith("m"):
+            return f"{program} -m {os.fsdecode(next(args, ''))}".rstrip()
+        if arg.endswith(("W", "X") if python else ("o", "O")):
+            _ = next(args, "")
+    return program
+
+
+module_starts: dict[str, int] = {}
+active_starts = module_starts
+child_log: Path | None = None
+child_programs: dict[int, str] = {}
+current_test = ""
+launch_tests: dict[int, str] = {}
+reaped: list[dict[str, object]] = []
+
+# The isolated guardian skips sitecustomize. Keep its flags and restore its script arguments.
+guardian_code = """
+import os, sys, resource, atexit, json
+sys.argv.pop(0)
+log = os.environ.pop("L643_CHILD_LOG")
+test = os.environ.pop("L643_TEST")
+def record():
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    try:
+        row = dict(pid=os.getpid(), ppid=os.getppid(), test=test, program=sys.argv[0],
+                   fork=False, cpu_s=usage.ru_utime + usage.ru_stime, startup_cpu_s=0.0)
+        with open(log, "a") as stream:
+            stream.write(json.dumps(row) + chr(10))
+    except OSError:
+        pass
+atexit.register(record)
+__file__ = sys.argv[0]
+with open(__file__, "rb") as source:
+    code = compile(source.read(), __file__, "exec")
+exec(code)
+"""
+
+
+def measured_wait(pid: int, options: int, /) -> tuple[int, int]:
+    actual, status, usage = os.wait4(pid, options)
+    if actual > 0 and (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
+        reaped.append(dict(pid=actual, test=launch_tests.get(actual, current_test),
+                           program=child_programs.get(actual, "untracked"),
+                           cpu_s=usage.ru_utime + usage.ru_stime))
+    return actual, status
+
+
+def child_measures() -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    if child_log is None:
+        return rows
+    try:
+        with child_log.open("rb") as lines:
+            for line in lines:
+                try:
+                    row = cast(dict[str, object], json.loads(line))
+                    row["launch"] = child_programs.get(cast(int, row["pid"]), "")
+                    rows.append(row)
+                except Exception:
+                    continue
+    except OSError:
+        pass
+    return rows
+
+
+def count_start(event: str, arguments: tuple[object, ...]) -> None:
+    if event not in ("subprocess.Popen", "os.fork"):
+        return
+    try:
+        key = "os.fork" if event == "os.fork" else program_key(cast(Sequence[str | bytes], arguments[1]))
+        counts = active_starts
+        counts[key] = counts.get(key, 0) + 1
+    except Exception:
+        # A hook error would prevent the process from starting.
+        return
 
 
 ExceptionInfo = tuple[type[BaseException], BaseException, TracebackType] | tuple[None, None, None]
@@ -862,7 +958,9 @@ import sys
 from importlib.machinery import PathFinder
 from importlib.util import module_from_spec
 
-""" + getsource(install_live_config_guard)
+""" + getsource(measure_python_child)
+        + "\nif log := os.environ.get('L643_CHILD_LOG'):\n    measure_python_child(log, sys.argv)\n"
+        + getsource(install_live_config_guard)
         + f"\ninstall_live_config_guard({str(folder)!r}, {str(violation_log)!r}, __file__)\n"
         + used_hook
         + """
@@ -939,14 +1037,22 @@ class TimedResult(TimedResultBase):
         self.test_labels: dict[str, str] = {}
         self.cpu_times: dict[str, float] = {}
         self.test_cpu_started: float = 0.0
+        self.child_cpu_started: float = 0.0
+        self.child_times: dict[str, float] = {}
+        self.starts: dict[str, dict[str, int]] = {}
         self.shift_log: Path | None = None
         self.previous_shift_log: str = ""
 
     @override
     def startTest(self, test: unittest.TestCase) -> None:
-        self.test_cpu_started = cpu_seconds()
-        self.open_test = OpenTest(test.id())
-        self.test_labels[test.id()] = test.id().removeprefix(type(test).__module__ + ".")
+        global active_starts
+        test_id = test.id()
+        global current_test
+        current_test = test_id
+        active_starts = self.starts[test_id] = {}
+        self.test_cpu_started, self.child_cpu_started = cpu_sample()
+        self.open_test = OpenTest(test_id)
+        self.test_labels[test_id] = test_id.removeprefix(type(test).__module__ + ".")
         super().startTest(test)
         select_log = TimedResult.select_shift_log
         if self.shift_directory is not None and select_log is not None:
@@ -955,7 +1061,14 @@ class TimedResult(TimedResultBase):
 
     @override
     def stopTest(self, test: unittest.TestCase) -> None:
-        self.cpu_times[test.id()] = cpu_seconds() - self.test_cpu_started
+        global active_starts
+        total, child = cpu_sample()
+        active_starts = module_starts
+        global current_test
+        current_test = ""
+        test_id = test.id()
+        self.cpu_times[test_id] = total - self.test_cpu_started
+        self.child_times[test_id] = child - self.child_cpu_started
         try:
             super().stopTest(test)
         finally:
@@ -1030,11 +1143,12 @@ def timed_outcomes(result: TimedResult) -> list[tuple[str, TestStatus, float]]:
             for test_id, status in result.outcomes.items()]
 
 
-def cpu_seconds() -> float:
+def cpu_sample() -> tuple[float, float]:
     """Read own CPU and the CPU of children already reaped by this process."""
     own = resource.getrusage(resource.RUSAGE_SELF)
     children = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+    child = children.ru_utime + children.ru_stime
+    return own.ru_utime + own.ru_stime + child, child
 
 
 class TestMeasure(TypedDict):
@@ -1043,6 +1157,8 @@ class TestMeasure(TypedDict):
     status: TestStatus
     kind: Literal["test", "fixture"]
     cpu_s: float
+    child_cpu_s: float
+    starts: dict[str, int]
 
 
 class FixtureMeasure(TypedDict):
@@ -1052,9 +1168,9 @@ class FixtureMeasure(TypedDict):
     cpu_s: float
 
 
-def test_times(result: TimedResult) -> list[TestTime]:
+def test_times(result: TimedResult) -> list[TestMeasure]:
     """Keep legacy outcome rows and add the CPU and measure kind."""
-    rows: list[TestTime] = []
+    rows: list[TestMeasure] = []
     for test_id, status, elapsed in timed_outcomes(result):
         fixture = test_id in result.fixtures
         row: TestMeasure = {
@@ -1062,6 +1178,8 @@ def test_times(result: TimedResult) -> list[TestTime]:
             "s": elapsed, "status": status,
             "kind": "fixture" if fixture else "test",
             "cpu_s": result.cpu_times.get(test_id, 0.0),
+            "child_cpu_s": result.child_times.get(test_id, 0.0),
+            "starts": result.starts.get(test_id, {}),
         }
         rows.append(row)
     return rows
@@ -1119,7 +1237,20 @@ def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) ->
 
     @wraps(initialize)
     def launch(process: object, *arguments: object, **options: object) -> None:
-        if additions := shift_environment():
+        additions = shift_environment()
+        if child_log is not None:
+            argv = arguments[0] if arguments else options.get("args")
+            if isinstance(argv, (list, tuple)):
+                command = cast(Sequence[object], argv)
+                if (len(command) >= 9 and list(command[1:3]) == ["-I", "-S"]
+                        and str(command[3]).endswith("/process_supervisor.py")):
+                    wrapped = [*command[:3], "-c", guardian_code, *command[3:]]
+                    if arguments:
+                        arguments = (wrapped, *arguments[1:])
+                    else:
+                        options["args"] = wrapped
+            additions = {**additions, "L643_CHILD_LOG": str(child_log), "L643_TEST": current_test}
+        if additions:
             positional = len(arguments) > env_index
             supplied = arguments[env_index] if positional else options.get("env")
             if supplied is not None or any(os.environ.get(key) != value for key, value in additions.items()):
@@ -1141,12 +1272,27 @@ def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) ->
                 else:
                     options["env"] = environment
         initialize(process, *arguments, **options)
+        if child_log is not None:
+            try:
+                child = cast("subprocess.Popen[bytes]", process)
+                launch_tests[child.pid] = current_test
+                args = cast(Sequence[str | bytes], child.args)
+                child_programs[child.pid] = program_key([args] if isinstance(args, (str, bytes)) else args)
+            except Exception:
+                pass
 
+    waitpid = os.waitpid
+    safe = cast(object, getattr(subprocess, "_del_safe"))
+    poll_wait = cast(object, getattr(safe, "waitpid"))
+    setattr(os, "waitpid", measured_wait)
+    setattr(safe, "waitpid", measured_wait)
     setattr(popen, "__init__", launch)
     try:
         yield
     finally:
         setattr(popen, "__init__", initialize)
+        setattr(os, "waitpid", waitpid)
+        setattr(safe, "waitpid", poll_wait)
 
 
 @contextmanager
@@ -1167,7 +1313,7 @@ def fixture_measures(suite: unittest.TestSuite | unittest.TestCase
             if depth:
                 return function()
             depth += 1
-            cpu = cpu_seconds()
+            cpu, _ = cpu_sample()
             started = time.perf_counter()
             try:
                 with trace_fixture_shifts(name, len(rows)):
@@ -1176,7 +1322,7 @@ def fixture_measures(suite: unittest.TestSuite | unittest.TestCase
                 depth -= 1
                 rows.append({"kind": "fixture", "test": name,
                              "s": time.perf_counter() - started,
-                             "cpu_s": cpu_seconds() - cpu})
+                             "cpu_s": cpu_sample()[0] - cpu})
         return call
 
     def install(owner: object, name: str, function: Callable[[], object], label: str,
@@ -1244,7 +1390,7 @@ def fixture_label(label: str) -> str:
     return f"{operation} ({'.'.join(parts[-count:])})"
 
 
-def write_times(path: Path, result: TimedResult, wall_s: float,
+def write_times(path: Path, result: TimedResult, wall_s: float, startup: float,
                 fixtures: list[FixtureMeasure], config_reads: Sequence[str] | NoConfigReadLog) -> None:
     """Replace the output file without changing the test result on failure."""
     temporary = ""
@@ -1254,13 +1400,17 @@ def write_times(path: Path, result: TimedResult, wall_s: float,
         tests = test_times(result)
         for row in tests:
             if row["test"] in result.fixtures:
-                cast(TestMeasure, row)["cpu_s"] = sum(
+                row["cpu_s"] = sum(
                     fixture["cpu_s"] for fixture in fixtures if fixture["test"] == row["test"])
         for measure in [*tests, *fixtures]:
             measure["test"] = fixture_label(measure["test"])
         times: dict[str, object] = {
             "wall_s": wall_s,
             "cpu_s": startup_cpu_s + own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime,
+            "startup_cpu_s": startup,
+            "starts": module_starts,
+            "python_children": child_measures(),
+            "reaped": reaped,
             "tests_s": sum(test["s"] for test in tests),
             "tests_run": result.testsRun,
             "failures": len(result.failures),
@@ -1298,13 +1448,14 @@ class TimedRunner(unittest.TextTestRunner):
 
     @override
     def run(self, test: unittest.TestSuite | unittest.TestCase) -> unittest.TextTestResult:
+        startup = startup_cpu_s + cpu_sample()[0]
         with fixture_measures(test) as fixtures:
             result = super().run(test)
         wall_s = time.perf_counter() - _STARTED_AT
         if isinstance(self.destination, TimesOutput):
             log = self.destination.config_log
             reads = log.read_text(encoding="utf-8").splitlines() if isinstance(log, Path) else log
-            write_times(self.destination.path, cast(TimedResult, result), wall_s, fixtures, reads)
+            write_times(self.destination.path, cast(TimedResult, result), wall_s, startup, fixtures, reads)
         return result
 
 
@@ -1395,6 +1546,8 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
 
 
 def main(owner: RunnerFolderOwner, run_root: Path) -> None:
+    global child_log
+    sys.addaudithook(count_start)
     # The record switch is for this runner alone: start_watch read it before the test process started.
     # A test that starts gate code or a nested runner must not inherit the gate's recording state.
     _ = os.environ.pop(RECORD_USED_READS, None)
@@ -1413,6 +1566,10 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
     with ExitStack() as cleanup:
         temporary = (owner.root / "config-reads" if isinstance(owner, GateModuleLease)
                      else cleanup.enter_context(runner_folder(owner, "config-reads")))
+        child_log = temporary / f"python-{os.getpid()}.jsonl"
+        child_log.touch(mode=0o600)
+        _ = os.environ.pop("L643_CHILD_LOG", None)
+        _ = os.environ.pop("L643_TEST", None)
         log = temporary / "reads"
         log.touch()
         TimedResult.shift_directory = log.parent

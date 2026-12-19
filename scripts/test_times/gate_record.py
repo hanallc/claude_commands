@@ -38,9 +38,45 @@ class TestTime(TypedDict):
     test: str
     s: float
     status: TestStatus
+    kind: NotRequired[str]
+    cpu_s: NotRequired[float]
+    child_cpu_s: NotRequired[float]
+    starts: NotRequired[dict[str, int]]
 
 
-class ModuleTimes(TypedDict):
+class FixtureTime(TypedDict):
+    test: str
+    s: float
+    cpu_s: float
+
+
+class PythonChild(TypedDict):
+    pid: int
+    ppid: int
+    test: str
+    program: str
+    launch: str
+    fork: bool
+    cpu_s: float
+    startup_cpu_s: float
+
+
+class ReapedChild(TypedDict):
+    pid: int
+    test: str
+    program: str
+    cpu_s: float
+
+
+class ModuleProfile(TypedDict, total=False):
+    reaped: list[ReapedChild]
+    python_children: list[PythonChild]
+    startup_cpu_s: float
+    fixtures: list[FixtureTime]
+    starts: dict[str, int]
+
+
+class ModuleTimes(ModuleProfile):
     config_reads: NotRequired[list[str]]
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
@@ -65,7 +101,7 @@ TYPE_CHECK_ALONE_SQL: Final = f"""(
 )"""
 
 
-class ModuleRun(TypedDict):
+class ModuleRun(ModuleProfile):
     # Older records can omit the module times.
     started_at: NotRequired[str]
     ended_at: NotRequired[str]
@@ -415,6 +451,18 @@ def _count(value: object) -> int:
     return value
 
 
+def _starts(value: object) -> dict[str, int]:
+    return {name: _count(count) for name, count in _fields(value).items()}
+
+
+def _fixture_time(value: object) -> FixtureTime:
+    fields = _fields(value)
+    name = fields["test"]
+    if not isinstance(name, str):
+        raise ValueError("expected a fixture name")
+    return {"test": name, "s": _seconds(fields["s"]), "cpu_s": _seconds(fields["cpu_s"])}
+
+
 def _test_time(value: object) -> TestTime:
     fields = _fields(value)
     test = fields["test"]
@@ -423,7 +471,13 @@ def _test_time(value: object) -> TestTime:
         raise ValueError("expected a test name")
     if not isinstance(status, str) or status not in _TEST_STATUSES:
         raise ValueError("invalid test status")
-    return {"test": test, "s": _seconds(fields["s"]), "status": cast(TestStatus, status)}
+    row: TestTime = {"test": test, "s": _seconds(fields["s"]), "status": cast(TestStatus, status)}
+    if "cpu_s" in fields:
+        row["kind"] = "fixture" if fields.get("kind") == "fixture" else "test"
+        row["cpu_s"] = _seconds(fields["cpu_s"])
+        row["child_cpu_s"] = _seconds(fields.get("child_cpu_s", 0))
+        row["starts"] = _starts(fields.get("starts", {}))
+    return row
 
 
 def read_module_times(path: Path) -> ModuleTimes | NoModuleTimes:
@@ -444,6 +498,15 @@ def read_module_times(path: Path) -> ModuleTimes | NoModuleTimes:
             "skipped": _count(fields["skipped"]),
             "tests": [_test_time(test) for test in cast(list[object], tests)],
         }
+        if "startup_cpu_s" in fields:
+            fixtures = fields["fixtures"]
+            if not isinstance(fixtures, list):
+                raise ValueError("expected a list of fixture times")
+            times["startup_cpu_s"] = _seconds(fields["startup_cpu_s"])
+            times["fixtures"] = [_fixture_time(row) for row in cast(list[object], fixtures)]
+            times["starts"] = _starts(fields["starts"])
+            times["reaped"] = cast(list[ReapedChild], fields.get("reaped", []))
+            times["python_children"] = cast(list[PythonChild], fields.get("python_children", []))
         reads = module_read_record(fields.get("config_reads"), fields.get("folder_scans"), fields.get("content_reads"))
         if isinstance(reads.config_reads, RecordedConfigReads):
             times["config_reads"] = sorted(reads.config_reads.stems)
@@ -460,10 +523,10 @@ def read_module_times(path: Path) -> ModuleTimes | NoModuleTimes:
 
 
 def kept_tests(times: ModuleTimes, slow_test_s: float) -> list[TestTime]:
-    """Keep failures and tests that meet the time threshold."""
+    """Keep every measured test. Apply the threshold only to records without CPU data."""
     return sorted(
         (test for test in times["tests"]
-         if test["status"] in FAILED_STATUSES or test["s"] >= slow_test_s),
+         if "cpu_s" in test or test["status"] in FAILED_STATUSES or test["s"] >= slow_test_s),
         key=lambda test: test["s"], reverse=True,
     )
 
@@ -473,7 +536,7 @@ def slow_test_s() -> float:
 
 
 def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[ModuleRun]:
-    """Keep each attempt and select its test times with one threshold."""
+    """Keep each attempt with its module and test measurements."""
     from scripts.buildlog import store
 
     attempts: dict[tuple[str, str], int] = {}
@@ -494,6 +557,12 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
             module["ended_at"] = store.utc_iso(job.wall_clock.ended_at)
         if not isinstance(job.times, (NoModuleTimes, TimingNotApplicable)):
             times = job.times
+            if "startup_cpu_s" in times:
+                module["startup_cpu_s"] = times["startup_cpu_s"]
+                module["fixtures"] = times.get("fixtures", [])
+                module["starts"] = times.get("starts", {})
+                module["reaped"] = times.get("reaped", [])
+                module["python_children"] = times.get("python_children", [])
             reads = module_read_record(times.get("config_reads"), times.get("folder_scans"), times.get("content_reads"))
             if isinstance(reads.config_reads, RecordedConfigReads):
                 module["config_reads"] = sorted(reads.config_reads.stems)
