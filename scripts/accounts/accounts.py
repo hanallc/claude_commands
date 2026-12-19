@@ -7503,7 +7503,7 @@ def _inherited_move_source(
 
 
 def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[RecordedRoleSelection],
-                   now: datetime) -> tuple[run_out.RoleArrival, ...]:
+                   now: datetime, report_delay: timedelta) -> tuple[run_out.RoleArrival, ...]:
     """Use account changes in the role history as arrivals."""
     by_role: dict[str, list[RecordedRoleSelection]] = {}
     for selection in selections:
@@ -7512,6 +7512,16 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[R
 
     batches = sorted((move for move in history if move.started <= now), key=lambda move: move.started)
     starts = [move.started for move in batches]
+    restart_until: dict[tuple[str, str, str], datetime] = {}
+    for move in batches:
+        if not isinstance(move.target, str):
+            continue
+        key = (move.selection_id or move.batch_id, move.group, move.target)
+        ended = now if move.active else max(
+            (member.state.ended for member in move.members if isinstance(member.state, moves.MemberMoved)), default=None)
+        if ended is not None:
+            until = ended + report_delay
+            restart_until[key] = max(restart_until.get(key, until), until)
     arrivals: list[run_out.RoleArrival] = []
     for role, role_selections in by_role.items():
         for index, arrival in enumerate(role_selections):
@@ -7527,7 +7537,8 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[R
             if isinstance(source, run_out.UnknownMoveSource):
                 source = role_selections[index - 1].account if index else _inherited_move_source(arrival, selections)
             if source != destination:
-                arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
+                until = restart_until.get((arrival.move_id, role, destination.label))
+                arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at, until))
     return tuple(arrivals)
 
 
@@ -7547,13 +7558,15 @@ def read_role_selections() -> tuple[RecordedRoleSelection, ...]:
     return _role_selections(lines)
 
 
-def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
+def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime, *,
+                       account_config: conf.ConfigRead) -> tuple[run_out.RoleArrival, ...]:
     """Read all role changes so later moves do not hide earlier departures."""
     try:
         selections = read_role_selections()
     except (OSError, UnicodeError):
         return ()
-    return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now)
+    report_delay = timedelta(minutes=account_config.whole("rate.restart_report_delay_minutes"))
+    return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now, report_delay)
 
 
 def weekly_rate_reading(row: StatusRow) -> tuple[run_out.Reading | run_out.WeeklyReadingUnavailable, datetime | note_file.NoResetKnown]:
@@ -7596,9 +7609,13 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                                    history_source: RateHistorySource = RateHistorySource.FULL) -> AccountUsageRateInputs:
     latest: dict[str, run_out.RoleArrival] = {}
     departures: dict[str, datetime] = {}
+    restarts: dict[str, datetime] = {}
     for arrival in role_arrivals:
         if arrival.at > now:
             continue
+        if arrival.restart_until is not None:
+            label = arrival.destination.label
+            restarts[label] = max(restarts.get(label, arrival.restart_until), arrival.restart_until)
         if isinstance(arrival.source, note_file.NumberedAccountLabel) and arrival.source != arrival.destination:
             label = arrival.source.label
             if label not in departures or departures[label] < arrival.at:
@@ -7616,6 +7633,12 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
         history = run_out.read_page_history(run_out.READINGS_LOG, run_out.page_history_start(now, lookback, reach))
     else:
         history = run_out.read_account_history(run_out.READINGS_LOG)
+    # Exclude restart costs from source rates and the search for the last rise too.
+    weekly = history.weekly.copy()
+    for label, until in restarts.items():
+        if label in weekly and until >= run_out.page_history_start(now, lookback, reach):
+            weekly[label] = [reading for reading in weekly[label] if reading.at >= until]
+    history = replace(history, weekly=weekly)
     return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals, departures)
 
 
@@ -7643,7 +7666,7 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
                        ) -> run_out.PageUsageRate:
     """Calculate the rate for an account from its weekly reading and role history."""
     if isinstance(inputs, ReadStoredAccountUsageRates):
-        arrivals = read_role_arrivals(moves.read_move_progress(), now)
+        arrivals = read_role_arrivals(moves.read_move_progress(), now, account_config=account_config)
         rows = _stored_claude_rate_rows(now, account_config, arrivals)
         inputs = read_account_usage_rate_inputs(rows, now, account_config=account_config, role_arrivals=arrivals)
     row = inputs.rows.get(label)
