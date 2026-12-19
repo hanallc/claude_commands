@@ -83,12 +83,14 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                 output = io.StringIO()
                 with (mock.patch.dict(os.environ, self.environment),
                       mock.patch.object(os, "cpu_count", return_value=cpus),
+                      mock.patch.object(gate, "whole_machine_memory_mib", return_value=32768),
+                      mock.patch.object(gate, "SampledRSSAdmission", wraps=gate.SampledRSSAdmission) as admission,
                       mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
                       mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
                       mock.patch.object(gate, "process_memory_mib", side_effect=read_memory),
                       contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
                     for name in ("BuildHoldWait", "gate_reservation", "shared_cpu_pool",
-                                 "gate_memory_limit_gib", "SampledRSSAdmission",
+                                 "gate_memory_limit_gib",
                                  "PassedTreeLedger", "clean_test_tree"):
                         _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
                     for name in ("queue_place", "suite_scope_prefix"):
@@ -96,6 +98,10 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                     run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1, machine=machine)
                 self.assertTrue(run.passed, output.getvalue())
                 self.assertEqual(len(run.jobs), 3)
+                if factor == 1.0:
+                    admission.assert_not_called()
+                else:
+                    admission.assert_called_once_with(32768)
                 self.assertIn(f"whole machine, {cpus} CPUs", output.getvalue())
                 self.assertIn("at most 2 modules at once", output.getvalue())
                 self.assertIn("One-minute load: start=1.25 max=2.50 end=2.50", output.getvalue())

@@ -29,7 +29,7 @@ from scripts.build_targets.mac_linux import send_guest_execution
 from scripts.buildlog import machine_facts, store
 from scripts.lib import build_folders, conf, conf_fixture
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import write_private_build_roots
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import affected_modules, gate
 from scripts.production.gate_routes import GateResultUnknown, GateRun, ModuleCoverage, SuiteMode
 from scripts.test_times.gate_record import WallClockSpan
@@ -479,6 +479,20 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         modules = cast(list[dict[str, object]], row['modules'])
         self.assertEqual([(module['suite'], module['module'], module['wall_s'], module['cpu_s']) for module in modules],
                          [('fixture', 'test_first.py', 1.3, 1.0), ('fixture', 'test_second.py', 1.3, 1.0)])
+
+        with self.subTest(factor=2.0), patch.dict(os.environ, {'BUILDLOG_DIR': str(self.root / 'double-jobs')}):
+            _ = write_config_fixture(self.repo / 'config/gate.conf', 'whole_machine_jobs_per_cpu=2.0')
+            _ = write_config_fixture(self.repo / 'config/build_targets.conf')
+            runner = self.repo / 'scripts/test_times/module_run.py'
+            runner.parent.mkdir()
+            runner.touch()
+            _ = self.git('add', '.')
+            _ = self.git('commit', '-qm', 'Run two jobs per CPU')
+            result = self.route('candidate-rerun-limit')
+            assert isinstance(result, GateRun) and result.passed, result
+            row = self.recorded_guest_gate()
+            self.assertEqual(row['max_jobs'], 4)
+            self.assertNotIn('vcpus', row)
 
     def test_guest_affected_full_records_full_selection(self) -> None:
         with patch.dict(os.environ, {'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}):

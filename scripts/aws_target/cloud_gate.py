@@ -888,6 +888,7 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
 
 def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
     """Measure whole AWS test runs. Exclude type checks alone and results from earlier boxes."""
+    jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     try:
         with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
@@ -899,7 +900,7 @@ def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
                   AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND suite != 'types')
                   AND NOT EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND module_started_at IS NULL)
                 ORDER BY r.started_at DESC, r.id DESC LIMIT ?
-            """, (vcpus, whole_machine_jobs(conf.read('gate'), vcpus), f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
+            """, (vcpus, jobs, f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
             if not rows:
                 return 0.0
             duration = median(wall for _, wall in rows)
@@ -1857,7 +1858,7 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('named modules')
             targeted = (request.get('deadline_part') is True
                         or mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False))
-            jobs = whole_machine_jobs(conf.read('gate'), vcpus)
+            jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
             return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), jobs, targeted)
 
         def record_deadline(offers: Sequence[GateLaunchVariant]) -> None:

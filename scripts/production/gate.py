@@ -244,8 +244,28 @@ class NoBoxModuleMemoryStop(Enum):
     DISABLED = auto()
 
 
-def whole_machine_jobs(settings: conf.ConfigRead, cpus: int) -> int:
-    return max(1, math.floor(settings.number("whole_machine_jobs_per_cpu") * cpus))
+def whole_machine_jobs(factor: float, cpus: int) -> int:
+    return max(1, math.floor(factor * cpus))
+
+
+def whole_machine_memory_mib() -> float:
+    """Use available memory before the first job. Without a reading, run one job at a time."""
+    try:
+        with Path("/proc/meminfo").open(encoding="ascii") as source:
+            for line in source:
+                fields = line.split()
+                if len(fields) == 3 and fields[0] == "MemAvailable:" and fields[2] == "kB":
+                    return int(fields[1]) / 1024
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+@dataclass(frozen=True, kw_only=True)
+class GateSuiteRun(GateRun):
+    """Keep the job limit that the runner used for this suite."""
+
+    max_jobs: int
 
 
 @dataclass(frozen=True)
@@ -2552,8 +2572,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         max_running_jobs = 1
     try:
         settings = conf.read("gate")
+        factor = settings.number("whole_machine_jobs_per_cpu") if isinstance(machine, WholeMachine) else 1.0
         if isinstance(machine, WholeMachine):
-            max_running_jobs = whole_machine_jobs(settings, os.cpu_count() or 1)
+            max_running_jobs = whole_machine_jobs(factor, os.cpu_count() or 1)
         rerun_limit = settings.whole("rerun.max_failed_modules")
         memory_stop_reruns = settings.whole("memory_stop_reruns") if shared else 0
         type_heap_mib = settings.whole("type_checker_heap_mib") if type_dirs else 0
@@ -2663,8 +2684,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     types_peaks_path = types_state / TYPE_PEAKS_FILE
     types_peaks = read_measures(types_peaks_path) if type_dirs else {}
     types_key = " ".join(type_dirs)
-    module_peaks_path = state_directory / "module_peak_mib.json"
-    module_peaks = read_measures(module_peaks_path) if shared else {}
+    module_peaks_path = (gate_state_dir() if factor > 1 else state_directory) / "module_peak_mib.json"
+    module_peaks = read_measures(module_peaks_path) if shared or factor > 1 else {}
     type_reservation_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if type_dirs else 0.0
     type_reservations = TypeCheckReservations(type_reservation_mib, {
         module: type_check_reservation_mib(type_heap_mib, types_peaks.get(group.types_key, 0.0))
@@ -2688,6 +2709,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     suite_started: dict[str, float] = {}
     suite_finished: dict[str, float] = {}
     admission = SampledRSSAdmission(governor_gib * 1024) if shared else None
+    if factor > 1:
+        admission = SampledRSSAdmission(whole_machine_memory_mib())
     next_box_memory_sample_at = 0.0
     largest_module_peak_mib = 0.0
     largest_module = ""
@@ -2737,9 +2760,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
     def suite_result() -> GateRun:
         coverage = ModuleCoverage.COMPLETE if len(modules) == module_count else ModuleCoverage.SUBSET
-        return GateRun(tuple(joined_type_results(results)), elapsed, admission.peak_mib if admission is not None else 0.0, reused,
-                       isinstance(selection, (AffectedSelection, SelectedModules)), tuple(executions),
-                       time_limit_report, coverage=coverage)
+        return GateSuiteRun(tuple(joined_type_results(results)), elapsed, admission.peak_mib if admission is not None else 0.0,
+                            reused, isinstance(selection, (AffectedSelection, SelectedModules)), tuple(executions),
+                            time_limit_report, coverage=coverage, max_jobs=max_running_jobs)
 
     @contextmanager
     def record_suite() -> Generator[None, None, None]:
@@ -2930,14 +2953,15 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             executions.append(result)
                         pending.clear()
                     if ((admission is not None and admission.sample_due(now))
-                            or ((type_groups or isinstance(box_memory_stop, BoxModuleMemoryStop))
+                            or (admission is None and (type_groups or isinstance(box_memory_stop, BoxModuleMemoryStop))
                                 and running and now >= next_box_memory_sample_at)):
                         sampled_jobs = (running if admission is not None else [job for job in running
                                         if job.kind is GateJobKind.TYPE_CHECK
                                         or isinstance(box_memory_stop, BoxModuleMemoryStop)])
                         roots = {job.process.pid for job in sampled_jobs}
                         if admission is not None:
-                            maximum_load = max(maximum_load, one_minute_load())
+                            if shared:
+                                maximum_load = max(maximum_load, one_minute_load())
                             roots.add(os.getpid())
                         sample = process_memory_mib(roots) if roots else {}
                         sampled_at = time.monotonic()
@@ -2956,6 +2980,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 largest_module_peak_mib = measured
                                 largest_module = f"{job.suite}/{job.module}"
                             if (job.kind is not GateJobKind.TYPE_CHECK and not job.killed_for
+                                    and (shared or isinstance(box_memory_stop, BoxModuleMemoryStop))
                                     and measured > module_memory_limit_mib):
                                 job.memory_stopped = True
                                 job.killed_for = (f"killed: peak memory {job.peak_memory_mib / 1024:.3f} GiB "
