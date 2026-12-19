@@ -4065,14 +4065,25 @@ class SendTests(SendFixture):
             select.assert_not_called()
             self.assertFalse(request.exists())
             self.assertFalse(pending.exists())
-            arm.assert_called_once_with(first, at.timestamp() + 60)
+            retry = mock.call(first, at.timestamp() + 60)
+            notice = mock.call(first, at.timestamp() + 15 * 60)
+            # Both drains see the same notice deadline. The timer has one name per deadline.
+            self.assertEqual(arm.call_args_list, [retry, notice, notice])
             arm.reset_mock()
+
+            def expire(timeout: float) -> list[object]:
+                nonlocal elapsed
+                self.assertEqual(timeout, 7.0)
+                elapsed += timeout
+                return []
+
+            select.side_effect = expire
             with ((folder / "owner").open("a") as fresh,
                   mock.patch.object(send, "deliver_kept", return_value=0) as deliver):
                 fcntl.flock(fresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertEqual(send.run_release_worker(folder, fresh.fileno()), 0)
             deliver.assert_not_called()
-            arm.assert_called_once_with(first, at.timestamp() + 60)
+            self.assertEqual(arm.call_args_list, [retry, notice])
 
     def test_release_worker_keeps_the_retry_after_expiry_when_the_timer_fails(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf",
