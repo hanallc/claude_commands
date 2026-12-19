@@ -1535,18 +1535,28 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
-**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+The Accounts page shows one card and one dialog entry per selection ID.
+A batch without a selection ID keeps its own card.
+The card starts at the first batch start and stays live while any batch runs.
+It ends at the last batch end.
 
-Older retries without an original batch ID stay on separate lines.
+The page counts each member once. It uses the latest member timestamp across all batches.
+A later observation on the same account preserves the successful start time and the resume message receipt.
+The card reads the delivery result from the saved move record.
+
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+Older retries without an original batch ID or selection ID stay on separate lines.
 The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
 The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
 
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
-The card uses the longest successful start for this group on this machine before the move or latest retry.
+Before the first successful start, the card uses the longest previous successful start for this group on this machine.
 Without a sample, it uses `move.start_default_seconds` in `config/shutdown.conf` (72 seconds).
-It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
-While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
+Each successful start updates the estimate from the number of pending members and the measured start rate.
+The card counts down between starts. Above 90 seconds it shows minutes and seconds.
+While a row waits for a job, the status line omits the time left.
+The row shows the expected start duration after the job ends.
 A late row shows how much longer it takes than usual.
 
 The heading and attention table use the group name. Each count uses its own singular or plural form.

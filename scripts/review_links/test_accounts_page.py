@@ -225,7 +225,7 @@ class MovesBoardTests(unittest.TestCase):
             self.assertNotIn("The 2 units that did not move stay on claude6.", visible)
             self.assertIn("New units start on claude6 again.", visible)
 
-        older = replace(finished, batch_id="b" * 32, stopped=moves.StoppedGroupMove("claude4", end, restored=False))
+        older = replace(finished, batch_id="b" * 32, selection_id="b" * 32, stopped=moves.StoppedGroupMove("claude4", end, restored=False))
         card = accounts_page.moves_board((finished, older), end, timezone.utc,
                                          shown_after_end=shown_after_end)
         self.assertIn('class="mv-older"', card)
@@ -294,6 +294,57 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(f"<summary>{words} attention</summary>", card)
             self.assertIn(f"<small>{words.rsplit(' ', 1)[0]} ·", card)
             self.assertIn('class="left">producer</th>', card)
+
+    def test_selection_has_one_card_for_47_members_and_12_repeated_members(self) -> None:
+        start = datetime.fromisoformat("2026-12-19T08:52:53+07:00")
+        end = start + timedelta(seconds=269)
+        selection = "b26c9f76e8ab5fdfbd62d854ddeb48f0"
+        rows = tuple(moves.MoveMemberProgress(moves.MoveMember(str(i), f"unit-{i}"),
+            moves.MemberMoved(start + timedelta(seconds=20 + i), timedelta(seconds=5), target="claude4"))
+            for i in range(47))
+        first = replace(move_progress_fixture(), batch_id=selection, selection_id=selection, started=start,
+                        target="claude4", members=rows, ended_at=end)
+        later = replace(first, batch_id="2f70d3f4679f4d279bf4dcb8a51edd25", started=start + timedelta(seconds=143),
+                        ended_at=start + timedelta(seconds=207), members=tuple(replace(row, state=moves.MemberMoved(
+                            start + timedelta(seconds=155), timedelta(seconds=10), target="claude4")) for row in rows[:12]))
+        history = (later, first)
+        card, = accounts_page.move_cards(history)
+        self.assertEqual((card.started, card.ended_at, len(card.members)), (start, end, 47))
+        self.assertFalse(card.active)
+        board = accounts_page.moves_board(history, end, timezone.utc)
+        self.assertEqual(board.count("data-move-batch="), 1)
+        self.assertIn('aria-label="47 running"', board)
+        self.assertIn("Started Sat 01:52 UTC", board)
+        self.assertIn("Ended Sat 01:57 UTC", board)
+        self.assertNotIn(" left</small>", board)
+        self.assertEqual(accounts_page.moves_dialog(history, timezone.utc).count("data-move-row="), 1)
+        self.assertEqual(len(accounts_page.move_cards((replace(later, selection_id=""), first))), 2)
+
+    def test_selection_keeps_the_newest_member_result_and_the_live_batch(self) -> None:
+        original = move_progress_fixture()
+        moved, failed, starting, queued = original.members
+        first = replace(original, selection_id="a" * 32, members=(
+            replace(moved, resume_message=moves.MoveResumeMessage.DELIVERED), starting, queued))
+        observed = replace(moved, state=moves.MemberAlreadyOnTarget(AT + timedelta(seconds=70), timedelta(), "claude1"))
+        success = replace(starting, state=moves.MemberMoved(AT + timedelta(seconds=80), timedelta(seconds=10), target="claude1"))
+        later = replace(first, batch_id="b" * 32, started=AT + timedelta(seconds=65), members=(observed, success),
+                        ended_at=AT + timedelta(seconds=85))
+        now = AT + timedelta(seconds=90)
+        board = accounts_page.moves_board((later, first), now, timezone.utc)
+        self.assertIn('aria-label="1 waiting, 2 running"', board)
+        self.assertIn("about 30 s left", board)
+        self.assertEqual(board.count("Moved and running on claude1."), 1)
+        hidden = replace(first, members=(starting,))
+        card, = accounts_page.move_cards((later, hidden))
+        self.assertTrue(card.active)
+        self.assertIsNone(card.ended_at)
+        self.assertIn("data-move-active", accounts_page.moves_board((later, hidden), now, timezone.utc))
+        failure = replace(failed, member=starting.member, state=moves.MemberMoveFailed(
+            now, timedelta(seconds=10), "Failed", "claude1", stopped=True))
+        ended = replace(first, members=(failure,), ended_at=now)
+        board = accounts_page.moves_board((later, ended), now, timezone.utc, {(first.batch_id, starting.member.reference)})
+        self.assertIn(f'data-retry-move="{first.batch_id}"', board)
+        self.assertIn("Did not start.", board)
 
     def test_units_countdown_uses_the_current_move_speed(self) -> None:
         start = datetime.fromisoformat("2026-12-19T08:52:55+07:00")
