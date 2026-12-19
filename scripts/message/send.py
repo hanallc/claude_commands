@@ -1806,9 +1806,18 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         message = replace(message, to=owner)
         recipient = StableRecipient(owner)
     entry = _queue_entry(message, reason, at)
-    sender = _relay_sender_row(message.stamp, membership)
-    if isinstance(sender, staff.StaffRow):
-        entry["sender_staff_id"] = sender.id
+    if kept_after_busy:
+        if membership is None:
+            membership = staff.snapshot()
+        reader = reader_address(message.sender, membership, sender_native_id(message.stamp))
+        if reader.startswith(STAFF_PREFIX):
+            entry["sender_staff_id"] = staff.StaffId(reader.removeprefix(STAFF_PREFIX))
+        elif not reader:
+            entry["sender_native_id"] = "unavailable"
+    else:
+        sender = _relay_sender_row(message.stamp, membership)
+        if isinstance(sender, staff.StaffRow):
+            entry["sender_staff_id"] = sender.id
     if isinstance(recipient, StableRecipient):
         entry["stable_recipient"] = recipient.value
     if not isinstance(mailbox, NoRelayReplyMailbox):
@@ -9242,7 +9251,9 @@ def _staff_accepted_skip(options: Options, owner: staff.StaffOwner, delivery_id:
     return forwarded_handoff("skipped", ONCE_ACCEPTED, wait, NO_FAILED_PUSH, "")
 
 
-def reader_address(sender: str, membership: staff.StaffSnapshot) -> str:
+def reader_address(sender: str, membership: staff.StaffSnapshot, native: str = "") -> str:
+    if native.startswith((SESSION_PREFIX, CODEX_PREFIX)) and sender == native.partition(":")[2]:
+        return native
     if sender.startswith((SESSION_PREFIX, CODEX_PREFIX, STAFF_PREFIX)):
         return sender
     member = membership.resolve_member_reference(sender)
@@ -9252,7 +9263,15 @@ def reader_address(sender: str, membership: staff.StaffSnapshot) -> str:
 def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: str,
                     membership: staff.StaffSnapshot, director: staff.StaffRow | None = None) -> Result:
     """Give the reader one durable copy. The owner notice cannot create another notice."""
-    reader = director or staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    try:
+        reader = director or staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    except staff.StaffRefused as error:
+        archive = STATE / "undelivered-messages" / f"{text_hash(receipt)}.jsonl"
+        original = Message(target, sender, "Delivery failure", body, receipt)
+        _write_queue(archive, [_new_queue_row(_queue_entry(original, reason, now()))])
+        detail = f"{reason} {error} Archived the message in {archive}"
+        print(f"send.py: {detail}", file=sys.stderr)
+        return Result("failed", detail)
     address = staff_queue_key(reader.id)
     key = ("missing-recipient:director:" if director else "missing-recipient:owner:") + receipt
     text = f"Delivery to {target} from {sender} failed. {reason}\n{body}"
@@ -9273,7 +9292,10 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         return _attempt_send(options, membership=membership)
     failures: list[tuple[Message, datetime, Route]] = []
     text = body_text(options)
-    result = _attempt_send(options._replace(text=text, failure_log=failures), membership=membership)
+    try:
+        result = _attempt_send(options._replace(text=text, failure_log=failures), membership=membership)
+    except RecipientNameMissing as error:
+        result = Result("failed", error.reason)
     if result.outcome not in ("failed", "refused"):
         return result
     if failures:
@@ -9288,10 +9310,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         if director == target:
             director = None
     receipt = text_hash(repr((options.to, message.sender, options.key, text))) if options.once_per_key else uuid.uuid4().hex
-    try:
-        result = keep_for_reader(options.to, message.sender, text, result.detail, receipt, membership, director)
-    except staff.StaffRefused as error:
-        print(f"send.py: {error}", file=sys.stderr)
+    result = keep_for_reader(options.to, message.sender, text, result.detail, receipt, membership, director)
     log(message, result, started, route)
     return result
 
@@ -10828,16 +10847,12 @@ def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot,
         address = staff_queue_key(director.id)
         text = f"The session for {target} {reason}.\nFrom {entry['from']}:\n{entry['text']}"
     else:
-        address = (staff_queue_key(entry["sender_staff_id"]) if "sender_staff_id" in entry
-                   else entry.get("sender_native_id", "unavailable"))
-        if address == "unavailable":
-            address = entry["from"]
         text = f"not delivered: {target} {reason}"
         subject = entry["summary"].strip() or _message_summary(entry["text"])
         text += f"\nMessage: {subject}"
         if "peer_host" in entry:
             text += f"\nIf the peer refuses the transfer, recover the message from {queue_path(_saved_mailbox_key(entry))}"
-        address = reader_address(address, membership)
+        address = reader_address(entry["from"], membership, entry.get("sender_native_id", ""))
         if not address or address in (USER, target):
             _ = keep_for_reader(target, entry["from"], entry["text"], reason, kept_attempt_key(entry), membership)
             return
@@ -11048,18 +11063,20 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if not keys[0].startswith("producer-batch:") and not handoff:
             parent = hand_off_kept(member, entry, receipt, copies if exhausted else 0)
             if parent is DirectorHandoff.RETRY:
-                return EXIT["failed"]
+                if now().timestamp() < min(item.get("kept_notice_at", 0) for item in entries):
+                    return EXIT["failed"]
+                result = Result("failed", f"The director did not accept the message. {result.detail}")
             accepted = parent is DirectorHandoff.ACCEPTED
             event = "handoff"
-        if not accepted and (exhausted or isinstance(result, KeptRecipientOffline)):
+        if not accepted:
             membership = staff.authority_snapshot()
             for item in entries:
-                _ = keep_for_reader(item["to"], item["from"], item["text"], result.detail,
-                                    kept_attempt_key(item), membership)
+                saved = keep_for_reader(item["to"], item["from"], item["text"], result.detail,
+                                        kept_attempt_key(item), membership)
+                if saved.outcome == "failed":
+                    park = True
             accepted = True
-            event = "handoff"
-        if not accepted:
-            return EXIT["failed"]
+            event = "parked" if park else "kept"
     with locked():
         if accepted and not (entry.get("socket_reply") and event == "parked"):
             settle_queue_waits_locked(entries, member if isinstance(member, staff.StaffRow) else None)
@@ -11140,10 +11157,6 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
         if deadline is None or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
             continue
         with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
-            address = (staff_queue_key(entry["sender_staff_id"]) if "sender_staff_id" in entry
-                       else entry.get("sender_native_id", "unavailable"))
-            if address == "unavailable":
-                address = entry["from"]
             receipt = entry.get("kept_id") or entry.get("kept_receipt")
             if not receipt:
                 continue
@@ -11155,7 +11168,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
                 due.append(deadline)
                 continue
             membership = staff.authority_snapshot()
-            address = reader_address(address, membership)
+            address = reader_address(entry["from"], membership, entry.get("sender_native_id", ""))
             if not address:
                 _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
                                     kept_attempt_key(entry), membership)
