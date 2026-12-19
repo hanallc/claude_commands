@@ -57,7 +57,7 @@ def scratch_accounts_config() -> Generator[Path]:
             + "account_command_timeout_seconds=15\nclaude_usage_timeout_seconds=15\ncodex_close_timeout_seconds=3\n"
             + "codex_version_timeout_seconds=15\ncodex_update_timeout_seconds=600\nlogin_probe_timeout_seconds=120\n"
             + "login_probe_directory=/tmp\ntemporary_file_age_days=1\nmove.status_count=10\n"
-            + "half_point_pace_minutes=30\nhold_default_minutes=40\nnext_move_percent=1\n"
+            + "half_point_pace_minutes=30\nhold_default_minutes=40\nmove.next_percent=1\n"
             + "role_map_timeout_seconds=20\ntranscript_chunk_bytes=65536\nrefusal_reset_wait_minutes=20\n"
             + "login_renewal_interval_minutes=60\noutage_claim_lease_seconds=900\n"
             + "nixos_repository_root=/etc/nixos\nnotes_directory=~/rust/hanadocs/agents\nhome_nixos_repository_root=~/nixos\n"

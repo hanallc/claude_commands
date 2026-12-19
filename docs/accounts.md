@@ -828,7 +828,7 @@ Press the arrow button on a selected Claude group line to choose its next accoun
 The menu marks the current target.
 Choose **No next move** to remove the first entry and show the next queued target, or `none`.
 The choice replaces the group's first entry or adds one.
-For a new entry, the dialog reads `next_move_percent` from `config/accounts.conf`.
+For a new entry, the dialog reads `move.next_percent` from `config/accounts.conf`.
 The default is 0%, with no hold.
 Selected Codex workers show their first target, or `auto` when no entry exists.
 Codex workers have no button; edit their moves from the command line.

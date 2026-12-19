@@ -55,7 +55,7 @@ from scripts.whoami.account_test_support import create_claude_account, stored_ro
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "next_move_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
+ACCOUNT_SETTINGS = "move.next_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -5673,7 +5673,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         self.assertIn('data-workers-targets="[]"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
-        _ = settings.write_text(settings.read_text().replace("next_move_percent=0", "next_move_percent=2.5"),
+        _ = settings.write_text(settings.read_text().replace("move.next_percent=0", "move.next_percent=2.5"),
                                 encoding="utf-8")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))
 
@@ -6057,7 +6057,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                                          at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
         for configured_percent in ("0", "3"):
-            _ = write_config_fixture(conf.path("accounts"), f"next_move_percent={configured_percent}\n")
+            _ = write_config_fixture(conf.path("accounts"), f"move.next_percent={configured_percent}\n")
             for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
                                       (AT + timedelta(hours=3), ["", ""])):
                 with self.subTest(percent=configured_percent, checked_at=checked_at), patch.object(
@@ -6162,7 +6162,7 @@ window.fetch=(path,options)=>options?.method==='POST'
             "[claude.families]\nfable=fable\nopus=opus\n"
             + "[roles]\nproducer=claude:fable:high\nunit=claude:fable:high\n"
             + "showrunner=claude:opus:high\n", encoding="utf-8")
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=2.5\n")
+        _ = write_config_fixture(conf.path("accounts"), "move.next_percent=2.5\n")
         rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",),
                         fable_left_percent=18),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",),
@@ -6200,7 +6200,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         _ = registry.write_text("[claude.families]\nfable=fable\n[roles]\nunit=claude:fable:high\n",
                                 encoding="utf-8")
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=2.5\n")
+        _ = write_config_fixture(conf.path("accounts"), "move.next_percent=2.5\n")
         rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"))
         entry = replace(claude_move("units", "claude2"), at_percent=0,
                         at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))

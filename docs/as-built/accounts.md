@@ -1225,7 +1225,7 @@ Other assignments show a minus icon.
 One queue read supplies those entries and the upcoming list for the text and JSON status output.
 The first entries are unavailable off the role-map host.
 The dialog reads the target, threshold, and quota measure, or the reset time, from the group's first queued entry.
-With no queued move, the **Percent left** input uses `next_move_percent` from `config/accounts.conf`.
+With no queued move, the **Percent left** input uses `move.next_percent` from `config/accounts.conf`.
 The default is 0%. The move becomes due when the source account has 0% left.
 Save keeps the hold mode, fallback accounts, and queue position.
 A reset save sets a fixed hold of 0 and removes the fallback accounts.
@@ -1238,7 +1238,7 @@ The entry ID, hold mode, source account, selection ID, and percent must match.
 A hold without a saved target or measure matches only an all-models entry.
 The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
-For a new percent move, the Accounts editor uses the configured `next_move_percent`.
+For a new percent move, the Accounts editor uses the configured `move.next_percent`.
 It selects Fable if the group launches Fable. Other groups start with all models.
 The percent choice for a saved reset move uses the same defaults.
 A saved percent move keeps its threshold and measure.

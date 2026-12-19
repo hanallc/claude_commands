@@ -113,7 +113,7 @@ usage_stale_minutes=10
 # whole: 1..
 github_unlock_notice_days=3
 # range: 0..100
-next_move_percent=0
+move.next_percent=0
 """, encoding="utf-8")
         _ = (config / "shutdown.conf").write_text("# range: 1..60\nstart_seconds=3\n", encoding="utf-8")
         _ = (config / "console.conf").write_text("""# range: 0..120
