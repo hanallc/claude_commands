@@ -14,6 +14,8 @@ import time
 import traceback
 from typing import final
 
+from scripts.lib.process_group import send_process_group
+
 
 def serve(render: Callable[[], int]) -> int:
     """The server owns the other end of this socket. Exit on close or exec."""
@@ -88,7 +90,7 @@ class Renderer:
         if self.child is not None and self.control is not None:
             # Include the current render and its helpers if the deadline expires.
             try:
-                os.killpg(self.child.pid, signal.SIGKILL)
+                send_process_group(self.child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             self.control.close()
