@@ -504,6 +504,45 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state(), before)
         self.assertTrue(tree.is_dir())
 
+    def test_finish_discard_ends_a_changed_branch_off_main_and_keeps_the_recorded_branch(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        self.publish(tree, "renamed")
+        recorded = self.git(tree, "rev-parse", "HEAD").strip()
+        _ = self.git(tree, "switch", "-c", "renamed-r1")
+        origin = self.commit(tree, "work.txt", "first\n")
+        self.publish(tree, "renamed-r1")
+        local = self.commit(tree, "work.txt", "second\n")
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("the record now names renamed-r1, and branch renamed stays", result.stdout)
+        self.assert_ended(tree, "renamed-r1")
+        for repo in (self.repository, self.origin):
+            self.assertEqual(self.git(repo, "rev-parse", "refs/heads/renamed").strip(), recorded)
+        log = self.state / worktrees.DISCARD_LOG
+        self.assertRegex(log.read_text(), rf"(?m)^\S+ branch=renamed-r1 local={local} origin={origin}$")
+
+    def test_finish_discard_keeps_a_dirty_checkout_on_a_changed_branch(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-r1")
+        _ = (tree / "notes.txt").write_text("unsaved\n")
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("HEAD is refs/heads/renamed-r1; expected refs/heads/renamed", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+        self.assertEqual((tree / "notes.txt").read_text(), "unsaved\n")
+        self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
+
     def test_finish_discard_drops_the_work_and_both_branches(self) -> None:
         for case in ("uncommitted", "pushed"):
             with self.subTest(case=case):

@@ -310,7 +310,7 @@ def finish(path: Path, *, discard: bool = False,
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
-        adopted = worktrees.adopt_head_branch(path, record)
+        adopted = worktrees.adopt_head_branch(path, record, discard=discard)
         if isinstance(adopted, worktrees.Kept):
             return adopted
         if adopted != record:

@@ -953,10 +953,10 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str, *, discard: bo
     return ""
 
 
-def adopt_head_branch(path: Path, record: WorktreeRecord) -> WorktreeRecord | Kept:
-    """Record the branch at HEAD when a clean checkout changed its branch after make and HEAD is on main.
+def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = False) -> WorktreeRecord | Kept:
+    """Record the new HEAD branch of a clean checkout. Keep the previous branch.
 
-    The recorded branch stays as it is, so no work on it is lost.
+    Only an explicit discard can adopt a branch with work outside main.
     """
     head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
     ref = head.stdout.strip()
@@ -965,9 +965,10 @@ def adopt_head_branch(path: Path, record: WorktreeRecord) -> WorktreeRecord | Ke
     if isinstance(dirty_check(path, all_untracked=True), Kept) or isinstance(ignored_files_check(path), Kept):
         return record
     adopted = replace(record, branch=ref.removeprefix("refs/heads/"))
-    found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
-    if isinstance(found, (NotOnMain, Kept)):
-        return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
+    if not discard:
+        found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
+        if isinstance(found, (NotOnMain, Kept)):
+            return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
     write_record(adopted)
     return adopted
 
