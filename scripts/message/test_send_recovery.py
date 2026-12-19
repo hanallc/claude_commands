@@ -1149,7 +1149,8 @@ class SendTests(SendFixture):
 
         self.session("fixture", "fixture")
         for release_path in ("timer", "stop", "reused", "handoff", "mac"):
-            with self.subTest(release=release_path):
+            # Inspect the queue before a background worker can claim the group.
+            with self.subTest(release=release_path), mock.patch.object(review_hold, "start_kept_delivery"):
                 previous = f"before-clear-{release_path}"
                 current = f"after-clear-{release_path}"
                 report = f"Report kept before clear and {release_path}."

@@ -1889,6 +1889,7 @@ with open(sys.argv[1], "a") as lock:
                             return process_start.Gone() if pid == generation.pid else read_start(pid)
 
                         with (mock.patch.object(process_start, "process_start", new=process_started),
+                              mock.patch.object(review_hold, "start_kept_delivery"),
                               mock.patch.object(send, "run") as offline_relay):
                             retried = release()
                             self.assertEqual(retried.outcome, "queued", retried.detail)
