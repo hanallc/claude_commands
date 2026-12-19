@@ -33,6 +33,46 @@ If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
 
+## Rename a branch
+
+The unit home in the staff record uses `<unit>`.
+Each extra checkout uses `<unit>-<short>`.
+Use `worktrees.py rename-branch --check` to review the unit checkouts in the current repository.
+Use `worktrees.py rename-branch <path> --check` to review one checkout.
+Omit `--check` only when you want to rename that branch.
+
+The command requires a matching repository record and a clean checkout on a branch.
+The command refuses a rename if another process holds the publication name, move lock or checkout lock.
+A checkpoint gate owner marker also prevents a rename.
+The command holds the land queue lock from the row check through the origin step.
+It refuses an unreadable or invalid queue or batch.
+It also refuses a pending commit on the branch outside main.
+
+Git ignores replacement objects when it checks tips and ancestry.
+Each existing target tip must be an ancestor of the current tip.
+The command refuses a rename if another worktree uses the source or target branch.
+A rebase or bisect in another worktree can reserve the target branch.
+Git deletes a local target only if its tip still matches the checked commit.
+Git moves the source branch settings to the new name and discards the settings of any local branch it replaces.
+The command keeps local-only branches local.
+
+Before each local rename, the command saves a `.rename` file beside the worktree record.
+This file includes the exact log line for the rename.
+The command uses `origin_deletion` for both origin operations.
+It creates the new name at the checked push URL only if that name is absent.
+It checks the exact new tip immediately before it requests deletion of the old name.
+The command requests deletion only if both origin tips match the local commit.
+A lease protects the old tip.
+Another writer can delete the new name between the check and the deletion.
+The command sets the upstream when the new name holds the local commit.
+`renamed.log` beside `discarded.log` records the time, names and tips.
+
+Use `rename-branch --check` to see pending renames.
+Run the same rename command again after an interruption.
+The retry checks the checkout, land queue, destination and tips again.
+The retry repairs the record and adds the log line only if it is missing.
+The command removes the pending file after all required steps succeed.
+
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
