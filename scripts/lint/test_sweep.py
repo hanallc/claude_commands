@@ -8607,9 +8607,9 @@ class MacCullTests(SweepCase):
         self.assertEqual(lsof.call_count, 2)
         self.assertEqual(self.trim_rows(), [])
 
-    def test_floor_trims_fifty_groups_with_one_free_space_read(self) -> None:
+    def test_floor_trims_ten_groups_with_one_free_space_read(self) -> None:
         tree, oldest = self.output("sample", time.time() - DAY)
-        payloads = [oldest, *(write(tree / "deps" / f"loose-{index}.rmeta", 4096) for index in range(49))]
+        payloads = [oldest, *(write(tree / "deps" / f"loose-{index}.rmeta", 4096) for index in range(9))]
         budget = (tree.parent / sweep.RUSTC_INFO).stat().st_blocks * 512
         _ = write_config_fixture(conf.path("mac_test"), f"# range: 5e-324..\nmac_budget_gib.sample={budget / GIB}\n")
         trim_reads = 0

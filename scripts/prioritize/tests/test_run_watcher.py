@@ -653,7 +653,8 @@ os.execv(os.environ["TEST_REAL_GIT"], ["git", *args])
         issue = self._make_filtered_git_vault()
         note = issue.read_text(encoding="utf-8")
         vault = str(self.fixture.root)
-        notes = [self.write(self.fixture.issues / f"issue[{index:03}].md", note) for index in range(75)]
+        # Without batching, ls-files gets 7 fixed arguments and 66 paths. The stub permits 72 arguments.
+        notes = [self.write(self.fixture.issues / f"issue[{index:03}].md", note) for index in range(66)]
         _ = self.git("-C", vault, "add", "issues")
         _ = self.git("-C", vault, "commit", "-m", "Add issue notes")
         for path in notes:

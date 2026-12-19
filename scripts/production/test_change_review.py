@@ -2611,7 +2611,7 @@ class ReadyListTests(ProducerFixture):
     def test_fast_track_reasons_route_each_published_change_to_its_work_item(self) -> None:
         first = the_list.add(KEEPER_ID, "First request", owner=self.unit.id, source="test", changes={})
         second = the_list.add(KEEPER_ID, "Second request", owner=self.unit.id, source="test", changes={})
-        for case, reason, several in (
+        cases = (
             ("colon", f"List item {first.number}: a change", False),
             ("rows", f"List {first.number} rows: a change", False),
             ("parentheses", f"List {first.number} (follow-up)", False),
@@ -2633,7 +2633,6 @@ class ReadyListTests(ProducerFixture):
             ("repeated-item", f"List {first.number} (see {first.id}): repair", False),
             ("amendment-numbers", f"List item {first.number} part 3 amendment to addition 10 (nate_style 9519358): repair",
              False),
-            ("description-reference", f"Repair: compare with List {first.number}", False),
             ("spaced-dash", f"List {first.number} - 3 tests fixed", False),
             ("description-without-colon", f"List {first.number} moves items 4 and 5", False),
             ("lowercase-in-description", f"List {first.number} follow-up for l2 cache", False),
@@ -2644,8 +2643,11 @@ class ReadyListTests(ProducerFixture):
             ("or-separator", f"List {first.number} or {second.number}: repair", True),
             ("plus-separator", f"List {first.number} + {second.number}: repair", True),
             ("quantity-or-more", f"List {first.number} and 4 or more buttons", False),
-        ):
-            with self.subTest(reason=reason):
+        )
+        # Check the absence of a warning before any other reason can produce one.
+        no_warning = ("description-reference", f"Repair: compare with List {first.number}", False)
+        for group in ((no_warning,), cases):
+            for case, reason, several in group:
                 lines = f"Change-Review: {case} default | Read | Ready"
                 if several:
                     lines += (f"\nChange-Review: {case} first | Read | Ready | item {first.id}"
@@ -2655,36 +2657,38 @@ class ReadyListTests(ProducerFixture):
                     f"fast-track(new): {reason}\n\nFast-Track: new\n{lines}"))
                 _ = self.git("checkout", "integration")
                 _ = self.git("merge", "--no-ff", case, "-m", f"Merge {case} into integration")
-                _ = self.git("push", "origin", "integration")
-                self.promote()
-                code, output, warning = self.ready()
-                self.assertEqual(code, 0, warning)
-                rows = change_review.pending(self.listing)
-                default = next(row for row in rows if row["Change"] == f"{case} default")
-                if several:
-                    for suffix, item in (("first", first), ("second", second)):
-                        row = next(row for row in rows if row["Change"] == f"{case} {suffix}")
-                        self.assertEqual(row[change_review.ITEM], item.id)
-                        self.assertIn(f"top/{row['#']}", list_records.load(KEEPER_ID, item.id).reviews)
-                    saved = list_records.load(KEEPER_ID, default[change_review.ITEM])
-                    self.assertNotIn(saved.id, (first.id, second.id))
-                    key = f"top/{default['#']}"
-                    self.assertEqual(saved.reviews, (key,))
-                    self.assertTrue(any(all(part in line for part in (key, first.id, second.id))
-                                        for line in (output + warning).splitlines()), output + warning)
-                elif case == "description-reference":
-                    saved = list_records.load(KEEPER_ID, default[change_review.ITEM])
-                    self.assertNotIn(saved.id, (first.id, second.id))
-                    self.assertEqual(saved.reviews, (f"top/{default['#']}",))
-                    self.assertNotIn("the fast-track reason names", output + warning)
-                elif case == "descending-range":
-                    saved = list_records.load(KEEPER_ID, default[change_review.ITEM])
-                    self.assertNotIn(saved.id, (first.id, second.id))
-                    self.assertEqual(saved.reviews, (f"top/{default['#']}",))
-                    self.assertIn(f"invalid range {second.number}-{first.number}", output + warning)
-                else:
-                    self.assertEqual(default[change_review.ITEM], first.id)
-                    self.assertIn(f"top/{default['#']}", list_records.load(KEEPER_ID, first.id).reviews)
+            _ = self.git("push", "origin", "integration")
+            self.promote()
+            code, output, warning = self.ready()
+            self.assertEqual(code, 0, warning)
+            rows = change_review.pending(self.listing)
+            for case, reason, several in group:
+                with self.subTest(reason=reason):
+                    default = next(row for row in rows if row["Change"] == f"{case} default")
+                    if several:
+                        for suffix, item in (("first", first), ("second", second)):
+                            row = next(row for row in rows if row["Change"] == f"{case} {suffix}")
+                            self.assertEqual(row[change_review.ITEM], item.id)
+                            self.assertIn(f"top/{row['#']}", list_records.load(KEEPER_ID, item.id).reviews)
+                        saved = list_records.load(KEEPER_ID, default[change_review.ITEM])
+                        self.assertNotIn(saved.id, (first.id, second.id))
+                        key = f"top/{default['#']}"
+                        self.assertEqual(saved.reviews, (key,))
+                        self.assertTrue(any(all(part in line for part in (key, first.id, second.id))
+                                            for line in (output + warning).splitlines()), output + warning)
+                    elif case == "description-reference":
+                        saved = list_records.load(KEEPER_ID, default[change_review.ITEM])
+                        self.assertNotIn(saved.id, (first.id, second.id))
+                        self.assertEqual(saved.reviews, (f"top/{default['#']}",))
+                        self.assertNotIn("the fast-track reason names", output + warning)
+                    elif case == "descending-range":
+                        saved = list_records.load(KEEPER_ID, default[change_review.ITEM])
+                        self.assertNotIn(saved.id, (first.id, second.id))
+                        self.assertEqual(saved.reviews, (f"top/{default['#']}",))
+                        self.assertIn(f"invalid range {second.number}-{first.number}", output + warning)
+                    else:
+                        self.assertEqual(default[change_review.ITEM], first.id)
+                        self.assertIn(f"top/{default['#']}", list_records.load(KEEPER_ID, first.id).reviews)
 
     def test_the_list_and_studio_show_all_three_changes_to_one_item(self) -> None:
         work = the_list.add(KEEPER_ID, "Work on the panel", owner=self.unit.id, source="test", changes={})

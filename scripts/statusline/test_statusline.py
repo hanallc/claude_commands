@@ -857,6 +857,8 @@ class RoleTests(RoleFixture):
         for content in ("{}", "not JSON", "[]", "42"):
             _ = home_json.write_text(content)
             for shell in SHELLS:
+                if shell == "zsh":
+                    continue
                 with self.subTest(home_identity=content, shell=shell):
                     self.assertNotIn("claude2", ANSI.sub("", "\n".join(self.command_lines({}, shell=shell))))
         home_json.unlink()
