@@ -184,10 +184,11 @@ class ObservedAdmissionServer(service.AdmissionServer):
         return None
 
     @override
-    def _machine_pin(self, connection: service.Connection | service.NoConnection) -> wire.MachinePin:
+    def _machine_pin(self, request: wire.MachinePinRequest, connection: service.Connection | service.NoConnection
+                     ) -> wire.MachinePin:
         """A test's verify call gets the pin of its FIXTURE_MACHINE_PIN; verify.sh reads no pin variable (List 2602)."""
         pin = self._fixture_pin(connection)
-        return pin if pin is not None else super()._machine_pin(connection)
+        return pin if pin is not None else super()._machine_pin(request, connection)
 
     @override
     def _machine_rule(self, request: wire.Request, connection: service.Connection | service.NoConnection

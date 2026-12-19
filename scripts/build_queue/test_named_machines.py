@@ -124,7 +124,8 @@ class CallerRoleTests(unittest.TestCase):
         chain.claude(UNIT_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
-            "the unit verify", str(ROWS[UNIT_SESSION].id), session_id=str(ROWS[UNIT_SESSION].current_session)))
+            "the unit verify", str(ROWS[UNIT_SESSION].id), session_id=str(ROWS[UNIT_SESSION].current_session),
+            staff_id=str(ROWS[UNIT_SESSION].id)))
 
     def test_a_showrunner_session_is_not_a_producer(self) -> None:
         chain = self.chain()
@@ -132,7 +133,7 @@ class CallerRoleTests(unittest.TestCase):
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
             "the showrunner builds", str(ROWS[SHOWRUNNER_SESSION].id),
-            session_id=str(ROWS[SHOWRUNNER_SESSION].current_session)))
+            session_id=str(ROWS[SHOWRUNNER_SESSION].current_session), staff_id=str(ROWS[SHOWRUNNER_SESSION].id)))
 
     def test_a_codex_worker_below_a_producer_is_refused(self) -> None:
         chain = self.chain()
@@ -147,7 +148,7 @@ class CallerRoleTests(unittest.TestCase):
         cases: dict[str, tuple[str, int, str, named_machines.CallerRole]] = {
             "a producer run": (bob, SUPERVISOR_PID, "700", named_machines.ProducerCaller("bob")),
             "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer(
-                "the unit verify", verify, session_id=str(ROWS[UNIT_SESSION].current_session))),
+                "the unit verify", verify, session_id=str(ROWS[UNIT_SESSION].current_session), staff_id=verify)),
             "no staff row": (str(uuid.UUID(int=9)), SUPERVISOR_PID, "700",
                              named_machines.NotProducer("a detached run with no staff row")),
             "a record of another supervisor": (bob, SUPERVISOR_PID + 1, "700", named_machines.NotProducer(
@@ -246,7 +247,7 @@ class CallerRoleTests(unittest.TestCase):
                 _ = (chain.proc / str(TOOL_PID) / "cgroup").write_text(f"0::{cgroup}\n")
                 self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
                     "the unit verify", str(ROWS[UNIT_SESSION].id), mac_job=job,
-                    session_id=str(ROWS[UNIT_SESSION].current_session)))
+                    session_id=str(ROWS[UNIT_SESSION].current_session), staff_id=str(ROWS[UNIT_SESSION].id)))
 
     def test_no_proof_is_refused(self) -> None:
         cases = {
@@ -1087,6 +1088,48 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertIn(following.episode, self.case.fixture.server.pinned_episodes, "the next run takes it")
         self.assertNotIn(waiting.episode, self.case.fixture.server.pinned_episodes)
 
+    def pin(self, run: wire.RunIdentity | wire.NoRun) -> list[wire.Reply]:
+        """verify.sh asks for the caller's pin at a verify call of the run (List 2602)."""
+        peer, other = socket.socketpair()
+        with peer, other:
+            return self.case.fixture.server.handle_request(wire.MachinePinRequest(uuid.uuid4().hex, run=run),
+                                                           service.Connection(peer))
+
+    def test_a_worker_permission_does_not_change_the_runs_of_the_other_workers_of_its_unit(self) -> None:
+        # L3152 (nate, I538): dwight's Mac permission for trace473 pinned the runs of impl8, a worker of the same unit.
+        unit = staff_row("unit", "startup", str(uuid.UUID(int=21)))
+        named, other = (replace(staff_row("worker", name, str(uuid.UUID(int=number))), parent=staff.ReportsTo(unit.id))
+                        for name, number in (("trace473", 22), ("impl8", 23)))
+        self.case.fixture.member_row = lambda reference: named if reference == "trace473" else None
+        _ = self.allow("trace473")
+        key = service.permission_key(str(unit.id), "mac")
+        self.assertEqual(self.case.fixture.server.machine_permissions[key].named_id, str(named.id),
+                         "the unit holds the permission for its named worker")
+        self.case.role_for(named_machines.NotProducer("the worker impl8", str(unit.id), staff_id=str(other.id)))
+        request, written = self.step()
+        self.assertEqual(self.pin(request.run), [wire.MachinePin("")])
+        self.assertNotIn("pinned", written)
+        self.assertNotIn(request.episode, self.case.fixture.server.pinned_episodes)
+        self.case.role_for(named_machines.NotProducer("the worker trace473", str(unit.id), staff_id=str(named.id)))
+        assert isinstance(request.run, wire.RunIdentity)
+        run = wire.RunIdentity(request.run.pid + 1, request.run.start_time)
+        self.assertEqual(self.pin(run), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        named_request, _ = self.step(run)
+        self.assertEqual(self.case.fixture.server.pinned_episodes.get(named_request.episode), key, "the named worker's run")
+
+    def test_a_run_in_line_at_the_grant_gets_no_pin_at_a_later_verify_call(self) -> None:
+        # L3152: verify.sh asks at each verify call, so a run that started before the grant asks after it.
+        self.as_showrunner()
+        waiting, _ = self.step()
+        _ = self.allow()
+        self.as_showrunner()
+        self.assertEqual(self.pin(waiting.run), [wire.MachinePin("")])
+        assert isinstance(waiting.run, wire.RunIdentity)
+        following = wire.RunIdentity(waiting.run.pid + 1, waiting.run.start_time)
+        self.assertEqual(self.pin(following), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(wire.NO_RUN), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")],
+                         "a call outside a run is not in line")
+
     def test_a_worker_holds_the_permission_of_its_unit(self) -> None:
         unit = staff.StaffId("unit-id")
         worker = replace(self.showrunner, id=staff.StaffId("worker-id"), kind="worker", parent=staff.ReportsTo(unit))
@@ -1231,11 +1274,11 @@ class OldPermissionLoadTests(unittest.TestCase):
         self.assertEqual(taken.until, granted)
         # The live f010 run took its permission more than 60 minutes ago.
         fixture.clock.advance(3600 + 60)
-        held = cast(Callable[[str, wire.PlacementRequest], tuple[str, wire.MachinePermission] | None],
+        held = cast(Callable[[str, str, wire.PlacementRequest], tuple[str, wire.MachinePermission] | None],
                     getattr(fixture.server, "_held_permission"))
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(held("f010-id", request), (f010, taken), "the live run keeps its pin")
-            self.assertIsNone(held("fastest-id", replace(request, run=wire.NO_RUN)), "an old unused permission ends")
+            self.assertEqual(held("f010-id", "", request), (f010, taken), "the live run keeps its pin")
+            self.assertIsNone(held("fastest-id", "", replace(request, run=wire.NO_RUN)), "an old unused permission ends")
         self.assertIn(f010, fixture.server.machine_permissions)
         self.assertNotIn(fastest, fixture.server.machine_permissions)
         fixture.restart()

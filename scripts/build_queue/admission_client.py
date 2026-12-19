@@ -1906,7 +1906,9 @@ def machine_pin() -> wire.MachinePin:
     A queue that does not answer at once has no permission to give; the queue pins a permitted run's steps anyway.
     """
     try:
-        reply = _query(wire.MachinePinRequest(uuid.uuid4().hex), wait_for_service=False)
+        # The run key lets the queue skip a permission that found this run in line (L3152).
+        run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
+        reply = _query(wire.MachinePinRequest(uuid.uuid4().hex, run=run), wait_for_service=False)
     except (OSError, wire.AdmissionUnavailable):
         return wire.MachinePin("")
     return reply if isinstance(reply, wire.MachinePin) else wire.MachinePin("")
