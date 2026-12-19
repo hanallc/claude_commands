@@ -472,25 +472,56 @@ nate Dec 17: no send ends failed; a duplicate is acceptable; no sender resends b
 3. The SendMessage summary is cut at Claude Code's limit (SEND_MESSAGE_SUMMARY_LIMIT, an external literal).
 4. Full tests (1163 modules) and full types pass on r8.
 
-## Phase resultmsg — worker results as ordinary messages (List 3034)  · status: brain closure repair in progress
-A parked worker is restored at run end and gets the result as one ordinary message. The special result path, the legacy wait classifier and the old turn-error notice chain are removed; the ordinary turn-end report carries a result-turn error to the director.
+## Phase resultmsg — worker results as ordinary messages (List 3034)  · status: done (postmaster-resultmsg-r5 fb16341a2a, main cd76d94359)
+The sender restores the parked pane and sends the result as one ordinary message.
+The sender preserves a visible Codex draft.
+The holder receives the result if the pane cannot resume or contains a draft.
+If cancellation occurs before receipt, the sender sends no result.
+The ordinary turn-end report tells the director about a result-turn error.
 
-## Phase l3057 — one waiting copy per message key (List 3057)  · status: in progress
-A keyed send gives "pending: one copy waits" when the same key has an undelivered copy for the same recipient.
+## Phase l3057 — one waiting copy per message key (List 3057)  · status: done (postmaster-keyonce-r4 5376b5afb8, main ce0467e462)
+Send checks the saved text, key and recipient.
+If all three match, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
+For an active send, a retry returns `PENDING` with exit 5.
+Changed text follows the queue, batch or pause rules.
+
+## Phase nofollow — missing recipients (List 3086)  · status: done (postmaster-nofollow-r3 f0c7a8f4d6, main fea6a875cd)
+Send retains the message body after confirmed absence and queues one notice.
+Send requires at least three absence checks over `session_batch_minutes`.
+An incomplete read resets the observation window.
+On the first retry, Send routes a stopped or closed worker's message to its director.
+Socket failures and notice retries have a copy limit.
+The peer confirms storage before the sender removes its local copy.
 
 ## Phase keptlog — kept sends reach their recipient (List 3100)  · status: done (on main defe1e602b)
-nate: no send ends failed; a second copy is acceptable; no sender sends again by hand. morty: a live recipient gets the message with no restart, at most 3 copies, no spin.
+Nate's original requirement allowed a second copy and prohibited failed sends and manual resends.
+Morty required delivery to a live recipient without a restart, with at most three copies and no continuous retries.
+On main, a send can still fail and require manual recovery.
 
-1. Cut 1 (postmaster-keptlog-r1 6525ade715, merge c6a6ee11ed): a kept message stays in the recipient queue and the kept line keeps its full body.
-2. Cut 2 (postmaster-relayreply-r4 5b32cfebce, merge e1c9ad5b07): a kept socket reply is delivered by a timer check with a retry deadline and a 15-minute limit. A reply from a sender with no notice address is never kept: send.py archives it and the send fails at once (send.py shared check reply_without_notice).
-3. Cut 3 (postmaster-keptlog-r5 320088eb67, merge defe1e602b): the kept-delivery worker and its copy limit.
-4. heldfds (postmaster-heldfds-r1 a570eba8b5, merge 4639448a85): gate runs pass a private environment copy without WAIT_HELD_FDS.
-
-Open minor points go to one later List item through morty.
+1. Cut 1 (postmaster-keptlog-r1 6525ade715, merge c6a6ee11ed) keeps the full message in the recipient queue and the `kept` log entry.
+   Send logs queue replacements and delivery outcomes with the full message.
+   A refused peer transfer preserves the local copy and reports its recovery path.
+2. Cut 2 (postmaster-relayreply-r4 5b32cfebce, merge e1c9ad5b07) covers socket replies.
+   The timer retries socket replies in both queues.
+   After three copies or 15 minutes, Send archives the reply, releases its key and requests a resend.
+   If the sender has no notice address, `reply_without_notice` in `send.py` identifies the reply.
+   Send archives it immediately and the send fails.
+3. Cut 3 (postmaster-keptlog-r5 320088eb67, merge defe1e602b) limits copies for the kept-delivery worker.
+   Send checks earlier receipts before another copy.
+   Refusals and incomplete checks preserve the producer group.
+   Complete misses count toward the limit.
+   Send archives exhausted groups and notifies their senders.
+   It logs a missing producer once per saved group.
+4. heldfds (postmaster-heldfds-r1 a570eba8b5, merge 4639448a85) covers gate notices.
+   Gate alert and time-limit notices use a private environment copy without `WAIT_HELD_FDS`.
 
 ## Phase wunconf — an unconfirmed worker prompt ends kept, not failed (List 3100)  · status: done (on main cdcabdd5b9)
-1. Cut (postmaster-wunconf-r1 af920054d1, main cdcabdd5b9): a worker prompt that send.py cannot confirm keeps one copy in the worker queue and logs "kept". The once-per-key claim stays accepted.
-2. The kept copy is delivered when the worker is next idle. After the copy limit (3) or the retry deadline, it goes to the director.
-3. A worker removed before the deadline (M1a) is fixed in phase noread cut A.
-
-Open minor points go to one later List item through morty.
+1. Cut (postmaster-wunconf-r1 af920054d1, main cdcabdd5b9) covers ordinary worker prompts.
+   If submission is uncertain, Send keeps one queue copy and logs `kept`.
+   Send preserves its once-per-key acceptance.
+2. Send retries when the worker is working, idle or done.
+   The first submission counts toward the default limit of three copies.
+   The default deadline is 15 minutes.
+   At the limit or deadline, Send attempts director handoff.
+3. M1a remains open on main.
+   A removed worker enters the missing-recipient recovery path before the deadline.
