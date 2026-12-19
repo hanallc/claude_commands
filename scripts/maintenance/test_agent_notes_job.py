@@ -18,6 +18,7 @@ from typing import cast, override
 from unittest.mock import ANY, patch
 
 from scripts.hooks import stop_failure
+from scripts.lib import main_publish
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import agent_notes_job as job
@@ -66,12 +67,16 @@ class JobTests(unittest.TestCase):
         with (patch.object(subprocess, "Popen", side_effect=launch) as child,
               patch.object(job, "run_part", side_effect=active) as run,
               redirect_stdout(io.StringIO()) as output):
-            with patch.object(sys, "platform", "darwin"):
+            notify("authentication_failed")
+            child.assert_not_called()
+            with (patch.object(sys, "platform", "darwin"),
+                  patch.object(main_publish, "forward", return_value=0) as forward):
                 notify("rate_limit")
-                child.assert_not_called()
+                child.assert_called_once()
+                forward.assert_called_once_with("maintenance/agent_notes_job.py", ["--refusals-if-idle"],
+                                                label="agent-notes", ssh_program="ssh")
+                run.assert_not_called()
             with patch.object(sys, "platform", "linux"):
-                notify("authentication_failed")
-                child.assert_not_called()
                 notify("rate_limit")
         run.assert_called_once_with(Part.REFUSALS, ANY, ANY)
         self.assertIn("another pass is running", output.getvalue())

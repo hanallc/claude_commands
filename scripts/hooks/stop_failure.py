@@ -9,8 +9,6 @@ from typing import cast
 
 
 def main() -> None:
-    if sys.platform == "darwin":
-        return
     match cast(object, json.load(sys.stdin)):
         case {"hook_event_name": "StopFailure", "error": "rate_limit"}:
             scripts = Path(__file__).resolve().parents[1]

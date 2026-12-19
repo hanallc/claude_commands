@@ -7,6 +7,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import os
 import re
 import signal
 import subprocess
@@ -299,6 +300,11 @@ def main() -> int:
         if args.part:
             return perform(Part(args.part))
         if args.refusals_if_idle:
+            if sys.platform == "darwin":
+                from scripts.lib import main_publish
+
+                return main_publish.forward("maintenance/agent_notes_job.py", ["--refusals-if-idle"],
+                                            label="agent-notes", ssh_program=os.environ.get("ZONE_SSH") or "ssh")
             results = [run_now(Part.REFUSALS, wait=False)]
         else:
             results = [run_now(Part(args.now))] if args.now else run_job()
