@@ -25,10 +25,17 @@ DIRENV = '''import json, os, sys
 from pathlib import Path
 with Path(os.environ["DIRENV_LOG"]).open("a") as stream:
     stream.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}) + "\\n")
+approval = Path(os.environ["DIRENV_APPROVAL"])
+envrc = next(folder / ".envrc" for folder in (Path.cwd(), *Path.cwd().parents) if (folder / ".envrc").is_file())
+identity = json.dumps([str(envrc), envrc.read_text()])
 if sys.argv[1] == "allow":
-    Path(os.environ["DIRENV_APPROVAL"]).touch()
+    approval.write_text(identity)
     raise SystemExit(0)
-if os.environ.get("DIRENV_DENY") and not Path(os.environ["DIRENV_APPROVAL"]).exists():
+allowed = approval.exists() and approval.read_text() == identity
+if sys.argv[1:] == ["status", "--json"]:
+    print(json.dumps({"state": {"foundRC": {"path": str(envrc), "allowed": 0 if allowed else 1}}}))
+    raise SystemExit(0)
+if os.environ.get("DIRENV_DENY") and not allowed:
     print("direnv: noise\\ndirenv: .envrc is blocked", file=sys.stderr)
     raise SystemExit(1)
 if os.environ.get("DIRENV_FAIL"):
@@ -102,6 +109,11 @@ class NixFixture(unittest.TestCase):
         return flake_shell_environment(directory)
 
     def direnv_calls(self) -> list[dict[str, object]]:
+        """Return the approval and export commands for the launch tests."""
+        return [call for call in self.direnv_commands() if call["args"] != ["status", "--json"]]
+
+    def direnv_commands(self) -> list[dict[str, object]]:
+        """Return every command, including read-only status checks."""
         path = Path(self.env["DIRENV_LOG"])
         if not path.exists():
             return []
