@@ -3959,7 +3959,8 @@ class SendTests(SendFixture):
             self.assertEqual(send.read_queue(send.queue_path(address)), [])
 
     def test_release_worker_finishes_the_drain_before_it_exits_at_the_limit(self) -> None:
-        _ = write_config_fixture(self.root / "config/send.conf", "# whole: 1..\nrelease_worker_max_seconds=7")
+        _ = write_config_fixture(self.root / "config/send.conf",
+                                 "# whole: 1..\nrelease_worker_max_seconds=7\nsession_batch_minutes=15")
         folder = review_hold.release_inbox()
         first = self.staff_rows["recipient"].id
         second = staff.StaffId("next")
@@ -3970,7 +3971,7 @@ class SendTests(SendFixture):
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         request, payload = review_hold.release_request(review_hold.kept_command(second))
         write_text_atomic(request, payload)
-        pending, later = review_hold.release_request(review_hold.kept_command(third))
+        pending, _ = review_hold.release_request(review_hold.kept_command(third))
         elapsed = 0.0
 
         def finish_request(identity: staff.StaffId) -> int:
@@ -3978,8 +3979,11 @@ class SendTests(SendFixture):
             if identity == first:
                 elapsed = 7.0
                 return send.EXIT["failed"]
-            self.assertEqual(identity, second)
-            write_text_atomic(pending, later)
+            if identity == second:
+                review_hold.start_kept_delivery(third)
+                self.assertTrue(pending.exists())
+            else:
+                self.assertEqual(identity, third)
             return 0
 
         with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at),
@@ -3990,20 +3994,54 @@ class SendTests(SendFixture):
             with (mock.patch.object(send, "deliver_kept", side_effect=finish_request) as deliver,
                   mock.patch.object(subprocess, "Popen") as launch):
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
-            self.assertEqual(deliver.call_args_list, [mock.call(first), mock.call(second)])
+            self.assertEqual(deliver.call_args_list, [mock.call(first), mock.call(second), mock.call(third)])
             launch.assert_not_called()
             select.assert_not_called()
             self.assertFalse(request.exists())
-            self.assertTrue(pending.exists())
+            self.assertFalse(pending.exists())
             arm.assert_called_once_with(first, at.timestamp() + 60)
             arm.reset_mock()
             with ((folder / "owner").open("a") as fresh,
                   mock.patch.object(send, "deliver_kept", return_value=0) as deliver):
                 fcntl.flock(fresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertEqual(send.run_release_worker(folder, fresh.fileno()), 0)
-            deliver.assert_called_once_with(third)
+            deliver.assert_not_called()
             arm.assert_called_once_with(first, at.timestamp() + 60)
-            self.assertFalse(pending.exists())
+
+    def test_release_worker_keeps_the_retry_after_expiry_when_the_timer_fails(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf",
+                                 "# whole: 1..\nrelease_worker_max_seconds=7\nsession_batch_minutes=15")
+        folder = review_hold.release_inbox()
+        identity = self.staff_rows["recipient"].id
+        at = send.now()
+        request, payload = review_hold.release_request(review_hold.kept_command(identity))
+        write_text_atomic(request, payload)
+        elapsed = 0.0
+
+        def deliver_once(member: staff.StaffId) -> int:
+            nonlocal elapsed
+            self.assertEqual(member, identity)
+            if not elapsed:
+                elapsed = 7.0
+                return send.EXIT["failed"]
+            return 0
+
+        def reach_deadline(timeout: float) -> list[object]:
+            self.assertEqual(timeout, 60.0)
+            clock.return_value = at + timedelta(seconds=60)
+            return []
+
+        with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(review_hold, "arm_kept_timer", return_value=False) as arm,
+              mock.patch.object(send, "deliver_kept", side_effect=deliver_once) as deliver,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=reach_deadline) as select):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        arm.assert_called_once_with(identity, at.timestamp() + 60)
+        select.assert_called_once()
+        self.assertEqual(deliver.call_count, 2)
+        self.assertFalse(review_hold.kept_marker(identity).with_suffix(".retry").exists())
 
     def test_busy_timer_fires_and_sends_one_copy(self) -> None:
         self.session("recipient", "Recipient")

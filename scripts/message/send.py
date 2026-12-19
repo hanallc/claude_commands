@@ -12796,14 +12796,12 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
                     # Use the inbox timer if the system timer service is unavailable.
                     due = min(deadline, due if due is not None else math.inf)
             timeout = idle_seconds if due is None else max(0.0, due - now().timestamp())
-            remaining = until - time.monotonic()
+            # The worker owns each retry until a system timer accepts it.
+            remaining = math.inf if retries else until - time.monotonic()
             if remaining > 0 and selector.select(min(timeout, remaining)):
                 _ = os.read(wake.fileno(), 65536)
                 continue
-            if time.monotonic() >= until:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-                return 0
-            if due is not None:
+            if due is not None and (retries or time.monotonic() < until):
                 for identity, deadline in tuple(retries.items()):
                     if deadline <= now().timestamp():
                         release_kept(identity, retries)
