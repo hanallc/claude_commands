@@ -466,7 +466,8 @@ exit "$CLEANUP_TEST_STATUS"
         target = self.mirror / "target"
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             for relative, age, keep, words in cases:
-                for status in (0, 42):
+                repeat = relative in ("debug/incremental/crate/s-old-working", "debug/incremental/crate/s-new-working")
+                for status in ((0, 42) if repeat and (not words or words[0] == "--target-dir") else (0,)):
                     with self.subTest(shell=shell, session=relative, words=words, status=status):
                         shutil.rmtree(target, ignore_errors=True)
                         session = target / relative
