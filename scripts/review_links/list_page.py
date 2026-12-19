@@ -3526,8 +3526,15 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
     replies = unread_item_replies(item, changes)
-    reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, item)
-                              if review_detail_keys(item, change_keys=changes.keys) else {})
+    reviews: ReviewRecords = {}
+    if review_detail_keys(item, change_keys=changes.keys):
+        # Only matching records need handoff checks. Keep the published copies when available.
+        selected = review_page.resolve_list_reviews(
+            {} if review_records is LinkedReviewRead.FROM_DISK else review_records,
+            review_page.ListReviewKeys.for_items((item,)), members=names.members,
+            mode=review_page.ListReviewReadMode.FILL_MISSING,
+            read=lambda keys: read_linked_reviews(root, members=names.members, keys=keys))
+        reviews = {review_page.review_key(key): value for key, value in selected.items()}
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
                   else list_question_delivery.QuestionAttention())
