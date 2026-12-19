@@ -14,6 +14,7 @@ import runpy
 import subprocess
 import shlex
 import sys
+import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +27,7 @@ from threading import Event
 from typing import final, TextIO, cast
 from unittest import mock
 from scripts.adhoc_review import migrate_legacy
-from scripts.lib import file_lock
+from scripts.lib import file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.stop_injection_test_support import stop_in_child
 from scripts.message import review_hold, send
@@ -1417,7 +1418,7 @@ class SendTests(SendFixture):
                     errors = io.StringIO()
                     with redirect_stderr(errors):
                         result = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello", "--key", key]))
-                    self.assertEqual(result.outcome, "kept", result.detail)
+                    self.assertEqual(result.outcome, "refused", result.detail)
                     self.assertIn(target, errors.getvalue())
                     self.assertEqual(self.relayed, before)
                     result = send.send(local_options(["--to", "session:free-session", "--text", "hello", "--key", key]))
@@ -2781,6 +2782,33 @@ class SendTests(SendFixture):
         self.assertIn("Newer report.", self.batch_text(newer))
         self.assertEqual(review_hold.reservation_snapshot(key).reservations, ())
 
+    def test_urgent_release_continues_past_two_pending_receipts(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        for text in ("First.", "Second."):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("job", at.timestamp(), text), urgent=False)
+            pending = review_hold.reservation_snapshot(key).reservations
+            _ = review_hold.reserve_producer_batch(key, at.timestamp(), force=True, attempted={item.receipt for item in pending})
+        urgent = review_hold.ReviewMessage("job", at.timestamp(), review_hold.URGENT_PREFIX + "Now.")
+        _ = review_hold.keep_producer_message(key, urgent, urgent=True)
+        blocked = send.ProducerRelayPending("pending", "receipt incomplete")
+        with mock.patch.object(send, "send", side_effect=[blocked, blocked, send.Result("sent", "accepted")]) as deliver:
+            self.assertEqual(send.release_producer_batch(key, urgent_id=urgent.message_id).outcome, "sent")
+        self.assertEqual(deliver.call_count, 3)
+        self.assertIn("Now.", deliver.call_args.args[0].text)
+        self.assertEqual(len(review_hold.reservation_snapshot(key).reservations), 2)
+
+    def test_expired_reservation_timer_has_no_known_retry_time(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Blocked.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with mock.patch.object(send, "now", return_value=at + timedelta(days=1)):
+            send.log_busy_reservations(key, "Renewal failed.")
+        row, = [entry for entry in self.log() if entry.get("batch_receipt") == batch.receipt]
+        self.assertIsNone(row["next_retry"])
+
     def test_a_blocked_receipt_allows_the_next_ready_batch_in_the_same_release(self) -> None:
         at = self.producer_batch()
         key = review_hold.BatchRecipientKey("recipient")
@@ -2820,25 +2848,190 @@ class SendTests(SendFixture):
                 receipts.append(batch.receipt)
                 with send.key_states() as states:
                     states[batch.receipt] = {"last": {}, "producer_receipts": [
-                        {"session": "recipient", "text": text}, {"session": "recipient", "text": text}]}
+                        {"session": text, "text": text}, {"session": text, "text": text}]}
+        scans: list[str] = []
         elapsed = 0.0
         interval = review_hold.batch_retry_seconds()
 
         def slow_lookup(session: str) -> list[Path]:
             nonlocal elapsed
-            self.assertEqual(session, "recipient")
-            elapsed += interval / 2
+            scans.append(session)
+            elapsed += operation_deadline.remaining()
             return []
 
         with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)),
-              mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
               mock.patch.object(sessions, "transcript_locations", side_effect=slow_lookup)):
             self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        self.assertEqual(scans, ["First wait."] * 2 + ["Second wait."] * 2)
         self.assertEqual(elapsed, interval)
         delivered, = self.relayed
         self.assertIn("Ready report.", self.batch_text(delivered))
         self.assertEqual([row["batch_receipt"] for row in self.log() if row.get("batch_receipt")], receipts)
         self.assertEqual([item.receipt for item in review_hold.reservation_snapshot(key).reservations], receipts)
+
+    def test_slow_delivery_and_first_scan_leave_time_for_a_confirmed_second_receipt(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        receipts: list[str] = []
+        for text in ("Slow delivery.", "Confirmed report."):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), text),
+                                                  urgent=False)
+            batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True, attempted=receipts)
+            assert isinstance(batch, review_hold.ReservedMessageBatch)
+            receipts.append(batch.receipt)
+        with send.key_states() as states:
+            states[receipts[1]] = {"last": {}, "producer_receipts": [
+                {"session": "slow", "text": "Report."}, {"session": "confirmed", "text": "Report."}]}
+        elapsed = 0.0
+        interval = review_hold.batch_retry_seconds()
+        original = send.send
+
+        def deliver(options: send.Options) -> send.Result:
+            nonlocal elapsed
+            if options.key == receipts[0]:
+                elapsed += operation_deadline.remaining()
+                self.assertEqual(elapsed, interval / 2)
+                raise TimeoutError
+            return original(options)
+
+        def scan(receipt: send.RelayTranscriptReceipt, *, producer: bool) -> bool | None:
+            nonlocal elapsed
+            self.assertTrue(producer)
+            available = operation_deadline.remaining()
+            if receipt["session"] == "slow":
+                elapsed += available
+                return None
+            self.assertGreater(available, 0)
+            return True
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              send.recipient_release_budget(), mock.patch.object(send, "send", side_effect=deliver),
+              mock.patch.object(send, "relay_transcript_received", side_effect=scan)):
+            self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertEqual([item.receipt for item in review_hold.reservation_snapshot(key).reservations], receipts[:1])
+        self.assertEqual(self.relayed, [])
+
+    def test_archive_notice_waits_for_a_missing_owner(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        message = review_hold.ReviewMessage("fixture", at.timestamp(), "Report.")
+        batch = review_hold.ReservedMessageBatch("group", (message,))
+        archive = review_hold.uncertain_batch_log(key.state_path)
+        pending = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        with (mock.patch.object(review_hold, "request_kept_delivery") as wake,
+              mock.patch.object(staff, "duty_holder", return_value=staff.NoDutyHolder()), redirect_stderr(io.StringIO())):
+            send.report_archived_producer_batch(key, batch, message.text)
+            wake.assert_called_once_with(send.PENDING_READER)
+        notice, = send.read_queue(pending)
+        self.assertIn(str(archive), notice["text"])
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        with mock.patch.object(review_hold, "request_kept_delivery"):
+            self.assertEqual(send.deliver_kept(send.PENDING_READER), 0)
+        self.assertFalse(send.read_queue(pending))
+        self.assertIn(str(archive), send.pending("staff:owner"))
+
+    def test_incomplete_receipt_archives_once_and_notifies_the_reader_without_another_copy(self) -> None:
+        at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "receipt_scan_max_seconds=90")
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        key = review_hold.BatchRecipientKey("recipient")
+        message = review_hold.ReviewMessage("fixture", at.timestamp(), "Unconfirmed report.")
+        _ = review_hold.keep_producer_message(key, message, urgent=False)
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[batch.receipt] = {"last": {}, "producer_receipts": [{"session": "recipient", "text": message.text}]}
+        archive = review_hold.uncertain_batch_log(key.state_path)
+        with (mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "relay_transcript_received", return_value=None),
+              mock.patch.object(review_hold, "request_kept_delivery") as wake):
+            for seconds in (0, 89):
+                clock.return_value = at + timedelta(seconds=seconds)
+                self.assertIsInstance(send.release_producer_batch(key), send.ProducerReceiptIncomplete)
+                self.assertEqual(review_hold.reserved_batch(key), batch)
+                self.assertFalse(archive.exists())
+                wake.assert_not_called()
+            clock.return_value = at + timedelta(seconds=90)
+            self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+            self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+            wake.assert_called_once_with("owner")
+        self.assertEqual(self.relayed, [])
+        record, = archive.read_text().splitlines()
+        self.assertIn(message.text, record)
+        notice, = send.read_queue(send.queue_path("staff:owner"))
+        self.assertIn(str(archive), notice["text"])
+
+    def test_unknown_codex_receipt_leaves_time_for_an_earlier_producer_confirmation(self) -> None:
+        self.check_unknown_codex_receipt(pending=False)
+
+    def test_unknown_codex_receipt_leaves_time_for_a_pending_relay_confirmation(self) -> None:
+        self.check_unknown_codex_receipt(pending=True)
+
+    def check_unknown_codex_receipt(self, *, pending: bool) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Check both sources.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        earlier: send.RelayTranscriptReceipt = {"session": "earlier", "text": "Report"}
+        state: send.KeyState = {"last": {}, "codex_batch_pane": {"thread": "recipient", "text": "Report"}}
+        if pending:
+            claim = send.RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id="f" * 32,
+                                                    owner_pid=1, owner_start="1", transcript_receipt=earlier)
+            state["pending"] = {"session:earlier": {"started": at.isoformat(), "limit_seconds": 30,
+                                                    "once_per_key": True, "postmaster": claim}}
+        else:
+            state["producer_receipts"] = [earlier]
+        with send.key_states() as states:
+            states[batch.receipt] = state
+        elapsed = 0.0
+
+        def slow_pane(_target: object) -> codex_daemon.BatchReceipt:
+            nonlocal elapsed
+            elapsed += operation_deadline.remaining()
+            raise TimeoutError
+
+        def scan(receipt: send.RelayTranscriptReceipt, *, producer: bool) -> bool:
+            self.assertTrue(producer)
+            self.assertEqual(receipt["session"], "earlier")
+            self.assertGreater(operation_deadline.remaining(), 0)
+            return confirmed
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(send, "codex_batch_pane_received", side_effect=slow_pane),
+              mock.patch.object(send, "relay_transcript_received", side_effect=scan) as checked):
+            confirmed = False
+            self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            confirmed = True
+            self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+            self.assertEqual(checked.call_count, 2)
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
+        self.assertEqual(self.relayed, [])
+
+    def test_codex_receipt_at_the_scan_limit_prevents_archive_and_resend(self) -> None:
+        at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "receipt_scan_max_seconds=90")
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Check the pane.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[batch.receipt] = {"last": {}, "codex_batch_pane": {"thread": "recipient", "text": "Report"}}
+        with mock.patch.object(send, "codex_batch_pane_received", side_effect=[
+                codex_daemon.BatchReceipt.UNKNOWN, codex_daemon.BatchReceipt.RECEIVED]):
+            self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+            saved = review_hold.reserved_batch(key)
+            assert isinstance(saved, review_hold.ReservedMessageBatch)
+            self.assertEqual(saved.scan_started, at.timestamp())
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=90)):
+                self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
+        self.assertEqual(self.relayed, [])
 
     def test_codex_queue_gets_only_the_time_left_after_the_pane_scan(self) -> None:
         at = self.producer_batch()
@@ -2865,7 +3058,7 @@ class SendTests(SendFixture):
             elapsed += timeout
             return codex_daemon.BatchReceipt.UNKNOWN
 
-        with (mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
               mock.patch.object(send, "codex_batch_pane_received", side_effect=slow_pane),
               mock.patch.object(codex_daemon, "batch_received", side_effect=check_queue)):
             self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
@@ -2874,8 +3067,6 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_codex_discovery_shares_the_pane_deadline_without_a_saved_socket(self) -> None:
-        from scripts.lib import operation_deadline
-
         interval = review_hold.batch_retry_seconds()
         elapsed = 0.0
         state: send.KeyState = {
@@ -2894,7 +3085,7 @@ class SendTests(SendFixture):
             elapsed += seconds
             return []
 
-        with (mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
               mock.patch.object(send, "codex_batch_pane_received", side_effect=slow_pane),
               mock.patch.dict(os.environ, {"ROSTER_CODEX_SOCKET": "/fixture/daemon"}),
               mock.patch.object(codex_daemon, "loaded_sessions", side_effect=discover),
@@ -2921,6 +3112,271 @@ class SendTests(SendFixture):
         row, = [entry for entry in self.log() if entry.get("batch_receipt") == batch.receipt]
         self.assertEqual(row["next_retry"], (fired + timedelta(seconds=review_hold.batch_retry_seconds())).isoformat())
         self.assertEqual(row["detail"], "busy")
+
+    def test_inbox_wait_and_budget_cover_each_recipient(self) -> None:
+        folder = review_hold.release_inbox()
+        limit = review_hold.batch_retry_seconds()
+        for index, identity in enumerate(("slow", "slow", "next")):
+            path = folder / f"{index}.json"
+            args = ["release-producer-batch", identity]
+            if index == 1:
+                args.append("second-timer")
+            write_text_atomic(path, json.dumps(args))
+            os.utime(path, (100 + index, 100 + index))
+        elapsed = 0.0
+        budgets: list[tuple[str, float]] = []
+
+        def release(key: review_hold.BatchRecipientKey, **_options: object) -> send.Result:
+            nonlocal elapsed
+            budgets.append((key.value, operation_deadline.remaining()))
+            if key.value == "slow":
+                elapsed += limit
+                operation_deadline.check()
+            return send.Result("sent", "Delivered.")
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(time, "time_ns", side_effect=lambda: int((103 + elapsed) * 1e9)),
+              mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
+              mock.patch.object(send, "release_batch_from_timer") as second,
+              mock.patch.object(send, "release_producer_batch", side_effect=release)):
+            deferred: dict[Path, send.DeferredRelease] = {}
+            _ = send.drain_release_requests(folder, deferred=deferred)
+            second.assert_not_called()
+        self.assertEqual(set(deferred), {folder / "0.json", folder / "1.json"})
+        self.assertTrue(all(path.exists() for path in deferred))
+        self.assertEqual(budgets, [("slow", limit), ("next", limit)])
+        rows = [(row["to"], row["wait_seconds"]) for row in self.log() if row["summary"] == "Release inbox wait"]
+        self.assertEqual(rows, [("slow", 3), ("next", limit + 1)])
+
+    def test_locked_timer_renewal_preserves_the_request_and_releases_the_next_recipient(self) -> None:
+        folder = review_hold.release_inbox()
+        key = review_hold.BatchRecipientKey("slow")
+        request = folder / "slow.json"
+        payload = json.dumps(["release-producer-batch", key.value, "timer"])
+        write_text_atomic(request, payload)
+        os.utime(request, (100, 100))
+        write_text_atomic(folder / "next.json", json.dumps(["deliver-kept", "next"]))
+        lock = key.state_path.with_suffix(".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        deferred: dict[Path, send.DeferredRelease] = {}
+        with (mock.patch.object(send, "release_batch_from_timer", return_value=send.Result("skipped", "done")) as batch,
+              mock.patch.object(send, "deliver_kept", return_value=0) as deliver,
+              mock.patch.object(time, "monotonic", return_value=0) as clock):
+            with file_lock.exclusive(lock):
+                _ = send.drain_release_requests(folder, deferred=deferred)
+                deliver.assert_called_once_with("next")
+                self.assertEqual(request.read_text(), payload)
+                _ = send.drain_release_requests(folder, deferred=deferred)
+                batch.assert_called_once()
+            clock.return_value = review_hold.batch_retry_seconds()
+            _ = send.drain_release_requests(folder, deferred=deferred)
+            self.assertEqual(batch.call_count, 2)
+            self.assertFalse(request.exists())
+
+    def test_replacement_wakes_a_deferred_recipient_before_the_retry_deadline(self) -> None:
+        folder = review_hold.release_inbox()
+        request = folder / "slow.json"
+        payload = json.dumps(["release-producer-batch", "slow"])
+        write_text_atomic(request, payload)
+        deferred: dict[Path, send.DeferredRelease] = {}
+        with (mock.patch.object(time, "monotonic", return_value=0),
+              mock.patch.object(send, "release_producer_batch", side_effect=[TimeoutError(), send.Result("sent", "ok")]) as batch):
+            _ = send.drain_release_requests(folder, deferred=deferred)
+            self.assertIn(request, deferred)
+            write_text_atomic(request, payload)
+            _ = send.drain_release_requests(folder, deferred=deferred)
+            self.assertEqual(batch.call_count, 2)
+        self.assertFalse(request.exists())
+        self.assertFalse(deferred)
+
+    def test_worker_launch_retries_a_temporary_process_error_under_the_same_lock(self) -> None:
+        folder = review_hold.release_inbox()
+        with (mock.patch.object(subprocess, "Popen", side_effect=[OSError("process unavailable"), None]) as launch,
+              redirect_stderr(io.StringIO())):
+            review_hold.start_kept_delivery(staff.StaffId("recipient"))
+        first, second = launch.call_args_list
+        self.assertEqual(first, second)
+        self.assertTrue(list(folder.glob("*.json")))
+        self.assertIn("process unavailable", str(self.log()[-1]["detail"]))
+
+    def test_rejected_timer_and_scope_leave_a_worker_with_the_inbox_lock(self) -> None:
+        from scripts.lib import process_stop
+
+        _ = self.producer_batch()
+        folder = review_hold.release_inbox()
+        rejected = [sys.executable, "-c", "raise SystemExit(1)"]
+        with (mock.patch.object(process_stop, "own_scope_prefix", return_value=rejected),
+              mock.patch.object(review_hold, "_launch_timer", return_value=False),
+              mock.patch.object(subprocess, "Popen") as launch):
+            _ = review_hold.keep_producer_message(review_hold.BatchRecipientKey("recipient"),
+                                                  review_hold.ReviewMessage("job", send.now().timestamp(), "Report."),
+                                                  urgent=False)
+        launch.assert_called_once()
+        command = launch.call_args.args[0]
+        self.assertEqual(command, [sys.executable, str(Path(send.__file__).resolve()), "release-worker", "start",
+                                   "release-producer-batch", "recipient", ""])
+        request, = folder.glob("*.json")
+        with (mock.patch.object(process_stop, "own_scope_prefix", return_value=rejected),
+              mock.patch.object(os, "fstat", return_value=(folder / "owner").stat()),
+              mock.patch.object(fcntl, "flock"), mock.patch.object(os, "dup2"), mock.patch.object(os, "execv") as fallback):
+            self.assertEqual(send.release_entry(command[2:]), 0)
+            fallback.assert_called_once_with(sys.executable, [*command[:2], *command[4:]])
+        self.assertTrue(request.exists())
+        _ = send.drain_release_requests(folder)
+        self.assertFalse(request.exists())
+        self.assertEqual(len(FakeProducerTimers(self.root).active_callbacks()), 1)
+
+    def test_failed_timer_joins_a_kept_worker_even_when_the_manager_rejects_its_scope(self) -> None:
+        from scripts.lib import process_stop
+
+        _ = self.producer_batch()
+        folder = review_hold.release_inbox()
+        rejected = [sys.executable, "-c", "raise SystemExit(1)"]
+
+        def join_worker(command: list[str], *, stdin: int, **_kwargs: object) -> None:
+            self.assertEqual(command[2:], ["release-worker", "start", "deliver-kept", "other"])
+            self.assertTrue(os.path.samestat(os.fstat(stdin), (folder / "owner").stat()))
+            _ = review_hold.keep_producer_message(review_hold.BatchRecipientKey("recipient"),
+                                                  review_hold.ReviewMessage("job", send.now().timestamp(), "Report."),
+                                                  urgent=False)
+
+        with (mock.patch.object(process_stop, "own_scope_prefix", return_value=rejected),
+              mock.patch.object(review_hold, "_launch_timer", return_value=False),
+              mock.patch.object(subprocess, "Popen", side_effect=join_worker) as launch):
+            review_hold.start_kept_delivery(staff.StaffId("other"))
+        launch.assert_called_once()
+        self.assertEqual(len(list(folder.glob("*.json"))), 2)
+        with ((folder / "owner").open("a") as lock,
+              mock.patch.object(process_stop, "own_scope_prefix", return_value=rejected),
+              mock.patch.object(os, "dup2"), mock.patch.object(os, "execv") as fallback):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            send.hand_over_release_worker(lock.fileno(), startup=("deliver-kept", "other"))
+            self.assertEqual(fallback.call_args.args[1][-2:], ["deliver-kept", "other"])
+            with mock.patch.object(send, "release_kept") as release:
+                _ = send.drain_release_requests(folder)
+                release.assert_called_once()
+        self.assertFalse(list(folder.glob("*.json")))
+        self.assertEqual(len(FakeProducerTimers(self.root).active_callbacks()), 1)
+
+    def test_unsaved_timer_stops_before_the_worker_retries(self) -> None:
+        _ = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        with (mock.patch.object(review_hold, "_write_state", side_effect=[OSError("cannot save"), None]),
+              mock.patch.object(review_hold, "_start_release") as launch, redirect_stderr(io.StringIO())):
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("job", send.now().timestamp(), "Report."),
+                                                  urgent=False)
+        launch.assert_called_once()
+        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+
+    def test_failed_producer_timer_logs_and_retries_without_another_send(self) -> None:
+        _ = self.producer_batch()
+        folder = review_hold.release_inbox()
+        refusal = self.root / "refuse-producer-timer"
+        refusal.touch()
+        with (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.send_producer("Keep this report.").outcome, "kept")
+            row, = [item for item in self.log() if item["summary"] == "Batch timer failure"]
+            self.assertEqual(row["to"], "recipient")
+            request, = folder.glob("*.json")
+            deferred: dict[Path, send.DeferredRelease] = {}
+            _ = send.drain_release_requests(folder, deferred=deferred)
+            self.assertTrue(request.exists())
+            with mock.patch.object(send, "release_inbox_batch") as retry:
+                _ = send.drain_release_requests(folder, deferred=deferred)
+                retry.assert_not_called()
+            refusal.unlink()
+            with mock.patch.object(time, "monotonic", return_value=deferred[request].deadline):
+                _ = send.drain_release_requests(folder, deferred=deferred)
+        self.assertFalse(request.exists())
+        self.assertEqual(len(FakeProducerTimers(self.root).active_callbacks()), 1)
+        self.assertEqual(self.relayed, [])
+
+    def test_open_director_timer_cannot_hide_a_failed_reservation_timer(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[batch.receipt] = {"last": {}, "once_delivery_interrupted": True}
+        timers = FakeProducerTimers(self.root)
+        retry, = timers.active_callbacks()
+        self.assertEqual(self.send_director("Later report.").outcome, "kept")
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        timers.stop(retry)
+        later, = timers.active_callbacks()
+        self.assertIn(key, review_hold.batches_without_timers())
+        with (mock.patch.object(review_hold, "_launch_timer", return_value=False),
+              mock.patch.object(review_hold, "_start_release") as wake):
+            with self.assertRaises(TimeoutError):
+                review_hold.renew_release_timer(key)
+            wake.assert_called_once()
+        self.assertEqual(timers.active_callbacks(), [later])
+        review_hold.renew_release_timer(key)
+        self.assertNotIn(key, review_hold.batches_without_timers())
+
+    def test_busy_release_without_a_unit_restores_the_stopped_timer(self) -> None:
+        _ = self.producer_batch()
+        self.assertEqual(self.send_producer("Retry this report.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        timer, = timers.active_callbacks()
+        timers.stop(timer)
+        folder = review_hold.release_inbox()
+        write_text_atomic(folder / "busy.json", json.dumps(["release-producer-batch", "recipient"]))
+        with mock.patch.object(send, "try_producer_batch", side_effect=review_hold.DirectorReleaseLockBusy("busy")):
+            refusal = self.root / "refuse-producer-timer"
+            refusal.touch()
+            _ = send.drain_release_requests(folder)
+            self.assertTrue((folder / "busy.json").exists())
+            refusal.unlink()
+            _ = send.drain_release_requests(folder)
+            self.assertFalse((folder / "busy.json").exists())
+        replacement, = timers.active_callbacks()
+        self.assertNotEqual(replacement.unit, timer.unit)
+        self.assertEqual(self.relayed, [])
+
+    def test_startup_logs_the_wait_for_a_kept_request(self) -> None:
+        identity = self.staff_rows["recipient"].id
+        owner = send.staff_queue_key(identity)
+        send.enqueue(send.Message(owner, "fixture", "", "Report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        request, payload = review_hold.release_request(review_hold.kept_command(identity))
+        write_text_atomic(request, payload)
+        os.utime(request, (100, 100))
+        with (mock.patch.object(time, "time_ns", return_value=103_000_000_000),
+              mock.patch.object(send, "deliver_kept", return_value=0)):
+            _ = send.release_waiting_batches({})
+        row, = [row for row in self.log() if row["summary"] == "Release inbox wait"]
+        self.assertEqual((row["to"], row["wait_seconds"]), (identity, 3))
+        self.assertIn(request.name, str(row["detail"]))
+        self.assertFalse(request.exists())
+
+    def test_one_recipient_cannot_start_another_batch_after_its_budget(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Older report.").outcome, "kept")
+        _ = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), "Newer report."),
+                                              urgent=False)
+        folder = review_hold.release_inbox()
+        write_text_atomic(folder / "slow.json", json.dumps(["release-producer-batch", key.value]))
+        limit = review_hold.batch_retry_seconds()
+
+        def deliver(options: send.Options) -> send.Result:
+            self.assertLessEqual(options.timeout, limit)
+            clock.return_value += limit
+            return send.Result("sent", "Delivered.")
+
+        with (mock.patch.object(time, "monotonic", return_value=0) as clock,
+              mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)),
+              mock.patch.object(send, "send", side_effect=deliver) as attempt):
+            _ = send.drain_release_requests(folder)
+            attempt.assert_called_once()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        delivered, = self.relayed
+        self.assertIn("Newer report.", self.batch_text(delivered))
 
     def test_busy_worker_logs_each_reservation_and_keeps_it_for_retry(self) -> None:
         at = self.producer_batch()

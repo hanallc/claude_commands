@@ -56,7 +56,7 @@ from scripts.build_hold.shared_state_defaults import (
 from scripts.build_targets.target_config import ConfigError, SshTarget, configured_hold_target
 
 from scripts.message import session_send
-from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
+from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT, ConfirmedSendOutcome, send_outcome
 from scripts.production import hold_words
 
 if TYPE_CHECKING:
@@ -1804,7 +1804,8 @@ def send_release_to(entries: Sequence[ReleaseEntry], address: str, notice: str) 
         return ReleaseSendFailed(str(error))
     if result.returncode == 0:
         return ReleaseDelivered()
-    if result.returncode == 1:
+    outcome = send_outcome(result.returncode, result.stdout)
+    if isinstance(outcome, ConfirmedSendOutcome) and outcome.header.outcome == "queued":
         return ReleaseQueued()
     if options and result.returncode == SEND_CLOSED_EXIT:
         return ReleaseWorkerClosed()

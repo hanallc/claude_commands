@@ -25,7 +25,7 @@ from scripts.lib import conf, module_budget, process_group, process_start, proce
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.message import darwin_test_processes
+from scripts.message import darwin_test_processes, send
 from scripts.message.process_test_support import OWNERS, direct_children, fixture_descendant_programs
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -247,6 +247,11 @@ sleep() { exit 2; }
                 self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"] == "finished")
                 record = detached_run_record.read_detached_record(path)
                 self.assertEqual((record["status"], record.get("exit_code")), ("finished", 23))
+                with patch.object(send, "STATE", root / "state/message"):
+                    queued, = send.read_queue(send.queue_path(send.staff_queue_key(staff.StaffId("fixture"))))
+                self.assertTrue(send.active_kept(queued))
+                self.assertEqual(queued["key"], "detached-run:" + record["run_id"])
+                self.assertIn("FAIL (exit 23)", queued["text"])
                 self.assertNotIn("delivered_at", record)
                 self.assertIn("private output", path.with_suffix(".log").read_text())
 
