@@ -1533,19 +1533,8 @@ class ReviewBaseline(NamedTuple):
     tests: list[list[str]]
 
 
-class HandoffBaseline(NamedTuple):
-    snapshot: Path
-    checkpoint: str
-    environment: dict[str, str]
-    merge: str
-    tests: list[list[str]]
-    notice: list[list[str]]
-    log: str
-
-
 class CheckpointRerunFixture(MergeCheckpointFixture):
     review_baseline: ClassVar[ReviewBaseline | None] = None
-    handoff_baseline: ClassVar[HandoffBaseline | None] = None
 
     def review_checkpoint(self, *changes: str, unit: str = "alpha") -> tuple[Path, str]:
         review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
@@ -1663,24 +1652,17 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
 
     def assert_handoff_promotion_recovered(self, failed_promotion: bool) -> None:
         self.promotions = str(self.promote)
-        cls = type(self)
-        baseline = cls.handoff_baseline
-        if baseline is None:
-            self.production_doc()
-            _ = self.child_production()
-            checkpoint = self.checkpoint()
-            self.freeze_merge_date()
-            snapshot = self.save_fixture("handoff")
-            uninterrupted = self.run_handoff(checkpoint)
-            self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
-            baseline = HandoffBaseline(snapshot, checkpoint, self.env.copy(), self.git("rev-parse", "HEAD"),
-                                       self.events("checkpoint-test"), self.events("send.py"),
-                                       self.log.read_text().split(": ", 1)[1])
-            cls.handoff_baseline = baseline
-            cls.addClassCleanup(setattr, cls, "handoff_baseline", None)
-        snapshot, checkpoint, environment, merge, expected_tests, expected_notice, expected_log = baseline
+        self.production_doc()
+        _ = self.child_production()
+        checkpoint = self.checkpoint()
+        snapshot = self.save_case()
+        uninterrupted = self.run_handoff(checkpoint)
+        self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
+        merge = self.git("rev-parse", "HEAD")
+        expected_tests = self.events("checkpoint-test")
+        expected_notice = self.events("send.py")
+        expected_log = self.log.read_text().split(": ", 1)[1]
         self.restore_case(snapshot)
-        self.env.update(environment)
         if failed_promotion:
             with patch.object(merge_checkpoint, "promote", side_effect=checkpoint_gate.Stop(
                     "promote", "failed", "injected failure", "retry promotion")):

@@ -11,7 +11,6 @@ from typing import cast
 from unittest import mock
 import ast
 import importlib.util
-import inspect
 import io
 import json
 import os
@@ -631,11 +630,11 @@ class GateFolderGuardTests(unittest.TestCase):
         def record_deletion() -> None:
             if not removal_source:
                 return
-            for frame, line in traceback.walk_stack(inspect.currentframe()):
-                if (frame.f_code.co_filename, frame.f_code.co_name) != (removal_source, removal_function):
+            for frame in reversed(traceback.extract_stack()[:-1]):
+                if (frame.filename, frame.name) != (removal_source, removal_function):
                     continue
                 with evidence.open("a", encoding="utf-8") as report:
-                    _ = report.write(f"deleted {line}\n")
+                    _ = report.write(f"deleted {frame.lineno}\n")
                 return
 
         def record_rmdir(name: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None) -> None:
@@ -660,19 +659,15 @@ class GateFolderGuardTests(unittest.TestCase):
             pid = os.getpid()
             legacy_read = key == legacy or key.startswith(legacy + ".")
             if legacy_read or pid not in readers:
-                current = inspect.currentframe()
-                assert current is not None
-                start = current.f_back
-                del current
-                if not scope or any(frame.f_code.co_name == scope for frame, _ in traceback.walk_stack(start)):
+                stack = traceback.extract_stack()[:-1]
+                if not scope or any(frame.name == scope for frame in stack):
                     if legacy_read:
-                        caller, line = next((frame.f_code, number) for frame, number in traceback.walk_stack(start)
-                                            if frame.f_code.co_filename != conf.__file__)
+                        caller = next(frame for frame in reversed(stack) if frame.filename != conf.__file__)
                         # A read of an exact build target key is not a legacy read.
-                        if (caller.co_filename, caller.co_name) not in {(str(protection), "gate_protection_root"),
-                                                                        (str(target_root), "configured_target_gate_root")}:
+                        if (caller.filename, caller.name) not in {(str(protection), "gate_protection_root"),
+                                                                  (str(target_root), "configured_target_gate_root")}:
                             with evidence.open("a", encoding="utf-8") as report:
-                                _ = report.write(f"{key} at {caller.co_filename}:{line}\n")
+                                _ = report.write(f"{key} at {caller.filename}:{caller.lineno}\n")
                     if pid not in readers:
                         with evidence.open("a", encoding="utf-8") as report:
                             _ = report.write("read\n")
