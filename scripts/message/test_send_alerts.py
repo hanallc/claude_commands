@@ -247,7 +247,15 @@ class SendTests(SendFixture):
             self.assertEqual(outcomes, ["pending", "kept"])
         self.assertEqual(self.relayed, [])
         notice, = (self.root / "queue").glob("*.jsonl")
-        self.assertIn("Settings key firstKey is local on fixture.", send.read_queue(notice)[0]["text"])
+        entry, = send.read_queue(notice)
+        self.assertIn("Settings key firstKey is local on fixture.", entry["text"])
+        key = entry["key"]
+        assert key is not None
+        with mock.patch.object(send, "now", return_value=started + timedelta(seconds=3)):
+            repeat = self.send("--to", entry["to"], "--key", key, "--once-per-key", "--text", entry["text"])
+        self.assertEqual(repeat.outcome, "skipped", repeat.detail)
+        self.assertEqual(send.read_queue(notice), [entry])
+        self.assertEqual(self.relayed, [])
 
     def test_pending_remote_result_releases_the_originating_claim(self) -> None:
         options = send.parse(["--machine", "mac", "--to", "session:recipient", "--from", "test",

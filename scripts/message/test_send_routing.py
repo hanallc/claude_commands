@@ -1919,6 +1919,13 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 report.assert_not_called()
         self.assertEqual(self.forwarded(), [])
 
+    def test_skip_closed_reports_pending_when_ssh_loses_the_response(self) -> None:
+        for code in (None, 255):
+            with (self.subTest(code=code), mock.patch.object(send, "run", return_value=(code, "", "connection lost"))):
+                status, output, errors = self.run_main("codex:gone", "--machine", "mac", "--skip-closed")
+                self.assertEqual(status, send.EXIT["pending"], output + errors)
+                self.assertTrue(output.startswith("PENDING: ssh mac:"), output)
+
     def test_skip_closed_accepts_only_a_confirmed_peer_absence_result(self) -> None:
         reply = "ABSENT: no live Codex session has address codex:gone\n"
         for code, flags, expected in (
@@ -2883,7 +2890,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual(list(windows.values()), [(start + timedelta(seconds=60)).isoformat()])
 
     def test_unreadable_keys_do_not_lose_the_notice_or_overwrite_the_key_file(self) -> None:
-        reader = self.fixture.parent
+        reader, _, observed = self.live_codex_worker()
         options = send.parse(["--here", "--to", "session:gone", "--from", "tool", "--text", "Report."])
         path = self.state / "keys.json"
         write_text_atomic(path, "unreadable")
@@ -2894,7 +2901,29 @@ class PaneWorkerMessageTests(unittest.TestCase):
         start.assert_called_once_with(reader.id)
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
         self.assertIn("Report.", notice["text"])
+        with mock.patch.object(roster, "roster", return_value=observed):
+            self.assertEqual(send.deliver_kept(reader.id), 0)
+        prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        prompt, = prompts
+        self.assertIn("Report.", prompt[3])
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(reader.id))))
         self.assertEqual(path.read_text(), "unreadable")
+
+    def test_settlement_removes_the_unique_notice_key_and_preserves_the_window(self) -> None:
+        reader, _, observed = self.live_codex_worker()
+        queue = send.queue_path(send.staff_queue_key(reader.id))
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(roster, "roster", return_value=observed)):
+            _ = send.keep_for_reader("gone", "tool", "Report.", "Absent.", "event:window", staff.snapshot())
+            entry, = send.read_queue(queue)
+            key = entry["key"]
+            assert key is not None
+            self.assertEqual(send.deliver_kept(reader.id), 0)
+            self.assertFalse(send.read_queue(queue))
+            self.assertNotIn(key, send.read_key_states())
+            _ = send.keep_for_reader("gone", "tool", "Report.", "Absent.", "event:window", staff.snapshot())
+            self.assertFalse(send.read_queue(queue))
 
     def test_peer_leaves_both_lookup_notices_to_the_origin(self) -> None:
         with (mock.patch.object(failed_lookup, "report") as report, redirect_stderr(io.StringIO()),

@@ -1577,13 +1577,17 @@ def locked() -> AbstractContextManager[None]:
     return review_hold.lock_message_state(STATE)
 
 
+_notice_keys: ContextVar[Path | None] = ContextVar("notice_keys", default=None)
+
+
 def write_key_states(states: KeyStates) -> None:
     """Replace and sync the key records before their next external step."""
-    review_hold.write_message_keys(STATE, states.records if isinstance(states, review_hold.KeyChanges) else states)
+    review_hold.write_message_keys(_notice_keys.get() or STATE,
+                                   states.records if isinstance(states, review_hold.KeyChanges) else states)
 
 
 def read_key_states(*, require_readable: bool = False) -> KeyStates:
-    return cast(KeyStates, review_hold.read_message_keys(STATE, require_readable=require_readable))
+    return cast(KeyStates, review_hold.read_message_keys(_notice_keys.get() or STATE, require_readable=require_readable))
 
 
 @contextmanager
@@ -1898,7 +1902,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                     windows[message.key] = at.isoformat()
                 # Each window has its own retry budget. The queue remains durable without the index.
                 assert "kept_id" in entry
-                notice_key = message.key + ":" + entry["kept_id"]
+                suffix = ":recovery:" if window_states is None else ":"
+                notice_key = message.key + suffix + entry["kept_id"]
                 message = replace(message, key=notice_key)
                 entry["key"] = notice_key
             elif _once_accepted_locked(message.key):
@@ -2823,6 +2828,11 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
     for entry in keyed:
         key = entry["key"]
         assert key is not None
+        if window_notice(entry):
+            # The window index already covers repeats. No sender waits on this unique key.
+            if states.pop(key, None) is not None:
+                changed = True
+            continue
         state = states.get(key)
         if entry.get("kept_after_busy"):
             address = _saved_mailbox_key(entry)
@@ -7789,6 +7799,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
             return Result("held", f"ssh {host}: {why}", failure)
         if message.to == USER:
             return UnconfirmedPush("failed", f"ssh {host}: {why}", failure)
+        if options.skip_closed and (code in (None, 255) or isinstance(parse_outcome(out), NoOutcomeHeader)):
+            return UncertainRelayDelivery("pending", f"ssh {host}: {why}", failure)
         return UncertainRelayDelivery("failed", f"ssh {host}: {why}", failure)
     parsed = outcome.header
     if parsed.outcome == "absent" and not options.skip_closed:
@@ -10844,8 +10856,9 @@ def deliver_kept(identity: staff.StaffId) -> int:
             review_hold.mark_kept(identity)
             _ = check_kept_notices(member)
             return EXIT["failed"] if lock_id != identity else 0
-        paths, entries, receipt = claim_kept(member)
-        code = deliver_kept_group(member, paths, entries, receipt)
+        with ExitStack() as delivery:
+            paths, entries, receipt = claim_kept(member, delivery=delivery)
+            code = deliver_kept_group(member, paths, entries, receipt)
     # A keeper can arrive after the claim and lose its own try for the drain lock.
     if not code and review_hold.kept_marker(identity).exists():
         review_hold.start_kept_delivery(identity)
@@ -10868,15 +10881,28 @@ def active_kept(entry: QueuedMessage) -> bool:
     return bool(entry.get("kept_after_busy") and not entry.get("delivered_unconfirmed"))
 
 
-def claim_kept(member: KeptMember) -> tuple[list[Path], list[QueuedMessage], str]:
+def window_notice(entry: QueuedMessage) -> bool:
+    key = entry["key"] or ""
+    return key.startswith("missing-recipient:") and ":window:" in key
+
+
+def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tuple[list[Path], list[QueuedMessage], str]:
     owner = kept_owner(member)
     folder = queue_path(owner).parent
     paths: list[Path] = []
     entries: list[QueuedMessage] = []
     addresses = (owner, SESSION_PREFIX + kept_session(member))
     with locked():
-        states = read_key_states(require_readable=True)
         queues = {path: _read_queue_rows(path) for path in sorted(folder.glob("*.jsonl"))}
+        # Keep the same receipt store across retries, even after the main file becomes readable.
+        recovery = {id(row.message) for row in queues.get(queue_path(owner), ())
+                    if isinstance(row, ReadableQueueRow) and active_kept(row.message)
+                    and window_notice(row.message) and ":window:recovery:" in (row.message["key"] or "")}
+        if recovery and delivery is not None:
+            directory = STATE / "notice-recovery"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            delivery.callback(_notice_keys.reset, _notice_keys.set(directory))
+        states = read_key_states(require_readable=True)
         sent: list[QueuedMessage] = []
         saved = kept_claim(owner)
         pending_receipts: set[str] = set()
@@ -10886,6 +10912,9 @@ def claim_kept(member: KeptMember) -> tuple[list[Path], list[QueuedMessage], str
                     continue
                 entry = row.message
                 if not active_kept(entry) or _saved_mailbox_key(entry) != owner:
+                    continue
+                if recovery and id(entry) not in recovery:
+                    review_hold.mark_kept(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
                     continue
                 old = entry.get("kept_receipt", "")
                 status = kept_receipt_status(states.get(old)) if old else KeptReceipt.UNUSED
