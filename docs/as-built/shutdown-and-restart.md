@@ -788,6 +788,9 @@ The creation record keeps the time for prompt recovery after a failed start.
 Resume accepts a matching Codex user turn even when the turn has no timestamp.
 A malformed Codex rollout line blocks automatic retries of the opening prompt.
 Check the reserved pane for the opening prompt.
+After a successful creation or a repeat, the command tells the List producer (`page.list.owner`) the name, staff ID and job.
+The notice key `producer-added-<staff ID>` with a 1440-minute window stops a second notice.
+A failed notice exits nonzero; repeat the command to send it.
 If the prompt is absent, run `agents resume NAME --resend-opening-prompt` on the creation machine.
 The command sends the prompt once when the pane is idle and its input is empty.
 The create or resume command removes the shared creation entry after prompt confirmation, staff admission, and pane publication.

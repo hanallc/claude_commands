@@ -127,6 +127,30 @@ class CreateProducerTests(unittest.TestCase):
             )
             self.assertEqual(result.stdout.splitlines(), ["dwight/nested/shot.PNG", "dwight/nested/demo.mp4"])
 
+    def test_add_producer_tells_the_list_producer_once_per_key(self) -> None:
+        keeper = staff.StaffId("00000000-0000-4000-8000-00000000c0de")
+        sent: list[tuple[str, str, str, int, str | None]] = []
+
+        def send(recipient: str, _summary: str, text: str, *, key: str = "", repeat_minutes: int = 0,
+                 recipient_kind: str | None = None, **_options: object) -> restart_support.MessageSendOutcome:
+            sent.append((recipient, text, key, repeat_minutes, recipient_kind))
+            return {"kind": "sent"}
+
+        with producer_first_fixture("claude") as world:
+            registry = world.case.root / "configuration/models.conf"
+            _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
+            with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  patch.object(staff, "list_keeper_id", return_value=keeper),
+                  patch.object(restart_support, "send_message", side_effect=send),
+                  opening_transcript(world, [])):
+                code, _, errors = command("add-producer", "dwight")
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(command("add-producer", "dwight")[0], 0)
+            row = next(row for row in staff.initial_snapshot().rows if row.name == "dwight")
+        notice = (keeper, f"Added producer dwight with staff ID {row.id}. Job is No job supplied.",
+                  f"producer-added-{row.id}", 1440, "producer")
+        self.assertEqual(sent, [notice, notice])
+
     def test_remote_creation_retry_uses_the_saved_name(self) -> None:
         with producer_first_fixture("claude") as world:
             registry = world.case.root / "configuration/models.conf"
