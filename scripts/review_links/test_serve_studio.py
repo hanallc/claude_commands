@@ -64,6 +64,9 @@ from scripts.review_links.review_links_test_support import (
 )
 
 
+DOCUMENT_NAVIGATION = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+
+
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
@@ -71,19 +74,24 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _, key, row = self.filed_studio_team_question()
         destination = studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, row.item.number)
         card = review_actions.studio_card_url(key)
+        attachment = review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "a123456789ab"})
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             for path, target in (
                 (review_page.PAGE_PATH + "?" + urlencode({"body": key}), destination),
-                (review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "a123456789ab"}), destination),
+                (attachment, destination),
                 (card, destination),
                 (console_paths.console_place_url("studio", card), console_paths.console_place_url("studio", destination)),
             ):
                 with self.subTest(path=path):
-                    reply = self.request(path)
+                    reply = self.request(path, headers=DOCUMENT_NAVIGATION)
                     self.assertEqual((reply.status, reply.headers.get("location")), (303, target))
-            image = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "a123456789ab"}),
-                                 headers={"Sec-Fetch-Dest": "image"})
-            self.assertEqual(image.status, 404)
+            for headers in (
+                dict[str, str](), {"Sec-Fetch-Dest": "image"}, {"Sec-Fetch-Dest": "document"},
+                {"Sec-Fetch-Mode": "navigate"}, {"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Mode": "navigate"},
+                {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "cors"},
+            ):
+                with self.subTest(headers=headers):
+                    self.assertEqual(self.request(attachment, headers=headers).status, 404)
         missing = "question/unknown/missing.md"
         self.assertEqual(self.request(review_actions.studio_card_url(missing)).status, 404)
         self.assertEqual(self.request(review_page.PAGE_PATH + "?" + urlencode({"body": missing})).status, 404)
@@ -266,8 +274,10 @@ check();
                     linked_url = studio_page.PAGE_PATH + '?' + urlencode({'report': key, 'view': 'linked-card'})
                     self.assertEqual((linked.status, linked.headers.get('location')), (303, linked_url))
                     self.assertIn(words.encode(), self.request(linked_url).body)
-                    studio_card = self.request(list_page.STUDIO_CARD_PATH + '?' + urlencode({'body': key}))
+                    card_path = list_page.STUDIO_CARD_PATH + '?' + urlencode({'body': key})
+                    studio_card = self.request(card_path, headers=DOCUMENT_NAVIGATION)
                     self.assertEqual((studio_card.status, studio_card.headers.get('location')), (303, url))
+                    self.assertEqual(self.request(card_path).status, 200)
                     inline = self.request(list_page.STUDIO_CARD_PATH + '?' + urlencode(
                         {'body': key, 'list-item': f'{destination.keeper}/{row.id}'}))
                     self.assertEqual(inline.status, 200)
@@ -3592,10 +3602,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             for route in (review + '?' + urlencode({'body': key}), review_page.card_url(key),
                           review_actions.studio_card_url(key)):
                 with self.subTest(route=route):
-                    reply = self.request(route)
+                    reply = self.request(route, headers=DOCUMENT_NAVIGATION)
                     self.assertEqual((reply.status, reply.headers.get('location')), (303, destination))
             console_card = console_paths.console_place_url("studio", review_actions.studio_card_url(key))
-            self.assertEqual(self.request(console_card).headers.get("location"),
+            self.assertEqual(self.request(console_card, headers=DOCUMENT_NAVIGATION).headers.get("location"),
                              console_paths.console_place_url("studio", destination))
             for route, shown in (
                     (review + '?' + urlencode({'filed': key}), False),
