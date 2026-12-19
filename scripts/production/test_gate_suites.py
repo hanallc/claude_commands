@@ -18,6 +18,7 @@ from typing import cast, final
 from collections.abc import Generator
 from unittest import mock
 
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.buildlog import index
 from scripts.build_queue import admission_records
 from scripts.production import gate
@@ -191,6 +192,31 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         missing = "No staff row holds gate-alerts; run agents duty move gate-alerts --to STAFF.\n"
         self.assertEqual(arguments[2:4], ["--to", f"staff:{identity}"])
         self.assertTrue(arguments[-1].startswith(missing + "gate gate test checkpoint abc123."))
+
+    def test_merge_gate_time_limit_notice_uses_the_host_herdr(self) -> None:
+        run = gate.GateRun((), 11, 0, time_limit_report="time limit: limit 10 s; elapsed 11 s")
+        environment = {"HERDR_BIN": MISSING_HERDR_BIN, "CONF_DIR": self.environment["CONF_DIR"]}
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.object(gate.switch, "allowed", return_value=True),
+              mock.patch.object(gate, "gate_output_path", return_value="gate.log"),
+              mock.patch.object(subprocess, "run", return_value=
+                                subprocess.CompletedProcess([], 0, "KEPT: fixture", "")) as delivery,
+              contextlib.redirect_stdout(io.StringIO())):
+            gate.tell_time_limit("session:owner", self.checkout, run)
+            self.assertEqual(os.environ["HERDR_BIN"], MISSING_HERDR_BIN)
+        delivery.assert_called_once()
+        self.assertEqual(delivery.call_args.args[0][2:6], ["--to", "session:owner", "--from", "gate"])
+        self.assertNotIn("HERDR_BIN", delivery.call_args.kwargs["env"])
+
+    def test_gate_notices_preserve_test_isolation_and_configured_binaries(self) -> None:
+        for marker in (build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV,
+                       build_folders.GATE_MODULE_FOLDER_ENV):
+            with self.subTest(marker=marker), mock.patch.dict(os.environ, {marker: str(self.root)}, clear=True):
+                self.assertEqual(gate.notice_environment()["HERDR_BIN"], MISSING_HERDR_BIN)
+                os.environ["HERDR_BIN"] = MISSING_HERDR_BIN
+                self.assertEqual(gate.notice_environment()["HERDR_BIN"], MISSING_HERDR_BIN)
+        with mock.patch.dict(os.environ, {"HERDR_BIN": "/fixture/herdr"}, clear=True):
+            self.assertEqual(gate.notice_environment()["HERDR_BIN"], "/fixture/herdr")
 
     def test_time_limit_notice_resolves_staff_ids_and_unit_names(self) -> None:
         from scripts.message import roster, send

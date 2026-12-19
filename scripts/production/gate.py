@@ -701,9 +701,16 @@ GATE_TIME_ALERT = 62
 
 
 def notice_environment() -> dict[str, str]:
-    """Omit lock descriptors that the sender does not inherit."""
+    """Keep test isolation and let live notices use the installed herdr."""
     environment = os.environ.copy()
     _ = environment.pop(file_lock.HELD_FDS_ENV, None)
+    # The merge command can set the test path before the gate creates any test modules.
+    if any(marker in environment for marker in (build_folders.GATE_MODULE_FOLDER_ENV,
+                                                build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV)):
+        if not environment.get("HERDR_BIN"):
+            environment["HERDR_BIN"] = MISSING_HERDR_BIN
+    elif environment.get("HERDR_BIN") == MISSING_HERDR_BIN:
+        del environment["HERDR_BIN"]
     return environment
 
 
