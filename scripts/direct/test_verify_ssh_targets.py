@@ -45,6 +45,7 @@ class VerifySshTargetsTests(VerifySshTargetsFixture):
         self.write_executable(self.runner, self.runner.read_text().replace(
             'if mode == "probe-leftovers":', 'if mode == "probe-failed":'))
         self.assign_mac_before_other_readings()
+        doc_support.install_verify_answers(self.home)
         first_wait, wait_environment = self.first_wait()
         result = self.verify("test", "sample", "--no-cache", extra={
             "TEST_SSH_MODES": '{"mac":"probe-failed"}', **wait_environment})
@@ -204,7 +205,7 @@ class SshResultBoundaryTests(unittest.TestCase):
                 self.assertEqual(destination.read_text(), f"mac={outcome}\nreason=\nseconds=4.500000\n")
 
 
-class VerifyMacStagedDocTests(doc_support.VerifyDocFixture):
+class VerifyMacStagedDocTests(doc_support.PrivateVerifyDocFixture):
     @override
     def start_admission(self) -> None:
         super().start_admission()
