@@ -591,29 +591,38 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             "go_id": go_id, "ask": "A1", "item": "fixture-morty/L1", "target": "fixture-unit", "what": "Merge.",
             "time": "2026-11-23T00:00:00+00:00", "client": "192.0.2.9", "page": "page", "used": False,
             "sent": {}, "reported": {}}))
-        # Each child reads the record slowly, so two checks without a shared lock both see it unused.
+        # Keep the first read open until the second child sees the lock or reads the same record.
         child = textwrap.dedent("""
-            import json, sys, time
+            import json, sys
             from pathlib import Path
             from unittest.mock import patch
+            from scripts.lib import file_lock
             from scripts.review_links import go_ledger
+            root = Path(sys.argv[1])
+            blocked = False
+            if sys.argv[3] == "second":
+                with file_lock.exclusive(root / go_ledger.LEDGER_FOLDER / ".lock", wait=False) as lock:
+                    blocked = lock is file_lock.LockResult.BUSY
+                if blocked:
+                    print("ready", flush=True)
             read = getattr(go_ledger, "_read")
             def slow_read(path):
                 value = read(path)
-                time.sleep(0.5)
+                if not blocked:
+                    print("ready", flush=True)
+                _ = sys.stdin.readline()
                 return value
-            print("ready", flush=True)
-            _ = sys.stdin.readline()
             with patch.object(go_ledger, "closed_ask", return_value=object()), patch.object(go_ledger, "_read", slow_read):
-                print(json.dumps(go_ledger.check(Path(sys.argv[1]), sys.argv[2], "fixture-unit")), flush=True)
+                print(json.dumps(go_ledger.check(root, sys.argv[2], "fixture-unit")), flush=True)
         """)
         tree = Path(__file__).resolve().parents[2]
-        children = [subprocess.Popen([sys.executable, "-c", child, str(self.root), go_id], cwd=tree, text=True,
-                                     env=os.environ | {"PYTHONPATH": str(tree)}, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    for _ in range(2)]
+        children: list[subprocess.Popen[str]] = []
         try:
-            for process in children:
+            for role in ("first", "second"):
+                process = subprocess.Popen([sys.executable, "-c", child, str(self.root), go_id, role], cwd=tree,
+                                           text=True, env=os.environ | {"PYTHONPATH": str(tree)},
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                children.append(process)
                 self.assertEqual(cast(IO[str], process.stdout).readline(), "ready\n")
             for process in children:
                 _ = cast(IO[str], process.stdin).write("go\n")
