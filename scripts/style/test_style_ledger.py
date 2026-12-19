@@ -3091,7 +3091,8 @@ else:
             self.assertEqual(ledger.retry_merged_berth_releases(), ())
             self.assertEqual(self.released(calls), ["director"])
 
-    def merge_with_removed_phase_checkout(self, *, released: bool) -> tuple[Path, Path, Path, str]:
+    def merge_with_removed_phase_checkout(self, *, released: bool,
+                                          missing_staff_checkout: bool = False) -> tuple[Path, Path, Path, str]:
         self.sync()
         source = self.sources[0]
         rule = self.assign_ticket("2020", source)
@@ -3102,6 +3103,9 @@ else:
         _ = phase_reservation.enroll(directory, directory.name, "board_ready")
         _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: owner.id}))
         _ = staff.set_run(owner.id, staff.OpenRun(run))
+        if missing_staff_checkout:
+            missing = staff.PresentWorktree(staff.worktree_machine(owner), self.root / "missing-staff-checkout")
+            _ = staff.set_worktree(owner.id, missing, expected=owner.worktree)
         checkout = self.root / "removed-checkout"
         _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(checkout))
         self.assertTrue(phase_reservation.record_active(
@@ -3120,6 +3124,10 @@ else:
         skipped = f"style_ledger: skipped missing holder checkout {str(checkout)!r} from record {str(record)!r}"
         self.assertEqual(errors.splitlines().count(skipped), 1, errors)
         self.assertEqual(self.released(calls), ["director"])
+
+    def test_merge_checks_a_released_claim_when_the_staff_checkout_is_missing(self) -> None:
+        _, _, calls, errors = self.merge_with_removed_phase_checkout(released=True, missing_staff_checkout=True)
+        self.assertEqual(self.released(calls), ["director"], errors)
 
     def test_merge_defers_holder_release_for_a_removed_own_checkout_with_an_active_claim(self) -> None:
         record, checkout, calls, errors = self.merge_with_removed_phase_checkout(released=False)
