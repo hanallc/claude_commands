@@ -803,11 +803,14 @@ class ReviewPageTests(ReviewPageFixture):
                 markup, newer=newer, place=place, holds=False, start=f"type({words},'typed words');" + toggle + closed),
                 [[]])
         with self.subTest(hold='an Ask save that never answers'):
-            # The item closes while the save runs, so only the save holds the reload.
+            # Open and close another row so only the pending save blocks the reload.
             short = markup.replace('data-request-timeout-seconds="15"', 'data-request-timeout-seconds="5"', 1)
             self.assertNotEqual(short, markup)
             save = (f"type({words},'Which check passed?');const form={words}.form;"
-                    + "form.requestSubmit(form.querySelector('[value=\"question\"]'));" + toggle + closed)
+                    + "form.requestSubmit(form.querySelector('[value=\"question\"]'));"
+                    + "check(!row.isConnected,'Ask removes the row.');"
+                    + "const other=document.querySelector('[data-review] [data-list-item] .list-toggle');"
+                    + "other.click();other.click();check(!("+opened+"),'The other item closes.');")
             self.assertEqual(newer_script_reload_results(
                 short, newer=newer, place=place, start=CONTROL_SAVE_TIMEOUT+save,
                 saves=True, end=EXPIRE_SAVE), [[]])

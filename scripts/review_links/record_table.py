@@ -775,18 +775,19 @@ const openLog=()=>recordDetails(openItem)?.querySelector('.list-log-scroll');
 // Moving or replacing the open row resets its log scroll, so hold the first visible entry for this task.
 function holdLog(){
  const log=openLog();
- if(heldLog || !log?.clientHeight || !log.scrollTop) return;
+ if(heldLog || !log?.clientHeight || !log.scrollTop) return heldLog;
  const top=log.getBoundingClientRect().top;
  const entry=[...log.querySelector('.list-log').children].find(entry=>entry.getBoundingClientRect().bottom>top);
- if(!entry) return;
+ if(!entry) return null;
  heldLog={key:openItem.dataset.key,index:entry.dataset.logIndex,offset:entry.getBoundingClientRect().top-top};
  queueMicrotask(()=>{heldLog=null;});
+ return heldLog;
 }
-function restoreLog(){
+function restoreLog(position=heldLog){
  const log=openLog();
- if(!heldLog || openItem?.dataset.key!==heldLog.key) return;
- const entry=log?.querySelector('[data-log-index="'+CSS.escape(heldLog.index)+'"]');
- if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-heldLog.offset;
+ if(!position || openItem?.dataset.key!==position.key) return;
+ const entry=log?.querySelector('[data-log-index="'+CSS.escape(position.index)+'"]');
+ if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-position.offset;
 }
 function scheduleWindow(){
  if(!options.mount || pendingFrame) return;

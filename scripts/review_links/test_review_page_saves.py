@@ -865,7 +865,8 @@ window.fetch=async(url,options)=>{
   await until(()=>retry() && !document.querySelector('[data-record-motion]'),'The card did not settle.');
   retry().click();
   if(row.isConnected) failures.push('Retry did not remove the row at once.');
-  await until(()=>posts.length===2 && !form.dataset.sending,'Retry did not finish.');
+  await until(()=>posts.length===2 && !form.dataset.sending && !document.querySelector('[data-record-motion]'),
+   'Retry did not finish.');
   if(posts[1].get('feedback_retry')!=='1') failures.push('Retry did not use the words delivery path.');
   if(posts[1].get('feedback')!=='Send these words.') failures.push('Retry changed the original words.');
   if(words.value!=='Keep these new words.') failures.push('Retry cleared the newer words.');

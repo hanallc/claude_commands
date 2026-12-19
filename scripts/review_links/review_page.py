@@ -5433,6 +5433,7 @@ function bindForm(row){
    reviewDraftsChanged();
    const request=view.startItemRequest(key),session=view.openSession;
    const closes=outcome==='later' || !['question','feedback','validate'].includes(outcome);
+   const logPosition=view.holdLog();
    const submission=view.preserveRecordRowTop(()=>view.startAction(row));
    const hold=holdCard(row,hidden=>{
     pending.toast=hidden;
@@ -5447,6 +5448,10 @@ function bindForm(row){
    const settle=async()=>{
     pendingSaves.delete(key);setCardSubmitting(form,false);drawSaveState(key);pageRefresh.changed();
     reviewDraftsChanged();
+    if(logPosition && pending.departing && view.currentItemRequest(request)){
+     if(!row.getClientRects().length) await view.rowSettled(row);
+     if(view.currentItemRequest(request)) view.restoreLog(logPosition);
+    }
     if(isDeferredLink(key)){
      const link=deferredLink;
      await afterRowAnimations(()=>{
