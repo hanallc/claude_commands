@@ -115,7 +115,7 @@ The default machine is `natedev`. The collector uses these paths by default.
 2. `check_store_key_version` rejects versions 1 through 7 before any write. The manual command gives rebuild instructions and exits 1.
 3. The collector sets `synchronous=FULL` and `journal_mode=WAL`. Use `--durability off` only for a disposable ledger.
 4. The collector applies `SCHEMA` and calls `migrate_store`.
-   Below version 9, the migration changes the account role `seats` to `workers`.
+   Below version 9, the migration renames stored `account_role_changes` rows with role `seats` to `workers`.
    Below version 10, it adds missing `activity` and `wait_action` columns and clears all cursors.
    This forces a full local read and a full read on the next successful Mac connection.
    The migration sets `user_version` to 10.
