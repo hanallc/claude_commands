@@ -28,6 +28,7 @@ from scripts.lib import build_folders, cargo_output, conf, finished_output, fold
 from scripts.lint import session_sweep, tmp_sweep
 
 OUTSIDE_REASON = "outside the folder model"
+EMPTY_TREE_REASON = f"{OUTSIDE_REASON}; empty tree"
 SIDECARS = (".lease.json", ".lock")
 DEEP_PATTERN = "**"
 NOT_READ = ("none",)
@@ -101,8 +102,8 @@ def dead_paths() -> Iterator[Path]:
         yield from (Path(path) for path in sorted(glob.glob(os.path.expanduser(pattern))))
 
 
-def folder_verdict(folder: Path, cutoff: float) -> str | int:
-    """Count each file once. Outside the session sweep, loose files contribute to the size."""
+def folder_verdict(folder: Path, cutoff: float) -> str | int | None:
+    """Count each file once. Return None for an empty tree."""
     seen: set[tuple[int, int]] = set()
     repositories: list[Path] = []
     total = 0
@@ -130,7 +131,7 @@ def folder_verdict(folder: Path, cutoff: float) -> str | int:
     for repo in repositories:
         if tmp_sweep.git_work(repo, depth=0) is not tmp_sweep.GitWork.SAVED:
             return f"{session_sweep.SessionKeepReason.GIT_WORK.value} ({repo})"
-    return total
+    return total if seen or repositories else None
 
 
 def lock_held(path: Path) -> bool:
@@ -144,8 +145,8 @@ def lock_held(path: Path) -> bool:
     return False
 
 
-def entry_verdict(path: Path, uses: tmp_sweep.ProcessUsesKnown, cutoff: float) -> str | int:
-    """The disk size of the entry, or why it stays."""
+def entry_verdict(path: Path, uses: tmp_sweep.ProcessUsesKnown, cutoff: float) -> str | int | None:
+    """Return the disk size, None for an empty tree, or the reason the entry stays."""
     if use := finished_output.path_use(uses, path):
         return f"{session_sweep.SessionKeepReason.IN_USE.value} ({use})"
     if lock_held(path):
@@ -207,7 +208,8 @@ def outside_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutof
             print(f"kept {path}: {OUTSIDE_REASON}{new}; {verdict}")
             continue
         rows.append(path)
-        print(f"kept for a manual removal list: {path} (sweep, {OUTSIDE_REASON}{new})")
+        reason = EMPTY_TREE_REASON if verdict is None else OUTSIDE_REASON
+        print(f"kept for a manual removal list: {path} (sweep, {reason}{new})")
         if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, verdict, OUTSIDE_REASON)
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, verdict or 0, reason)
     return rows

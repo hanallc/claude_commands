@@ -711,6 +711,7 @@ On natedev the full sweep (`scripts/lint/outside_sweep.py`) checks each entry ou
 3. Nothing in it changed within `folders.unused_days`.
 4. Each Git repository passes `tmp_sweep.repo_git_work`. The sweep keeps bare repositories.
 An entry that passes is a manual list row: `kept for a manual removal list: <path> (sweep, outside the folder model)`. Each other entry prints `kept <path>: outside the folder model; <reason>`.
+For trees with only folders, the sweep prints and saves `outside the folder model; empty tree`. `sweep.py first-run outside` shows this reason.
 `, NEW` marks an entry that the last sweep did not report (`outside-seen.txt` in the sweep state folder).
 The rows are of kind `outside`. The kind has no removal step, so `sweep.py approve outside` refuses. `OutsideProofTests` proves both modes in bubblewrap.
 

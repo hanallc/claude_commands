@@ -5931,7 +5931,7 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
         return kinds.FINISHED_WORKTREE
-    if row.reason == outside_sweep.OUTSIDE_REASON:
+    if row.reason in (outside_sweep.OUTSIDE_REASON, outside_sweep.EMPTY_TREE_REASON):
         return kinds.OUTSIDE
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
         return kinds.OLD_UNIT

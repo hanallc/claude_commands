@@ -12,7 +12,7 @@ import unittest
 from typing import override
 from unittest import mock
 
-from scripts.lib import conf, removal_approval, removal_guard
+from scripts.lib import conf, finished_output, removal_approval, removal_guard
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import outside_sweep, session_sweep, sweep, tmp_sweep
@@ -65,6 +65,47 @@ class VerdictTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="outside-verdict-")))
+
+    def list_tree(self) -> tuple[removal_guard.RemovalList, str]:
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        out = io.StringIO()
+        with (
+            mock.patch.object(conf, "path", return_value=self.root),
+            mock.patch.object(outside_sweep, "areas", return_value=(Area("build", self.root, ("known",)),)),
+            mock.patch.object(outside_sweep, "dead_paths", return_value=()),
+            mock.patch.object(outside_sweep, "seen_record", return_value=self.root / "known"),
+            mock.patch.object(finished_output, "user_process_uses", return_value=NO_USES),
+            redirect_stdout(out),
+        ):
+            _ = outside_sweep.outside_rows(plan, self.cutoff)
+        return plan, out.getvalue()
+
+    def test_empty_tree_has_a_manual_outside_row(self) -> None:
+        folder = self.root / "stray"
+        (folder / "nested").mkdir(parents=True)
+        make_old(folder)
+        plan, printed = self.list_tree()
+        self.assertIn(f"kept for a manual removal list: {folder} (sweep, outside the folder model; empty tree, NEW)", printed)
+        self.assertEqual(plan.rows[folder].size, 0)
+        self.assertEqual(plan.rows[folder].reason, outside_sweep.EMPTY_TREE_REASON)
+        self.assertIs(sweep.row_kind(plan.rows[folder]), removal_approval.RemovalKind.OUTSIDE)
+
+    def test_one_empty_file_keeps_the_plain_reason(self) -> None:
+        folder = self.root / "stray"
+        (folder / "nested").mkdir(parents=True)
+        (folder / "nested" / "file").touch()
+        make_old(folder)
+        plan, printed = self.list_tree()
+        self.assertIn(f"kept for a manual removal list: {folder} (sweep, outside the folder model, NEW)", printed)
+        self.assertEqual(plan.rows[folder].reason, outside_sweep.OUTSIDE_REASON)
+
+    def test_recent_empty_tree_stays_recent(self) -> None:
+        folder = self.root / "stray"
+        (folder / "nested").mkdir(parents=True)
+        os.utime(folder, (OLD, OLD))
+        plan, printed = self.list_tree()
+        self.assertIn(f"kept {folder}: outside the folder model, NEW; {session_sweep.RECENT}", printed)
+        self.assertNotIn(folder, plan.rows)
 
     def test_an_old_unused_entry_gives_its_size(self) -> None:
         folder = self.root / "stray"
