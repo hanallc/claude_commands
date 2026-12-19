@@ -83,7 +83,16 @@ else:
 '''
 
 
+def install_verify_answers(home: Path, answers: str = "") -> None:
+    """Answer the unpinned query in the private shim. Send explicit pins to the queue."""
+    shim = home / ".claude/scripts/lib/py"
+    first, rest = shim.read_text().split("\n", 1)
+    unpinned = 'if [[ ${1:-} == */build_queue/machine_pin_client.py && -z ${FIXTURE_MACHINE_PIN:-} ]]; then exit 0; fi\n'
+    _ = shim.write_text(first + "\n" + unpinned + answers + rest)
+
+
 class VerifyDocFixture(unittest.TestCase):
+    verify_script: Path = VERIFY
     root: Path = Path()
     repo: Path = Path()
     records: Path = Path()
@@ -229,7 +238,7 @@ class VerifyDocFixture(unittest.TestCase):
 
     def verify(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         arguments, pin = machine_pin(arguments)
-        return subprocess.run(["bash", str(VERIFY), "doc", *arguments], cwd=self.repo,
+        return subprocess.run(["bash", str(self.verify_script), "doc", *arguments], cwd=self.repo,
                               env={**self.environment, **pin}, capture_output=True, text=True, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
@@ -284,3 +293,18 @@ Path(words[words.index("--result") + 1]).write_text("mac=" + result + "\\nsecond
         fixture_cleanup_confirmed = True
     raise SystemExit(int(os.environ.get("TEST_DOC_STATUS", "0")))'''))
         self.environment["VERIFY_MAC_RUNNER"] = str(runner)
+
+
+class PrivateVerifyDocFixture(VerifyDocFixture):
+    """Run Verify from the private home that each case restores from the class seed."""
+
+    @override
+    def build_fixture(self) -> None:
+        super().build_fixture()
+        self.environment["IN_NIX_SHELL"] = "pure"
+        install_verify_answers(self.root / "home")
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.verify_script: Path = self.root / "home/.claude/scripts/direct/verify.sh"

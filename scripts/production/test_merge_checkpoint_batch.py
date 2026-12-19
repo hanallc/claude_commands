@@ -19,7 +19,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import change_review, checkpoint_gate, merge_checkpoint, staff
 from scripts.production.checkpoint_run_test_support import (
     GROUP_MAIN as GROUP_MAIN, GROUP_X as GROUP_X, GroupBatchFixture as GroupBatchFixture,
-    GroupGateCall as GroupGateCall, MergeCheckpointBatchFixture, VALIDATION_STUB,
+    GroupGateCall as GroupGateCall, MergeCheckpointBatchFixture, VALIDATION_STUB, use_forked_publisher,
 )
 from scripts.production.merge_checkpoint_test_support import STUB, configure_test_environment
 from scripts.production.production_doc import read_production
@@ -28,6 +28,7 @@ from scripts.production.staff_test_support import recorded_showrunner, unit_memb
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 @final
@@ -218,11 +219,13 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         result = self.land_batch(batch)
                     self.assertTrue(stop_sent)
                 elif outcome == "second directory sync fails":
-                    with patch.object(code_pin, "CODE_ROOT", code_checkout):
+                    with (patch.object(code_pin, "CODE_ROOT", code_checkout),
+                          patch.object(merge_checkpoint, "subprocess", subprocess)):
                         result = self.land_batch(batch)
                 elif updated_reader or outcome in ("publisher exits before writing", "stop before staff delivery"):
                     try:
-                        with patch.object(code_pin, "CODE_ROOT", code_checkout):
+                        with (patch.object(code_pin, "CODE_ROOT", code_checkout),
+                              patch.object(merge_checkpoint, "subprocess", subprocess)):
                             if outcome in ("stop during review publication", "publisher exits before writing",
                                            "stop before staff delivery"):
                                 with self.at_publisher_start(stop_publisher):
@@ -322,6 +325,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                             self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line
                                                 for line in lines), lines)
 
+    @patch.object(merge_checkpoint, "subprocess", subprocess)
     def test_checkout_moves_wait_for_review_publication(self) -> None:
         for use_installed_code in self.batch_cases((True, False)):
             self.stub_checkout_messages()
@@ -370,6 +374,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                 self.assertEqual(self.git("rev-parse", "HEAD"), tip)
                 self.assertEqual(self.events("send.py"), [])
 
+    @patch.object(merge_checkpoint, "subprocess", subprocess)
     def test_failed_review_publication_leaves_the_git_batch_pending(self) -> None:
         for outcome in self.batch_cases(("deadline", "git stop")):
             with self.subTest(outcome=outcome):

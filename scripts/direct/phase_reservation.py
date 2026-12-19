@@ -65,7 +65,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -1471,7 +1471,8 @@ def holds_ticket_claim(phase_dir: Path, ticket: str, reservation: str) -> bool:
 
 
 def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *,
-          ticket_claim: tuple[str, str] | None = None, dropped_claim: tuple[str, str] | None = None) -> bool:
+          ticket_claim: tuple[str, str] | None = None, dropped_claim: tuple[str, str] | None = None,
+          checkout_claim: str = "", require_finished: bool = False) -> bool:
     """Delete the phase's state; True when deleted, False when there was none.
 
     A state that owns no reservation clears at once. The pending release state clears only with
@@ -1481,7 +1482,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
     For ad hoc edit work, which has no phase history, Berth confirms the release at `released` or a later tip.
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim.
-    Pass `dropped_claim` after Berth confirms release for a dropped ticket. Its phase can still have an active record."""
+    Pass `dropped_claim` after Berth confirms release for a dropped ticket. Its phase can still have an active record.
+    For checkout removal, verify the active claim ID and the Berth release under the phase lock."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
     with phase_lock(phase_dir):
@@ -1495,6 +1497,13 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
                     return False
             else:
                 ticket_claim = dropped_claim
+        if checkout_claim and _recorded(state) != checkout_claim:
+            return False
+        if checkout_claim and require_finished:
+            checkpoints = _finished_checkpoints(phase_dir, _state_phase(state))
+            if checkpoints is None:
+                return False
+            released = checkpoints[-1] if checkpoints else ""
         if ticket_claim is not None:
             pending = _object(state.get(PENDING_FIELD))
             claimed = (_string(pending.get(HELD_FOR_TICKET)), _string(pending.get("reservation_id")))
@@ -1508,6 +1517,11 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
             if not released or (released != commit and commit_id(repo, released) != commit):
                 raise StateRefused(f"the pending release names checkpoint {commit}; pass --released {commit} after its release")
             released = commit
+        elif kind == ACTIVE and checkout_claim and not released:
+            board = _reservation_board_data(repo, checkout_claim)
+            status = _string(_object(board.get("lifecycle")).get("status")) or _string(board.get("status"))
+            if board.get("reservation_id") != checkout_claim or status not in RELEASED_LIFECYCLES:
+                return False
         elif kind == ACTIVE:
             if dropped_claim is None:
                 released = _active_release_checkpoint(phase_dir, repo, state, released)
@@ -1646,6 +1660,25 @@ def _missing_checkout_release(directory: Path, repo: Path | None, reservation: s
             + f"For active, follow these steps. {recovery} Keep the record if the query gives no proof.")
 
 
+def _finished_checkpoints(directory: Path, phase: str) -> list[str] | None:
+    """Return None unless history and the open phase list confirm that the phase finished."""
+    from scripts.direct import plan_history
+
+    run = directory.parent.parent
+    history = plan_history.read_run_history(plan_history.run_events_path(run))
+    if phase_directory_name(phase) != directory.name or not isinstance(history, plan_history.CompleteRunHistory):
+        return None
+    events = [event for event in history.events if event.get("phase_id") == phase]
+    last = next((event for event in reversed(events) if event.get("event_type") in ("phase_started", "phase_finished")), None)
+    if (last is None or last.get("event_type") != "phase_finished"
+            or not (instance := _string(last.get("phase_instance_id")))
+            or directory.name in _open_phase_instances(run)):
+        return None
+    return [commit for event in events
+            if event.get("event_type") == "checkpoint" and event.get("phase_instance_id") == instance
+            and (commit := _string(event.get("checkpoint_commit")))]
+
+
 def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, object], released: str = "") -> str:
     """Find the proof that permits clearing the recorded reservation."""
     reservation = _recorded(state)
@@ -1671,23 +1704,22 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
     if directory.name.startswith(EDIT_WORK_PREFIX) and _state_phase(state) == directory.name:
         return _adhoc_release_checkpoint(repo, found, reservation, released)
 
-    from scripts.direct import pass_record, plan_history
-
-    run = directory.parent.parent
     phase = _state_phase(state)
-    history = plan_history.read_run_history(plan_history.run_events_path(run))
-    if phase_directory_name(phase) != directory.name or not isinstance(history, plan_history.CompleteRunHistory):
+    checkpoints = _finished_checkpoints(directory, phase)
+    if checkpoints is None:
         raise StateRefused(f"No phase history proves closure for reservation {reservation}")
-    events = [event for event in history.events if event.get("phase_id") == phase]
-    last = next((event for event in reversed(events) if event.get("event_type") in ("phase_started", "phase_finished")), None)
-    if (last is None or last.get("event_type") != "phase_finished"
-            or not (instance := _string(last.get("phase_instance_id")))
-            or directory.name in _open_phase_instances(run)):
-        raise StateRefused(f"No phase history proves closure for reservation {reservation}")
-    checkpoints = {_string(event.get("checkpoint_commit")) for event in events
-                   if event.get("event_type") == "checkpoint" and event.get("phase_instance_id") == instance} - {""}
     if not checkpoints:
         raise StateRefused(f"Phase {phase} has no recorded checkpoint for reservation {reservation}")
+
+    for checkpoint, merged in _phase_receipts(phase):
+        if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
+                and _checkpoint_matches(repo, found, checkpoint, merged)):
+            return checkpoint
+    raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
+
+
+def _phase_receipts(phase: str) -> Generator[tuple[str, str]]:
+    from scripts.direct import pass_record, plan_history
 
     path = plan_history.history_root() / "merge_receipts.jsonl"
     try:
@@ -1696,14 +1728,17 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
                 receipt = pass_record.json_object(line)
                 if receipt is None or (receipt.get("event_type"), receipt.get("phase_id")) != ("merge_receipt", phase):
                     continue
-                checkpoint = _string(receipt.get("source_checkpoint"))
-                merged = _string(receipt.get("merge_commit"))
-                if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
-                        and _checkpoint_matches(repo, found, checkpoint, merged)):
-                    return checkpoint
+                yield _string(receipt.get("source_checkpoint")), _string(receipt.get("merge_commit"))
     except FileNotFoundError:
-        pass
-    raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
+        return
+
+
+def _checkpoint_on_main(repo: Path, checkpoint: str) -> bool:
+    """Keep the open phase claim unless origin/main contains the checkpoint."""
+    try:
+        return _is_ancestor(repo, checkpoint, "refs/remotes/origin/main")
+    except (OSError, ValueError):
+        return False
 
 
 def _adhoc_release_checkpoint(repo: Path, found: dict[str, object], reservation: str, released: str) -> str:
@@ -2107,7 +2142,7 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
 
 
 def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) -> None:
-    """Finish each checkpoint that uses this checkout before the removal notice."""
+    """Confirm phase releases before the checkout removal notice."""
     if not isinstance(owner.run, staff.OpenRun):
         return
     run = owner.run.path
@@ -2115,17 +2150,22 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) ->
         root = phase_worktree_override(directory)
         if root is None and not isinstance(owner.worktree, staff.WorktreeUnfilled):
             root = owner.worktree.path
-        if root != checkout:
+        if root is None or (root != checkout and root.exists()):
             continue
         _, state = _read_located_phase_state(directory)
         phase = _state_phase(state)
         checkpoint = _string(_object(state.get(PENDING_FIELD)).get("checkpoint_commit"))
-        if _recorded(state):
-            if not checkout.is_dir():
-                _ = clear(directory, repo=repository)
+        if reservation := _recorded(state):
+            if root != checkout:
+                # A missing checkout must not block removal of another checkout.
+                with suppress(StateRefused):
+                    _ = clear(directory, repo=repository, checkout_claim=reservation, require_finished=True)
                 continue
             checkpoint = _recorded_checkpoint(directory, include_finished=True)
-        if checkpoint:
+            if not checkpoint or (not checkout.is_dir() and _finished_checkpoints(directory, phase) is not None):
+                _ = clear(directory, checkpoint, repository, checkout_claim=reservation, require_finished=True)
+                continue
+        if root == checkout and checkpoint:
             _ = release_bound_checkpoint(owner, phase, checkpoint, checkpoint, work=CheckpointWork(run, phase),
                                          checkout=checkout, repository=repository)
 
@@ -2159,6 +2199,11 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         if root is None or (checkout is not None and root != checkout):
             return ""
         root = root.resolve()
+        if checkout is not None and _finished_checkpoints(directory, work.phase) is None:
+            if state.get("kind") == ACTIVE and _recorded_checkpoint(directory, include_finished=True) != checkpoint:
+                return ""
+            if not _checkpoint_on_main(root if root.is_dir() else repository or root, checkpoint):
+                return ""
         if state.get("kind") == ACTIVE and (checkout is not None or work.instance):
             # Keep the original record until Berth confirms the checkpoint.
             state = {"kind": PENDING, PENDING_FIELD: {

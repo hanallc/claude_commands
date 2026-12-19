@@ -834,7 +834,9 @@ Each receiver-rate flood also has one owner notice.
 The guard sends no phone push.
 Reading saved state drops old phone notices, regardless of their delivery status.
 Completed owner notices stay through the active episode.
-Exit 0 with `SENT:` proves delivery; durable `QUEUED:` or `KEPT:` owns its queued copy.
+Exit 0 with `SENT:` proves delivery. `QUEUED:` means the queue holds a copy.
+`KEPT:` means Send saved a copy for a batch, a pause, a retry or a reader notice.
+This does not confirm delivery to the original recipient.
 Abnormal termination, empty success and `SKIPPED:` remain unknown and retry until confirmed or the configured age limit.
 `notice_max_age_seconds` sets that limit to 86400 seconds after notice creation.
 Unfinished entries survive episode expiry and keep an inactive sender record alive.

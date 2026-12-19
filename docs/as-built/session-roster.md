@@ -290,14 +290,13 @@ Exclude every row with `kept_event` when you count send outcomes. Separate send 
 |---|---|---|
 | `SENT: <how>` | 0 | delivered; the outbox path reports `postmaster; verbatim` or `postmaster; NOT VERBATIM`, then `session:<id>` |
 | `SKIPPED: <why>` | 0 | key acknowledged, or inside its repeat window |
-| `KEPT: <why>` | 0 | Send saved the message for later delivery |
+| `KEPT: <why>` | 0 | Send saved the message for a batch, a pause continuation, a retry or a reader notice. This does not confirm delivery to the original recipient. |
 | `PENDING: <why>` | 5 | A previous send still needs confirmation |
 | `RETRY: <why>` | 6 | Another send holds the key |
 | `QUEUED: <why>` | 1 | a Claude recipient or staff member without a live transport; kept under its native session id |
 | `REFUSED: <why>` | 2 | `pushover.py` refused before sending; nothing kept |
 | `HELD: <why>` | 4 | a user push not sent: it failed review (revise and resend), or another sender's claim on a legacy hold is live |
 | `REPLACED: <why>` | 0 | a newer version replaced this user push; nothing was sent |
-| `KEPT: <why>` | 0 | The sender saved the message for recovery. |
 | `FAILED: <why>` | 3 | The sender could neither deliver nor keep the message. |
 
 The `--to user` outcomes in full, including `SENT: … rewritten:` and `sent despite failed review:`, are in `docs/as-built/message-clarity.md`.

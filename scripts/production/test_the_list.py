@@ -2990,13 +2990,41 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(code, 1)
             self.assertIn("omit-file-path: /tmp/proof.txt", errors)
             self.assertEqual(list_records.load(MORTY.id, item.id), item)
-            status = "It opens on the left."
-            self.assertEqual(self.command(*command, status), (0, "", ""))
-            self.assertEqual(reader.call_count, 2)
-            self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
-            code, _, errors = self.command(*command, "It opens on the right.")
+            # The call omits done_when, so its own field gets its one review.
+            code, _, errors = self.command(*command, "It opens on the left.")
             self.assertEqual(code, 1)
             self.assertIn("latest_status: Revise the list field draft.", errors)
+            self.assertEqual(reader.call_count, 3)
+            status = "It opens on the right."
+            self.assertEqual(self.command(*command, status), (0, "", ""))
+            self.assertEqual(reader.call_count, 3)
+            self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
+
+    def test_a_save_of_another_field_keeps_the_one_refusal_of_a_field(self) -> None:
+        """List 2474: an edited field is refused one time, also after a save of another field."""
+        item = self.add()
+        arguments = ("update", "--source", "nate", "--id", item.id)
+        status = "The page opens."
+
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words == status:
+                return review.QuestionAccepted(words)
+            return review.QuestionReviewFailed(words, ("Name the check.",))
+
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", side_effect=answer) as reader):
+            code, _, errors = self.command(*arguments, "--next-step", "Check it.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            self.assertEqual(self.command(*arguments, "--latest-status", status), (0, "", ""))
+            step = "Check the page."
+            self.assertEqual(self.command(*arguments, "--next-step", step), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+            code, _, errors = self.command(*arguments, "--next-step", "Check the page again.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft.", errors)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual((saved.latest_status, saved.next_step), (status, step))
 
     def test_list_fields_accept_edits_after_one_model_refusal(self) -> None:
         item = self.add()

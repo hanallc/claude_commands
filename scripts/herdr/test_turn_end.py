@@ -246,6 +246,20 @@ class PassNoticeOrderTests(unittest.TestCase):
             self.assertEqual([cast(pass_notices.Notice, call.args[3]).text.splitlines()[-1]
                               for call in transport.call_args_list], list(details))
 
+    def test_lookup_failure_keeps_one_notice_and_retries_the_next(self) -> None:
+        with TemporaryDirectory() as folder:
+            run = Path(folder)
+            route = pass_notices.Route("pass", staff.StaffId("director"), "worker")
+            first, second = pass_notices.stage_diagnostics(run, route, "worker", ("first", "second"))
+            with (patch.object(pass_notices, "_received", return_value=False),
+                  patch.object(pass_notices, "_send", side_effect=[
+                      send.RecipientResolutionFailed("director unavailable"), send.Result("sent", "")]),
+                  patch.object(pass_notices.unit_runs, "report_anomaly") as report):
+                pass_notices.retry(run)
+            self.assertIn("director unavailable", report.call_args.args[0])
+            self.assertFalse(pass_notices.is_settled(run, route.instance_id, first))
+            self.assertTrue(pass_notices.is_settled(run, route.instance_id, second))
+
     def test_a_newer_turn_notice_never_sends_the_turn_it_replaced(self) -> None:
         with TemporaryDirectory() as folder:
             run = Path(folder)

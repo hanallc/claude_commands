@@ -7,6 +7,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import os
 import re
 import signal
 import subprocess
@@ -120,10 +121,10 @@ def run_job() -> list[PartResult]:
         return [results.get(part, PartResult(part, Outcome.NOT_DUE, 0, 0)) for part in Part]
 
 
-def run_now(part: Part) -> PartResult:
-    """Run one part at once, after a pass that is running; record it as done."""
+def run_now(part: Part, *, wait: bool = True) -> PartResult:
+    """Run one part outside its schedule. Skip a busy job when wait is false."""
     config = settings()
-    with locked_history(schedule_directory("job"), wait=True) as history:
+    with locked_history(schedule_directory("job"), wait=wait) as history:
         if isinstance(history, ScheduleBusy):
             return PartResult(part, Outcome.NOT_DUE, 0, 0, "another pass is running")
         cadence = config.parts[part]
@@ -284,6 +285,7 @@ def _perform(part: Part) -> int:
 class Arguments(argparse.Namespace):
     part: str = ""
     now: str = ""
+    refusals_if_idle: bool = False
 
 
 def main() -> int:
@@ -292,11 +294,20 @@ def main() -> int:
     options = parser.add_mutually_exclusive_group()
     _ = options.add_argument("--part", choices=choices, help="run one part in this process, with no lock")
     _ = options.add_argument("--now", choices=choices, help="run one part now, after a running pass")
+    _ = options.add_argument("--refusals-if-idle", action="store_true", help="check refusals unless a job is active")
     args = parser.parse_args(namespace=Arguments())
     try:
         if args.part:
             return perform(Part(args.part))
-        results = [run_now(Part(args.now))] if args.now else run_job()
+        if args.refusals_if_idle:
+            if sys.platform == "darwin":
+                from scripts.lib import main_publish
+
+                return main_publish.forward("maintenance/agent_notes_job.py", ["--refusals-if-idle"],
+                                            label="agent-notes", ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+            results = [run_now(Part.REFUSALS, wait=False)]
+        else:
+            results = [run_now(Part(args.now))] if args.now else run_job()
         for result in results:
             print(f"{result.part.value}: {result.outcome.value}; {result.seconds:.3f} s; exit {result.exit_code}")
             if result.output.strip():

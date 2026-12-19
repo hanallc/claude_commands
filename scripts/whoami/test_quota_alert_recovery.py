@@ -22,6 +22,7 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
+from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, SharedStaffOwner
 from scripts.whoami import agent_accounts, quota_alert
 from scripts.whoami import quota_alert_test_support as support
 
@@ -52,8 +53,8 @@ def run_tool(arguments: list[str], environment: dict[str, str]) -> subprocess.Co
         showrunners.SHOWRUNNER_STATE_DIR = Path(environment["SHOWRUNNER_STATE_DIR"])
         pane_record.RECORD_DIR = Path(environment["HERDR_PANE_RECORD_DIR"])
         if arguments[0] == "worker":
-            _, registry, name, host = arguments
-            support.launch_saved_worker(registry, name, host)
+            _, registry, name, host, port = arguments
+            support.launch_saved_worker(registry, name, host, port)
         else:
             with mock.patch.object(agent_notes, "READINGS_LOG", readings):
                 support.quota_entry_case(arguments[1:])
@@ -63,7 +64,9 @@ def run_tool(arguments: list[str], environment: dict[str, str]) -> subprocess.Co
 
 
 def setUpModule() -> None:
-    global tools
+    global tools, owner_server
+    owner_server = SharedStaffOwner(Path(unittest.enterModuleContext(tempfile.TemporaryDirectory())))
+    unittest.addModuleCleanup(owner_server.close)
     if sys.platform == "linux":
         home = unittest.enterModuleContext(tempfile.TemporaryDirectory())
         tools = unittest.enterModuleContext(ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")))
@@ -73,6 +76,7 @@ def setUpModule() -> None:
 
 
 tools: ProcessPoolExecutor
+owner_server: SharedStaffOwner
 
 
 def quota_entry(case: support.CodexZeroEpisodeFixture, host: str, entry: support.QuotaEntry, *,
@@ -87,9 +91,11 @@ def quota_entry(case: support.CodexZeroEpisodeFixture, host: str, entry: support
 
 
 def launch_worker(path: Path, name: str, host: str) -> subprocess.CompletedProcess[str]:
+    with mock.patch.dict(os.environ, {"STAFF_TEST_CHECKOUT": str(CHECKOUT), "STAFF_TEST_SCRIPT": str(STAFF_SCRIPT)}):
+        port = owner_server.port if host == "mac" else ""
     if sys.platform != "linux":
-        return support.fresh_worker_launch(path, name, host)
-    return tools.submit(run_tool, ["worker", str(path), name, host], dict(os.environ)).result()
+        return support.fresh_worker_launch(path, name, host, port)
+    return tools.submit(run_tool, ["worker", str(path), name, host, port], dict(os.environ)).result()
 
 
 class SavedFamilyQuotaTests(unittest.TestCase):
