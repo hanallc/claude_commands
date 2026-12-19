@@ -8897,6 +8897,14 @@ class _AvailabilityKey:
     history: _GateHistoryVersion
 
 
+@dataclass(frozen=True)
+class _SpendingCheckKey:
+    """The inputs of saved spending check totals: the availability inputs and the bookings that the check adds."""
+
+    inputs: _AvailabilityKey
+    added: tuple[GateReservation, ...]
+
+
 def _heartbeat_free_digest(document: Mapping[str, object]) -> str:
     """Digest the ledger without the record revision and each gate's instance_last_seen_at (L2074).
 
@@ -8995,6 +9003,7 @@ class GateSpendingReader:
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
         self._availability_totals: tuple[_AvailabilityKey, _AvailabilityTotals] | None = None
+        self._spending_totals: tuple[_SpendingCheckKey, _AvailabilityTotals] | None = None
         self._ledger_content: tuple[_SpendingFileVersion, str] | None = None
 
     @contextmanager
@@ -9250,9 +9259,38 @@ class GateSpendingReader:
                 tuple(row for saved in files.values() for row in saved.value.history))
 
     def gate_booking_refusal(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
-                             now: int | None = None, ledger_locked: bool = False) -> str:
+                             now: int | None = None, ledger_locked: bool = False,
+                             added: tuple[GateReservation, ...] | None = None) -> str:
+        """Price the request; a locked check that names the bookings it added keeps its totals over a heartbeat (L2074)."""
+        if added is not None and now is None and ledger_locked and snapshot.start_record is not None:
+            return self._kept_spending_refusal(snapshot, settings_path, request, added)
         return self._project_booking(snapshot, settings_path, request, save=False, checked_at=now,
                                      ledger_locked=ledger_locked).reason
+
+    def _kept_spending_refusal(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation,
+                               added: tuple[GateReservation, ...]) -> str:
+        inputs = self._book.gate_start_inputs(settings_path)
+        history_version = _GateHistoryVersion.read(self._book.directory / GATE_BOOKING_HISTORY_NAME)
+        if history_version is None or inputs.ledger != snapshot.version:
+            self._spending_totals = None
+            return self._project_booking(snapshot, settings_path, request, save=False, ledger_locked=True).reason
+        key = _SpendingCheckKey(
+            _AvailabilityKey(self._ledger_content_digest(inputs.ledger), inputs.without_ledger(), history_version), added)
+        saved = self._spending_totals
+        if (saved is not None and saved[0] == key and saved[1].matches(request)
+                and saved[1].price_settings == saved[1].price_settings.current()):
+            return saved[1].reason()
+        self._spending_totals = None
+        projection = self._project_booking(snapshot, settings_path, request, save=False, availability_inputs=inputs)
+        # The preview path skips the input checks of a full check, so a writer without the locks gives no answer.
+        if inputs != self._book.gate_start_inputs(settings_path) or history_version != _GateHistoryVersion.read(
+                self._book.directory / GATE_BOOKING_HISTORY_NAME):
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+        totals = projection.availability_totals
+        if (totals is not None and totals.price_settings == totals.price_settings.current()
+                and isinstance(history_version.wal, _SpendingFileMissing)):
+            self._spending_totals = key, totals
+        return projection.reason
 
     def availability_booking_refusal(self, settings_path: Path, request: GateReservation) -> str:
         """Price the preview before taking the spending locks to validate it."""

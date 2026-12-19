@@ -232,10 +232,11 @@ class ScalerChildTests(unittest.TestCase):
                 return snapshot
 
             def check_with_peer(snapshot: ledger.GateSpendingSnapshot, settings_path: Path,
-                                request: ledger.GateReservation, *, ledger_locked: bool = False) -> str:
+                                request: ledger.GateReservation, *, ledger_locked: bool = False,
+                                added: tuple[ledger.GateReservation, ...] | None = None) -> str:
                 self.assertEqual(tuple(probe_existing_exclusive(path) for path in locks), held)
                 self.assertFalse(published.is_set())
-                return check(snapshot, settings_path, request, ledger_locked=ledger_locked)
+                return check(snapshot, settings_path, request, ledger_locked=ledger_locked, added=added)
 
             with mock.patch.dict(os.environ, {**config_environment(root), 'HOME': str(root)}):
                 source.stage_gate_start(aws, settings, now)
@@ -280,11 +281,12 @@ class ScalerChildTests(unittest.TestCase):
 
             def write_during_check(self: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
                                    settings_path: Path, request: ledger.GateReservation, *,
-                                   ledger_locked: bool = False) -> str:
+                                   ledger_locked: bool = False,
+                                   added: tuple[ledger.GateReservation, ...] | None = None) -> str:
                 # Append a launch row without the journal lock to exercise the version guard.
                 store.append_line(book.launch_history_path, {'time': now, 'attempt': f'other-{len(writes)}'})
                 writes.append(now)
-                return check(self, snapshot, settings_path, request, ledger_locked=ledger_locked)
+                return check(self, snapshot, settings_path, request, ledger_locked=ledger_locked, added=added)
 
             with mock.patch.dict(os.environ, {
                     **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):
