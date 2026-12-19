@@ -9,15 +9,15 @@ import math
 import os
 from pathlib import Path
 import sys
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
-from scripts.lib.copy_record import CopyError
 from scripts.lib import conf, file_lock, process_start
 from scripts.lib.boot_identity import boot_identity
-from scripts.lib.copy_record import ALL_REPOSITORIES, AllRepositories, RepositoryScope, SelectedRepository
-from scripts.mac_test import floor_claims
-from scripts.production import staff
-from scripts.production.staff import RoleCopyOwner, copy_owner
+from scripts.lib.copy_record import ALL_REPOSITORIES, AllRepositories, CopyError, RepositoryScope, SelectedRepository
+
+if TYPE_CHECKING:
+    from scripts.mac_test import floor_claims
+    from scripts.production import staff
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,21 @@ def config_settings() -> tuple[Path, dict[str, str]]:
     source = "copies" if os.environ.get("CONF_DIR") else conf.repository_root() / "config/copies.conf"
     settings = conf.read(source)
     return settings.source, settings.values()
+
+
+def guard_choice_limit() -> int:
+    """Read the branch limit, using the repository setting for older configuration files."""
+    path, values = config_settings()
+    if "guard_choice_limit" not in values:
+        path = conf.repository_root() / "config/copies.conf"
+        values = conf.read(path).values()
+    try:
+        limit = int(values["guard_choice_limit"])
+        if limit <= 0:
+            raise ValueError("guard_choice_limit must be positive")
+    except (KeyError, ValueError) as error:
+        raise CopyError(f"{path}: invalid copies configuration: {error}") from error
+    return limit
 
 
 def load_config() -> CopiesConfiguration:
@@ -147,6 +162,8 @@ def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str 
 
 def held_remote_mirrors() -> tuple[floor_claims.HeldMirror, ...]:
     """Read the kernel lock table for all registered folders."""
+    from scripts.mac_test import floor_claims
+
     devices: list[tuple[RemoteFolderRegistration, str]] = []
     for mirror in remote_registrations():
         try:
@@ -236,7 +253,9 @@ def remote_mirrors(scope: RepositoryScope = ALL_REPOSITORIES) -> list[RemoteMirr
 
 
 def retirement_mirror_request(owner: str, token: str, machine: str) -> staff.RetiredCopyCleanupRequest:
-    selected = copy_owner(owner)
-    if isinstance(selected, RoleCopyOwner):
+    from scripts.production import staff
+
+    selected = staff.copy_owner(owner)
+    if isinstance(selected, staff.RoleCopyOwner):
         raise ValueError("retired copy cleanup requires a staff owner")
     return staff.RetiredCopyCleanupRequest(selected.row_id, token, machine)
