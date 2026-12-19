@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.message import session_send
-from scripts.production import change_review, investigation, list_records, obsolete_records as archive, the_list
+from scripts.production import change_review, investigation, list_records, obsolete_records as archive, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER
 from scripts.review_links import change_page, list_page, settings_page
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY
@@ -237,6 +237,30 @@ class ObsoleteRecordsTests(unittest.TestCase):
         self.assertEqual(archive.run(self.plan, apply=True), 0)
         self.assertEqual(the_list.change_item_records(), saved)
 
+    def test_import_shows_investigation_question_and_answer(self) -> None:
+        report = investigation.load(OTHER.id, "I1")
+        body = list_page.import_details([investigation.investigation_record_key(report)])
+        for text in ("Question", "Why?", "Answer", "Done."):
+            self.assertIn(text, body)
+
+    def test_import_hides_proposal_comments(self) -> None:
+        path = self.folder / "P570.md"
+        _ = path.write_text(path.read_text() + "Before\n<!-- style-decision:start -->\nKeep this.\n<!-- note\nhidden -->")
+        body = list_page.import_details([self.key("P570")])
+        for text in ("Before", "Keep this."):
+            self.assertIn(text, body)
+        for text in ("style-decision", "hidden", "&lt;!--"):
+            self.assertNotIn(text, body)
+
+    def test_import_shows_hana_a_and_d_changes(self) -> None:
+        path = self.table.with_name("change-review - hana.md")
+        _ = path.write_text(self.table.read_text().replace("C34 | Original", "A1 | First")
+                            .replace("C77 | Other", "D4 | Last"))
+        with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(path.parent)}):
+            for key, words in (("hana/A1", "First"), ("hana/D4", "Last")):
+                with self.subTest(key=key):
+                    self.assertIn(words, list_page.import_details([key]))
+
     def test_import_shows_only_live_records(self) -> None:
         for name in ("P570", "P900"):
             path = self.folder / (name + ".md")
@@ -259,6 +283,36 @@ class ObsoleteRecordsTests(unittest.TestCase):
 
 
 class ImportPageTests(ListPageFixture):
+    def test_imported_bug_shows_the_report_without_empty_fields(self) -> None:
+        folder = investigation.folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        _ = (folder / "I2.md").write_text(
+            f'---\nid: "I2"\nowner: "{MORTY.id}"\ntitle: "Old bug"\nstate: "read"\nkind: "bug"\n'
+            + 'filed: "2026-01-01T00:00:00Z"\nanswered: "2026-01-02T00:00:00Z"\n'
+            + 'read: "2026-01-03T00:00:00Z"\nquestion_length: "4"\n---\n\nWhy?\n\n## Answer\n\nFixed.')
+        item = archive.closed_item(archive.Destination(f"investigation/{MORTY.id}/I2", 1, MORTY.id, True,
+                                                       "Old bug", "2026-01-01", "2026-01-03", MORTY.id,
+                                                       list_records.ItemType.BUG))
+        root = self.root / "reviews"
+        body = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                            status=change_page.DeliveryStatus(root), review_records={})
+        for text in (b"Why?", b"Fixed."):
+            self.assertIn(text, body)
+        for text in (b"No description yet", b"No change:", b"no change was recorded"):
+            self.assertNotIn(text, body)
+
+    def test_imported_change_uses_stored_owner_when_staff_row_is_gone(self) -> None:
+        owner = staff.StaffId("11111111-1111-4111-8111-111111111111")
+        item = archive.closed_item(archive.Destination("cargo-liner/C176", 1, MORTY.id, True,
+                                                       "Old change", "2026-01-01", "2026-01-03", owner))
+        root = self.root / "reviews"
+        body = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                            status=change_page.DeliveryStatus(root), review_records={})
+        self.assertIn(b'data-owner-name="cargo-liner"', body)
+        self.assertIn(b"<dd>cargo-liner</dd>", body)
+        self.assertIn(b'class="sequence-owner" title="Owner">cargo-liner</span>', body)
+        self.assertNotIn(b"Name unavailable", body)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_fragment_reads_one_item_without_loading_closed_rows(self) -> None:
         _ = self.add("Current work", number=1)

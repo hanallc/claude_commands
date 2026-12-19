@@ -22,7 +22,7 @@ from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsp
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
-from scripts.production import issues, list_destination
+from scripts.production import investigation, issues, list_destination
 from scripts.production import list_records
 from scripts.review_links import console_paths
 from scripts.lib import conf
@@ -932,6 +932,10 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         elif isinstance(content, list_records.ReviewLinksChanged) and item.question_kind is not list_records.NoQuestionItem.ORDINARY:
             continue
         elif not list_records.is_page_request_receipt(change):
+            if index == 0 and the_list.closed_import(item) and owner_name(names.members, item.owner) == staff.NAME_UNAVAILABLE:
+                for field in ("owner", "requested_by"):
+                    if fields.get(field) == item.owner:
+                        fields[field] = imported_owner_name(names.members, item.reviews)
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
@@ -2610,7 +2614,11 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
         icon = type_icon(list_records.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
         title = html.escape(found.title, quote=True)
         eta = "—" if the_list.before_done(found) else html.escape(item_eta_text(found, sequence.today))
-        owner = html.escape(owner_name(members, found.owner))
+        label = owner_name(members, found.owner)
+        record = entry.item if here else found
+        if label == staff.NAME_UNAVAILABLE and isinstance(record, list_records.ListItem) and the_list.closed_import(record):
+            label = imported_owner_name(members, record.reviews)
+        owner = html.escape(label)
         waiting = sequence.waits[number]
         if here:
             delay = start_delay_html(found, waiting)
@@ -3511,9 +3519,24 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         failed_questions=failed, report_evidence=report_evidence(item, reviews))
 
 
+HANA_HISTORY = re.compile(r"hana/[AD][1-9]\d*")
+
+
+def imported_change_key(key: str) -> tuple[str, str] | None:
+    # The first Hana review table used A and D numbers.
+    if HANA_HISTORY.fullmatch(key):
+        return "hana", key.split("/")[1]
+    return change_review.split_row_key(key)
+
+
+def imported_owner_name(members: staff.StaffSnapshot, keys: Sequence[str]) -> str:
+    pair = imported_change_key(keys[0]) if keys else None
+    return members.page_name(pair[0]) if pair else staff.NAME_UNAVAILABLE
+
+
 def imported_change(key: str) -> dict[str, str]:
     """Read the exact Reviewed row without assigning a new review owner."""
-    pair = change_review.split_row_key(key)
+    pair = imported_change_key(key)
     if not pair:
         return {}
     owner, identity = pair
@@ -3534,11 +3557,24 @@ def imported_proposal(key: str) -> str:
     return ""
 
 
+def history_text(value: str) -> str:
+    return re.sub(r"<!--.*?-->", "", value, flags=re.DOTALL).strip()
+
+
 def import_details(keys: Sequence[str]) -> str:
     """Show historical text without offering review actions."""
     sections: list[str] = []
     for key in keys:
-        if key.startswith("proposal/"):
+        if key.startswith("investigation/"):
+            if not re.fullmatch(r"investigation/[A-Za-z0-9_-]+/I[1-9]\d*", key):
+                continue
+            try:
+                report = investigation.list_evidence_record(key)
+            except list_destination.InvestigationError:
+                continue
+            title = report.id
+            fields = (("Question", report.question), ("Answer", report.answer))
+        elif key.startswith("proposal/"):
             text = imported_proposal(key)
             if not text:
                 continue
@@ -3555,9 +3591,10 @@ def import_details(keys: Sequence[str]) -> str:
             fields = tuple((label, row.get(column, "")) for label, column in (
                 ("Description", "Change"), ("How to try", "How to check"), ("Verdict", "Verdict"), ("Decision date", "Date")))
         words = "".join(f"<h4>{label}</h4>" + item_text_html(value, paragraphs=True)
-                        for label, value in fields if value.strip())
+                        for label, raw in fields
+                        if (value := history_text(raw)))
         if words:
-            sections.append(f'<section class="list-field-history"><h3>{html.escape(title)}</h3>{words}</section>')
+            sections.append(f'<section class="list-field-history"><h3>{html.escape(history_text(title))}</h3>{words}</section>')
     return "".join(sections)
 
 
@@ -3647,7 +3684,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     if item.state is list_records.ItemState.CLOSED:
         facts, _ = project_studio_row(entry.keeper, item, detail_revision(item, body, secret))
         markup = linked_closed_row(entry, 0, names=names, today=today, secret=secret,
-                                   owner_display=owner_displays(names), links=links,
+                                   owner_display=owner_displays(names, {entry.key: facts}), links=links,
                                    pictures=PictureLinkStore(root), facts=facts)
         row = f'<template data-linked-row><table>{markup}</table></template>'
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>{row}'.encode())
@@ -5464,14 +5501,29 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
 
-def owner_displays(names: staff_names.StaffNames) -> Callable[[list_records.ItemOwner], tuple[str, str, str]]:
-    """Give the owner cell, sort text and search text, read once for each owner."""
+type OwnerDisplay = Callable[[ListRecord | the_list.ListProjection], tuple[str, str, str]]
+
+
+def owner_displays(names: staff_names.StaffNames, facts: Mapping[str, the_list.StudioRowFacts]) -> OwnerDisplay:
+    """Use the saved review owner only when an imported change has no staff name."""
     @cache
-    def owner_display(identity: list_records.ItemOwner) -> tuple[str, str, str]:
-        owner = owner_name(names.members, identity)
+    def display(identity: list_records.ItemOwner, owner: str) -> tuple[str, str, str]:
         cell = ('<span class="list-owner-name">' + '<wbr>'.join(
             f'<span>{names.html(identity, part[0])}</span>' for part in re.finditer(r"[^-]*-|[^-]+", owner)) + '</span>')
         return cell, owner.casefold(), normalize_search_text(owner)
+
+    lookup = cache(partial(owner_name, names.members))
+
+    def owner_display(entry: ListRecord | the_list.ListProjection) -> tuple[str, str, str]:
+        item = entry.item if isinstance(entry, ListRecord) else entry.summary
+        owner = lookup(item.owner)
+        if owner == staff.NAME_UNAVAILABLE and item.reviews and item.state is list_records.ItemState.CLOSED:
+            data = facts[entry.key] if isinstance(entry, ListRecord) else entry.studio.facts
+            keeper = entry.keeper if isinstance(entry, ListRecord) else entry.summary.keeper
+            if the_list.projected_import(keeper, item.id, data):
+                owner = imported_owner_name(names.members, item.reviews)
+        return display(item.owner, owner)
+
     return owner_display
 
 
@@ -5504,13 +5556,13 @@ def search_words_for_item(item: list_records.ListItem) -> tuple[str, str]:
             item.next_step.casefold() if item.state is list_records.ItemState.CLOSED else "")
 
 
-def closed_search_text(entry: ListRecord, owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]],
+def closed_search_text(entry: ListRecord, owner_display: OwnerDisplay,
                        search_words: Mapping[str, tuple[str, str]]) -> SearchText:
-    return SearchText(owner_display(entry.item.owner)[2], normalize_search_text(entry.item.title),
+    return SearchText(owner_display(entry)[2], normalize_search_text(entry.item.title),
                       search_words.get(entry.key, ("", ""))[0])
 
 
-def closed_filter_rows(closed: list[ListRecord], owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]],
+def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay,
                        search_words: Mapping[str, tuple[str, str]]) -> str:
     """Give the filter values of the Closed rows before the rows load."""
     rows: list[dict[str, str]] = []
@@ -5638,10 +5690,10 @@ def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> 
 
 def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *, verdicts: Mapping[str, str],
                names: staff_names.StaffNames, today: datetime, secret: str,
-               owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]], links: ListLinks,
+               owner_display: OwnerDisplay, links: ListLinks,
                pictures: PictureLinkStore) -> str:
     item = row.summary
-    owner_cell, owner_sort, owner_search = owner_display(item.owner)
+    owner_cell, owner_sort, owner_search = owner_display(row)
     producer = owner_name(names.members, item.producer)
     unread = display["unread_at"]
     pill = ListChip.CLOSED if display["question_kind"] or item.kind is list_records.ItemType.QUESTION else None
@@ -5702,9 +5754,9 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
 
 
 def linked_closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
-               owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]], links: ListLinks,
+               owner_display: OwnerDisplay, links: ListLinks,
                pictures: PictureLinkStore, facts: the_list.StudioRowFacts) -> str:
-    owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
+    owner_cell, owner_sort, owner_search = owner_display(entry)
     reply = ListReply(ListChip.CLOSED, reply_pill(entry.item, ListChip.CLOSED))
     return item_rows(
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
@@ -5740,6 +5792,10 @@ def closed_reviews(root: Path, closed: Sequence[the_list.ListProjection], member
                and the_list.projected_import(row.summary.keeper, row.summary.id, row.studio.facts)}
     verdicts = {key: import_verdict([key]) for key in imports if key.startswith("proposal/")}
     tables = review_page.linked_change_paths(frozenset(keys))
+    for key in imports:
+        if HANA_HISTORY.fullmatch(key):
+            path = change_review.lists_directory() / f"{change_review.PREFIX}hana.md"
+            tables.setdefault(path, set()).add(key)
     if not tables:
         return {}, verdicts
     # The reader retains complete tables even when a change has no current owner.
@@ -5769,7 +5825,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     zone = user_zone()
     today = datetime.now(zone)
     secret = form_secret(root)
-    owner_display = owner_displays(names)
+    owner_display = owner_displays(names, {})
     folder_identity = cache(list_records.list_folder_identity)
     folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
     pictures = PictureLinkStore(root)
@@ -5927,7 +5983,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
 
-    owner_display = owner_displays(names)
+    owner_display = owner_displays(names, facts)
 
     for index, (entry, parked, schedule) in enumerate(ordered_items):
         row_facts = facts[entry.key]
@@ -5957,7 +6013,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                           if parked and not asked_after_park else reply)
         chip = (reply.chip if isinstance(reply.chip, ListChip) else
                 list_chip(entry.item.state, parked=parked and not asked_after_park, marks=entry.item.marks))
-        owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
+        owner_cell, owner_sort, owner_search = owner_display(entry)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
