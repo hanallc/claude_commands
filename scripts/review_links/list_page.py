@@ -34,6 +34,7 @@ from scripts.production import change_review, delivery_state, duty_alert, footer
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
 from scripts.review_links import for_you_page, list_question_delivery
+from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
@@ -2023,19 +2024,35 @@ def go_box(cards: Sequence[GoCard], secret: str, names: staff_names.StaffNames, 
     """
     if not cards:
         return ''
+    requesters = Requesters(names.members)
     ordered = sorted(cards, key=lambda card: card.ask.opened)
     return ('<details class="go-box" id="go-requests" data-go-box>'
             + f'<summary id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
             + '<small>oldest first · work stops until you answer</small><span class="go-toggle" aria-hidden="true"></span></summary>'
-            + '<ol>' + ''.join(go_card_html(card, secret, names, today) for card in ordered) + '</ol></details>')
+            + '<ol>' + ''.join(go_card_html(card, secret, names, today, requesters) for card in ordered) + '</ol></details>')
 
 
-def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today: datetime) -> str:
+def go_request_row(card: GoCard, requesters: Requesters) -> ForYouRow:
+    """Keep the Go controls in Studio and use the shared For you row."""
+    entry, ask = card.entry, card.ask
+    href = PAGE_PATH + page_frame.list_item_fragment(entry.keeper, entry.item.number, only_item=True)
+    return ForYouRow(f"list-go/{entry.key}/{ask.ask_id}", "action", ask.what, "", "", "",
+                     owner_name(requesters.members, ask.target), ask.why, ask.stops, ask.opened.isoformat(),
+                     "open", "automatic", "", requester_reference=ask.target, requesters=requesters, question_href=href)
+
+
+def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today: datetime,
+                 requesters: Requesters) -> str:
     """Show what, who, why and what stops for one Go request, with its Go and No buttons and its item links."""
     entry, ask = card.entry, card.ask
     member = names.members.by_id(ask.target)
     assert member is not None
     agent = names.html(member.id, member.name)
+    who = f"{agent}, {staff_role_html(member, names)}"
+    row = go_request_row(card, requesters)
+    for sender in row.requester_chain:
+        if not isinstance(sender, str) and sender.kind == "producer" and sender.id != member.id:
+            who += " · Producer " + names.html(sender.id, sender.name)
     card_id = html.escape(f"go-{entry.key.replace('/', '-')}-{ask.ask_id}", quote=True)
     token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
     hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
@@ -2049,7 +2066,7 @@ def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today
     return (f'<li class="go-card" data-go-card="{html.escape(ask.ask_id, quote=True)}" '
             + f'data-key="{html.escape(entry.key, quote=True)}" aria-labelledby="{card_id}">'
             + f'<div class="go-main"><h3 id="{card_id}">{item_text_html(ask.what)}</h3>'
-            + f'<p class="go-who">{agent}, {staff_role_html(member, names)}</p>' + answer
+            + f'<p class="go-who">{who}</p>' + answer
             + f'<dl><dt>Why</dt><dd>{item_text_html(ask.why)}</dd>{stops}</dl>'
             + f'<a class="go-item" data-record-jump href="{href}">Item {number} · {html.escape(entry.item.title)}</a></div>'
             + f'<div class="go-side"><p class="go-waits">{waits_text(ask.opened, today)}</p>'
