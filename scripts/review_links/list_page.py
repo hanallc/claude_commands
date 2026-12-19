@@ -7910,7 +7910,6 @@ function bindLinkedChange(card,view){
   const key=card.dataset.studioChange;
   const thumbDown=control?.dataset.changeVerdict==='not works';
   const feedback=thumbDown && recordDetails(item).querySelector('[data-feedback-form]');
-  if(feedback && window.deferPasteSend?.(feedback,()=>send(form,data,button,control))) return;
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
@@ -7949,13 +7948,16 @@ function bindLinkedChange(card,view){
    },
   });
  };
- for(const button of quick) button.addEventListener('click',()=>{
+ const sendQuick=button=>{
   const action=button.dataset.changeVerdict,form=slot.querySelector('[data-review-form]') ?? quickForm;
+  const source=action==='not works' ? recordDetails(item).querySelector('[data-feedback-form]') : form;
+  if(source && window.deferPasteSend?.(source,()=>sendQuick(button))) return;
   const data=form===quickForm
    ? new URLSearchParams({...JSON.parse(quickForm.dataset.changeQuick),outcome:action,feedback:reviewDraftWords(card.dataset.studioChange)})
    : reviewActionData(form,action);
   void send(form,data,action==='not works' ? button : undefined,button);
- });
+ };
+ for(const button of quick) button.addEventListener('click',()=>sendQuick(button));
  card.querySelector('[data-change-open="validate"]:not([aria-disabled=true])')?.addEventListener('click',async()=>{
   details.open=true;
   await load();
@@ -9948,7 +9950,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   form.submitFollowupAfterUpdate=()=>{
    if(!ask || ask.disabled) return false;
-   void submit(ask);
+   form.requestSubmit(ask);
    return true;
   };
   form.addEventListener('submit',event=>{
