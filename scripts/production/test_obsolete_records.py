@@ -239,17 +239,18 @@ class ObsoleteRecordsTests(unittest.TestCase):
 
     def test_import_shows_investigation_question_and_answer(self) -> None:
         report = investigation.load(OTHER.id, "I1")
-        body = list_page.import_details([investigation.investigation_record_key(report)])
-        for text in ("Question", "Why?", "Answer", "Done."):
+        body = list_page.import_details(5582, [investigation.investigation_record_key(report)])
+        self.assertNotIn("I1", body)
+        for text in ("<h3>List 5582</h3>", "Question", "Why?", "Answer", "Done."):
             self.assertIn(text, body)
 
     def test_import_hides_proposal_comments(self) -> None:
         path = self.folder / "P570.md"
         _ = path.write_text(path.read_text() + "Before\n<!-- style-decision:start -->\nKeep this.\n<!-- note\nhidden -->")
-        body = list_page.import_details([self.key("P570")])
-        for text in ("Before", "Keep this."):
+        body = list_page.import_details(3560, [self.key("P570")])
+        for text in ("<h3>List 3560</h3>", "Before", "Keep this.", "built", "2026-01-03"):
             self.assertIn(text, body)
-        for text in ("style-decision", "hidden", "&lt;!--"):
+        for text in ("P570", "style-decision", "hidden", "&lt;!--"):
             self.assertNotIn(text, body)
 
     def test_import_shows_hana_a_and_d_changes(self) -> None:
@@ -259,7 +260,7 @@ class ObsoleteRecordsTests(unittest.TestCase):
         with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(path.parent)}):
             for key, words in (("hana/A1", "First"), ("hana/D4", "Last")):
                 with self.subTest(key=key):
-                    self.assertIn(words, list_page.import_details([key]))
+                    self.assertIn(words, list_page.import_details(5, [key]))
 
     def test_import_shows_only_live_records(self) -> None:
         for name in ("P570", "P900"):
@@ -270,14 +271,14 @@ class ObsoleteRecordsTests(unittest.TestCase):
         _ = archive.run(plan, apply=True)
         self.assertFalse((self.folder / "P900.md").exists())
         first = list_records.load(OTHER.id, "L1")
-        body = list_page.import_details(first.reviews)
+        body = list_page.import_details(first.number, first.reviews)
         self.assertIn("Body of P570.", body)
         self.assertNotIn("Body of P900.", body)
         self.assertEqual(list_page.import_verdict([self.key("P900")]), "")
         change = next(row for row in archive.read_plan(plan) if row.key == "linus/C31")
         linked = list_records.load(OTHER.id, f"L{change.destination.number}")
         with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.table.parent)}):
-            body = list_page.import_details(linked.reviews)
+            body = list_page.import_details(linked.number, linked.reviews)
         self.assertNotIn("duplicate of C34", body)
         self.assertIn("Original", body)
 
@@ -364,7 +365,9 @@ class ImportPageTests(ListPageFixture):
         self.assertNotIn(b"Other import", linked)
         detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, items[0]),
                                               status=change_page.DeliveryStatus(root), review_records={})
-        for text in (b"Earlier change", b"Try the switch", b"Works well", b"2026-01-03"):
+        self.assertIn(b"Linked reviews: List 2", detail)
+        self.assertNotIn(b"linus/C1", detail.split(b"data-list-review-keys=", 1)[0])
+        for text in (b"<h3>List 2</h3>", b"Earlier change", b"Try the switch", b"Works well", b"2026-01-03"):
             self.assertIn(text, detail)
         for text in (b"Unrelated change", b"No description yet", b"No change:", b"Linked review status unavailable"):
             self.assertNotIn(text, detail)
