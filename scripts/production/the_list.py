@@ -3328,7 +3328,13 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
                     and any(reply.words == answer.text and reply.time == answer.time
                             for reply in item.conversation.replies().values())):
                 continue
-            if answer.read is list_exchange.AnswerRead.UNREAD and isinstance(answer.time, datetime):
+            # The Works verdict at close cannot acknowledge a later reply to a linked change.
+            if not isinstance(answer.time, datetime):
+                continue
+            late_reply = (filing is QuestionFiling.LIVE and current.source is list_exchange.Source.SCOPED_REPLY
+                          and current.source_key in item.reviews and change_keys.split_row_key(current.source_key) is not None
+                          and isinstance(item.closed, datetime) and answer.time > item.closed)
+            if answer.read is list_exchange.AnswerRead.UNREAD or late_reply:
                 author = current.answerer
                 source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
                 returns.append(ItemChange(answer.time, ReturnedAnswer(ReturnedAnswerId(*key), answer.text), source))
@@ -4628,6 +4634,10 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal)
+    if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
+            and result.item.state is ItemState.CLOSED and result.item.reviews):
+        from scripts.production import change_review
+        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result

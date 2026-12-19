@@ -6370,6 +6370,52 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
+def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+    """Record Works for active changes without a verdict after the List saves a close."""
+    for key in reviews:
+        parts = split_row_key(key)
+        if parts is None:
+            continue
+        try:
+            owner, number = parts
+            path = list_file(owner)
+            if not path.parent.is_dir():
+                continue
+            root = change_routing.review_root()
+            root.mkdir(parents=True, exist_ok=True)
+            with review_delivery_lock(root), _list_lock(path):
+                target = resolve_row(number, review_list=path)
+                path, number = target.path, target.row
+                snapshot = review_snapshot(path, include_reviewed=False)
+                row = next((entry for entry in snapshot.pending if entry["#"] == number), None)
+                if (row is None or row.get(ITEM) != identity or _withdrawn(row)
+                        or current_verdict(row).kind is not ChangeVerdictKind.NONE):
+                    continue
+                routing = _routing_from_snapshots({path: snapshot})
+                production = routing.owner_and_production(path, row).production
+                if isinstance(production, change_routing.UnavailableProduction):
+                    raise ChangeReviewError(production.reason)
+                delivery = change_routing.delivery_path(root, path, number)
+                slots = change_routing.delivery_slots(delivery, strict=True)
+                validation = slots.validation
+                attempt = "" if isinstance(validation, delivery_state.NoDelivery) else validation.attempt
+                verdict = ChangeVerdictKind.WORKS.value
+                cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
+                                  list_target=LinkedVerdictTarget(keeper, identity, uuid4().hex, attempt))
+                cleanup.save()
+                result = save_verdict(path, number, verdict, production, cleanup=cleanup)
+                if isinstance(result, VerdictRefused):
+                    cleanup.intent.unlink(missing_ok=True)
+                    raise ChangeReviewError(result.reason)
+                if slots.validation_requested:
+                    with clear_change_later(path, number):
+                        write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True))
+            for warning in (*result.warnings, *cleanup.finish(lambda _: None)):
+                _print_warning(warning)
+        except (ChangeReviewError, OSError, ValueError, VerdictDurabilityUnconfirmed) as error:
+            _print_warning(f"{identity} closed. Could not confirm Works for {key}: {error}")
+
+
 def _verdict_output(path: Path, local_row: str, shown: str, verdict: str,
                     result: VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict,
                     warnings: list[str], *,
