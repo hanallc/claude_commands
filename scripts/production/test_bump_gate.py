@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts.copies import copies
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import bump_gate, checkpoint_gate, land_queue, staff
@@ -31,6 +32,24 @@ def bump_record(root: Path) -> checkpoint_gate.BumpGateRecord:
 
 
 class BumpGateTests(unittest.TestCase):
+    def test_bump_result_omits_the_test_binary_for_both_recipients(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "bump-gate.json"
+            record = bump_record(root)
+            record["result"] = "red"
+            checkpoint_gate.save_record(path, record)
+            members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner")}
+            with (mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}, clear=True),
+                  mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
+                checkpoint_gate.send_result(path, record)
+                self.assertEqual(os.environ["HERDR_BIN"], MISSING_HERDR_BIN)
+            self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], ["unit", "showrunner"])
+            self.assertEqual(send.call_count, 2)
+            for call in send.call_args_list:
+                self.assertNotIn("HERDR_BIN", call.kwargs["env"])
+
     def test_only_the_first_verify_command_receives_the_copy_assignment(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
