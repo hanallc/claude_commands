@@ -35,6 +35,18 @@ class VerifyMacSignalBoundariesTests(VerifyMacOffloadFixture):
                     self.check_signal_before_runner_start(delay_tee=False, before_pid=before_pid,
                                                           signal_number=signal_number)
 
+    def test_group_stop_after_runner_pid_assignment_cleans_up(self) -> None:
+        for signal_number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal_number=signal_number):
+                if signal_number == signal.SIGINT and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+                    self.skipTest("The caller ignores SIGINT.")
+                if signal_number != signal.SIGTERM:
+                    self.assertTrue(self.doCleanups())
+                    self.setUp()
+                self.check_signal_before_runner_start(
+                    delay_tee=False, signal_number=signal_number, signal_group=True,
+                )
+
     def test_signal_before_delayed_tee_opens_leaves_no_temp_log(self) -> None:
         self.check_signal_before_runner_start(delay_tee=True)
 
@@ -54,7 +66,7 @@ class VerifyMacSignalBoundariesTests(VerifyMacOffloadFixture):
 
     def check_signal_before_runner_start(self, *, delay_tee: bool, command: str = "test",
                                         before_pid: bool = False, signal_helper: bool = False,
-                                        in_waiter: bool = False,
+                                        in_waiter: bool = False, signal_group: bool = False,
                                         signal_number: signal.Signals = signal.SIGTERM) -> None:
         if command == "build":
             source = self.root / "src/main.rs"
@@ -159,7 +171,10 @@ trap before_mac_runner DEBUG
                 self.assertEqual(pid_boundary.read_text().strip(), f"waiter:{process.pid}")
             else:
                 self.assertGreater(int(pid_boundary.read_text().strip().removeprefix("after:")), 0)
-            process.send_signal(signal_number)
+            if signal_group:
+                process.send_group_signal(signal_number)
+            else:
+                process.send_signal(signal_number)
             # The parent removes the log after it stops the runner.
             log = Path(marker.read_text().strip())
             self.wait_until(lambda: not log.exists(), "the Mac log removal", (process,), directory=log.parent)
@@ -167,6 +182,8 @@ trap before_mac_runner DEBUG
             if delay_tee:
                 (self.runner_state / "release-tee").touch()
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            if signal_group:
+                self.assert_nothing_outlives(guardian=process.session_id)
         finally:
             self.stop_verify(process)
 
