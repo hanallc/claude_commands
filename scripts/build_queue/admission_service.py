@@ -10826,7 +10826,7 @@ done
         held = self._held_permission(role.member_id, placing)
         permission = held[1] if held is not None else None
         if unreadable and permission is None:
-            return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
+            return wire.Refused(named_machines.unreadable_refusal(unreadable, role) + self._untaken_permission(role.member_id, placing))
         if fact == target_config.StepFact.MACOS and (permission is None or permission.machine != target_config.MAC_TARGET):
             if not self._is_mac_berth_installer(placing, peer=peer):
                 unproved = self._unproved_macos(placing, role, peer)
@@ -11021,11 +11021,27 @@ done
                     continue
                 del self.machine_permissions[key]
                 changed = True
+            elif run == permission.pinned:
+                # The pinned run keeps the permission, also when a new grant found it in line (L3116).
+                return key, permission
             elif unused is None and not self._in_line_at_grant(request, permission):
                 unused = key, permission
         if changed:
             self.persist()
         return unused
+
+    def _untaken_permission(self, member_id: str, request: wire.PlacementRequest) -> str:
+        """Why a permission of the caller's member does not cover this run, or empty when the member has none (L3116)."""
+        for permission in self.machine_permissions.values():
+            if not member_id or permission.member_id != member_id:
+                continue
+            if isinstance(permission.run, wire.RunIdentity):
+                return (f" Producer {permission.producer} gave {permission.member} a {permission.machine} permission, "
+                        + "and another run of it holds the permission.")
+            if self._in_line_at_grant(request, permission):
+                return (f" Producer {permission.producer} gave {permission.member} a {permission.machine} permission, "
+                        + "and this run was in line at the grant, so the permission goes to the next run.")
+        return ""
 
     def _in_line_at_grant(self, request: wire.PlacementRequest, permission: wire.MachinePermission) -> bool:
         """True when the request's run or step was in line when the producer gave the permission (L2602 part b)."""
@@ -11148,9 +11164,12 @@ done
         held = self.machine_permissions.get(key)
         if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
             return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
+        # A run that the old permission pinned and that waits keeps the pin under the new permission (L3116).
+        pinned = (held.pinned if held is not None and isinstance(held.pinned, wire.RunIdentity)
+                  and self._run_alive(held.pinned) else wire.NO_RUN)
         # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
         self.machine_permissions[key] = wire.MachinePermission(
-            holder, row.name, role.name, machine, words, request.until, older=self._in_line())
+            holder, row.name, role.name, machine, words, request.until, older=self._in_line(), pinned=pinned)
         print(f"memory admission: producer {role.name} pins the next run of {row.name} to {machine}: {words}",
               file=sys.stderr, flush=True)
         self.persist()
