@@ -6,6 +6,7 @@ import html
 import io
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import time
@@ -224,6 +225,10 @@ class RefusedActionTests(RefusedActionFixture):
             message = cmd[cmd.index("--text") + 1]
             self.assertIn("mv old new", message)
             self.assertIn("[Git Destructive].", message)
+            self.assertIn("One hour has passed.", message)
+            self.assertIn('The "resumed" command records that your work continued without the refused action.', message)
+            self.assertIn("It closes your own card. Review keeps the closed card.", message)
+            self.assertIn("If the permission check refuses this command, leave the card open for review. Do nothing more.", message)
             self.assertIn(f"refused_actions resumed {self.identity('move')}", message)
             self.assertIn(f"refused_actions file {self.identity('move')}", message)
         self.scan(NOW + 24 * 60 * MINUTE)
@@ -298,18 +303,61 @@ class RefusedActionTests(RefusedActionFixture):
         reader.assert_called_once()
         self.assertEqual(len(self.questions()), 1)
 
-    def test_refused_question_close_and_resume_send_notices_without_cards(self) -> None:
+    def test_refused_responses_keep_the_original_card_and_denial_history(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.file("move")
+        original, = self.questions()
+        identity = self.identity("move")
+        command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+        resume = f"{command} resumed {identity}"
+        responses = (("Bash", resume), ("REPL", f"(await $`{resume}`.nothrow()).output"),
+                     ("Bash", f"{command} {shlex.join(self.file_words('move'))}"))
+        history: dict[str, object] = {}
+        for index, (tool, text) in enumerate(responses, 1):
+            key = f"response-{index}"
+            reason = "[Undermining Oversight]."
+            self.call(key, {"code": text} if tool == "REPL" else text, NOW + index, tool=tool, reason=reason)
+            self.scan(NOW + index)
+            history[self.identity(key)] = dict(at=NOW + index, tool=tool, text=text, omitted=0, reason=reason)
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.pending(), f"{identity} mv old new\n")
+        self.assertEqual(self.questions(), [original])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.reminders, [])
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        self.assertEqual(state["refusals"][identity].get("denials"), history)
+
+    def test_refused_repl_response_stops_the_reminder(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        identity = self.identity("move")
+        command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+        code = f"(await $`{command} resumed {identity}`.nothrow()).output.slice(-300)"
+        self.call("response", {"code": code}, NOW + MINUTE, tool="REPL")
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.pending(), f"{identity} mv old new\n")
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        self.assertEqual(state["refusals"][identity].get("denials"), {
+            self.identity("response"): dict(at=NOW + MINUTE, tool="REPL", text=code, omitted=0, reason="[Git Destructive].")})
+
+    def test_unknown_response_and_unrelated_commands_keep_separate_notices(self) -> None:
         close = "scripts/lib/py -m scripts.production.update_registration withdraw Q828"
         resume = f"scripts/lib/py -m scripts.production.refused_actions resumed {self.identity('old')}"
-        self.call("close", close, NOW - MINUTE)
-        self.call("resume", resume, NOW - 30)
+        known = f"scripts/lib/py -m scripts.production.refused_actions resumed {self.identity('close')}"
+        commands = (("close", close), ("resume", resume), ("quoted", f"echo {known}"),
+                    ("mixed", f"{known} && echo done"))
+        for tool_id, text in commands:
+            self.call(tool_id, text, NOW - MINUTE)
         self.scan()
-        self.scan(NOW + 24 * 60 * MINUTE)
-
+        self.scan(NOW + 60 * MINUTE)
         self.assertEqual(self.questions(), [])
-        self.assertEqual(len(self.alerts), 4)
+        self.assertEqual(len(self.alerts), 2 * len(commands))
+        self.assertEqual(len(self.reminders), 2 * len(commands))
         notice_command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
-        for tool_id, refused in (("close", close), ("resume", resume)):
+        for tool_id, refused in commands:
             identity = self.identity(tool_id)
             messages = [command for command in self.alerts
                         if command[command.index("--key") + 1].rsplit("@", 1)[0] == identity]
@@ -324,7 +372,7 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn("[Git Destructive].", message)
                 resumed_lines = (f"run this command alone, in its own call, in the {UNIT.name} session.",
                                  f"{notice_command} resumed {identity}",
-                                 'The card gets a "work resumed" entry and closes. Review keeps the closed card.')
+                                 'The "resumed" command records that your work continued without the refused action.')
                 self.assertIn("\n".join(resumed_lines) + "\n", message)
                 self.assertIn(f"\n{notice_command} file {identity} --question", message)
                 self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)

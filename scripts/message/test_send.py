@@ -4547,6 +4547,38 @@ class SendTests(SendFixture):
         self.assertIn(str(row["detail"]), errors.getvalue())
         self.assertIn(identity, retries)
 
+    def test_worker_retries_a_request_after_a_temporary_stat_error(self) -> None:
+        folder = review_hold.release_inbox()
+        request = folder / "valid.json"
+        identity = self.staff_rows["recipient"].id
+        write_text_atomic(request, json.dumps(["deliver-kept", identity]))
+        stat = Path.stat
+        delay = review_hold.batch_retry_seconds()
+        at = send.now()
+
+        def fail_once(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == request and clock.return_value == at:
+                raise PermissionError("cannot read metadata")
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        def advance(timeout: float) -> list[object]:
+            if select.call_count == 1:
+                self.assertEqual(timeout, delay)
+                timer.return_value = delay
+                clock.return_value = at + timedelta(seconds=delay)
+            self.assertLessEqual(select.call_count, 2)
+            return []
+
+        with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send.time, "monotonic", return_value=0.0) as timer,
+              mock.patch.object(Path, "stat", new=fail_once),
+              mock.patch.object(send, "deliver_kept", return_value=0) as deliver,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=advance) as select):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        deliver.assert_called_once_with(identity)
+        self.assertFalse(request.exists())
+
     def test_release_worker_retries_an_unreadable_request_after_a_delay(self) -> None:
         folder = review_hold.release_inbox()
         request = folder / "unreadable.json"
@@ -4559,17 +4591,66 @@ class SendTests(SendFixture):
             return read(path, encoding=encoding)
 
         deferred: dict[Path, send.DeferredRelease] = {}
-        with (mock.patch.object(Path, "read_text", new=read_request), redirect_stderr(io.StringIO()) as errors):
+        with (mock.patch.object(Path, "read_text", new=read_request),
+              mock.patch.object(send, "release_waiting_batches", return_value={}) as scan,
+              redirect_stderr(io.StringIO()) as errors):
             for _ in range(2):
                 self.assertEqual(send.drain_release_requests(folder, deferred=deferred), set())
         self.assertEqual(errors.getvalue().count("cannot read the request"), 1)
-        self.assertTrue(request.exists())
+        scan.assert_called_once_with(None, respect_deadlines=True, pending={request})
+        self.assertEqual(request.read_text(), '["deliver-kept", "recipient"]')
         self.assertFalse(list(folder.glob("*.invalid")))
         with (mock.patch.object(time, "monotonic", return_value=deferred[request].deadline),
               mock.patch.object(send, "release_kept") as release):
             self.assertEqual(send.drain_release_requests(folder, deferred=deferred), {"recipient"})
             release.assert_called_once()
         self.assertFalse(request.exists())
+
+    def test_worker_retries_after_both_the_request_and_the_queue_fail_to_load(self) -> None:
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        request, _ = review_hold.release_request(review_hold.kept_command(member.id))
+        queue = send.queue_path(send.staff_queue_key(member.id))
+        read = Path.read_text
+        blocked: set[Path] = set()
+        failures: set[Path] = set()
+        at = send.now()
+        delay = review_hold.batch_retry_seconds()
+
+        def read_request(path: Path, *, encoding: str = "utf-8", newline: str | None = None) -> str:
+            if path in blocked:
+                failures.add(path)
+                raise PermissionError("cannot read")
+            return read(path, encoding=encoding, newline=newline)
+
+        def wake(timeout: float) -> list[object]:
+            if select.call_count == 1:
+                send.queue_run_result(member.id, "late-result", "Run finished.")
+                review_hold.request_kept_delivery(member.id)
+                blocked.update((request, queue))
+                return [object()]
+            if select.call_count == 3:
+                return []
+            self.assertEqual(select.call_count, 2)
+            self.assertEqual(timeout, delay)
+            self.assertTrue(request.exists())
+            self.assertEqual(failures, {request, queue})
+            blocked.clear()
+            timer.return_value = delay
+            clock.return_value = at + timedelta(seconds=delay)
+            return []
+
+        with ((folder / "owner").open("a") as lock, mock.patch.object(Path, "read_text", new=read_request),
+              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send.time, "monotonic", return_value=0.0) as timer,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=wake) as select,
+              redirect_stderr(io.StringIO())):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        self.assertFalse(request.exists())
+        self.assertEqual([item.text for item in self.relayed], ["Run finished."])
+        self.assertEqual(self.kept_entries(member), [])
 
     def test_busy_timer_fires_and_sends_one_copy(self) -> None:
         self.session("recipient", "Recipient")

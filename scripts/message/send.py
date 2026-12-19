@@ -13483,15 +13483,19 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
 
 
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
-                            respect_deadlines: bool = False) -> dict[staff.StaffId, float]:
+                            respect_deadlines: bool = False, pending: set[Path] | None = None) -> dict[staff.StaffId, float]:
     mailboxes: set[staff.StaffId] = set()
     for path in (STATE / "unresolved-replies").glob("*.jsonl"):
         identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
+        if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
+            continue
         _ = take_kept_request(identity)
         release_kept(identity, retries)
     socket_mailboxes: set[staff.StaffId] = set()
     notices = restore_kept_notices(mailboxes, socket_mailboxes=socket_mailboxes)
     for identity in sorted(mailboxes):
+        if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
+            continue
         ready = take_kept_request(identity) or (not respect_deadlines and identity not in socket_mailboxes)
         release_kept(identity, retries, ready=ready)
         # The scan can remove a row or find that its sender needs no notice.
@@ -13641,18 +13645,22 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
     notices: set[staff.StaffId] = set()
     deadlines: dict[str, float] = {}
     interval = review_hold.batch_retry_seconds()
+    if deferred is None:
+        deferred = {}
+    rescan = False
 
     def defer(path: Path, payload: str) -> None:
         version = restore_release_request(path, payload)
-        if deferred is not None and version is not None:
+        if version is not None:
             deferred[path] = DeferredRelease(version, time.monotonic() + interval)
 
     requests = release_requests(folder, failed, deferred)
     for request, info in sorted(requests, key=lambda pair: (0, 0) if isinstance(pair[1], OSError) else pair[1]):
         if isinstance(info, OSError):
             unreadable_release_request(request, None, info, deferred, interval)
+            rescan |= request in deferred
             continue
-        if deferred is not None and (prior := deferred.get(request)) is not None:
+        if (prior := deferred.get(request)) is not None:
             if prior.version == info and prior.deadline > time.monotonic():
                 continue
             del deferred[request]
@@ -13665,17 +13673,20 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 if len(args) < 2 or args[0] not in ("deliver-kept", "release-producer-batch"):
                     raise ValueError("invalid release request")
                 key = review_hold.BatchRecipientKey(args[1])
+            except FileNotFoundError:
+                continue
             except OSError as error:
                 unreadable_release_request(request, info, error, deferred, interval)
+                rescan |= request in deferred
                 continue
             except (ValueError, RecursionError) as error:
+                rescan = True
                 saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
                 report_release_error(request.name, f"invalid release request saved at {saved}: {error}")
                 continue
             deadline = deadlines.setdefault(key.value, time.monotonic() + interval)
             if time.monotonic() >= deadline:
-                if deferred is not None:
-                    deferred[request] = DeferredRelease(info, time.monotonic() + interval)
+                deferred[request] = DeferredRelease(info, time.monotonic() + interval)
                 continue
             request.unlink()
             log_release_wait(key.value, None, f"{args[0]}: {request.name}", None, inbox_ns=info[0])
@@ -13696,6 +13707,9 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             if failed is not None and isinstance(error, OSError):
                 failed[request] = info
             report_release_error(request.name, f"release request: {request}: {error}")
+    if rescan:
+        # A request can arrive after the first scan. Keep each deferred request for its retry.
+        notices.update(release_waiting_batches(retries, respect_deadlines=True, pending=set(deferred)))
     return notices
 
 

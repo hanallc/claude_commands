@@ -2210,7 +2210,20 @@ exec(program)
                                                     include_open_files=True)
         self.assertIn('file_records=$(lsof -n -P -a -u "$uid" -Fpn) || return 1', script)
 
+    def use_direct_mac_scan(self) -> None:
+        """Run the short selector scripts with the fixture tools and the real folder descriptors."""
+        def capture(command: list[str], *, timeout: float | None = None) -> offload.CommandOutput:
+            if timeout is None:
+                timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+            result = subprocess.run(command, capture_output=True, timeout=timeout, check=False,
+                                    pass_fds=build_folders.held_build_folder_descriptors())
+            return offload.CommandOutput(result.returncode, result.stdout.decode(errors="replace"),
+                                         result.stderr.decode(errors="replace"))
+
+        _ = self.enterContext(mock.patch.object(offload, "capture_fixed_folder_scan", capture))
+
     def test_mac_clearance_uses_kernel_executable_for_open_file_holders(self) -> None:
+        self.use_direct_mac_scan()
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         tools = self.root / "selectors"
         indexer = "/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared"
@@ -2272,6 +2285,7 @@ exec(program)
                 self.assertEqual(build_folders.copy_keep_file(self.checkout).exists(), held)
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
+        self.use_direct_mac_scan()
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         write_mac_target_registry(self.root, "mac_test.conf")
         marker = build_folders.copy_keep_file(self.checkout)
@@ -2302,6 +2316,7 @@ exec(program)
                 offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
 
     def test_holder_checks_open_files_before_acknowledging_clearance(self) -> None:
+        self.use_direct_mac_scan()
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         tools = self.root / "tools"
         tools.mkdir()
