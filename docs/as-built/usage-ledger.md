@@ -81,7 +81,8 @@ It prints unreadable evidence and continues.
 
 `scripts/lib/py scripts/usage/collect.py [--db PATH] [--machine NAME] [--claude-root DIR] [--codex-root DIR] [--agents-log FILE] [--no-mac] [--readings FILE] [--baseline-readings FILE] [--account-roles FILE] [--claude-repo DIR] [--production-docs DIR] [--durability full|off]`
 
-The hourly start does no work. Without arguments, the command prints
+The timer `usage-collect.timer` in `/etc/nixos/modules/linux/usage-collect.nix` still starts the command without arguments each hour.
+The timer stays until the first NixOS rebuild after nate is home. This start does no work. Without arguments, the command prints
 `usage collect: the usage reports collect on request; this start does nothing`.
 It exits 0 without a lock or a database connection.
 
