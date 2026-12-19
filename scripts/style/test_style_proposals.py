@@ -35,7 +35,7 @@ from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
-from scripts.style import style_ledger, style_next_adapter
+from scripts.style import style_finding, style_ledger, style_next_adapter
 from scripts.style import style_proposals
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
@@ -133,6 +133,57 @@ def measure_stored_filing(root: Path) -> int:
 
 @final
 class StyleProposalsTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_filing_sites_match_on_one_snapshot(self) -> None:
+        with self.ledger() as ledger:
+            moved, _, _ = self.moved_parent(ledger)
+            path = "alpha/src/gone.rs"
+            _ = self.commit_tip(ledger, {path: "pub fn omitted() {}\n"})
+            gone, = self.judge(ledger, ((path, 1, "pub fn omitted() {}"),),
+                               kind="restructure", before="old layout", after="new layout")
+            tip = self.commit_tip(ledger, {path: None})
+            legacy = self.hold(ledger, record=False)
+            ids = (moved.finding_id, gone.finding_id, legacy.finding_id)
+            findings = ledger.named_held(ids)
+            revision = ledger.selection_revision()
+
+        def read(source: Literal["python", "rust"]) -> dict[str, style_ledger.SiteEvidence]:
+            with assert_finding_proof_source(source, "_declaration_reading"), self.ledger() as reader:
+                sites = reader.finding_sites(findings, tip)
+                for finding in findings:
+                    self.assertEqual(reader.finding_site(finding, tip), sites[finding.finding_id])
+                self.assertEqual(reader.named_held(ids), findings)
+                self.assertEqual(reader.selection_revision(), revision)
+                return sites
+
+        expected = read("python")
+        self.assertIsInstance(expected[moved.finding_id], style_ledger.UnchangedSite)
+        self.assertIsInstance(expected[gone.finding_id], style_ledger.NeedsJudgment)
+        self.assertIsInstance(expected[legacy.finding_id], style_ledger.FilingEligibleWithoutHistory)
+        self.assertEqual(read("rust"), expected)
+
+    def test_filing_sites_check_the_rust_snapshot_before_reuse(self) -> None:
+        with mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": "rust"}), self.ledger() as ledger:
+            finding = self.hold(ledger, record=False)
+            revision = ledger.selection_revision()
+            row: dict[str, object] = {
+                "id": finding.finding_id, "status": "needs_judgment",
+                "declaration": {"status": "declaration_not_read"},
+                "site_evidence": {"status": "filing_eligible_without_history", "path": finding.path, "line": finding.line},
+            }
+            reply = style_finding.FindingReplies(self.tip, {"revision": revision}, (row,))
+            with mock.patch.object(style_finding, "follow_proofs", return_value=reply) as proofs:
+                self.assertEqual(ledger.finding_sites((), self.tip), {})
+                self.assertTrue(style_proposals.judged_at_current_file(ledger, finding, self.tip))
+                self.assertTrue(style_proposals.judged_at_current_file(ledger, finding, self.tip))
+                proofs.assert_called_once()
+                _ = self.hold(ledger, line=2, record=False)
+                with self.assertRaises(style_ledger.ChangedBeforeLock):
+                    _ = ledger.finding_site(finding, self.tip)
+                proofs.return_value = replace(reply, tip="different", revision={"revision": ledger.selection_revision()})
+                with self.assertRaises(style_ledger.ChangedBeforeLock):
+                    _ = ledger.finding_site(finding, self.tip)
+
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_follow_and_withdraw_proofs_match_on_one_snapshot(self) -> None:
         with self.ledger() as ledger:

@@ -313,7 +313,7 @@ Source: nate, 2026-12-02 18:49 EST (Studio page, item 113): split the item into 
 | 1692 | R5b: Rust writes the held findings | 1691 | Dec 25 |
 | 1693 | R5c to R5e: Rust writes the rest of the ledger and owns its schema | 1692 | Dec 30 |
 | 1694 | R6: gate, verify, checkpoint and widen in Rust | 1691 | Dec 28 |
-| 1695 | R7: proposals in Rust. It includes the standalone `withdraw` command, which still takes Python proofs: the `cargo style finding` reply has no proof for rule changes or superseding judgments (`crates/cargo-style/src/finding/request.rs:783`) | 1703, 1692 | Jan 2 |
+| 1695 | R7. Move the proposal logic to Rust. Use the `cargo style finding --withdraw` reply in the standalone `withdraw` command. | 1703, 1692 | Jan 2 |
 | 1696 | R8: rule catalog and setup in Rust | 1693 | Jan 5 |
 | 1697 | R9: lint records and bulk runs in Rust | 1693 (R5d) | Jan 1 |
 | 2432 | Style migration: the python or rust settings are removed when all parts run in Rust. Done when `reader`, `selection`, `membership`, `finding` and `ticket` are gone from `config/style_reader.conf`, no code reads them, and no Python path that a setting selected is left | 1688, 1690, 1694, 1695, 1696, 1697, 1703 | Jan 5 |
