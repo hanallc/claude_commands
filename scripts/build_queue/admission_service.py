@@ -11061,7 +11061,7 @@ done
             if not isinstance(built, str) and named_machines.admit_only(request):
                 # The wait of an admit can run only a local grant (L5641).
                 built = tuple(candidate for candidate in built if candidate.destination.provider == "local") or (
-                    "it names no local machine for a cargo step")
+                    "build_targets.conf names no local target")
         except (OSError, conf.Unusable, target_config.ConfigError) as error:
             built = str(error)
         if isinstance(built, str):

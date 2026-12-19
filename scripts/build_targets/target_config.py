@@ -148,8 +148,6 @@ class StepFact(StrEnum):
 
 # The local reason of a linux-only step when the local machine is the only Linux machine (L2602 part a).
 LINUX_ONLY_LOCAL_REASON = "the package has Linux-only code"
-# A cargo wrapper step waits for an admit, which runs only on the machine that asked (L5641).
-ADMIT_LOCAL_REASON = "a cargo step runs on the machine that asked"
 
 
 def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:
