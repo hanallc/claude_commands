@@ -1995,18 +1995,23 @@ class SendTests(SendFixture):
         _ = write_config_fixture(self.root / "config/detached_runs.conf")
         path = self.root / "run.json"
         record: detached_runs.RunRecord = {
-            "run_id": "run", "status": "finished", "session_dir": str(self.root), "worker": "",
+            "run_id": "run", "status": "running", "session_dir": str(self.root), "worker": "",
             "staff_id": "recipient", "label": "check", "command": ["check"], "log": str(self.root / "run.log"),
             "started_at": send.now().timestamp(), "pid": os.getpid(), "director_dir": str(self.root),
             "done_message_file": "", "exit_code": 0,
         }
         write_text_atomic(path, json.dumps(record))
         text = detached_runs.result_message(record, detached_runs.CompletedCommand(0))
-        with self.spent_home_relay():
-            detached_runs._send_result(path, record, text)  # pyright: ignore[reportPrivateUsage]
+        with (self.spent_home_relay(),
+              mock.patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept) as wake):
+            record = detached_runs._finish_record_locked(path, record, text)  # pyright: ignore[reportPrivateUsage]
+            detached_runs._send_result(path, record)  # pyright: ignore[reportPrivateUsage]
+        wake.assert_called_once_with(self.staff_rows["recipient"].id)
         delivered, = self.relayed
         self.assertEqual((delivered.sender, delivered.text), ("detached-runs", text))
-        self.assertIn('"delivery": "sent:', path.read_text())
+        result, = [row for row in self.log() if row.get("key") == "detached-run:run" and row.get("kept_event") == "delivered"]
+        self.assertEqual(result["outcome"], "sent")
+        self.assertEqual(self.kept_entries(self.staff_rows["recipient"]), [])
 
     @contextmanager
     def spent_home_relay(self) -> Generator[None]:

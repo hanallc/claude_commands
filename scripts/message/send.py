@@ -11239,7 +11239,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                                         kept_attempt_key(item), membership)
                 if saved.outcome == "failed":
                     park = True
-            accepted = True
+            # The reader receives separate notices. Preserve the rows of an unconfirmed group at the copy limit.
+            accepted = park or len(entries) == 1 or copies < limit
             event = "parked" if park else "kept"
     with locked():
         if accepted and not (entry.get("socket_reply") and event == "parked"):
