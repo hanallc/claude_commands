@@ -646,7 +646,6 @@ The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
 A resume can use an unused retry after the ledger confirms the end of the previous box.
-Both parts of a split share the retry limits of one gate.
 The worker records a replacement send before it calls AWS.
 The send uses a retry even if the reply times out.
 A retry starts after the ledger confirms the end of the box it replaces.
@@ -1616,9 +1615,8 @@ The worker sums the slowest recent passes for the selected modules.
 It divides that sum by the total for all distinct modules in those runs and the request.
 This includes new selected modules in both totals.
 The worker keeps the sum per vCPU if the histories share no modules or lack times.
-Split parts keep the sum per vCPU.
 The worker uses the larger of the parallel estimate and the longest module time.
-The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
+The worker increases this estimate by `estimate_headroom_percent` for the first placement attempt.
 The default is 25%.
 Set the value to 0 to keep the previous estimate.
 Admission keeps each known module time when other modules have no measured pass.
@@ -1628,24 +1626,15 @@ The worker omits startup time when startup history is missing.
 It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
-If no single box fits, the caller can split an initial request with at least two modules.
-The worker balances the two parts with the same module times it uses for admission.
-It checks both parts against a fresh launch budget and saves the lists before either part starts.
-It runs each part on a separate box in order under the same assignment.
-Each part has its own request lifetime and checks its own launch budget.
-If the pass with headroom ends because no plan fits in time, the worker repeats placement without headroom.
+The worker keeps the whole gate on one box.
+If no offer fits with headroom, the worker tries the same estimates at factor 1.0.
 A capacity or API refusal in the first pass prevents the second pass.
-If neither plan fits without headroom, the worker logs the fallback and uses the previous admission check.
-If the gate time limit stops a box, the caller runs only the stopped and unstarted test modules on one extra box.
-This rule applies once to an unsplit request or once per original part of a split request.
-The extra box uses the same lifetime and launch checks.
-A second time limit on that part fails the gate.
-The caller keeps completed results and reports each box and test time.
-A test failure still fails the gate. A test failure alone does not start another box.
-If a guest error ends a part, the caller marks the split plan complete and returns a red result.
-An identical request then starts a new plan and runs both parts again.
-The joined record keeps all module times and omits the vCPU count for single-box timing.
-If a request cannot start or split within the time budget, the worker returns `The gate request expired before launch`.
+If no offer fits at factor 1.0, the worker refuses the request before launch.
+The reason gives the shortest estimate with its reserve, the box lifetime and the remaining time.
+The queue ends the request and shows the reason.
+If the request expires during placement, the worker returns `The gate request expired before launch`.
+A gate that reaches its time limit fails with the results from that box.
+The caller starts no extra box for unfinished modules.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
 The worker chooses the cheapest live Spot offer that fits the lane cap and has quota room.
 List order breaks an exact price tie.
