@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 from typing import cast
 
-from scripts.build_queue.admission_records import CopyError
+from scripts.lib.copy_record import CopyError
 from scripts.lib import conf, file_lock, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.copy_record import ALL_REPOSITORIES, AllRepositories, RepositoryScope, SelectedRepository
