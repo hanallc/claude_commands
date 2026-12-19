@@ -6,6 +6,7 @@ from scripts.lint.memory_test_support import copy_config_fixture, write_config_f
 import argparse
 import unittest
 import fcntl
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import io
@@ -58,6 +59,28 @@ class TypeCheckGroupingTests(unittest.TestCase):
             for directories, expected in cases:
                 with self.subTest(directories=directories):
                     self.assertEqual([group.directories for group in gate.type_check_groups(repo, directories)], expected)
+
+            _ = (repo / "scripts/z/b.py").write_text("value = 1")
+            groups = {group.module: group for group in gate.type_check_groups(repo, ("scripts",))}
+            a, z = "basedpyright/scripts/a", "basedpyright/scripts/z"
+            for timings, order in (({}, [z, a]), ({"types/" + a: 8.0}, [a, z]),
+                                   ({"types/" + a: 5.0, "types/" + z: 8.0}, [z, a])):
+                with self.subTest(timings=timings):
+                    self.assertEqual(gate.type_group_order(repo, groups, timings), order)
+
+    def test_whole_machine_type_groups_share_available_memory(self) -> None:
+        kind = gate.GateJobKind.TYPE_CHECK
+        path = Path("scripts")
+        request = gate.GateJobRequest("types", path, "c", kind)
+        running = [gate.RunningGateJob("types", path, mock.Mock(), 0, 0, io.StringIO(), path, name, kind=kind)
+                   for name in ("a", "b")]
+        for available, count, fits in ((12800, 1, True), (12800, 2, False), (19200, 2, True)):
+            with self.subTest(available=available, count=count):
+                budget = gate.TypeCheckReservations(available, dict.fromkeys(("a", "b", "c"), 6400.0))
+                self.assertEqual(budget.admits(request, running[:count]), fits)
+                pending = deque([replace(request, module="large"), request])
+                mixed = gate.TypeCheckReservations(available, {**budget.groups_mib, "large": 20000.0})
+                self.assertEqual(mixed.next_index(pending, running[:count]), 1 if fits else None)
 
 
 @final

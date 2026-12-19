@@ -395,22 +395,68 @@ def type_check_groups(repo: Path, type_dirs: Sequence[str]) -> list[TypeCheckGro
     return [TypeCheckGroup(folder, tuple(directories)) for folder, directories in sorted(groups.items())]
 
 
+def whole_machine_type_budget_mib() -> float:
+    """Read available memory before the first job. With no reading, run one group alone."""
+    try:
+        with Path("/proc/meminfo").open(encoding="ascii") as source:
+            for line in source:
+                match line.split():
+                    case ["MemAvailable:", value, "kB"] if value.isdecimal():
+                        return int(value) / 1024
+                    case _:
+                        continue
+    except OSError:
+        pass
+    return 0.0
+
+
+def type_group_order(repo: Path, groups: Mapping[str, TypeCheckGroup], timings: Mapping[str, float]) -> list[str]:
+    """Start longer checks first. Order groups without times by Python source size."""
+    suite, _ = gate_record.TYPE_CHECK_JOB
+
+    def priority(module: str) -> tuple[bool, float]:
+        key = f"{suite}/{module}"
+        if key in timings:
+            return False, -timings[key]
+        size = 0
+        for name in groups[module].directories:
+            path = repo / name
+            try:
+                size += sum(file.stat().st_size for file in path.rglob("*.py")) if path.is_dir() else path.stat().st_size
+            except OSError:
+                continue
+        return True, -size
+
+    return sorted(groups, key=priority)
+
+
 @dataclass(frozen=True)
 class TypeCheckReservations:
     whole_mib: float
     groups_mib: Mapping[str, float]
 
     def admits(self, request: GateJobRequest, running: Sequence[RunningGateJob]) -> bool:
-        if request.kind is not GateJobKind.TYPE_CHECK:
+        if not running or not self.groups_mib:
             return True
-        active = [self.groups_mib[job.module] for job in running if job.kind is GateJobKind.TYPE_CHECK]
-        return not active or sum(active) + self.groups_mib[request.module] <= self.whole_mib
+        if request.kind is not GateJobKind.TYPE_CHECK and not any(job.kind is GateJobKind.TYPE_CHECK for job in running):
+            return True
+
+        def reservation(job: RunningGateJob | GateJobRequest) -> float:
+            if job.kind is GateJobKind.TYPE_CHECK:
+                return self.groups_mib[job.module]
+            return UNRECORDED_MODULE_RESERVATION_MIB
+
+        reserved = sum(max(job.peak_memory_mib, reservation(job)) for job in running)
+        return reserved + reservation(request) <= self.whole_mib
 
     def next_index(self, pending: deque[GateJobRequest], running: Sequence[RunningGateJob]) -> int | None:
-        """Let tests start while the next type group waits for memory."""
-        if self.admits(pending[0], running):
-            return 0
-        return next((index for index, job in enumerate(pending) if job.kind is not GateJobKind.TYPE_CHECK), None)
+        """Start the longest group that fits, then consider the first test."""
+        for index, job in enumerate(pending):
+            if self.admits(job, running):
+                return index
+            if job.kind is not GateJobKind.TYPE_CHECK:
+                break
+        return None
 
 
 @dataclass(frozen=True)
@@ -2661,8 +2707,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     types_key = " ".join(type_dirs)
     module_peaks_path = state_directory / "module_peak_mib.json"
     module_peaks = read_measures(module_peaks_path) if shared else {}
-    type_reservation_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if type_dirs else 0.0
-    type_reservations = TypeCheckReservations(type_reservation_mib, {
+    # A shared gate also stays within the type reservation it requested from the queue.
+    type_budget_mib = 0.0
+    if type_groups:
+        type_budget_mib = (type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0))
+                           if shared else whole_machine_type_budget_mib())
+    type_reservations = TypeCheckReservations(type_budget_mib, {
         module: type_check_reservation_mib(type_heap_mib, types_peaks.get(group.types_key, 0.0))
         for module, group in type_groups.items()})
     recorded_peaks = RecordedJobPeaks(module_peaks.copy(), type_reservations)
@@ -2803,8 +2853,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
+            ordered_groups = type_group_order(repo, type_groups, timings)
             pending.extendleft(GateJobRequest(types_suite, repo / "scripts" / types_suite / module,
-                                             module, GateJobKind.TYPE_CHECK) for module in reversed(type_groups))
+                                             module, GateJobKind.TYPE_CHECK) for module in reversed(ordered_groups))
             if not type_groups:
                 result = GateJobResult(types_suite, types_module, 0, 0.0, "No Python files in the type directories",
                                        kind=GateJobKind.TYPE_CHECK, times=gate_record.TimingNotApplicable())
@@ -2876,6 +2927,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         whole = isinstance(requests[(job.kind, job.suite, job.module)].tests, WholeModule)
                         if not job.killed_for and whole:
                             cpu_measures[cpu_key] = result.cpu_seconds
+                            if job.kind is GateJobKind.TYPE_CHECK and not result.returncode:
+                                timings[cpu_key] = result.seconds
                         if not job.killed_for and whole and job.peak_memory_mib:
                             if job.kind is GateJobKind.TYPE_CHECK:
                                 types_peaks[type_groups[job.module].types_key] = job.peak_memory_mib
