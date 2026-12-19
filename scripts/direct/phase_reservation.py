@@ -1471,7 +1471,7 @@ def holds_ticket_claim(phase_dir: Path, ticket: str, reservation: str) -> bool:
 
 
 def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *,
-          ticket_claim: tuple[str, str] | None = None) -> bool:
+          ticket_claim: tuple[str, str] | None = None, checkout_claim: str = "") -> bool:
     """Delete the phase's state; True when deleted, False when there was none.
 
     A state that owns no reservation clears at once. The pending release state clears only with
@@ -1480,12 +1480,15 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     until enrollment restores the phase. An `Active` record clears without a marker if Berth shows
     release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
     For ad hoc edit work, which has no phase history, Berth confirms the release at `released` or a later tip.
-    Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim."""
+    Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim.
+    For checkout removal, verify the active claim ID and the Berth release under the phase lock."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
     with phase_lock(phase_dir):
         location, state = _read_located_phase_state(phase_dir)
         kind = _string(state.get("kind"))
+        if checkout_claim and _recorded(state) != checkout_claim:
+            return False
         if ticket_claim is not None:
             pending = _object(state.get(PENDING_FIELD))
             claimed = (_string(pending.get(HELD_FOR_TICKET)), _string(pending.get("reservation_id")))
@@ -1499,6 +1502,11 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
             if not released or (released != commit and commit_id(repo, released) != commit):
                 raise StateRefused(f"the pending release names checkpoint {commit}; pass --released {commit} after its release")
             released = commit
+        elif kind == ACTIVE and checkout_claim and not released:
+            board = _reservation_board_data(repo, checkout_claim)
+            status = _string(_object(board.get("lifecycle")).get("status")) or _string(board.get("status"))
+            if board.get("reservation_id") != checkout_claim or status not in RELEASED_LIFECYCLES:
+                return False
         elif kind == ACTIVE:
             released = _active_release_checkpoint(phase_dir, repo, state, released)
         elif kind not in BOARD_STATES.values():
@@ -2041,19 +2049,17 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) ->
         root = phase_worktree_override(directory)
         if root is None and not isinstance(owner.worktree, staff.WorktreeUnfilled):
             root = owner.worktree.path
-        if root != checkout:
+        if root is None or (root != checkout and root.exists()):
             continue
         _, state = _read_located_phase_state(directory)
         phase = _state_phase(state)
         checkpoint = _string(_object(state.get(PENDING_FIELD)).get("checkpoint_commit"))
         if reservation := _recorded(state):
-            if not checkout.is_dir():
-                _ = clear(directory, repo=repository)
-                continue
             checkpoint = _recorded_checkpoint(directory, include_finished=True)
-            if not checkpoint and lifecycle(repository, reservation) == RELEASED_WITHOUT_CHECKPOINT:
-                _ = clear(directory, repo=repository)
-        if checkpoint:
+            if not checkpoint or root != checkout or not checkout.is_dir():
+                _ = clear(directory, checkpoint if root == checkout else "", repository, checkout_claim=reservation)
+                continue
+        if root == checkout and checkpoint:
             _ = release_bound_checkpoint(owner, phase, checkpoint, checkpoint, work=CheckpointWork(run, phase),
                                          checkout=checkout, repository=repository)
 
