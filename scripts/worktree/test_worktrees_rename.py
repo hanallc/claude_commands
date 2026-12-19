@@ -11,7 +11,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import remote
-from scripts.lib import build_folders, git_merge_tree, origin_deletion
+from scripts.lib import atomic_file, build_folders, git_merge_tree, origin_deletion
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
@@ -336,6 +336,33 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertEqual(self.git(self.tree, "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/demo-fix")
         self.assertIn("unchanged", self.rename(str(self.tree)).stdout)
         self.assertEqual(len((self.state / "renamed.log").read_text().splitlines()), 1)
+
+    def test_pending_rename_refuses_a_moved_ancestor_before_the_local_rename(self) -> None:
+        _ = self.git(self.tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        moved = self.commit(self.tree, "first.txt", "first\n")
+        tip = self.commit(self.tree, "second.txt", "second\n")
+        self.publish(self.tree, "demo-round")
+        pending = self.record_path(self.tree).with_suffix(".rename")
+
+        def interrupt(path: Path, text: str) -> None:
+            atomic_file.write_text_atomic(path, text)
+            if path == pending:
+                raise OSError("fixture stopped after saving the plan")
+
+        with patch.object(worktrees, "write_text_atomic", interrupt):
+            self.assertIn("fixture stopped after saving the plan", self.rename(str(self.tree), code=1).stderr)
+        _ = self.git(self.tree, "push", "origin", f"{moved}:refs/heads/demo-fix")
+        before = self.repository_state()
+        for args in (("--check",), ()):
+            result = self.rename(str(self.tree), *args, code=1)
+            self.assertIn("origin/demo-fix changed since the rename plan", result.stderr)
+            self.assertNotIn("local rename is done", result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(self.git(self.tree, "branch", "--show-current"), "demo-round")
+            self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), tip)
+            self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), moved)
+            self.assertEqual(self.repository_state(), before)
+            self.assertTrue(pending.exists())
 
     def test_pending_preview_and_retry_refuse_a_divergent_origin_target(self) -> None:
         _ = self.git(self.tree, "push", "origin", "HEAD:refs/heads/demo-fix")

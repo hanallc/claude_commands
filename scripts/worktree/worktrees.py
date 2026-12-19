@@ -2146,7 +2146,7 @@ class _OriginRename:
         ).returncode:
             return
         kept = f"; kept origin/{self.old} ({old_tip})" if old_tip else ""
-        raise ValueError(f"{path}: local rename is done, origin step is pending{kept}: "
+        raise ValueError(f"{path}: rename is pending{kept}: "
                          + f"origin/{self.new} changed since the rename plan")
 
     def publish(self, path: Path, url: str, old_tip: str, new_tip: str) -> str:
@@ -2255,6 +2255,8 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
                 outcome = plan.complete(path, pending, url, remote_old, remote_new)
             print(f"completed {kind} rename {path}: {old} -> {expected}{outcome}")
             return
+        if saved is not None and plan.remote_old:
+            plan.check_target(path, remote_old, remote_new)
         replaced = merged_branch.local_tip(run, new_ref)
         action = "replace" if check else "replaced"
         details = ""
