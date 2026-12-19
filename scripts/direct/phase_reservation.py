@@ -1479,6 +1479,7 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     name `repo` resolves to the recorded commit. The recorded commit remains in the release marker
     until enrollment restores the phase. An `Active` record clears without a marker if Berth shows
     release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
+    For ad hoc edit work, which has no phase history, Berth confirms the release at `released` or a later tip.
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
@@ -1499,7 +1500,7 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
                 raise StateRefused(f"the pending release names checkpoint {commit}; pass --released {commit} after its release")
             released = commit
         elif kind == ACTIVE:
-            released = _active_release_checkpoint(phase_dir, repo, state)
+            released = _active_release_checkpoint(phase_dir, repo, state, released)
         elif kind not in BOARD_STATES.values():
             raise StateRefused(f"the phase is {kind}; commit its checkpoint and confirm the release first")
         if location != phase_dir:
@@ -1635,7 +1636,7 @@ def _missing_checkout_release(directory: Path, repo: Path | None, reservation: s
             + f"For active, follow these steps. {recovery} Keep the record if the query gives no proof.")
 
 
-def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, object]) -> str:
+def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, object], released: str = "") -> str:
     """Find the proof that permits clearing the recorded reservation."""
     reservation = _recorded(state)
     if not reservation:
@@ -1657,6 +1658,8 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
         if status in (ACTIVE, "outstanding") and root is not None and not root.is_dir():
             detail += f" {_missing_checkout_release(directory, repo, reservation, board)}"
         raise StateRefused(detail)
+    if directory.name.startswith(EDIT_WORK_PREFIX) and _state_phase(state) == directory.name:
+        return _adhoc_release_checkpoint(repo, found, reservation, released)
 
     from scripts.direct import pass_record, plan_history
 
@@ -1691,6 +1694,22 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
     except FileNotFoundError:
         pass
     raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
+
+
+def _adhoc_release_checkpoint(repo: Path, found: dict[str, object], reservation: str, released: str) -> str:
+    """The checkpoint of a released ad hoc reservation: `released`, when Berth protects it or a later tip.
+
+    Ad hoc edit work opens no recorder phase, so no phase history or merge receipt names its checkpoint.
+    """
+    tip = _string(found.get("protected_tip"))
+    if not tip:
+        raise StateRefused(f"Berth board names no protected tip for released ad hoc reservation {reservation}")
+    if not released:
+        raise StateRefused(f"Ad hoc reservation {reservation} was released at {tip}; pass --released {tip}")
+    checkpoint = commit_id(repo, released)
+    if checkpoint != tip and not _is_ancestor(repo, checkpoint, tip):
+        raise StateRefused(f"Berth released ad hoc reservation {reservation} at {tip}, which does not contain {released}")
+    return checkpoint
 
 
 def _held_commit(worktree: Path, role: str, name: str, reservation: str) -> str:
