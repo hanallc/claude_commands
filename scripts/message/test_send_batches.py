@@ -1980,6 +1980,34 @@ class SendTests(SendFixture):
     def check_timer_account(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Timer report.").outcome, "kept")
+        with self.spent_home_relay():
+            self.release_producer_batch(at + timedelta(minutes=1))
+        delivered, = self.relayed
+        self.assertIn("Timer report.", self.batch_text(delivered))
+        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+
+    def test_detached_result_uses_the_showrunner_account_when_the_home_has_no_credit(self) -> None:
+        from scripts.agents import detached_runs
+
+        self.session("recipient", "Recipient")
+        _ = write_config_fixture(self.root / "config/detached_runs.conf")
+        path = self.root / "run.json"
+        record: detached_runs.RunRecord = {
+            "run_id": "run", "status": "finished", "session_dir": str(self.root), "worker": "",
+            "staff_id": "recipient", "label": "check", "command": ["check"], "log": str(self.root / "run.log"),
+            "started_at": send.now().timestamp(), "pid": os.getpid(), "director_dir": str(self.root),
+            "done_message_file": "", "exit_code": 0,
+        }
+        write_text_atomic(path, json.dumps(record))
+        text = detached_runs.result_message(record, detached_runs.CompletedCommand(0))
+        with self.spent_home_relay():
+            detached_runs._send_result(path, record, text)  # pyright: ignore[reportPrivateUsage]
+        delivered, = self.relayed
+        self.assertEqual((delivered.sender, delivered.text), ("detached-runs", text))
+        self.assertIn('"delivery": "sent:', path.read_text())
+
+    @contextmanager
+    def spent_home_relay(self) -> Generator[None]:
         notes = self.root / "notes"
         _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ["AGENT_NOTES_DIR"] = str(notes)
@@ -2009,10 +2037,7 @@ class SendTests(SendFixture):
               mock.patch.object(models_registry, "claude_model", return_value="fixture"),
               mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
               mock.patch.object(send, "_bound_relay", new=launch)):
-            self.release_producer_batch(at + timedelta(minutes=1))
-        delivered, = self.relayed
-        self.assertIn("Timer report.", self.batch_text(delivered))
-        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+            yield
 
     def test_producer_retries_the_group_without_repeating_refused_or_held_notices(self) -> None:
         at = self.producer_batch()

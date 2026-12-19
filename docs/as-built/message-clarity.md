@@ -328,6 +328,8 @@ The first rewrite removes the rows with delivery receipts.
 The second removes the new rows after delivery.
 A single message keeps its sender, key and urgency.
 A group lists each sender and message in time order.
+The repeat guard treats a group retry like a single queued message retry.
+A refusal before relay submission costs no copies. The delivery limit still applies to submitted copies.
 If any message is urgent, the group is urgent.
 
 After delivery, the process settles the original keys and removes the rows.

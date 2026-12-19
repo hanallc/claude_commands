@@ -10882,7 +10882,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         copies += entry.get("prior_copies", 0)
     pending = False
     if len(entries) > 1:
+        # A group keeps the retry status of its rows. The delivery limit counts submitted copies.
         group: UnkeyedMessage = {
+            "kept_after_busy": True,
             "to": owner, "stable_recipient": owner, "from": "send.py", "time": entry["time"],
             "summary": "Kept messages", "reason": entry["reason"], "key": None, "review_batch": True,
             "urgent": any(item.get("urgent") for item in entries), "kept_receipt": receipt,
