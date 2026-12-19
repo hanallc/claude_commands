@@ -240,15 +240,15 @@ def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, h
     fields = add_unit.read_opening(path)
     if not fields:
         return pane_reader.NotInHerdr()
-    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
-            caller, resume, str(home), settings.triple.value()):
-        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
     place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
     client = herdr.Herdr(place.session)
     row = client.pane_row(place.pane)
     if isinstance(row, pane_reader.NoPane):
         path.unlink()
         return pane_reader.NotInHerdr()
+    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
+            caller, resume, str(home), settings.triple.value()):
+        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
     previous_terminal = fields.get("terminal")
     if previous_terminal and row.get("terminal_id") != previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex terminal changed")

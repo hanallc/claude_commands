@@ -129,6 +129,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         _ = use_test_tree(staff.showrunner_owner("top"))
         cases: tuple[tuple[str, herdr.PromptNotSubmitted | None, list[bool]], ...] = (
             ("ready", None, [True]),
+            ("closed", None, [True]),
             ("untyped", herdr.PromptNotSubmitted("fixture pane never became ready", state="not_sent"), [True, True]),
             ("typed", herdr.PromptNotSubmitted("fixture prompt typed without a receipt"), [True, False]),
             ("untrusted", None, [True]),
@@ -239,7 +240,19 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertIn("missing codex test account", refused.stderr)
             start.assert_not_called()
             _ = groups.write_text('{"test":{"codex":"codex9"}}')
-            result = self.run_command(name)
+            if case == "closed":
+                claim = add_showrunner.pending_codex_claim(read_new_production(doc, name))
+                claim.parent.mkdir(parents=True, exist_ok=True)
+                write_text_atomic(claim, json.dumps({
+                    "caller": "top", "resume": "", "home": str(home / ".codex2"), "profile": "codex:gpt-test:medium",
+                    "herdr_session": "agents", "pane": "w1:p0", "terminal": "old-terminal",
+                }))
+                with patch.object(herdr.Herdr, "pane_row", return_value=pane_reader.NoPane("w1:p0")) as lookup:
+                    result = self.run_command(name)
+                lookup.assert_called_once_with("w1:p0")
+                self.assertFalse(claim.exists())
+            else:
+                result = self.run_command(name)
             prompt.assert_not_called()
             turn.assert_called_once()
             if first_outcome is not None:
