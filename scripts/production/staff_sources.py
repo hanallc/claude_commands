@@ -150,11 +150,37 @@ class UnprovedCodexPaneThread:
 
 
 @dataclass(frozen=True)
-class FreshCodexPane:
-    """The foreground Codex started without a resume argument or a session report."""
+class UnreportedCodexPane:
+    """Herdr reports a fresh Codex launch or a pane that has disappeared."""
 
     place: HerdrPlace
     reason: str
+    missing: bool
+
+    def may_belong_to(self, worker: staff.StaffRow, sources: _MemberSources, pid: int,
+                      environment: Mapping[str, str]) -> bool:
+        from scripts.herdr import pane_reader
+
+        references = (worker.id, worker.current_session)
+        panes = (self.place.pane, environment.get("HERDR_PANE_ID", self.place.pane))
+        if environment.get("CODEX_THREAD_ID") in references or any(
+            launch.get("pane_id") in panes and not launch.get("ended")
+            and (pane_launch.reference_id(launch) in references or launch.get("session_id") in references)
+            for launch in sources.launches
+        ):
+            return True
+        if not self.missing:
+            return False
+        # The pane can close between the process scan and the Herdr read.
+        try:
+            identity = pane_reader.codex_launch_identity(pid, "")
+        except (FileNotFoundError, ProcessLookupError):
+            from scripts.message import process_table
+
+            return pid in process_table.snapshot()
+        if isinstance(identity, pane_reader.CodexLaunchIdentityUnknown):
+            return True
+        return not isinstance(identity, pane_reader.StartingCodexPane) and identity.id in references
 
 
 @dataclass(frozen=True)
@@ -162,29 +188,35 @@ class NoStandaloneCodexThread:
     """The process outside Herdr reports no conversation."""
 
 
+type PaneForeground = (pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty
+                       | pane_reader.UnknownPaneOwner | UnreportedCodexPane)
+
+
 class CodexProcessThreads:
     """Read each pane's Codex proof once during a report."""
 
     def __init__(self) -> None:
-        self.panes: dict[HerdrPlace, pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner] = {}
-        self.conversations: dict[HerdrPlace, herdr.ProvedMatch[str] | FreshCodexPane | pane_reader.UnknownPaneOwner] = {}
+        self.panes: dict[HerdrPlace, PaneForeground] = {}
+        self.conversations: dict[HerdrPlace, herdr.ProvedMatch[str] | UnreportedCodexPane | pane_reader.UnknownPaneOwner] = {}
 
     @cached_property
     def list_keeper(self) -> list_keeper_identity.KeeperHolder | list_keeper_identity.NoKeeperHolder:
         """One staff read serves every process of a report."""
         return list_keeper_identity.holder()
 
-    def _foreground(self, place: HerdrPlace) -> pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner:
+    def _foreground(self, place: HerdrPlace) -> PaneForeground:
         from scripts.herdr import pane_reader, herdr
 
         try:
             result = herdr.Herdr(place.session).result("pane", "process-info", "--pane", place.pane)
             return pane_reader.pane_foreground(place, pane_reader.json_object(result.get("process_info"), "Codex pane process info"))
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if isinstance(error, herdr_types.HerdrFailure) and error.code == "pane_not_found":
+                return UnreportedCodexPane(place, str(error), missing=True)
             return pane_reader.UnknownPaneOwner(place, str(error))
 
     def _pane_thread(self, place: HerdrPlace, owner: pane_reader.ProvedCodexForeground
-                     ) -> herdr.ProvedMatch[str] | FreshCodexPane | pane_reader.UnknownPaneOwner:
+                     ) -> herdr.ProvedMatch[str] | UnreportedCodexPane | pane_reader.UnknownPaneOwner:
         from scripts.herdr import pane_reader, herdr
 
         try:
@@ -193,12 +225,14 @@ class CodexProcessThreads:
             native = pane_reader.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
             return herdr.ProvedMatch(native.current_identity)
         except pane_reader.CodexPaneStarting as error:
-            return FreshCodexPane(place, str(error))
+            return UnreportedCodexPane(place, str(error), missing=False)
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if isinstance(error, herdr_types.HerdrFailure) and error.code == "pane_not_found":
+                return UnreportedCodexPane(place, str(error), missing=True)
             return pane_reader.UnknownPaneOwner(place, str(error))
 
     def thread(self, pid: int, environment: Mapping[str, str]
-               ) -> herdr.CheckedPane[str] | FreshCodexPane | UnprovedCodexPaneThread | NoStandaloneCodexThread:
+               ) -> herdr.CheckedPane[str] | UnreportedCodexPane | UnprovedCodexPaneThread | NoStandaloneCodexThread:
         from scripts.herdr import pane_reader, herdr
 
         place = pane_reader.process_placement(pid, environment=environment)
@@ -213,7 +247,7 @@ class CodexProcessThreads:
         if place not in self.panes:
             self.panes[place] = self._foreground(place)
         owner = self.panes[place]
-        if isinstance(owner, (pane_reader.ObservedEmpty, pane_reader.UnknownPaneOwner)):
+        if isinstance(owner, (pane_reader.ObservedEmpty, pane_reader.UnknownPaneOwner, UnreportedCodexPane)):
             return owner
         if owner.pid != pid:
             return herdr.ProvedOtherOwner(owner)
@@ -332,17 +366,9 @@ class _WorkerSources:
                 match threads.thread(process.pid, environment):
                     case herdr.ProvedOtherOwner() | pane_reader.ObservedEmpty():
                         continue
-                    case FreshCodexPane(place, reason):
-                        _problem(f"Codex process {process.pid}", reason, pid=process.pid)
-                        if stopping is None:
-                            self.codex_scan_incomplete = True
-                            continue
-                        references = (stopping.id, stopping.current_session)
-                        if environment.get("CODEX_THREAD_ID") in references or any(
-                            launch.get("pane_id") == place.pane and not launch.get("ended")
-                            and (pane_launch.reference_id(launch) in references or launch.get("session_id") in references)
-                            for launch in sources.launches
-                        ):
+                    case UnreportedCodexPane() as pane_state:
+                        _problem(f"Codex process {process.pid}", pane_state.reason, pid=process.pid)
+                        if stopping is None or pane_state.may_belong_to(stopping, sources, process.pid, environment):
                             self.codex_scan_incomplete = True
                     case pane_reader.UnknownPaneOwner(reason=reason) | UnprovedCodexPaneThread(reason=reason):
                         self.codex_scan_incomplete = True
