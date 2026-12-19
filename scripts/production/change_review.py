@@ -370,7 +370,6 @@ def merge_review_problem(message: str, *, is_merge: bool) -> str:
     return ""
 
 
-@cache
 def _measure(words: tuple[str, ...]) -> None:
     caller = sys._getframe(2)
     while caller.f_code.co_name in ("_git", "<genexpr>", "<listcomp>", "<lambda>") and caller.f_back:
@@ -386,6 +385,7 @@ def _measure(words: tuple[str, ...]) -> None:
         _ = output.write("L643G ch " + caller.f_code.co_name + " " + key + "\n")
 
 
+@cache
 def git_step_timeout() -> float:
     """List 2607: the time limit of one git step of the change add; a hung step stops and frees the main push lock."""
     return float(conf.read("change_review").whole("git_step_timeout_seconds"))
