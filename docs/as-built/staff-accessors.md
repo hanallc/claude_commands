@@ -150,7 +150,7 @@ Each producer loads the common command and reads its job and current work from i
 
 The commands live in `commands/producer/`.
 The List rules are in `docs/producer/list-producer.md`. Its operations document is `docs/producer/list-producer-operations.md`.
-The Codex command sync names the common skill `producer-produce` and the List skill `producer-morty`.
+The Codex command sync names the common skill `producer-produce`.
 `producer_folder_root` in `config/staff.conf` selects the document root, with default `~/rust/hanadocs`.
 Each producer uses `<root>/<name>/README.md`.
 The [shared resume path](shutdown-and-restart.md#producer-launch-and-admission) admits a first conversation through `staff.ensure`.
