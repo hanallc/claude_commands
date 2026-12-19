@@ -4174,6 +4174,29 @@ class SendTests(SendFixture):
         self.assertEqual(saved.read_text(), '{"unfinished":')
         self.assertEqual(errors.getvalue().count(str(saved)), 1)
 
+    def test_worker_drains_the_next_request_when_one_disappears_before_stat(self) -> None:
+        folder = review_hold.release_inbox()
+        gone = folder / "gone.json"
+        valid = folder / "valid.json"
+        identity = self.staff_rows["recipient"].id
+        write_text_atomic(gone, "[]")
+        write_text_atomic(valid, json.dumps(["deliver-kept", identity]))
+        stat = Path.stat
+
+        def remove_before_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == gone:
+                path.unlink()
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        with ((folder / "owner").open("a") as lock, mock.patch.object(Path, "stat", new=remove_before_stat),
+              mock.patch.object(send, "deliver_kept", return_value=0) as deliver,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[]])):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        self.assertFalse(gone.exists())
+        self.assertFalse(valid.exists())
+        deliver.assert_called_once_with(identity)
+
     def test_expired_worker_does_not_repeat_a_denied_unlink(self) -> None:
         folder = review_hold.release_inbox()
         request = folder / "valid.json"

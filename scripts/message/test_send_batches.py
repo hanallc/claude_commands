@@ -2849,6 +2849,35 @@ class SendTests(SendFixture):
         self.assertEqual(review_hold.reserved_batch(key), batch)
         self.assertEqual(self.relayed, [])
 
+    def test_codex_discovery_shares_the_pane_deadline_without_a_saved_socket(self) -> None:
+        from scripts.lib import operation_deadline
+
+        interval = review_hold.batch_retry_seconds()
+        elapsed = 0.0
+        state: send.KeyState = {
+            "last": {}, "codex_batch_pane": {"thread": "recipient", "text": "Report"},
+            "codex_batch_queue": {"thread": "recipient", "message_id": "id", "text": "Report"}}
+
+        def slow_pane(_target: object) -> codex_daemon.BatchReceipt:
+            nonlocal elapsed
+            elapsed += interval - 1
+            return codex_daemon.BatchReceipt.ABSENT
+
+        def discover(_socket: Path, *, deadline: object) -> list[codex_daemon.DaemonSession]:
+            nonlocal elapsed
+            seconds = float(getattr(deadline, "duration_seconds"))
+            self.assertEqual(seconds, 1.0)
+            elapsed += seconds
+            return []
+
+        with (mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(send, "codex_batch_pane_received", side_effect=slow_pane),
+              mock.patch.dict(os.environ, {"ROSTER_CODEX_SOCKET": "/fixture/daemon"}),
+              mock.patch.object(codex_daemon, "loaded_sessions", side_effect=discover),
+              operation_deadline.within(interval), self.assertRaises(TimeoutError)):
+            _ = send.codex_batch_received(state, timeout=interval)
+        self.assertEqual(elapsed, interval)
+
     def test_busy_owner_logs_the_replacement_timer_deadline(self) -> None:
         at = self.producer_batch()
         key = review_hold.BatchRecipientKey("recipient")

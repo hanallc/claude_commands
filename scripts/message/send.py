@@ -8802,7 +8802,9 @@ def codex_batch_queue_received(target: CodexBatchQueueTarget, *, timeout: float)
         socket_path = Path(target["socket"])
     else:
         thread_id = target["thread"]
-        sockets = {read.owner.socket for read in codex_daemon.read_daemons(os.environ)
+        reads = codex_daemon.read_daemons(os.environ, timeout=operation_deadline.remaining(timeout))
+        operation_deadline.check()
+        sockets = {read.owner.socket for read in reads
                    if isinstance(read.sessions, list) and any(row.thread_id == thread_id for row in read.sessions)}
         if len(sockets) > 1:
             return codex_daemon.BatchReceipt.UNKNOWN
@@ -12789,19 +12791,23 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
     return notices
 
 
-def request_version(path: Path) -> tuple[int, int]:
-    info = path.stat()
-    return info.st_mtime_ns, info.st_ino
+def release_requests(folder: Path, failed: dict[Path, tuple[int, int]] | None
+                     ) -> Generator[tuple[Path, tuple[int, int]]]:
+    for path in folder.glob("*.json"):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        version = info.st_mtime_ns, info.st_ino
+        if not failed or failed.get(path) != version:
+            yield path, version
 
 
 def drain_release_requests(folder: Path, owner_unit: str = "",
                            retries: dict[staff.StaffId, float] | None = None, *,
                            failed: dict[Path, tuple[int, int]] | None = None) -> set[staff.StaffId]:
     notices: set[staff.StaffId] = set()
-    requests = [(path, request_version(path)) for path in folder.glob("*.json")]
-    for request, info in sorted(requests, key=lambda pair: pair[1]):
-        if failed and failed.get(request) == info:
-            continue
+    for request, info in sorted(release_requests(folder, failed), key=lambda pair: pair[1]):
         try:
             try:
                 raw: object = json.loads(request.read_text(encoding="utf-8"))
@@ -12909,7 +12915,7 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
                 continue
             # A request that arrived just before the unlock saw a busy owner.
             fcntl.flock(descriptor, fcntl.LOCK_UN)
-            if not any(path not in failed or request_version(path) != failed[path] for path in folder.glob("*.json")):
+            if not any(release_requests(folder, failed)):
                 return 0
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
