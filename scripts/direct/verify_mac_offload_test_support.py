@@ -97,7 +97,7 @@ def start_berth_install_on_fake_mac_answer(server: service.AdmissionServer) -> N
             if isinstance(target, target_config.SshTarget):
                 settings = eligibility.probe_settings(configuration.read(target.settings),
                                                       configuration.read("build_targets"))
-                server._start_mac_berth_install(settings)  # pyright: ignore[reportPrivateUsage]
+                server._start_mac_berth_install(settings, claude_head="fixture")  # pyright: ignore[reportPrivateUsage]
         return evidence
 
     server.host_probe = read
