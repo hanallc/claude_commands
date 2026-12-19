@@ -33,7 +33,8 @@ if sys.argv[1] == "allow":
     raise SystemExit(0)
 allowed = approval.exists() and approval.read_text() == identity
 if sys.argv[1:] == ["status", "--json"]:
-    print(json.dumps({"state": {"foundRC": {"path": str(envrc), "allowed": 0 if allowed else 1}}}))
+    status = {"state": {"foundRC": {"path": str(envrc), "allowed": 0 if allowed else 1}}}
+    print(os.environ.get("DIRENV_STATUS", json.dumps(status)))
     raise SystemExit(0)
 if os.environ.get("DIRENV_DENY") and not allowed:
     print("direnv: noise\\ndirenv: .envrc is blocked", file=sys.stderr)

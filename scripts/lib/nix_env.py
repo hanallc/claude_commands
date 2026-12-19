@@ -265,6 +265,7 @@ def ensure(directory: Path, base_env: Mapping[str, str] = os.environ) -> Loaded 
 def _load_envrc(directory: Path, envrc: Path, environment: dict[str, str], command_env: Mapping[str, str], *,
                 pass_fds: tuple[int, ...] = ()) -> Loaded | Refused:
     """Prove the selected envrc and apply direnv's export."""
+    # Pay JSON's startup cost only when decoding direnv status or an export.
     import json
     import subprocess
 
@@ -274,23 +275,28 @@ def _load_envrc(directory: Path, envrc: Path, environment: dict[str, str], comma
         return subprocess.run(["direnv", *args], cwd=directory, env=command_env, capture_output=True,
                               text=True, timeout=_remaining_timeout(timeout), check=True, pass_fds=pass_fds).stdout
 
+    def already_allowed() -> bool:
+        try:
+            match cast(object, json.loads(run("status", "--json"))):
+                case {"state": {"foundRC": {"path": str(found), "allowed": int(allowed)}}}:
+                    return type(allowed) is int and allowed == 0 and Path(found).resolve() == envrc.resolve()
+                case _:
+                    return False
+        except (subprocess.CalledProcessError, ValueError, OSError, RuntimeError):
+            return False
+
     trusted = trusted_envrc(envrc)
     try:
-        if trusted:
-            # Repeated approval changes the timestamp that nix-direnv uses to validate its cache.
-            match cast(object, json.loads(run("status", "--json") or "{}")):
-                case {"state": {"foundRC": {"path": str(found), "allowed": int(allowed)}}} if (
-                    found == str(envrc) and type(allowed) is int and allowed != 0
-                ):
-                    _ = run("allow", str(envrc))
-                case _:
-                    pass
+        # Repeated approval changes the timestamp that nix-direnv uses to validate its cache.
+        if trusted and not already_allowed():
+            _ = run("allow", str(envrc))
         exported = run("export", "json")
     except subprocess.CalledProcessError as error:
         detail = cast(object, error.stderr)
         stderr = detail if isinstance(detail, str) else ""
         reason = last_line(stderr, f"direnv exit {error.returncode}")
         if not trusted and any(word in stderr.lower() for word in ("not allowed", "blocked", "denied")):
+            # Pay shlex's startup cost only for an explicit approval hint.
             import shlex
 
             reason += "; run " + shlex.join(["direnv", "allow", str(envrc)])

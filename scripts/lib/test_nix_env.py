@@ -63,6 +63,29 @@ class GeneratedSourceTests(NixFixture):
 
 
 class EnsureTests(NixFixture):
+    def test_trusted_envrc_through_a_symlinked_folder_needs_only_one_approval(self) -> None:
+        envrc = self.envrc(self.work)
+        alias = self.home / "alias"
+        alias.symlink_to(self.work, target_is_directory=True)
+        base = {**self.env, "DIRENV_DENY": "1"}
+        for allowed in (1, 0):
+            found = {"path": str(alias / ".envrc"), "allowed": allowed}
+            base["DIRENV_STATUS"] = json.dumps({"state": {"foundRC": found}})
+            self.assertIsInstance(nix_env.ensure(alias, base), nix_env.Loaded)
+        self.assertEqual([row["args"] for row in self.direnv_calls()],
+                         [["allow", str(envrc)], ["export", "json"], ["export", "json"]])
+
+    def test_trusted_envrc_needs_approval_when_status_gives_no_proof(self) -> None:
+        for index, status in enumerate(('{"state":{"foundRC":null}}', '{}', 'invalid',
+                                        '{"state":{"foundRC":{"path":"/other/.envrc","allowed":0}}}')):
+            with self.subTest(status=status):
+                directory = self.work / str(index)
+                envrc = self.envrc(directory)
+                base = {**self.env, "DIRENV_DENY": "1", "DIRENV_STATUS": status}
+                self.assertIsInstance(nix_env.ensure(directory, base), nix_env.Loaded)
+                self.assertEqual([row["args"] for row in self.direnv_calls()[-2:]],
+                                 [["allow", str(envrc)], ["export", "json"]])
+
     def test_trusted_envrc_keeps_approval_until_its_contents_change(self) -> None:
         envrc = self.envrc(self.work)
         approval = Path(self.env["DIRENV_APPROVAL"])
