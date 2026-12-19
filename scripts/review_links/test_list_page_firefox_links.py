@@ -849,6 +849,9 @@ document.addEventListener('DOMContentLoaded',async()=>{
                                                "Open the linked change. " + "Check each recorded result. " * 160)
                 elif size in ("1474,600", "600,900", "390,900", "500,800", "screenshot"):
                     initial = original.replace("Open the linked change.", instructions)
+                elif size == "standalone":
+                    # A linked change opens its List item. Use an unlinked change for the standalone card.
+                    initial = original.replace("| C1 |", "| C6 |")
                 _ = listing.write_text(initial)
                 browser_root = root / size.replace(",", "x")
                 results: list[list[str]] = []
@@ -924,7 +927,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
                         elif size == "1440,620":
                             route += "&cap=1"
                         elif size == "standalone":
-                            route = review_page.card_url("sdlc/C1") + "&standalone-proof=1"
+                            route = review_page.card_url("sdlc/C6") + "&standalone-proof=1"
                         elif size == "600,900":
                             route += "&phone=1"
                         url = f"http://127.0.0.1:{server.server_port}" + route

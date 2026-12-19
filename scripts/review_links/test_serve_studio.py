@@ -90,6 +90,33 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         lookup = self.request(review_page.PAGE_PATH + "?" + urlencode({"filed": missing}))
         self.assertEqual(json.loads(lookup.body), {"url": ""})
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_saved_question_fragment_opens_read_only_over_studio(self) -> None:
+        case = self.review_fixture()
+        key = case.question("Stored layout Question")
+        record = update_registration.read_question_record(case.question_path(key))
+        update_registration.write_question_record(replace(record, status="closed"))
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        origin = f"http://127.0.0.1:{self.port}"
+        url = origin + review_page.PAGE_PATH + "#" + urlencode({"jump": key})
+        with patch.object(self.server, "review_cache", cache), tempfile.TemporaryDirectory() as folder:
+            browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
+            try:
+                with browser.page(url, 1440, 900):
+                    browser.wait_for_load(origin + studio_page.PAGE_PATH)
+                    self.assertEqual(browser.script("""
+const frame=document.querySelector('[data-list-review-dialog][open] iframe');
+if(!frame) return 'No open record';
+const doc=frame.contentDocument;
+const row=doc.querySelector('.list-row.open');
+if(!row || !doc.querySelector('[data-record-inline-detail]')) return 'No open item view';
+if(doc.querySelector('[data-review-form]')) return 'Editable question';
+return doc.body.innerText.includes('Stored layout Question');
+""", []), True)
+            finally:
+                browser.close()
+
     def test_saved_links_prefer_reviews_then_the_newest_item(self) -> None:
         case, key, row = self.filed_studio_team_question()
         native = case.legacy_investigation()
@@ -3548,7 +3575,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         update_registration.write_question_record(replace(source.record, path=archive, status='closed', item={
             **source.record.item, 'review_id': 'Q8', 'review_submission': new_item_dialog.stored_submission(origin),
         }))
-        snapshot = review_page.build_snapshot(case.root)
+        snapshot = review_page.build_snapshot(case.root, prepared=review_page.prepare_review_questions(
+            case.root, question_queue=review_items.QuestionQueueCache()))
         self.assertNotIn(key, snapshot.records)
         review = review_page.PAGE_PATH
         studio = list_page.STUDIO_CARD_PATH
@@ -3558,26 +3586,36 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
               patch.object(self.server.review_cache, 'root', case.root),
               patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
               patch.object(record_store, 'read_header', wraps=record_store.read_header) as header,
+              patch.object(record_store, 'read_question_index_header', wraps=record_store.read_question_index_header) as index,
               patch.object(review_items, 'question_item', wraps=review_items.question_item) as project):
+            destination = studio_page.PAGE_PATH + '#' + urlencode({'stored-question': key})
+            for route in (review + '?' + urlencode({'body': key}), review_page.card_url(key),
+                          review_actions.studio_card_url(key)):
+                with self.subTest(route=route):
+                    reply = self.request(route)
+                    self.assertEqual((reply.status, reply.headers.get('location')), (303, destination))
+            console_card = console_paths.console_place_url("studio", review_actions.studio_card_url(key))
+            self.assertEqual(self.request(console_card).headers.get("location"),
+                             console_paths.console_place_url("studio", destination))
             for route, shown in (
                     (review + '?' + urlencode({'filed': key}), False),
-                    (review_page.card_url(key), False),
-                    (studio + '?' + urlencode({'body': key}), False),
+                    (studio + '?' + urlencode({'stored-question': key}), False),
                     (attachment, False),
                     (review + '?' + urlencode({'filed': shown_id, 'item-kind': 'id'}), True),
                     (studio + '?' + urlencode({'body': shown_id, 'item-kind': 'id'}), True)):
                 with self.subTest(route=route):
                     header.reset_mock()
+                    index.reset_mock()
                     project.reset_mock()
                     reply = self.request(route)
                     self.assertEqual(reply.status, 200, reply.body[-500:])
                     if 'filed=' in route:
-                        self.assertEqual(json.loads(reply.body), {'url': ''})
+                        self.assertEqual(json.loads(reply.body), {'url': '' if shown else destination})
                     elif route == attachment:
                         self.assertEqual(reply.body, png)
                     else:
                         self.assertIn(b'Saved layout Question', reply.body)
-                    opened = {cast(Path, invocation.args[0]) for invocation in header.call_args_list}
+                    opened = {cast(Path, invocation.args[0]) for invocation in [*header.call_args_list, *index.call_args_list]}
                     self.assertIn(archive, opened)
                     self.assertNotIn(elsewhere, opened)
                     if not shown:

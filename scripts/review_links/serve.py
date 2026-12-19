@@ -3665,7 +3665,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
                     and self.headers.get("Sec-Fetch-Dest", "document") == "document"
-                    and (url := server.review_cache.get().saved_item_url(fields["key"][0]))):
+                    and (url := server.review_cache.get().saved_item_url(fields["key"][0], attachment=True))):
                 self.redirect(url)
                 return None
             if (set(fields) - {"list-copy"} != {"key", "id"}
@@ -3710,6 +3710,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def studio_card_document(self, query: str) -> None:
         """Read the card or inline question for a Studio item."""
         fields = parse_qs(query, keep_blank_values=True)
+        if fields.keys() == {"stored-question"} and len(fields["stored-question"]) == 1:
+            key = fields["stored-question"][0]
+            started = time.monotonic()
+            try:
+                snapshot = cast(ReviewLinksServer, self.server).review_cache.get()
+                question = snapshot.stored_question(key)
+                if question is None:
+                    raise LookupError(key)
+                body = snapshot.render_list_history(question, review_page.list_review_copy(question))
+            except LookupError:
+                self.send_detail(key, b"Question unavailable.", started, status=404)
+            except (OSError, ValueError):
+                self.send_detail(key, b"Question unavailable.", started, status=503)
+            else:
+                self.send_detail(key, body, started, version=snapshot.version)
+            return
         if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"},
                                  {"body", "list-copy"}, {"body", "list-item"}, {"body", "list-copy", "list-item"})
                 or any(len(values) != 1 for values in fields.values())

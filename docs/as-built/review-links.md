@@ -3419,7 +3419,9 @@ The server uses the List rows and native records from the Review snapshot.
 A key in `reviews` takes priority over a report destination, question source or submission key.
 The highest List number wins a tie.
 Text alone cannot link a record to an item.
-A link without a matching item keeps its original target.
+If a closed question has no matching item, Studio opens the stored question in the read-only item view.
+The question keeps its original record and gets no List number.
+Other records without a matching item keep their original link targets.
 Inline cards and embedded images still use their original content.
 
 Studio reads and saves linked cards at `/console/studio/card`.

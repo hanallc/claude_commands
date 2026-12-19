@@ -570,17 +570,25 @@ class ReviewSnapshot:
     item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
     saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
 
-    def saved_item_url(self, key: str) -> str:
-        """Read a closed question only when a bookmark needs its submission key."""
+    def stored_question(self, key: str) -> ReviewItem | None:
+        """Read only the requested closed question. Prefer a current open copy."""
+        if not key.startswith('question/'):
+            return None
+        item = pick_list_review((row for row in self.numbered_reviews if row.key == key), self.members)
+        if item is None or item.state is not ReviewState.DONE:
+            return None
+        return review_items.read_cold_question(item, self.members, self.zone)
+
+    def saved_item_url(self, key: str, *, attachment: bool = False) -> str:
         if url := self.saved_links.get(key):
             return url
-        if key.startswith('question/'):
-            for item in self.numbered_reviews:
-                if item.key == key and isinstance(item.source, review_items.ColdQuestionSource):
-                    record = review_items.read_cold_question(item, self.members, self.zone)
-                    origin = review_items.submission_origin(record)
-                    if isinstance(origin, new_item_dialog.ReviewSubmission):
-                        return self.saved_links.get('submission/question/' + origin.request_id, '')
+        if record := self.stored_question(key):
+            origin = review_items.submission_origin(record)
+            if isinstance(origin, new_item_dialog.ReviewSubmission):
+                if url := self.saved_links.get('submission/question/' + origin.request_id):
+                    return url
+            if not attachment:
+                return page_frame.STUDIO_PAGE_PATH + '#' + urlencode({'stored-question': key})
         return ''
 
     def __post_init__(self) -> None:
