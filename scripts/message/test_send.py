@@ -4113,6 +4113,7 @@ class SendTests(SendFixture):
             self.assertEqual(launch.call_args.args[0][-2:], ["release-worker", "confirm"])
             self.assertEqual(channels[0].recv(1), b"G")
             self.assertEqual(self.log()[-1]["summary"], "Release worker past lifetime")
+            self.assertEqual(self.log()[-1]["outcome"], "measured")
             select.assert_not_called()
             self.assertFalse(request.exists())
             self.assertTrue(pending.exists())
@@ -4430,6 +4431,21 @@ class SendTests(SendFixture):
         rename.assert_called_once()
         self.assertEqual(request.read_text(), "{")
         self.assertEqual(errors.getvalue().count("rename denied"), 1)
+
+    def test_release_measurements_do_not_count_as_pending_messages(self) -> None:
+        deadline = send.now().timestamp() + 60
+        send.log_release_wait("recipient", None, "Request", None, inbox_ns=time.time_ns())
+        send.log_release_wait("release worker", None, "Lifetime reached", deadline)
+        send.log_release_wait("recipient", "producer-batch:example", "Busy", deadline)
+        send.log_release_wait("recipient", None, "Mailbox unavailable", None, summary="Release worker error")
+        send.log_release_wait("recipient", None, "Timer unavailable", None, summary="Batch timer failure")
+        self.assertEqual([(row["summary"], row["outcome"]) for row in self.log()], [
+            ("Release inbox wait", "measured"),
+            ("Release worker past lifetime", "measured"),
+            ("Deferred batch", "pending"),
+            ("Release worker error", "pending"),
+            ("Batch timer failure", "pending"),
+        ])
 
     def test_release_wait_retries_a_busy_log_once(self) -> None:
         with mock.patch.object(repeat_guard, "append_jsonl", side_effect=[BlockingIOError(), None]) as append:
