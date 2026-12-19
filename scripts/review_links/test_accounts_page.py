@@ -294,6 +294,28 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(f"<small>{words.rsplit(' ', 1)[0]} ·", card)
             self.assertIn('class="left">producer</th>', card)
 
+    def test_units_countdown_keeps_one_deadline_as_the_queue_drains(self) -> None:
+        start = datetime.fromisoformat("2026-12-19T08:52:55+07:00")
+        move = replace(move_progress_fixture(), started=start, target="claude4")
+        duration = timedelta(seconds=393.14768)
+        past = replace(move, batch_id="a" * 32, started=start - duration, members=(
+            replace(move.members[0], state=moves.MemberMoved(start, duration, target="claude1")),))
+        for seconds, queued, starting, expected in ((17, 40, 3, "6 min 17 s"), (33, 34, 3, "6 min 1 s"),
+                                                   (133, 13, 2, "4 min 21 s"), (230, 0, 1, "2 min 44 s"),
+                                                   (245, 0, 0, "")):
+            now = start + timedelta(seconds=seconds)
+            running = moves.MemberMoved(now, timedelta(seconds=5), target="claude4")
+            states = ([moves.MoveQueued()] * queued + [moves.MemberMoving(now, "claude4", stopped=True)] * starting
+                      + [running] * (47 - queued - starting))
+            rows = tuple(moves.MoveMemberProgress(moves.MoveMember(str(i), f"unit-{i}"), state)
+                         for i, state in enumerate(states))
+            card = accounts_page.moves_board((replace(move, members=rows), past), now, timezone.utc)
+            if expected:
+                self.assertIn(f"about {expected} left", card)
+            else:
+                self.assertIn("Ended", card)
+                self.assertNotIn(" left</small>", card)
+
     def test_move_time_left_uses_the_last_parallel_start_and_successful_durations(self) -> None:
         move = move_progress_fixture()
         row = move.members[0]
@@ -333,7 +355,7 @@ class MovesBoardTests(unittest.TestCase):
                 else:
                     self.assertNotIn(" s left", card)
                     self.assertIn(f"lfo takes {second - 81} s longer than usual.", card)
-        self.assertIn("about 5 min left", accounts_page.moves_board((active, long), AT, timezone.utc))
+        self.assertIn("about 4 min 3 s left", accounts_page.moves_board((active, long), AT, timezone.utc))
 
     def test_a_retry_needs_its_own_writer_end_before_a_pending_warning(self) -> None:
         move = move_progress_fixture()

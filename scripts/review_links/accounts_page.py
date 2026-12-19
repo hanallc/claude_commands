@@ -2158,17 +2158,20 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
 
 
 def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
-    remaining = 0.0
+    # A batch has one start time. Each new member uses the same time budget.
+    started = move.started
     for row in move.members:
         state = row.state
         if isinstance(state, moves.MemberWaiting):
             return ""
-        if isinstance(state, moves.MoveQueued):
-            remaining = max(remaining, usual)
-        elif isinstance(state, moves.MemberMoving):
-            elapsed = max(0.0, (now - state.started).total_seconds())
-            remaining = max(remaining, usual - elapsed)
-    return f"about {_move_duration(remaining)} left" if remaining else ""
+        if isinstance(state, moves.MemberMoving) and (len(move.members) == 1 or row.retry_batch or row.waited_for):
+            started = max(started, state.started)
+    remaining = ceil(usual - max(0.0, (now - started).total_seconds()))
+    if remaining <= 0:
+        return ""
+    minutes, seconds = divmod(remaining, 60)
+    duration = f"{minutes} min {seconds} s" if remaining > 90 else f"{remaining} s"
+    return f"about {duration} left"
 
 
 def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | None) -> str:
