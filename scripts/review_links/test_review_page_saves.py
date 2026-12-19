@@ -967,6 +967,7 @@ window.fetch=async(url,options)=>{
   check(host.querySelector('[data-send-undo]')?.textContent==='Too late to undo. Checking the result…',
    'A late Undo must show the reason.');
   finishVerdict(Response.json({answer:'works',words_saved:true,state:'Done',later:0}));
+  await until(()=>!form.dataset.sending,'The verdict stayed pending after a late Undo.');
  }catch(error){failures.push(String(error));}
  failures.push(JSON.stringify([sentTo,posts.at(-1)?.toString() || '']));
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

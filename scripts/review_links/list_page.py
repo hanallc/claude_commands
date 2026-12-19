@@ -11795,6 +11795,9 @@ document.addEventListener('click',event=>{
   hideReviewCard(card);
   reopenReturnedReview();
  });
+ frame.addEventListener('review-card-undo',()=>{
+  if(!activeDialogCard) showReviewCard(card);
+ });
  frame.addEventListener('review-card-busy',()=>{
   const busy=frame.hasAttribute('data-saving');
   if(activeDialogCard===card) reviewClose.disabled=busy;

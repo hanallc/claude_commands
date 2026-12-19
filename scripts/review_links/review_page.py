@@ -4797,7 +4797,11 @@ function bindCard(row,zone,settings){
   }
   report('');
   let saved=false;
-  const hold=holdCard(row);
+  const hold=holdCard(row,undefined,{undoPressed(){
+   if(!boxFrame) return;
+   boxFrame.dispatchEvent(new Event('review-card-undo'));
+   return hideForSend;
+  }});
   const hideForSend=()=>{
    if(boxFrame) boxFrame.dispatchEvent(new Event('review-card-sending'));
    else hold.hide();
@@ -5439,6 +5443,7 @@ function bindForm(row){
     pending.toast=hidden;
     if(hidden){pending.held=true;view.applyAction();}
    },{undoPressed(){
+    const departing=pending.departing;
     pending.departing=false;
     view.applyAction();
     return ()=>{pending.departing=departing;};

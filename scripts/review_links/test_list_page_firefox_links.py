@@ -182,7 +182,7 @@ class ListPageFirefoxTests(ListPageFixture):
             {studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_linked_response_stays_open_until_the_undo_toast_shows(self) -> None:
+    def test_linked_response_returns_at_undo_and_hides_again_if_too_late(self) -> None:
         from scripts.review_links.test_page_frame import window_probe_results
 
         page, card = self.linked_response_documents()
@@ -204,28 +204,46 @@ class ListPageFirefoxTests(ListPageFixture):
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,form=frame.contentDocument.querySelector('[data-review-form]');
   const words='Can I use it on a phone?';
-  let releaseHold;
-  view.fetch=url=>String(url).endsWith('/undo') ? Promise.resolve(view.Response.json({outcome:'undone'})) :
-   new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
+  let releaseHold,replyUndo,finishSend;
+  view.fetch=(url,options)=>{
+   if(String(url).endsWith('/undo')) return new Promise(resolve=>{replyUndo=resolve;});
+   if(options?.method!=='POST') return new Promise(resolve=>{finishSend=resolve;});
+   return new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}}));});
+  };
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
-  check(dialog.open && !frame.hidden && !toast(),'The List dialog stays open until the hold response.');
+  check(!dialog.open && frame.hidden && !toast(),'The List dialog closes before the hold response.');
   releaseHold();
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   check(!dialog.open && frame.hidden && toast().querySelector('span').textContent==='Sent to sdlc.',
    'The List dialog closes when the toast names the owner.');
   toast().querySelector('button').click();
+  check(replyUndo && dialog.open && !frame.hidden && frame.hasAttribute('data-saving') &&
+   form.getClientRects().length && form.elements.feedback.value===words,'Undo must show the dialog before the reply.');
+  if(LATE){
+   replyUndo(view.Response.json({outcome:'already sent'},{status:409}));
+   await until(()=>finishSend,'The card did not request the result.');
+   check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result…',
+    'A late Undo must hide the dialog and show the reason.');
+   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true}));
+   await until(()=>!frame.hasAttribute('data-saving'),'The card stayed busy after the result.');
+   return;
+  }
+  replyUndo(view.Response.json({outcome:'undone'}));
   await until(()=>dialog.open && !frame.hasAttribute('data-saving'),'Undo did not reopen the Response.');
   check(!frame.hidden && form.elements.feedback.value===words,'Undo returns the same Response and words.');
  }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+ finally{await fetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 })();
 </script>'''
-        page = page.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+        for late in (False, True):
+            with self.subTest(late=late):
+                script = probe.replace(b"LATE", json.dumps(late).encode())
+                markup = page.replace(b"</body>", script + b"</body>", 1)
+                self.assertEqual(window_probe_results(
+                    {list_page.PAGE_PATH: markup, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_closes_after_got_it_with_whitespace(self) -> None:
