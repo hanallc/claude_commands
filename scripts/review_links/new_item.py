@@ -356,8 +356,8 @@ def assignment_receipt(item_type: ItemType | Literal["scheduled"], member: staff
     return f"{item_type.capitalize()} → {to}.{producer_line(member, mapped)}"
 
 
-def filing_number_label(number: int, *, label: Literal["List item", "Bug"] = "List item") -> str:
-    return f"{label} {number}"
+def filing_number_label(number: int) -> str:
+    return f"List item {number}"
 
 
 def filing_receipt(assignment: str, identity: str) -> str:
@@ -810,6 +810,14 @@ def _mapped_producer(member: staff.StaffRow, members: staff.StaffSnapshot) -> pr
     return mapped
 
 
+def _filing_label(reply: ServerReply, item_type: ItemType, words: str) -> str:
+    number = reply.fields.get("list_number")
+    if type(number) is int and number > 0:
+        return filing_number_label(number)
+    title = new_item_dialog.submitted_title(words, FILED_KINDS[item_type])
+    return review_submissions.submission_title(title, word_cut=item_type in (ItemType.BUG, ItemType.ENHANCEMENT))
+
+
 def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
     """File one Bug for a stable request key and return its receipt."""
     members = staff.snapshot()
@@ -825,12 +833,9 @@ def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
                              _draft_requester(caller))
     reply = post_item(address, options, ItemType.BUG, draft, words, caller=filing_identity(caller))
     if reply.status == 200 or (reply.status == 409 and reply.fields.get("code") == "already_filed"):
-        number = reply.fields.get("list_number")
-        if type(number) is int and number > 0:
-            return filing_number_label(number, label="Bug")
-        identity = reply.fields.get("id")
-        if isinstance(identity, str) and identity:
-            return f"Bug {identity}"
+        number, identity = reply.fields.get("list_number"), reply.fields.get("id")
+        if (type(number) is int and number > 0) or (isinstance(identity, str) and identity):
+            return _filing_label(reply, ItemType.BUG, words)
     raise record_store.SubmissionError(_server_error(reply))
 
 
@@ -1358,7 +1363,10 @@ def main(arguments: list[str] | None = None) -> int:
                 key = console_text.draft_key("new-item", draft_session, draft.assignee, item_type)
                 console_text.clear_refusal(key)
         if reply.status != 200:
-            print(f"new_item: {_server_error(reply)}", file=sys.stderr)
+            reason = _server_error(reply)
+            if reply.status == 409 and reply.fields.get("code") == "already_filed":
+                reason = f"Already filed as {_filing_label(reply, item_type, words)}. The server did not save the edits."
+            print(f"new_item: {reason}", file=sys.stderr)
             return Outcome.FAILED
     except FilingRefused as error:
         if error.reason in (FilingRefusal.INVALID_SCHEDULE, FilingRefusal.UNAVAILABLE_OWNER, FilingRefusal.UNAVAILABLE_PRODUCER):
@@ -1390,9 +1398,7 @@ def main(arguments: list[str] | None = None) -> int:
     if type(number) is int and number > 0:
         filed = f"{filing_number_label(number)}."
     else:
-        review_id = reply.fields.get("id")
-        saved = f"Filed as {review_id} in Review." if isinstance(review_id, str) and review_id else "Filed a Review item."
-        filed = f"{saved} No List row was filed."
+        filed = f"Filed “{_filing_label(reply, item_type, words)}” in Review. No List row was filed."
     print(f"{item_type.value.capitalize()} → {assignee}.{producer_note} {filed}{delivery}")
     return Outcome.FILED
 

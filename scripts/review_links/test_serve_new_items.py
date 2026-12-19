@@ -367,6 +367,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(row.producer, producer.id)
                 send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
                 message = cast(str, send.call_args.args[2])
+                self.assertIn(f"List item {row.number}", message.splitlines()[0])
+                self.assertNotIn(saved["id"], message.splitlines()[0])
                 self.assertIn(the_list.summary_title_request(row.id, row.item_type), message)
                 fix = row.item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT)
                 self.assertEqual('Start with "Fix:"' in message, fix)
@@ -432,6 +434,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertIn(f"{assignee.name} is the assignee.", cast(str, primary.args[2]))
                         self.assertEqual(copy.args[0], f"session:{assignee.current_session}")
                         message = cast(str, copy.args[2])
+                        self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
                         self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
                         self.assertNotIn("Answer with", message)
 

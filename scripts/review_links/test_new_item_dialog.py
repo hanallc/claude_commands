@@ -610,7 +610,7 @@ async function sendSaved() {
           'The new draft sends the changed kind and evidence under a new ID.');
    }
    restartScenario = true;
-   const alreadyFiled = 'This item was already filed as I9. Any change after that Send was not sent.';
+   const alreadyFiled = 'This item was already filed as “Keep these words after a restart.”. Any change after that Send was not sent.';
    {
     await openOwner();
     await whenShown(shot);
@@ -1047,7 +1047,7 @@ RESTORED_SEND_PROBE = r"""
    if (warning) {
     const done = dialog.querySelector('[data-done]');
     const confirmation = dialog.querySelector('#new-item-saved');
-    check(confirmation.textContent === 'Saved I1.\nThe saved screenshot is missing or damaged.' &&
+    check(confirmation.textContent === 'Saved “Check the queue. Start Mon Nov 30 09:00.”.\nThe saved screenshot is missing or damaged.' &&
           !confirmation.hidden && document.activeElement === done && send.disabled,
           'A saved item with a missing screenshot displays a warning and asks for acknowledgment.');
     const stored = sessionStorage.getItem('console.new-item.submitted');
@@ -3407,14 +3407,14 @@ window.fetch = (path, options) => {
   if (!dialog.open) failures.push('The dialog closed without showing the missing List row.');
   const confirmation = dialog.querySelector('[data-saved-confirmation]');
   const place = destination ? 'Studio' : 'Review';
-  if (!confirmation.textContent.includes('Saved I1 in '+place+'. No List row was filed.')) {
+  if (!confirmation.textContent.includes('Saved “Check the missing List row.” in '+place+'. No List row was filed.')) {
    failures.push('The result does not name the missing List row.');
   }
   if (destination) {
    const link = confirmation.querySelector('a');
    const route = link && new URL(link.href);
    if (route?.pathname !== '/console/' || route.searchParams.get('page') !== 'studio' ||
-       route.searchParams.get('at.studio') !== destination || link.textContent !== 'Open I1 on Studio' ||
+       route.searchParams.get('at.studio') !== destination || link.textContent !== 'Open “Check the missing List row.” on Studio' ||
        link.target !== '_top') failures.push('The confirmation lacks the Studio link.');
   }
   if (warning && (!confirmation.textContent.includes(warning) || !dialog.querySelector('[data-close]').hidden))
