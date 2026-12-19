@@ -1468,12 +1468,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 folder = self.root / name
                 folder.mkdir()
                 self.advance(1200)
-                created = self.now
-                request = {**self.request, 'attempt': name, 'source_key': '', 'expires': int(created) + 1200}
+                expires = int(self.now) + 1200
+                request = {**self.request, 'attempt': name, 'source_key': '', 'expires': expires}
                 cloud_gate.save(folder / 'request.json', request)
                 worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=self.fake),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
-                self.now = created + 1200 - remaining
+                self.now = expires - remaining
                 path = folder / 'outcome.json'
                 with (mock.patch.object(gate_record, 'read_time_limit', return_value=gate_record.GateTimeLimit(limit, 5.0)),
                       mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=startup)):
