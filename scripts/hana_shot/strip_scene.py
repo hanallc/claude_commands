@@ -157,7 +157,7 @@ def descendants(roots: set[int], children: dict[int, list[int]]) -> set[int]:
     return found
 
 
-def switch_off(lines: list[str], definition: str) -> list[str]:
+def switch_off(lines: list[str], definition: str, number: int) -> list[str]:
     """Replace the complete setting, including nested device or target fields."""
     capture = definition == CAPTURE
     field = "device" if capture else "target"
@@ -175,8 +175,8 @@ def switch_off(lines: list[str], definition: str) -> list[str]:
             while lines[end].startswith(("              ", "            )")):
                 end += 1
             lines[i:end] = [f"            {field}: {value},"]
-            break
-    return lines
+            return lines
+    raise ValueError(f"tool {number}: missing {field} field")
 
 
 def strip_scene(scene: str) -> tuple[str, int]:
@@ -227,7 +227,7 @@ def strip_scene(scene: str) -> tuple[str, int]:
             if number in removed:
                 print(f"drop tool {number} {tool.definition}")
             else:
-                kept.extend(switch_off(lines[tool.first:cursor], tool.definition))
+                kept.extend(switch_off(lines[tool.first:cursor], tool.definition, number))
     kept.extend(lines[cursor:ent_end])
     entities = "".join(f"{line}\n" for line in kept)
     parts: list[str] = []

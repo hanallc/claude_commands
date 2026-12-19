@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 
+from scripts.hana_shot.strip_scene import strip_scene
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -164,6 +165,20 @@ class StripSceneTests(unittest.TestCase):
             result = self.run_strip(root / "saved.ron", copied, original)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(copied.read_bytes(), expected.encode())
+
+    def test_rejects_screen_capture_without_device(self) -> None:
+        tools = tool(1, "hana.assembly.screen") + tool(17, "hana_mimesis.screen_source", owner=1)
+        original = scene(tools, "")
+        message = "tool 17: missing device field"
+        with self.assertRaisesRegex(ValueError, message):
+            _ = strip_scene(original)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            copied = root / "copy.ron"
+            result = self.run_strip(root / "saved.ron", copied, original)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(message, result.stderr)
+            self.assertFalse(copied.exists())
 
     def test_keeps_screens_without_capture_or_output(self) -> None:
         tools = tool(1, "hana.assembly.screen") + tool(2, "hana.assembly.screen") + tool(3, "hana.shape", owner=2)
