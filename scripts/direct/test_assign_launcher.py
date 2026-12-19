@@ -625,7 +625,6 @@ sys.setprofile(enter)
 import fcntl
 import os
 import sys
-import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
