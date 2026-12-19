@@ -3969,9 +3969,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
         if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
-                and isinstance(page.previous, studio_cache.PreviousStudioRender)
-                and self.headers.get("If-None-Match") == page.previous.etag
-                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page),
+                and (base := self.headers.get("If-None-Match"))
+                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page, base),
                                studio_cache.StudioDelta)):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
