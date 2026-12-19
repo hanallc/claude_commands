@@ -396,7 +396,8 @@ class MergeGateTypesTests(GateSuitesFixture):
             with self.subTest(status=status, summary=summary):
                 self.write(self.bin / "basedpyright",
                            f"#!{sys.executable}\nprint({summary!r})\nraise SystemExit({status})\n")
-                if status:
+                # Exit 3 tests the nightly result when only the exit status indicates failure.
+                if status == 1:
                     checker = self.bin / "basedpyright"
                     job = gate.start_gate_job("types", checker, [str(checker)], self.checkout,
                                               self.environment, self.root / "types.log", kind=gate.GateJobKind.TYPE_CHECK)
