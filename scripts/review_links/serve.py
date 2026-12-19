@@ -1876,7 +1876,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.redirect(f"/{change_page.CONSOLE_FOLDER}/" + (f"?{route.query}" if route.query else ""))
             return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
-            if parse_qs(route.query).get("page") == ["delivered"]:
+            fields = parse_qs(route.query)
+            if fields.get("page") == ["studio"] and len(fields.get("at.studio", [])) == 1:
+                place = fields["at.studio"][0]
+                if place.startswith(list_page.STUDIO_CARD_PATH + "?"):
+                    card = parse_qs(urlsplit(place).query, keep_blank_values=True)
+                    if card.keys() == {"body"} and len(card["body"]) == 1:
+                        url = server.review_cache.get().saved_item_url(card["body"][0])
+                        if url:
+                            saved = [(key, url if key == "at.studio" else value)
+                                     for key, value in parse_qsl(route.query, keep_blank_values=True)]
+                            self.redirect(f"{route.path}?{urlencode(saved)}")
+                            return None
+            if fields.get("page") == ["delivered"]:
                 saved = [(key, value) for key, value in parse_qsl(route.query, keep_blank_values=True)
                          if key not in ("page", "at.delivered", "at.studio")]
                 query = urlencode([("page", "studio"), ("at.studio", STUDIO_DELIVERED_PLACE), *saved])
@@ -2045,7 +2057,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path in NEW_ITEM_PATHS:
             return self.new_item_options()
         if route.path in ATTACHMENT_PATHS:
-            return self.review_attachment(route.query)
+            return self.review_attachment(route)
         if route.path == list_page.STUDIO_CARD_PATH:
             self.studio_card_document(route.query)
             return None
@@ -2066,18 +2078,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 snapshot = server.review_cache.get()
                 if 'filed' in fields:
                     item = fields['filed'][0]
-                    url = snapshot.filed_item_url(root, item, include_done=True,
-                                                  allow_shown_id=fields.get('item-kind') == ['id'])
-                    if not url and change_page.change_review.split_row_key(item) is not None:
-                        url = review_page.card_url(item)
+                    url = snapshot.saved_item_url(item)
+                    if not url and 'indexed' not in fields:
+                        url = snapshot.filed_item_url(root, item, include_done=True,
+                                                      allow_shown_id=fields.get('item-kind') == ['id'])
+                        if not url and change_page.change_review.split_row_key(item) is not None:
+                            url = review_page.card_url(item)
                     filed = {"url": url}
                 elif 'version' not in fields and 'index' not in fields:
                     item = next((fields[name][0] for name in ('jump', 'item', 'body') if name in fields), '')
                     include_done_link = 'body' not in fields or fields.get('view') == ['card']
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
                     if item and fields.get('from') != ['studio-question']:
-                        location = snapshot.filed_item_url(root, item, include_done=include_done_link,
-                                                          allow_shown_id=allow_shown_id)
+                        location = snapshot.saved_item_url(item) or snapshot.filed_item_url(
+                            root, item, include_done=include_done_link, allow_shown_id=allow_shown_id)
                         if not location and 'body' not in fields and change_page.change_review.split_row_key(item) is not None:
                             location = review_page.card_url(item)
                 if filed is None and not location:
@@ -3640,14 +3654,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(503, {"error": "The page screenshot is unavailable."})
 
-    def review_attachment(self, query: str) -> BinaryIO | None:
+    def review_attachment(self, route: SplitResult) -> BinaryIO | None:
         """Serve an image named by a saved record."""
         server = cast(ReviewLinksServer, self.server)
         if self.tailscale_refusal() or not self.same_origin():
             self.html_response(403, change_page.document("<p>Access to this attachment is forbidden.</p>", "Review attachment"))
             return None
-        fields = parse_qs(query, keep_blank_values=True)
+        fields = parse_qs(route.query, keep_blank_values=True)
         try:
+            if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
+                    and all(len(values) == 1 for values in fields.values())
+                    and self.headers.get("Sec-Fetch-Dest", "document") == "document"
+                    and (url := server.review_cache.get().saved_item_url(fields["key"][0]))):
+                self.redirect(url)
+                return None
             if (set(fields) - {"list-copy"} != {"key", "id"}
                     or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid attachment query.")
@@ -3712,6 +3732,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         media = "text/html; charset=utf-8"
         try:
             snapshot = server.review_cache.get()
+            if item is None and list_copy is None and list_item is None and (url := snapshot.saved_item_url(key)):
+                self.redirect(url)
+                return
             version = snapshot.version
             with server.list_store_access() if item is not None or (list_copy is not None and list_item) else nullcontext():
                 if item is not None:

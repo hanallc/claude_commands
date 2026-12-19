@@ -67,6 +67,76 @@ from scripts.review_links.review_links_test_support import (
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
+    def test_saved_query_links_open_the_list_item(self) -> None:
+        _, key, row = self.filed_studio_team_question()
+        destination = studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, row.item.number)
+        card = review_actions.studio_card_url(key)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            for path, target in (
+                (review_page.PAGE_PATH + "?" + urlencode({"body": key}), destination),
+                (review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "a123456789ab"}), destination),
+                (card, destination),
+                (console_paths.console_place_url("studio", card), console_paths.console_place_url("studio", destination)),
+            ):
+                with self.subTest(path=path):
+                    reply = self.request(path)
+                    self.assertEqual((reply.status, reply.headers.get("location")), (303, target))
+            image = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "a123456789ab"}),
+                                 headers={"Sec-Fetch-Dest": "image"})
+            self.assertEqual(image.status, 404)
+        missing = "question/unknown/missing.md"
+        self.assertEqual(self.request(review_actions.studio_card_url(missing)).status, 404)
+        self.assertEqual(self.request(review_page.PAGE_PATH + "?" + urlencode({"body": missing})).status, 404)
+        lookup = self.request(review_page.PAGE_PATH + "?" + urlencode({"filed": missing}))
+        self.assertEqual(json.loads(lookup.body), {"url": ""})
+
+    def test_saved_links_prefer_reviews_then_the_newest_item(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        native = case.legacy_investigation()
+        investigation_key = review_items.investigation_record_key(native)
+        record = replace(native, list_destination=list_destination.ListDestination(row.keeper, 4))
+        review = review_items.investigation_item(record, staff.snapshot(), investigation.review_record_path(native.owner, native.id))
+        scope = f"submission/bug/{native.owner}/{native.id}/r6-{'a'*32}-bug-{native.owner}"
+        report = list_records.ListReport(list_records.ReportKind.BUG, investigation_key, "Problem", scope)
+
+        def candidate(number: int, reviews: tuple[str, ...] = ()) -> the_list.ListReviewRow:
+            item = replace(row.item, number=number, reviews=reviews, report=report)
+            return the_list.ListReviewRow(row.keeper, item, "")
+
+        newest = candidate(4)
+        older = candidate(2)
+        links = review_page.saved_item_links([newest, older], (review,))
+        for alias in (key, investigation_key, scope):
+            self.assertEqual(links[alias], studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, 4))
+        first = candidate(1, (key, investigation_key))
+        links = review_page.saved_item_links([first, newest, older], (review,))
+        for alias in (key, investigation_key, scope):
+            self.assertEqual(links[alias], studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, 1))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_saved_review_fragments_open_the_list_item(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper, identity, investigation_key, _ = case.completed_list_investigation()
+        question = case.question()
+        change = "page-owner/C1"
+        scope = f"submission/bug/{keeper}/I7/r6-{'a'*32}-bug-{keeper}"
+        item = the_list.link(keeper, identity, (question, change, scope), source="test")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        origin = f"http://127.0.0.1:{self.port}"
+        destination = origin + studio_page.PAGE_PATH + page_frame.list_item_fragment(keeper, item.number)
+        with patch.object(self.server, "review_cache", cache), tempfile.TemporaryDirectory() as folder:
+            browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
+            try:
+                for field, key in (("jump", question), ("jump", investigation_key), ("jump", scope), ("item", change)):
+                    url = origin + review_page.PAGE_PATH + "#" + urlencode({field: key})
+                    with self.subTest(key=key), browser.page(url, 1440, 900):
+                        browser.wait_for_load(destination)
+                        self.assertEqual(browser.script("return new URLSearchParams(location.hash.slice(1)).get('item');", []),
+                                         f"{keeper}/{identity}")
+            finally:
+                browser.close()
+
     def test_review_report_card_routes_open_studio(self) -> None:
         case = self.review_fixture()
         proposal, efficiency = case.decisions()
@@ -170,8 +240,11 @@ check();
                     self.assertEqual((linked.status, linked.headers.get('location')), (303, linked_url))
                     self.assertIn(words.encode(), self.request(linked_url).body)
                     studio_card = self.request(list_page.STUDIO_CARD_PATH + '?' + urlencode({'body': key}))
-                    self.assertEqual(studio_card.status, 200)
-                    self.assertIn(words.encode(), studio_card.body)
+                    self.assertEqual((studio_card.status, studio_card.headers.get('location')), (303, url))
+                    inline = self.request(list_page.STUDIO_CARD_PATH + '?' + urlencode(
+                        {'body': key, 'list-item': f'{destination.keeper}/{row.id}'}))
+                    self.assertEqual(inline.status, 200)
+                    self.assertIn(words.encode(), inline.body)
                     self.assertIn(words.encode(), self.studio_detail(destination.keeper, row).body)
                 self.assertEqual(list_records.load(destination.keeper, row.id), row)
 
