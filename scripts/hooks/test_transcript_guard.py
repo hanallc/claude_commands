@@ -8,10 +8,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import patch
 
 from scripts.hooks import transcript_guard
+from scripts.production import staff
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 HOOK = Path(__file__).resolve().parent / "pre-tool-use-transcript-guard.py"
@@ -199,6 +201,49 @@ class TranscriptGuardTests(unittest.TestCase):
         stdout, _ = self.run_hook("Write", "on", file_path=str(self.conversation), content="x")
         output = cast(dict[str, dict[str, str]], json.loads(stdout))
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def memory_refusal(self, kind: str | None, tool: str, **tool_input: str) -> str:
+        """The memory refusal for a session whose staff row has this kind (None: no staff row)."""
+        payload = {"tool_name": tool, "tool_input": tool_input, "cwd": str(self.home), "session_id": "fixture-session"}
+        row = None if kind is None else SimpleNamespace(kind=kind)
+        with patch.object(staff, "local_by_current_session", return_value=row) as lookup:
+            reason = transcript_guard.memory_refusal(json.dumps(payload))
+        lookup.assert_called_once_with("fixture-session")
+        return reason
+
+    def test_a_unit_director_or_a_worker_cannot_write_a_memory_file(self) -> None:
+        memory = f"~/.claude3/projects/{PROJECT}/memory"
+        calls: tuple[tuple[str, dict[str, str]], ...] = (
+            ("Write", {"file_path": str(self.memory)}),
+            ("Edit", {"file_path": f"{memory}/new.md"}),
+            ("Bash", {"command": f"echo note >> {memory}/note.md"}),
+            ("Bash", {"command": f"cp /tmp/note.md {memory}/"}),
+            ("Bash", {"command": f"rm {memory}/note.md"}),
+            ("Bash", {"command": f"python3 -c \"open('{self.memory}', 'w').write('x')\""}),
+        )
+        for kind in ("unit", "worker", "test_unit", "test_worker"):
+            for tool, tool_input in calls:
+                with self.subTest(kind=kind, tool=tool, tool_input=tool_input):
+                    self.assertTrue(self.memory_refusal(kind, tool, **tool_input))
+        self.assertEqual(self.memory_refusal("unit", "Write", file_path=str(self.memory)),
+                         f"Write on memory file {self.memory}")
+        self.assertEqual(self.memory_refusal("unit", "Bash", command=f"cat {memory}/note.md > /tmp/out.md"), "")
+
+    def test_a_producer_a_showrunner_or_a_session_with_no_staff_row_writes_a_memory_file(self) -> None:
+        for kind in ("producer", "showrunner", None):
+            for tool, tool_input in (("Write", {"file_path": str(self.memory)}),
+                                     ("Bash", {"command": f"echo note >> {self.memory}"})):
+                with self.subTest(kind=kind, tool=tool):
+                    self.assertEqual(self.memory_refusal(kind, tool, **tool_input), "")
+        # A conversation file stays closed to all, and the conversation check runs without the memory rule.
+        self.assertIn("conversation file", self.refusal("Write", file_path=str(self.conversation)))
+        self.assertEqual(self.refusal("Write", file_path=str(self.memory)), "")
+
+    def test_the_memory_check_reads_no_staff_row_for_a_call_that_names_no_memory_folder(self) -> None:
+        with patch.object(staff, "local_by_current_session") as lookup:
+            payload = {"tool_name": "Bash", "tool_input": {"command": "echo x > /tmp/out"}, "session_id": "fixture-session"}
+            self.assertEqual(transcript_guard.memory_refusal(json.dumps(payload)), "")
+        lookup.assert_not_called()
 
     def run_hook(self, tool: str, switch: str | None, **tool_input: str) -> tuple[str, list[str]]:
         """Run the hook with this switch value (None: no config file) and return its output and the record lines."""
