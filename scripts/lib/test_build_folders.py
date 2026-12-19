@@ -2689,6 +2689,30 @@ class BuildFolderTests(unittest.TestCase):
             other.result()
         self.assertEqual(copies.git(repo, "config", "--get", "copies.wait").decode().strip(), "done")
 
+    def test_a_build_copies_git_change_waits_for_a_short_hold_of_another_run(self) -> None:
+        from scripts.lib import build_copies
+
+        repo = folders.build_root() / "fixed-source"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        git = cast(Callable[..., str], getattr(build_copies, "_git"))
+        held, release = threading.Event(), threading.Event()
+
+        def other_run() -> None:
+            with folders.hold_path_changes((repo,)):
+                held.set()
+                _ = release.wait(TEST_HANG_GUARD_SECS)
+                time.sleep(0.05)
+
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(other_run)
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            release.set()
+            _ = git(repo, "config", "copies.wait", "done")
+            other.result()
+        self.assertEqual(git(repo, "config", "--get", "copies.wait"), "done")
+
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
