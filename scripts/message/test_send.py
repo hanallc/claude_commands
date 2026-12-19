@@ -4274,6 +4274,36 @@ class SendTests(SendFixture):
         self.assertFalse(valid.exists())
         deliver.assert_called_once_with(identity)
 
+    def test_worker_retries_a_request_after_a_temporary_stat_error(self) -> None:
+        folder = review_hold.release_inbox()
+        request = folder / "valid.json"
+        identity = self.staff_rows["recipient"].id
+        write_text_atomic(request, json.dumps(["deliver-kept", identity]))
+        stat = Path.stat
+        delay = review_hold.batch_retry_seconds()
+        at = send.now()
+
+        def fail_once(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == request and clock.return_value == at:
+                raise PermissionError("cannot read metadata")
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        def advance(timeout: float) -> list[object]:
+            if select.call_count == 1:
+                self.assertEqual(timeout, delay)
+                clock.return_value = at + timedelta(seconds=delay)
+            self.assertLessEqual(select.call_count, 2)
+            return []
+
+        with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(Path, "stat", new=fail_once),
+              mock.patch.object(send, "deliver_kept", return_value=0) as deliver,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=advance) as select):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        deliver.assert_called_once_with(identity)
+        self.assertFalse(request.exists())
+
     def test_expired_worker_does_not_repeat_a_denied_unlink(self) -> None:
         folder = review_hold.release_inbox()
         request = folder / "valid.json"
@@ -4325,7 +4355,7 @@ class SendTests(SendFixture):
         request = folder / "unreadable.json"
         payload = '["deliver-kept", "recipient"]'
         write_text_atomic(request, payload)
-        retries: dict[Path, float] = {}
+        retries: send.RequestRetries = {}
         with (mock.patch.object(Path, "read_text", side_effect=PermissionError("cannot read")) as read,
               mock.patch.object(review_hold, "batch_retry_seconds", return_value=30),
               mock.patch.object(send, "release_waiting_batches", return_value={}) as scan,

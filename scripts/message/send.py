@@ -13132,12 +13132,19 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
     return notices
 
 
+UNKNOWN_REQUEST_VERSION = (-1, -1)
+RequestRetries = dict[Path, tuple[tuple[int, int], float]]
+
+
 def release_requests(folder: Path, failed: dict[Path, tuple[int, int]] | None
                      ) -> Generator[tuple[Path, tuple[int, int]]]:
     for path in folder.glob("*.json"):
         try:
             info = path.stat()
         except FileNotFoundError:
+            continue
+        except OSError:
+            yield path, UNKNOWN_REQUEST_VERSION
             continue
         version = info.st_mtime_ns, info.st_ino
         if not failed or failed.get(path) != version:
@@ -13147,13 +13154,19 @@ def release_requests(folder: Path, failed: dict[Path, tuple[int, int]] | None
 def drain_release_requests(folder: Path, owner_unit: str = "",
                            retries: dict[staff.StaffId, float] | None = None, *,
                            failed: dict[Path, tuple[int, int]] | None = None,
-                           read_retries: dict[Path, float] | None = None) -> set[staff.StaffId]:
+                           read_retries: RequestRetries | None = None) -> set[staff.StaffId]:
     notices: set[staff.StaffId] = set()
     if read_retries is None:
         read_retries = {}
     rescan = False
     for request, info in sorted(release_requests(folder, failed), key=lambda pair: pair[1]):
-        if request in read_retries:
+        prior = read_retries.get(request)
+        if prior and (info == UNKNOWN_REQUEST_VERSION or prior[0] == info):
+            continue
+        _ = read_retries.pop(request, None)
+        if info == UNKNOWN_REQUEST_VERSION:
+            read_retries[request] = (info, now().timestamp() + review_hold.batch_retry_seconds())
+            rescan = True
             continue
         try:
             try:
@@ -13167,7 +13180,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             except FileNotFoundError:
                 continue
             except OSError as error:
-                read_retries[request] = now().timestamp() + review_hold.batch_retry_seconds()
+                read_retries[request] = (info, now().timestamp() + review_hold.batch_retry_seconds())
                 print(f"release request: {request}: {error}", file=sys.stderr)
                 rescan = True
                 continue
@@ -13243,10 +13256,10 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
         retries: dict[staff.StaffId, float] = {}
         notices = release_waiting_batches(retries, respect_deadlines=True)
         failed: dict[Path, tuple[int, int]] = {}
-        read_retries: dict[Path, float] = {}
+        read_retries: RequestRetries = {}
         while True:
             at = now().timestamp()
-            read_retries = {path: due for path, due in read_retries.items() if due > at}
+            read_retries = {path: item for path, item in read_retries.items() if item[1] > at}
             for identity in drain_release_requests(folder, owner_unit, retries, failed=failed, read_retries=read_retries):
                 notices[identity] = 0.0
             due = next_kept_notice(notices)
@@ -13263,7 +13276,7 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
                     due = None
             reason = "The delivery retry timer failed." if retries else "The delay notice timer failed."
             if read_retries:
-                retry = min(read_retries.values())
+                retry = min(deadline for _, deadline in read_retries.values())
                 if due is None or retry <= due:
                     due = retry
                     reason = "The worker could not read a release request."
