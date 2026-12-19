@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import IntEnum, StrEnum
 from functools import cache
+import gzip
 import json
 from math import ceil, nextafter
 import os
@@ -28,6 +29,7 @@ from statistics import median
 import subprocess
 import sys
 import time
+import zlib
 from typing import Final, Literal, cast, final, get_args
 
 from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, launch_watch, ledger, machines, run_cost,
@@ -254,6 +256,39 @@ def cleanup_due(reservation: ledger.GateReservation, now: int) -> bool:
 
 def save(path: Path, row: dict[str, object]) -> None:
     write_text_atomic(path, json.dumps(row, sort_keys=True) + '\n')
+
+
+def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, object]:
+    """Read legacy JSON or a gzip stream. Keep the local result in JSON for recovery.
+
+    >>> from tempfile import TemporaryDirectory
+    >>> with TemporaryDirectory() as directory:
+    ...     path = Path(directory) / RESULT_FILE
+    ...     raw = b'{"tests": 3}'
+    ...     for data in (raw, gzip.compress(raw)):
+    ...         _ = path.write_bytes(data)
+    ...         assert read_guest_result(path, len(raw)) == {"tests": 3}
+    ...         assert path.read_bytes() == raw
+    ...     _ = path.write_bytes(gzip.compress(raw))
+    ...     read_guest_result(path, len(raw) - 1)
+    Traceback (most recent call last):
+    ...
+    ValueError: The cloud gate result exceeds the size limit
+    """
+    with path.open('rb') as source:
+        if source.peek(2)[:2] != b'\x1f\x8b':
+            return read(path)
+        try:
+            with gzip.GzipFile(fileobj=source, mode='rb') as stream:
+                data = stream.read(limit + 1)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+            raise ValueError('Invalid compressed cloud gate result') from error
+    if len(data) > limit:
+        raise ValueError('The cloud gate result exceeds the size limit')
+    text = data.decode('utf-8')
+    result = ledger.mapping(cast(object, json.loads(text)))
+    write_text_atomic(path, text)
+    return result
 
 
 def saved_spot_price_reads(launch: dict[str, object]) -> tuple[dict[str, object], ...]:
@@ -1990,7 +2025,7 @@ class GateWorker:
                 def url(method: str, key: str) -> str:
                     return s3_presign.presign(method, ledger.text(deployment, 'bucket') + '.s3.' + self.api.region + '.amazonaws.com',
                         key, self.api.region, signing, datetime.fromtimestamp(at, UTC), max(1, ledger.instant(request, 'expires') - at))
-                links.update(production='true', step='size', expires=str(request['expires']),
+                links.update(production='true', step='size', transfer_version='2', expires=str(request['expires']),
                              guest=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.guest.py'),
                              request=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.json'),
                              log=url('PUT', prefix + '/gate.log'), result=url('PUT', prefix + '/result.json'),
@@ -2575,7 +2610,7 @@ class GateWorker:
                         received_at = self.clock()
             if received_at is not None:
                 try:
-                    result = read(folder / RESULT_FILE)
+                    result = read_guest_result(folder / RESULT_FILE)
                     validate_result(result, request, instance=instance)
                 except LogUploadFailed as error:
                     return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}

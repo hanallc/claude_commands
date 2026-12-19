@@ -265,6 +265,32 @@ class CloudGateHangGuard(unittest.TestCase):
             return super().run(result)
 
 
+class GuestResultTests(unittest.TestCase):
+    def test_read_gzip_restores_json_for_recovery(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        raw = b'{"tests": 3}'
+        _ = path.write_bytes(gzip.compress(raw))
+        self.assertEqual(cloud_gate.read_guest_result(path, len(raw)), {'tests': 3})
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_read_legacy_json_keeps_the_original_bytes(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        raw = b'{"tests": 4}\n'
+        _ = path.write_bytes(raw)
+        self.assertEqual(cloud_gate.read_guest_result(path), {'tests': 4})
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_limit_applies_to_the_decompressed_result(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        raw = b'{"tests": 5}' + b' ' * 4096
+        packed = gzip.compress(raw)
+        self.assertLess(len(packed), len(raw) - 1)
+        _ = path.write_bytes(packed)
+        with self.assertRaisesRegex(ValueError, 'exceeds the size limit'):
+            _ = cloud_gate.read_guest_result(path, len(raw) - 1)
+        self.assertEqual(path.read_bytes(), packed)
+
+
 class LaunchErrorCodeTests(unittest.TestCase):
     def test_reads_aws_codes_from_launch_reasons(self) -> None:
         for reason, expected in (
