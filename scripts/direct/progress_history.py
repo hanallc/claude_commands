@@ -8130,22 +8130,33 @@ def _paused_seconds(waits: Iterable[dict[str, object]], instance_id: str,
 
 
 def _finish_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
-    session_dir = pass_recorder.argument_session_dir(args)
-    state = _read_state(session_dir)
-    # The run lock is held. Keep the wait lock through the scan and finish event.
-    with _external_wait_lock():
-        return _finish_phase_with_wait_lock(args, session_dir, state)
-
-
-def _finish_phase_with_wait_lock(
-    args: argparse.Namespace, session_dir: Path, state: dict[str, object],
-) -> InterruptedWorkerPasses:
-    """Close only the selected phase and its work."""
     from scripts.direct import phase_reservation
 
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
     phase = _selected_phase(state, args)
     if phase is None:
         return InterruptedWorkerPasses(session_dir)
+    # Keep the run lock during release. Free the wait lock before Berth runs.
+    with _external_wait_lock():
+        passes = _finish_phase_with_wait_lock(args, session_dir, state, phase)
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
+        if phase["status"] == "completed":
+            state_kind = pass_recorder.string(phase_reservation.read_state(phase_dir).get("kind"))
+            if state_kind in phase_reservation.BOARD_STATES.values():
+                _ = phase_reservation.clear(phase_dir)
+        elif phase["status"] == "stopped" and pass_recorder.optional_arg(args, "command") == "finish-phase":
+            # A ticket drop releases its claim only after the recorder saves phase_dropped.
+            phase_reservation.release_stopped(phase_dir)
+    _refresh_phase_table(session_dir)
+    return passes
+
+
+def _finish_phase_with_wait_lock(
+    args: argparse.Namespace, session_dir: Path, state: dict[str, object], phase: dict[str, object],
+) -> InterruptedWorkerPasses:
+    """Close only the selected phase and its work."""
     now = pass_recorder.now_epoch()
     finished_at = _optional_epoch(args, "finished_at", "--finished-at", now)
     started_at = pass_recorder.number(phase.get("started_at"), finished_at)
@@ -8181,14 +8192,6 @@ def _finish_phase_with_wait_lock(
     state[OPEN_PHASES_KEY] = [record for record in recorder_state.open_phases(state) if record is not phase]
     state["phase"] = phase
     _write_state(session_dir, state)
-    # A completed phase's state that owns no reservation ends with it. Active and a pending
-    # release stay: only the checkpoint and its confirmed release clear them.
-    if status == "completed" and isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
-        phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
-        state_kind = pass_recorder.string(phase_reservation.read_state(phase_dir).get("kind"))
-        if state_kind in phase_reservation.BOARD_STATES.values():
-            _ = phase_reservation.clear(phase_dir)
-    _refresh_phase_table(session_dir)
     return InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys(interrupted)))
 
 

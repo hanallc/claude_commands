@@ -2564,17 +2564,17 @@ else:
         self.assertEqual(self.released(calls), ["phase-1583"])
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
-    def finish_stopped(self, directory: Path) -> None:
-        _ = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", "finish-phase",
+    def finish_stopped(self, directory: Path) -> str:
+        result = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", "finish-phase",
                                "--session-dir", str(directory.parent.parent), "--phase-id", "7",
                                "--status", "stopped"], capture_output=True, text=True, check=True)
+        return result.stderr
 
     def test_stopped_phase_keeps_shared_work_on_the_branch(self) -> None:
         directory, _, _ = self.prepare_drop()
         name = work_name.read_work_name(directory)
         calls = self.fake_berth_release(shared=True)
-        self.finish_stopped(directory)
-        phase_reservation.release_stopped(directory)
+        _ = self.finish_stopped(directory)
         self.assertEqual(self.released(calls), ["phase-1583"])
         self.assertEqual(calls.with_suffix(".names").read_text().splitlines(),
                          [json.dumps([BERTH_CLAIMS["phase-1583"], name])])
@@ -2582,13 +2582,10 @@ else:
 
     def test_stopped_phase_reports_a_refused_release(self) -> None:
         directory, _, calls = self.prepare_drop()
-        self.finish_stopped(directory)
-        errors = io.StringIO()
-        with redirect_stderr(errors):
-            phase_reservation.release_stopped(directory)
-        self.assertEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
-        self.assertIn(BERTH_CLAIMS["phase-1583"], errors.getvalue())
-        self.assertIn("waiting for integration", errors.getvalue())
+        errors = self.finish_stopped(directory)
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("waiting for integration", errors)
         self.assertEqual(self.released(calls), ["phase-1583"])
         self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
 
@@ -2700,16 +2697,19 @@ else:
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_drop_retries_after_phase_finished(self) -> None:
-        directory, events, _ = self.prepare_drop()
+        _, events, _ = self.prepare_drop()
         calls = self.fake_berth_release()
-        run = directory.parent.parent
         execute = subprocess.run
 
         def interrupt(command: list[str], **_kwargs: object) -> object:
             if "drop-phase" in command:
-                _ = execute([*command[:2], "finish-phase", "--session-dir", str(run), "--phase-id", "7",
-                             "--status", "stopped"], check=True)
-                return subprocess.CompletedProcess(command, 1, "", "interrupted")
+                script = """
+from unittest.mock import patch
+from scripts.direct import progress_history
+with patch.object(progress_history, "_finished_phase", side_effect=SystemExit("interrupted")):
+    progress_history.main()
+"""
+                return execute([command[0], "-c", script, *command[2:]], capture_output=True, text=True)
             return cast(object, mock.DEFAULT)
 
         with self.ledger() as ledger, mock.patch.object(subprocess, "run", wraps=execute, side_effect=interrupt):
