@@ -1450,6 +1450,28 @@ class SendTests(SendFixture):
         self.assertIn("Report the current status.", self.batch_text(delivered))
         self.assertIn("Read the phase report.", self.batch_text(delivered))
 
+    def test_refusals_leave_three_real_copies_available(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=4\n")
+        self.session("recipient", "Recipient")
+        options = local_options(["--to", "session:recipient", "--from", "session:test", "--text", "Check the report."])
+        self.outcome = send.Result("failed", "refused before submission")
+        self.assertEqual([send.send(options).outcome for _ in range(3)], ["failed"] * 3)
+        self.outcome = send.Result("sent", "confirmed")
+        self.assertEqual([send.send(options).outcome for _ in range(4)], ["sent"] * 3 + ["held"])
+
+    def test_forwarded_retry_does_not_reserve_another_copy(self) -> None:
+        self.session("recipient", "Recipient")
+        options = local_options(["--to", "session:recipient", "--text", "Retry the report."])
+        with mock.patch.object(repeat_guard, "check") as guard:
+            result = send.send(options._replace(forwarded_kept=True))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        guard.assert_not_called()
+
+    def test_log_marks_a_socket_timeout_as_unconfirmed(self) -> None:
+        message = send.Message("session:recipient", "session:test", "Report", "Check the report.", None)
+        send.log(message, send.UncertainRelayDelivery("failed", "socket timeout, delivery unconfirmed"), send.now())
+        self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
+
     def test_repeat_guard_holds_the_third_delivery_and_logs_each_held_copy(self) -> None:
         _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
         with mock.patch.object(repeat_guard, "check", wraps=repeat_guard.check) as guard:
@@ -2721,6 +2743,15 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     self.assertEqual(send.send(repeated).outcome, "skipped")
                     self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
                     self.assertFalse(any(command[:2] == ("agent", "prompt") for command in world.commands))
+
+    def test_director_fallback_uses_one_handoff_key_on_retry(self) -> None:
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            results = [send.deliver_worker_text(self.row, staff.snapshot(), "Run complete.", sender="detached-runs",
+                                                timeout=5, reason="offline", handoff_key="kept:result")
+                       for _ in range(2)]
+        self.assertEqual([result.outcome for result in results], ["kept", "skipped"])
+        entry, = send.read_queue(send.queue_path(send.staff_queue_key(self.fixture.parent.id)))
+        self.assertEqual(entry["key"], "kept-handoff:kept:result")
 
     def test_program_result_reaches_the_director_when_the_worker_has_no_holder(self) -> None:
         worker, _, observed = self.live_codex_worker()

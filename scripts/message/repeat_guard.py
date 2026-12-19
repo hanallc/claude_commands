@@ -343,7 +343,32 @@ def sender_record(root: Path, sender: str) -> Generator[Path]:
         os.close(descriptor)
 
 
-def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decision:
+def cancel_copy(state: SenderState, attempt: Attempt) -> None:
+    """Release one reservation after a definite refusal. Preserve later concurrent copies."""
+    identity = digest("literal-v2\0" + normalize(attempt.text))
+    key = digest(attempt.receiver + "\0" + identity)
+    receiver = state.receivers.get(key)
+    if receiver is None or receiver.first > attempt.at:
+        return
+    receiver.count -= 1
+    if receiver.count == 0:
+        del state.receivers[key]
+    flood = state.floods.get(identity)
+    if flood and flood.first <= attempt.at:
+        flood.count -= 1
+        if not receiver.count and attempt.receiver in flood.receivers:
+            flood.receivers.remove(attempt.receiver)
+        if not flood.count:
+            del state.floods[identity]
+    rate = state.rates.get(attempt.receiver)
+    if rate and rate.first <= attempt.at:
+        rate.count -= 1
+        rate.episode.count -= 1
+        if not rate.episode.count:
+            del state.rates[attempt.receiver]
+
+
+def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: bool = False) -> Decision:
     if not math.isfinite(attempt.at) or attempt.at < 0:
         warn("invalid attempt timestamp")
         return Decision()
@@ -365,7 +390,13 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decis
                     raise
             else:
                 state = SenderState(attempt.sender, attempt.host, attempt.at)
-            decision = transition(state, attempt, limits)
+            if cancel:
+                if new_sender:
+                    return Decision()
+                cancel_copy(state, attempt)
+                decision = Decision()
+            else:
+                decision = transition(state, attempt, limits)
             encoded = json.dumps(asdict(state))
             if new_sender:
                 capacity = os.open(root, os.O_RDONLY)
@@ -450,7 +481,7 @@ def isolated(command: list[str], request: str, budget: float) -> Decision:
             Thread(target=child.communicate, daemon=True).start()
 
 
-def bounded(operation: Literal["check", "event"], root: Path, attempt: Attempt, *,
+def bounded(operation: Literal["check", "event", "cancel"], root: Path, attempt: Attempt, *,
             event: bool = False, outcome: str = "") -> Decision:
     request = json.dumps({"root": str(root), "attempt": asdict(attempt), "event": event, "outcome": outcome})
     return isolated([sys.executable, "-I", "-S", str(_WORKER_PATH), operation], request, GUARD_IO_CEILING_SECONDS)
@@ -633,8 +664,8 @@ def worker(operation: str) -> Decision:
                       cast(str, fields["text"]), cast(str, fields["host"]),
                       cast(float, fields["at"]), fields["protected"] is True)
     root = Path(cast(str, raw["root"]))
-    if operation == "check":
-        return _stored_check(root, attempt, event=raw["event"] is True)
+    if operation in ("check", "cancel"):
+        return _stored_check(root, attempt, event=raw["event"] is True, cancel=operation == "cancel")
     if operation == "event":
         record_event(root, attempt, cast(str, raw["outcome"]))
         return Decision()

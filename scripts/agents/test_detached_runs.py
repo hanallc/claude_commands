@@ -49,7 +49,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.herdr import pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
-from scripts.message import send, send_later
+from scripts.message import review_hold, send, send_later
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.fork_test_support import ForkChildren
@@ -198,6 +198,9 @@ class DetachedRunsTests(unittest.TestCase):
         write_session_retries_fixture(config)
         self.stack.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
         self.sent = []
+        _ = self.stack.enter_context(patch.object(send, "STATE", self.root / "messages"))
+        _ = self.stack.enter_context(patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept))
+        _ = self.stack.enter_context(patch.object(review_hold, "start_kept_delivery"))
 
         fixture = set_up_fixture(self.stack.callback, StaffTestCase())
         _, self.unit, _ = fixture.tree()
@@ -214,7 +217,7 @@ class DetachedRunsTests(unittest.TestCase):
 
         def deliver_fixture(options: send.Options) -> send.Result:
             text = options.text or ""
-            path = session_staff.inbox_path(staff.StaffId(options.to))
+            path = session_staff.inbox_path(staff.StaffId(options.to.removeprefix("staff:")))
             previous = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
             messages = cast(list[str], previous.get("messages", []))
             messages.append(text.split("\n", 1)[1])
@@ -524,7 +527,7 @@ class DetachedRunsTests(unittest.TestCase):
         _ = launcher.write_text(f"#!{sys.executable} -I\n"
             + f"import sys; sys.path.insert(0, {str(pin)!r})\n"
             + "from scripts.agents import detached_runs\n"
-            + "from scripts.message import send\nsend.send = lambda options: send.Result('sent', 'fixture')\n"
+            + "from scripts.message import review_hold\nreview_hold.request_kept_delivery = lambda identity: None\n"
             + "raise SystemExit(detached_runs.main(sys.argv[2:]))\n")
         launcher.chmod(0o700)
         source_launcher = original / "scripts/lib/py"
@@ -3131,7 +3134,7 @@ exit 143
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
         self.assertIn(str(marker), errors.getvalue())
         sender.assert_called_once()
-        self.assertEqual(detached_run_record.read_detached_record(path).get("delivery"), "sent: fixture")
+        self.assertNotIn("delivery", detached_run_record.read_detached_record(path))
 
     def test_invalid_utf8_in_the_completion_message_still_sends_once(self) -> None:
         done = self.root / "done.txt"
@@ -3160,13 +3163,13 @@ sys.argv = sys.argv[1:]
 sys.argv[0] = str(Path(sys.argv[0]).resolve())
 sys.path.insert(0, {str(script.parents[2])!r})
 from scripts.agents import detached_runs
-from scripts.message import send
+from scripts.message import review_hold, send
 
-def accept(options):
-    print(options.text.splitlines()[0])
-    return send.Result("queued", "private fixture")
+def accept(identity):
+    entry, = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
+    print(entry["text"].splitlines()[0])
 
-with patch.object(send, "send", side_effect=accept):
+with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
     sys.exit(detached_runs.main(sys.argv[1:]))
 """)
         launcher.chmod(0o755)
@@ -3180,7 +3183,7 @@ with patch.object(send, "send", side_effect=accept):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, expected)
         saved = worker_lifecycle.read_json_object(path)
-        self.assertEqual(saved["delivery"], "queued: private fixture")
+        self.assertNotIn("delivery", saved)
 
     def test_old_delivery_commands_exit_without_changing_the_record_or_sending(self) -> None:
         path = self.finished_run("legacy", completion_pending=True)
@@ -3251,20 +3254,43 @@ with patch.object(send, "send", side_effect=accept):
         self.assertEqual(detached_runs.prune_finished(path.parent), ["expired"])
         self.assertFalse(path.exists())
 
-    def test_finish_records_a_closed_absent_or_refusing_recipient(self) -> None:
-        for result in (send.Result("closed", "stopped"), send.Result("absent", "gone"), send.Result("refused", "no route")):
-            with self.subTest(outcome=result.outcome):
-                path = self.record(["true"], run_id="recipient")
-                with (patch.object(send, "send", return_value=result) as sender,
-                      contextlib.redirect_stderr(io.StringIO()) as errors):
+    def test_queue_write_precedes_finish_and_a_write_failure_leaves_the_run_pending(self) -> None:
+        path = self.record(["true"])
+        queue = send.queue_run_result
+
+        def save(identity: staff.StaffId, run_id: str, text: str) -> None:
+            self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
+            queue(identity, run_id, text)
+            raise OSError("interrupted after the queue write")
+
+        with patch.object(send, "queue_run_result", side_effect=save), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
+        self.assertEqual(finish(path, 0), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("delivery", worker_lifecycle.read_json_object(path))
+
+    def test_result_queue_retries_after_refusal_failure_or_exception(self) -> None:
+        for outcome in ("closed", "absent", "refused", "failed", "raised"):
+            with self.subTest(outcome=outcome):
+                path = self.record(["true"], run_id=outcome)
+                error = OSError("offline") if outcome == "raised" else send.Result(cast(send.Outcome, outcome), "offline")
+                with (patch.object(send, "send", side_effect=[error]) as sender,
+                      contextlib.redirect_stderr(io.StringIO())):
                     self.assertEqual(finish(path, 0), 0)
                     detached_runs.reap_orphan(path)
                 sender.assert_called_once()
-                self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: recipient: {result.outcome}"])
                 saved = worker_lifecycle.read_json_object(path)
-                self.assertEqual(saved["delivery"], f"{result.outcome}: {result.detail}")
+                self.assertEqual(saved["status"], "finished")
+                self.assertNotIn("delivery", saved)
+                mailbox = send.queue_path(send.staff_queue_key(self.worker_id))
+                entry, = send.read_queue(mailbox)
+                self.assertEqual(entry["key"], "detached-run:" + outcome)
+                self.assertTrue(send.active_kept(entry))
+                self.assertEqual(send.deliver_kept(self.worker_id), 0)
+                self.assertFalse(send.read_queue(mailbox))
 
-    def test_stop_before_receipt_leaves_no_result_for_reap(self) -> None:
+    def test_legacy_delivery_text_cannot_suppress_a_stop_result(self) -> None:
         for name, delivery in (("finish", "deferred: worker busy"), ("orphan", "submission failed: offline")):
             with self.subTest(name=name):
                 path = self.record(["true"], run_id=name)
@@ -3278,9 +3304,10 @@ with patch.object(send, "send", side_effect=accept):
                 saved = worker_lifecycle.read_json_object(path)
                 self.assertEqual(saved["status"], "finished")
                 detached_runs.reap_orphan(path)
-                self.assertEqual(self.sent, [])
+                self.assertEqual(len(self.sent), 1)
+                self.sent.clear()
 
-    def test_reap_ends_the_pass_once_without_sending_for_an_orphan_canceled_before_receipt(self) -> None:
+    def test_reap_ends_the_pass_once_after_queuing_the_orphan_result(self) -> None:
         path = self.record(["true"], run_id="canceled")
         self.update_record(path, pid=DEAD_PID, stop_reason="canceled", stop_pass_requested=True,
                            pane_dispatch_id="pass", delivery="deferred: worker busy")
@@ -3289,7 +3316,7 @@ with patch.object(send, "send", side_effect=accept):
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["canceled"])
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         complete.assert_called_once_with(path, worker_lifecycle.read_json_object(path))
-        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.sent), 1)
 
     def test_finish_ends_the_stopped_pass_when_the_result_send_raises(self) -> None:
         path = self.record(["true"], run_id="stopped")
@@ -3299,7 +3326,7 @@ with patch.object(send, "send", side_effect=accept):
               contextlib.redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(finish(path, 143), 0)
         saved = worker_lifecycle.read_json_object(path)
-        self.assertEqual(errors.getvalue(), "detached_runs: stopped: result send raised: offline\n")
+        self.assertIn("offline", errors.getvalue())
         self.assertNotIn("delivery", saved)
         sender.assert_called_once()
         complete.assert_called_once_with(path, saved)
@@ -3315,10 +3342,11 @@ with patch.object(send, "send", side_effect=accept):
             self.assertFalse(any(key.endswith("_pending") for key in saved))
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
             detached_runs.reap_orphan(path)
-        self.assertEqual(errors.getvalue(), "detached_runs: interrupted: result send raised: offline now\n")
+        self.assertIn("offline", errors.getvalue())
         sender.assert_called_once()
         options = cast(send.Options, sender.call_args.args[0])
-        self.assertEqual((options.key, options.once_per_key), ("detached-run:interrupted", True))
+        assert options.kept_entry is not None
+        self.assertEqual(options.kept_entry["key"], "detached-run:interrupted")
         self.assertEqual(worker_lifecycle.read_json_object(path), saved)
 
     def test_one_failed_orphan_send_does_not_block_the_next_result(self) -> None:
@@ -3336,7 +3364,7 @@ with patch.object(send, "send", side_effect=accept):
         self.assertIn("offline", errors.getvalue())
         self.assertEqual([(cast(send.Options, call.args[0]).text or "").splitlines()[0] for call in sender.call_args_list],
                          ["Detached run: first", "Detached run: second"])
-        self.assertEqual(detached_run_record.read_detached_record(self.session / detached_runs.DETACHED_RUNS_DIR / "second.json").get("delivery"), "sent: fixture")
+        self.assertNotIn("delivery", detached_run_record.read_detached_record(first.with_name("second.json")))
 
     def test_failure_and_done_message_rules(self) -> None:
         path = self.record(["/bin/sh", "-c", "exit 4"])
@@ -3727,13 +3755,15 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
         _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
+        _ = self.enterContext(patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept))
+        _ = self.enterContext(patch.object(review_hold, "start_kept_delivery"))
         self.holder_sender = self.enterContext(contextlib.ExitStack())
         _ = self.holder_sender.enter_context(patch.object(send, "_send", self.holder_notice))
 
         ordinary = send.send
         def send_fixture(options: send.Options) -> send.Result:
             if options.sender == "detached-runs":
-                self.inputs.append((options.to, options.text or ""))
+                self.inputs.append((options.to.removeprefix("staff:"), options.text or ""))
                 return send.Result("sent", "fixture")
             return ordinary(options)
         _ = self.enterContext(patch.object(send, "send", side_effect=send_fixture))
@@ -3840,12 +3870,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
         sender.assert_called_once()
         options = cast(send.Options, sender.call_args.args[0])
-        self.assertEqual(options.to, row.id)
+        self.assertEqual(options.to, send.staff_queue_key(row.id))
         self.assertEqual(options.sender, "detached-runs")
         self.assertIn("Detached run: pane-result", options.text or "")
         self.assertIn("Result: FAIL (exit 23)", options.text or "")
         self.assertIn("private verification output", options.text or "")
-        self.assertEqual(detached_run_record.read_detached_record(path).get("delivery"), f"{outcome}: fixture")
+        self.assertNotIn("delivery", detached_run_record.read_detached_record(path))
         self.assertFalse(path.with_suffix(".delivery-wait").exists())
         self.assertFalse(list(self.fixture.root.rglob("*.delivery-job")))
         self.assertEqual(self.notices, [])
