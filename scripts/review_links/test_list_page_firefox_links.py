@@ -743,12 +743,12 @@ async function inspect(){
    };
   }
   const fetchCard=cardWin.fetch.bind(cardWin);
-  let undoRequests=0,sendReads=0;
+  let undoRequests=0,sendReads=0,releaseUndo;
   const hold='/send-hold/'+'a'.repeat(24);
   cardWin.fetch=async(url,options)=>{
    if(url===hold+'/undo'){
     undoRequests++;
-    return cardWin.Response.json({outcome:'undone'});
+    return new Promise(resolve=>{releaseUndo=()=>resolve(cardWin.Response.json({outcome:'undone'}));});
    }
    if(url===hold){
     sendReads++;
@@ -770,13 +770,21 @@ async function inspect(){
   const other=await readCard(link('sdlc/C2'));
   check(dialog.open && other.querySelector('[data-state="Done"]') && sendingFrame.hidden,
    'A second card opens while the send waits.');
-  close.click();
   toast().querySelector('button').click();
+  const offer=dialog.querySelector('[data-list-card-undo] button');
+  check(releaseUndo && offer?.textContent==='Open it' && offer.getClientRects().length && sendingFrame.hidden,
+   'Undo offers the first card while the other card remains open.');
+  offer?.click();
+  check(!sendingFrame.hidden && close.disabled && formInCard().elements.feedback.value===words,
+   'Open it shows the draft before the Undo reply.');
+  releaseUndo();
   await changed(dialog,()=>dialog.open && !close.disabled,'Undo reopens the card');
   check(undoRequests===1 && sendReads===0 && status()==='Undone. Edit and send again.' &&
    formInCard().elements.feedback.value===words && card.activeElement===formInCard().elements.feedback,
    'Undo restores the card and focuses its draft.');
   submit('feedback');
+  check(dialog.open && !other.defaultView.frameElement.hidden,'The second card returns after Send.');
+  close.click();
   await changed(document.body,()=>toast()?.querySelector('button'),'the next Review Undo toast shows');
   toast().getAnimations()[0].finish();
   await changed(dialog,()=>dialog.open && !close.disabled,'the refusal reopens the card');
