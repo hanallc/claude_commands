@@ -7914,7 +7914,8 @@ function bindLinkedChange(card,view){
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
   const thumbDown=control?.dataset.changeVerdict==='not works';
-  const itemWords=thumbDown ? recordDetails(item).querySelector('[data-feedback-form]')?.captureWords?.() : null;
+  const feedback=thumbDown && recordDetails(item).querySelector('[data-feedback-form]');
+  const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const hold=holdCard(card);
@@ -7955,13 +7956,16 @@ function bindLinkedChange(card,view){
    },
   });
  };
- for(const button of quick) button.addEventListener('click',()=>{
+ const sendQuick=button=>{
   const action=button.dataset.changeVerdict,form=slot.querySelector('[data-review-form]') ?? quickForm;
+  const source=action==='not works' ? recordDetails(item).querySelector('[data-feedback-form]') : form;
+  if(source && window.deferPasteSend?.(source,()=>sendQuick(button))) return;
   const data=form===quickForm
    ? new URLSearchParams({...JSON.parse(quickForm.dataset.changeQuick),outcome:action,feedback:reviewDraftWords(card.dataset.studioChange)})
    : reviewActionData(form,action);
   void send(form,data,action==='not works' ? button : undefined,button);
- });
+ };
+ for(const button of quick) button.addEventListener('click',()=>sendQuick(button));
  card.querySelector('[data-change-open="validate"]:not([aria-disabled=true])')?.addEventListener('click',async()=>{
   details.open=true;
   await load();
@@ -9491,6 +9495,29 @@ function bindFeedbackForm(form,view=tableView){
    const removing=action==='remove' && schedule?.scope!=='this';
    const parking=parks && action!=='schedule';
    let restoreLink;
+   const previewUnpark=()=>{
+    // Keep the row in the selected Show filter until fresh rows arrive.
+    const show=closedRowsSelection?.active.show;
+    if(view===tableView && show && show!=='all'){
+     item.dataset.unparkShow=show;
+     item.dataset.unparkMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
+    }
+    unpark.hidden=true;
+    if(parkedDetail) parkedDetail.hidden=true;
+    if(parkedNote) parkedNote.hidden=true;
+    item.dataset.parked='false';
+    item.dataset.replyChip=item.dataset.unparkReplyChip;
+    item.dataset.replyPill=item.dataset.unparkReplyPill;
+    showListState(item,item.dataset.state);
+   };
+   const restoreParking=(metadataOnly=false)=>{
+    delete item.dataset.unparkShow;
+    delete item.dataset.unparkMatch;
+    if(parkedNote) parkedNote.hidden=false;
+    if(parkedDetail) parkedDetail.hidden=!parkedDetail.textContent;
+    syncConfirmed(metadataOnly);
+    showListState(item,confirmed.state,confirmed.marks);
+   };
    const startSubmission=()=>{
     setCardSubmitting(form,true,recordDetails(item));
     if(closesItem) closingListForms.add(form);
@@ -9516,21 +9543,7 @@ function bindFeedbackForm(form,view=tableView){
       showListState(item,item.dataset.state);
      }
     }
-    if(unparking){
-     // Keep the row in the selected Show filter until fresh rows arrive.
-     const show=closedRowsSelection?.active.show;
-     if(view===tableView && show && show!=='all'){
-      item.dataset.unparkShow=show;
-      item.dataset.unparkMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
-     }
-     unpark.hidden=true;
-     if(parkedDetail) parkedDetail.hidden=true;
-     if(parkedNote) parkedNote.hidden=true;
-     item.dataset.parked='false';
-     item.dataset.replyChip=item.dataset.unparkReplyChip;
-     item.dataset.replyPill=item.dataset.unparkReplyPill;
-     showListState(item,item.dataset.state);
-    }
+    if(unparking) previewUnpark();
     if(clearsUnread) item.dataset.unread='false';
     if(heldSave && !unparking) item.dataset.undoPending='true';
     if(releasesLink) restoreLink=view.releaseLink(key);
@@ -9544,7 +9557,22 @@ function bindFeedbackForm(form,view=tableView){
      stateBeforeRepair=item.dataset.state;showListState(item,'Working');
     }
     if(hidden || rejectsRepair) view.applyAction();
-   },{hideDuringUndo:!unparking,releaseAtUndoEnd:rejectsRepair});
+   },{hideDuringUndo:!unparking,releaseAtUndoEnd:rejectsRepair,undoPressed(){
+    if(!heldSave || !latestRequest()) return;
+    delete item.dataset.undoPending;
+    if(unparking) restoreParking();
+    else syncConfirmed();
+    restoreLink?.();
+    view.applyAction();
+    return ()=>{
+     if(!latestRequest()) return;
+     if(unparking){
+      previewUnpark();
+      view.applyAction();
+     }else item.dataset.undoPending='true';
+     if(releasesLink) restoreLink=view.releaseLink(key);
+    };
+   }});
    // Hide the submitted words but keep the priority action available.
    if(action==='tell' && view===tableView) hold.preview(words);
    else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
@@ -9876,12 +9904,7 @@ function bindFeedbackForm(form,view=tableView){
        restore=confirmed.state!=='Closed';
       }
      }else if(unparking){
-      delete item.dataset.unparkShow;
-      delete item.dataset.unparkMatch;
-      if(parkedNote) parkedNote.hidden=false;
-      if(parkedDetail) parkedDetail.hidden=!parkedDetail.textContent;
-      syncConfirmed(stale);
-      showListState(item,confirmed.state,confirmed.marks);
+      restoreParking(stale);
      }else if(clearsUnread) item.dataset.unread=unreadBefore;
      if(restore) restoreLink?.();
      if(!confirmedByReadback){
@@ -9989,7 +10012,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   form.submitFollowupAfterUpdate=()=>{
    if(!ask || ask.disabled) return false;
-   void submit(ask);
+   form.requestSubmit(ask);
    return true;
   };
   form.addEventListener('submit',event=>{
@@ -10761,7 +10784,35 @@ function reviewLinkFocus(link){
  const place=reviewLinkPlace(link);
  return {key:place.key,restore:reveal=>restoreReviewLink(place,reveal)};
 }
+function removeReviewOffer(card){
+ card.offer?.remove();
+ delete card.offer;
+ const queued=returnedReviews.indexOf(card);
+ if(queued!==-1) returnedReviews.splice(queued,1);
+}
+function offerReturnedReview(card){
+ if(!activeDialogCard){showReviewCard(card);return;}
+ returnedReviews.push(card);
+ const notice=document.createElement('div'),open=document.createElement('button');
+ notice.className='list-tag-notice';
+ open.type='button';open.textContent='Open it';
+ notice.append(card.title,open);
+ card.offer=notice;
+ reviewDialog.querySelector('[data-list-card-undo]').append(notice);
+ open.addEventListener('click',()=>{
+  const previous=activeReview();
+  if(previous){
+   previous.frame.hidden=true;
+   returnedReviews.unshift(previous);
+  }else if(activeListCard()){
+   card.previousList={card:activeDialogCard,title:reviewTitle.textContent,scroll:listOverlay.scrollTop};
+   listOverlay.hidden=true;
+  }
+  showReviewCard(card);
+ });
+}
 function showReviewCard(card){
+ removeReviewOffer(card);
  activeDialogCard=card;
  card.frame.hidden=false;
  card.scrollTop=scrollY;
@@ -10858,6 +10909,17 @@ function closeListCard({resume=true}={}){
 }
 
 function finishDialogCard(card){
+ if(card.previousList){
+  const previous=card.previousList;
+  delete card.previousList;
+  activeDialogCard=previous.card;
+  reviewTitle.textContent=previous.title;
+  reviewClose.disabled=false;
+  listOverlay.hidden=false;
+  listOverlay.scrollTop=previous.scroll;
+  placeUndoNotices();
+  return;
+ }
  const editor=card.returnEditor;
  if(editor){
   card.returnEditor=null;
@@ -11204,16 +11266,24 @@ async function submitTitleEditor(form){
  form.previousElementSibling.hidden=false;
  showListTitle(key,title,normalizeWords(title));
  try{
+  const beforeSort=JSON.parse(item.dataset.sortValues)[4];
   const saved=await saveListTitle(key,form.dataset,before,title);
   resetTitleEditor(form,document.activeElement===document.body || form.contains(document.activeElement));
   tableView.apply();
   if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
    restore:async()=>{
+    const row=rowIn(content,key);
+    if(!row || titleSaves.has(key) || row.querySelector('[data-label="Item"] strong').textContent!==title) return false;
+    const savedSort=JSON.parse(row.dataset.sortValues)[4];
+    showListTitle(key,before,beforeSort);
+    tableView.apply();
     try{
      const restored=await saveListTitle(key,form.dataset,title,before);
-     tableView.apply();
      return restored===before;
-    }catch{return false;}
+    }catch{
+     showListTitle(key,title,savedSort);
+     return false;
+    }finally{tableView.apply();}
    },failure:'Could not restore the title.'});
  }catch(reason){
   const current=activeListCard()?.item?.dataset.key===key ? activeListCard().item : rowIn(content,key);
@@ -11439,17 +11509,18 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  }
  return saved;
 }
-const pendingPictureDeletes=new Set();
+const pendingPictureDeletes=new Map();
 function itemLinksBox(root){return root.querySelector('.item-links:not([data-linked-items])');}
 function setPictureRow(row,hidden,message=''){
  row.hidden=hidden;
  const box=row.closest('.item-links');
- box.hidden=!row.parentElement.querySelector(':scope>li:not([hidden])');
+ box.hidden=!message && !row.parentElement.querySelector(':scope>li:not([hidden])');
  showActionFailure(box.querySelector('.action-failure'),message);
 }
 function hidePendingPictureRows(root){
  for(const row of root.querySelectorAll('[data-list-picture]')){
-  if(pendingPictureDeletes.has(row.dataset.listPicture)) setPictureRow(row,true);
+  const pending=pendingPictureDeletes.get(row.dataset.listPicture);
+  if(pending) setPictureRow(row,!pending.restoring,pending.reason);
  }
 }
 function setPictureRows(picture,hidden,message=''){
@@ -11465,7 +11536,7 @@ function deleteListPicture(button){
  const {request,token}=row.parentElement.dataset;
  const body=new URLSearchParams({keeper,id,request:freshListRequest(request),token,
   action:'delete-picture',words:picture,until:''});
- void finishPictureDelete(picture,()=>heldFetch(actionPath,{method:'POST',body,
+ void finishPictureDelete(picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
   headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);
@@ -11476,29 +11547,43 @@ function restorePictureDeletes(){
  if(!content.dataset.pictureDeletes) return;
  for(const [picture,{hold,seconds}] of Object.entries(JSON.parse(content.dataset.pictureDeletes))){
   if(pendingPictureDeletes.has(picture)) continue;
-  void finishPictureDelete(picture,async()=>{
+  void finishPictureDelete(picture,async onUndo=>{
    if(seconds>0){
-    const toast=heldFetch.showSaved({hold,seconds,reason:'Picture deleted.'});
-    if(await toast.done.catch(()=>false)) throw new SendUndone();
+    const toast=heldFetch.showSaved({hold,seconds,onUndo,reason:'Picture deleted.'});
+    if(await toast.done.catch(error=>{
+     if(error.undone) return true;
+     setPictureRows(picture,true,error.message);
+     return false;
+    })) throw new SendUndone();
    }
    return heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()});
   });
  }
 }
 async function finishPictureDelete(picture,send,button){
- pendingPictureDeletes.add(picture);
+ const pending={restoring:false,reason:''};
+ pendingPictureDeletes.set(picture,pending);
  setPictureRows(picture,true);
  startListSave();
  let saved=false;
  const failure='The picture could not be deleted. Try again.';
+ const onUndo=()=>{
+  pending.restoring=true;
+  setPictureRows(picture,false);
+  return message=>{
+   pending.restoring=false;
+   pending.reason=message;
+   setPictureRows(picture,true,message);
+  };
+ };
  try{
-  const response=await send();
+  const response=await send(onUndo);
   if(!response.ok){
    const result=await response.json().catch(()=>null);
    setPictureRows(picture,false,result?.reason || failure);
    return;
   }
-  for(const line of setPictureRows(picture,true)) line.remove();
+  for(const line of setPictureRows(picture,true,pending.reason)) line.remove();
   saved=true;
  }catch(error){
   const undone=error instanceof SendUndone;
@@ -11802,8 +11887,7 @@ function openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listC
   parsed=doc;
   if(!hasDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
    savedReviews.delete(card);
-   const queued=returnedReviews.indexOf(card);
-   if(queued!==-1) returnedReviews.splice(queued,1);
+   removeReviewOffer(card);
    removeReviewFrame(card);
    const wasActive=activeDialogCard===card;
    if(wasActive) finishDialogCard(card);
@@ -11831,13 +11915,17 @@ function openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listC
  frame.addEventListener('review-card-parsed',showParsedCard);
  frame.addEventListener('load',showParsedCard);
  frame.addEventListener('review-card-sending',()=>{
+  removeReviewOffer(card);
   hideReviewCard(card);
   reopenReturnedReview();
+ });
+ frame.addEventListener('review-card-undo',()=>{
+  offerReturnedReview(card);
  });
  frame.addEventListener('review-card-busy',()=>{
   const busy=frame.hasAttribute('data-saving');
   if(activeDialogCard===card) reviewClose.disabled=busy;
-  else if(!busy){
+  else if(!busy && !returnedReviews.includes(card)){
    returnedReviews.push(card);
    reopenReturnedReview();
   }

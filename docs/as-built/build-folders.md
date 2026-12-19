@@ -149,6 +149,7 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
   Add `--json` for one JSON object. An empty result has `left` set to zero.
   The command reads the paths and records. It does not execute the fix.
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` removes a finished worktree, its assigned output and its branches. [Worktrees](worktrees.md) gives its checks.
+  Retry with the checkout path if the output stays. If the record is gone, use the output path to remove only the output.
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` reports the checkout and its assigned output for manual removal.
   `worktrees.py retire <unit>` removes that unit's named outputs and numbered copies across the build root.
   A held lock prevents removal of its folder.

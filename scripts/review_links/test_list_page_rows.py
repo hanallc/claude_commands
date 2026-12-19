@@ -92,7 +92,7 @@ class ListPageTests(ListPageFixture):
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
- const {realFetch,posts,undo,until}=fixtureUndo(),failures=[];
+ const {realFetch,posts,until}=fixtureUndo(),failures=[];
  try{
   document.querySelector('#filter-show-parked').click();
   const row=document.querySelector('[data-list-item][data-number="1"]');
@@ -118,15 +118,35 @@ class ListPageTests(ListPageFixture):
   await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Missing Undo.');
   if(posts.length!==1) failures.push('Unpark must create one hold.');
   checkVisible('during Undo');
-  await undo();
+  const undoButton=()=>window.top.document.querySelector('[data-send-undo] button');
+  if(undoButton().textContent!=='Undo' || document.querySelector('[data-send-undo] span').textContent!=='Saved.')
+   failures.push('The confirmation must say Saved. and offer Undo.');
+  undoButton().click();
+  if(!row.getClientRects().length || button.hidden || pill()!==parked)
+   failures.push('Undo must restore parking before the server answers.');
   await until(()=>!button.disabled && !button.hidden,'Undo did not restore Unpark.');
   if(pill()!==parked) failures.push('Undo must restore the parked row.');
-  window.fetch=(path,options)=>options?.method==='POST'
-   ? Promise.resolve(Response.json({reason:'Disk full.'},{status:400})) : realFetch(path,options);
+  let finish;
+  window.fetch=(path,options)=>{
+   if(String(path).endsWith('/undo')) return Promise.resolve(Response.json({}, {status:409}));
+   if(String(path).startsWith('/send-hold/')) return new Promise(resolve=>finish=resolve);
+   return held(path,options);
+  };
   button.click();
+  await until(undoButton,'The second Unpark must offer Undo.');
+  undoButton().click();
+  await until(()=>finish,'The page did not request the held result.');
+  checkVisible('after the server refuses Undo');
+  finish(Response.json({reason:'Disk full.'},{status:400}));
   await until(()=>!button.disabled && card.textContent.includes('Disk full.'),'Missing failure on the item.');
   if(!row.getClientRects().length || button.hidden || pill()!==parked || row.dataset.replyChip!=='parked')
    failures.push('A failed save must restore the parked row.');
+  window.fetch=(path,options)=>options?.method==='POST'
+   ? Promise.resolve(Response.json({reason:'Save refused.'},{status:400})) : realFetch(path,options);
+  button.click();
+  await until(()=>!button.disabled && card.textContent.includes('Save refused.'),'Missing save refusal.');
+  if(!row.getClientRects().length || button.hidden || pill()!==parked || row.dataset.replyChip!=='parked')
+   failures.push('A refusal before the hold must restore the parked row.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
