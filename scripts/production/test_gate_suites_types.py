@@ -82,6 +82,24 @@ class TypeCheckGroupingTests(unittest.TestCase):
                 mixed = gate.TypeCheckReservations(available, {**budget.groups_mib, "large": 20000.0})
                 self.assertEqual(mixed.next_index(pending, running[:count]), 1 if fits else None)
 
+        test = gate.GateJobRequest("lib", path, "test_x.py")
+        module = replace(running[1], kind=test.kind, suite=test.suite, module=test.module)
+        sampled = gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8))
+        cases = (
+            (sampled, 14000.0, 0),
+            (gate.WholeMachine(), 14000.0, 1),
+            (gate.SHARED_MACHINE, 6400.0, 1),
+        )
+        for machine, queue_mib, expected in cases:
+            with self.subTest(machine=machine), mock.patch.object(gate, "whole_machine_type_budget_mib", return_value=14000):
+                policy = gate.type_admission(machine, queue_mib, {"a": 6400.0, "c": 6400.0})
+                active = [running[0], module]
+                self.assertEqual(policy.next_index(deque([request, test]), active), expected)
+                self.assertEqual(policy.next_index(deque([test]), active), 0)
+                if machine is sampled:
+                    measured = [running[0], replace(module, peak_memory_mib=3000)]
+                    self.assertFalse(policy.admits(request, measured))
+
 
 @final
 class MergeGateTypesTests(GateSuitesFixture):

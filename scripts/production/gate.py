@@ -76,7 +76,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
@@ -457,6 +457,34 @@ class TypeCheckReservations:
             if job.kind is not GateJobKind.TYPE_CHECK:
                 break
         return None
+
+
+class TypeOnlyReservations(TypeCheckReservations):
+    """Limit type groups only. The shared memory governor controls test admission."""
+
+    @override
+    def admits(self, request: GateJobRequest, running: Sequence[RunningGateJob]) -> bool:
+        if request.kind is not GateJobKind.TYPE_CHECK:
+            return True
+        active = [self.groups_mib[job.module] for job in running if job.kind is GateJobKind.TYPE_CHECK]
+        return not active or sum(active) + self.groups_mib[request.module] <= self.whole_mib
+
+    @override
+    def next_index(self, pending: deque[GateJobRequest], running: Sequence[RunningGateJob]) -> int | None:
+        """Let tests start while the next type group waits for memory."""
+        if self.admits(pending[0], running):
+            return 0
+        return next((index for index, job in enumerate(pending) if job.kind is not GateJobKind.TYPE_CHECK), None)
+
+
+def type_admission(machine: SharedMachine | HoldExemptNamedModuleMachine | ParentGateAssignment | WholeMachine,
+                   queue_mib: float, groups_mib: Mapping[str, float]) -> TypeCheckReservations:
+    if not isinstance(machine, WholeMachine):
+        return TypeOnlyReservations(queue_mib, groups_mib)
+    if not isinstance(machine.module_memory_stop, BoxModuleMemoryStop):
+        # Without module samples, only the first group can start.
+        return TypeOnlyReservations(0.0, groups_mib)
+    return TypeCheckReservations(whole_machine_type_budget_mib() if groups_mib else 0.0, groups_mib)
 
 
 @dataclass(frozen=True)
@@ -2707,12 +2735,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     types_key = " ".join(type_dirs)
     module_peaks_path = state_directory / "module_peak_mib.json"
     module_peaks = read_measures(module_peaks_path) if shared else {}
-    # A shared gate also stays within the type reservation it requested from the queue.
-    type_budget_mib = 0.0
-    if type_groups:
-        type_budget_mib = (type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0))
-                           if shared else whole_machine_type_budget_mib())
-    type_reservations = TypeCheckReservations(type_budget_mib, {
+    queue_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if shared and type_dirs else 0.0
+    type_reservations = type_admission(machine, queue_mib, {
         module: type_check_reservation_mib(type_heap_mib, types_peaks.get(group.types_key, 0.0))
         for module, group in type_groups.items()})
     recorded_peaks = RecordedJobPeaks(module_peaks.copy(), type_reservations)
@@ -2853,7 +2877,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
-            ordered_groups = type_group_order(repo, type_groups, timings)
+            # Shared gates keep folder order for groups without times.
+            ordered_groups = (sorted(type_groups, key=lambda name: -timings.get(f"{types_suite}/{name}", 0.0))
+                              if shared else type_group_order(repo, type_groups, timings))
             pending.extendleft(GateJobRequest(types_suite, repo / "scripts" / types_suite / module,
                                              module, GateJobKind.TYPE_CHECK) for module in reversed(ordered_groups))
             if not type_groups:
