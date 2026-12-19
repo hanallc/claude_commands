@@ -225,7 +225,7 @@ class ListPageFirefoxTests(ListPageFixture):
   if(LATE){
    replyUndo(view.Response.json({outcome:'already sent'},{status:409}));
    await until(()=>finishSend,'The card did not request the result.');
-   check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result…',
+   check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result\u2026',
     'A late Undo must hide the dialog and show the reason.');
    finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true}));
    await until(()=>!frame.hasAttribute('data-saving'),'The card stayed busy after the result.');
