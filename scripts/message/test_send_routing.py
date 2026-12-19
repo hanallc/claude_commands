@@ -1703,6 +1703,48 @@ class SendTests(SendFixture):
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
         self.assertIn("Read the report.", notice["text"])
 
+    def test_ambiguous_peer_name_refuses_without_a_retry(self) -> None:
+        peer = self.root / "peer"
+        peer.mkdir()
+        entries = [roster.RosterEntry(
+            "mac", "claude", "freestanding", "research", "running",
+            roster.Messageable(f"session:{identity}"), "/work", roster.NoShowrunner(),
+            roster.NoDirector(), roster.NotAWorker(), registry_name=roster.RegistryName("research"),
+        ) for identity in ("first", "second")]
+
+        def ssh(command: list[str], text: str, timeout: float) -> tuple[int, str, str]:
+            self.assertEqual(command[-2], "mac")
+            self.assertGreater(timeout, 0)
+            args = shlex.split(command[-1])[2:]
+            with (mock.patch.object(send, "STATE", peer), mock.patch.object(sys, "stdin", io.StringIO(text)),
+                  mock.patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 12345 192.0.2.2 22"}),
+                  mock.patch.object(roster, "roster", return_value=roster.Roster(entries, [])),
+                  redirect_stdout(output := io.StringIO()), redirect_stderr(errors := io.StringIO())):
+                try:
+                    code = send.main(args)
+                except SystemExit as error:
+                    self.assertEqual(error.code, 2)
+                    code = 2
+            return code, output.getvalue(), errors.getvalue()
+
+        key = "peer-ambiguous"
+        for extra in ([], ["--key", key, "--once-per-key"]):
+            with (self.subTest(extra=extra), mock.patch.object(send, "run", side_effect=ssh) as submit,
+                  mock.patch.object(review_hold, "request_kept_delivery") as wake,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = send.main(["--machine", "mac", "--to", "research", "--from", "job", "--text", "Read this.", *extra])
+                self.assertEqual(code, 2, output.getvalue() + errors.getvalue())
+                self.assertTrue(output.getvalue().startswith("REFUSED:"), output.getvalue())
+                for identity in ("first", "second"):
+                    self.assertIn(f"--to session:{identity}", output.getvalue())
+                submit.assert_called_once()
+                wake.assert_not_called()
+                self.assertEqual(self.relayed, [])
+                self.assertNotIn("once_remote", send.read_key_states().get(key, {"last": {}}))
+                for root in (self.root, peer):
+                    for folder in ("queue", "undelivered-messages"):
+                        self.assertFalse(list((root / folder).glob("*.jsonl")))
+
     def test_unknown_peer_name_refuses_the_send_and_releases_the_key(self) -> None:
         peer = self.root / "peer"
         peer.mkdir()
@@ -3337,10 +3379,10 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertIn("Run complete.", notice["text"])
         self.assertIn("director did not accept", notice["text"])
 
-    def test_ambiguous_program_target_saves_the_body_for_a_reader(self) -> None:
-        options = send.parse(["--here", "--to", "ambiguous", "--from", "job", "--text", "Read this."])
+    def test_program_lookup_failure_saves_the_body_for_a_reader(self) -> None:
+        options = send.parse(["--here", "--to", "report", "--from", "job", "--text", "Read this."])
         with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": ""}),
-              mock.patch.object(send, "resolve_staff_recipient", return_value=send.RecipientLookupFailed("ambiguous")),
+              mock.patch.object(send, "resolve_staff_recipient", return_value=send.RecipientLookupFailed("lookup unavailable", temporary=True)),
               mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent),
               mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
             self.assertEqual(send.send(options).outcome, "kept")
@@ -3917,7 +3959,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                       redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()),
                       mock.patch.object(review_hold, "start_kept_delivery")):
                     result = self.deliver("test2", "Keep this message in the sender's unit.")
-                self.assertEqual(result.outcome, "kept", result.detail)
+                self.assertEqual(result.outcome, "refused", result.detail)
                 self.assertIn("ambiguous staff row for 'test2'", errors.getvalue())
                 for candidate, candidate_unit in zip(foreign, ("panes", "report")):
                     self.assertIn(f"builds/{candidate_unit}/test2", errors.getvalue())
