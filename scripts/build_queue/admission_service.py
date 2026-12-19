@@ -1577,6 +1577,8 @@ class OperatingSystemReader:
             with self.lock:
                 self.requested.clear()
                 plan = self.plan
+            # The interval counts from the start of a read, so readings, and the passes they run, stay one interval apart.
+            last_read = self.clock.monotonic()
             try:
                 reading = read_system(plan, self.readings, self.proc, self.clock)
             except Exception as error:
@@ -1586,7 +1588,6 @@ class OperatingSystemReader:
                 with self.lock:
                     self.reading = reading
             os.eventfd_write(self.wake, 1)
-            last_read = self.clock.monotonic()
 
     def close(self) -> None:
         self.stopped.set()
@@ -3481,6 +3482,10 @@ class AdmissionServer:
         self.stopped: bool = False
         self.closed: bool = False
         self.next_pass: float = float("inf")
+        # A timer pass is due only by the clock. While the reader reads at the pass interval, its reading runs the pass instead.
+        self.timer_pass: bool = False
+        self.timer_interval: float = 0.0
+        self.reader_waiting: bool = False
         self.next_progress_sweep: float = float("-inf")
         self.next_source_check: float = float("inf")
         # The service watches each loaded module under this folder and stops when one changes.
@@ -5009,6 +5014,7 @@ class AdmissionServer:
         else:
             self.system_reader.raise_failure()
             self.system_reader.update(plan)
+            self.reader_waiting = plan.waiting
             evidence = self.system_reader.latest
         self.system_evidence = evidence
         memories: list[tuple[records.Reservation, records.StepMemory]] = []
@@ -5393,6 +5399,17 @@ class AdmissionServer:
         """Invalidate placement replies and make a pass due."""
         self.input_event_count += 1
         self.next_pass = min(self.next_pass, self.clock.monotonic())
+        self.timer_pass = False
+
+    def _pass_due_at(self) -> float:
+        """Return when the next pass is due.
+
+        While the reader reads at the pass interval, its reading is the pass clock, so one clock runs the passes.
+        A timer pass then waits one more interval for a reading that does not come.
+        """
+        if self.timer_pass and not isinstance(self.system_reader, NoSystemReader):
+            return self.next_pass + self.timer_interval
+        return self.next_pass
 
     def _pass_when_open(self, configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration
                         ) -> bool:
@@ -5441,6 +5458,7 @@ class AdmissionServer:
             self.provider_hold_holders.clear()
             self.reading_hold = NoReadingHold()
             self.next_pass = self.next_config_watch_retry
+            self.timer_pass = False
             last_config = self.last_usable_configuration
             self.next_source_check = (min(self.next_source_check, self.clock.monotonic() + last_config.source_check_seconds)
                                       if isinstance(last_config, records.MemoryConfig) else float("inf"))
@@ -5556,8 +5574,11 @@ class AdmissionServer:
         interval = (config.waiting_pass_seconds if self.waiters or any(self._placement_waiting(request)
                     for request in self.placement_requests.values()) else config.running_pass_seconds)
         self.next_pass = self.clock.monotonic() + interval
+        reader_interval = config.waiting_pass_seconds if self.reader_waiting else config.running_pass_seconds
+        self.timer_pass, self.timer_interval = reader_interval <= interval, interval
         if starts or cloud_started:
             self.next_pass = self.clock.monotonic()
+            self.timer_pass = False
         remaining = {owner for owner, episode in by_owner.items() if episode in self.waiters}
         snapshot_owners = (inputs.waiter_orders.keys() | held_owners) & remaining
         ordered = [(path, row) for path, row in visible_order if (owner := records.waiter_owner(row)) in snapshot_owners
@@ -12440,7 +12461,9 @@ done
                     if isinstance(self.last_usable_configuration, records.MemoryConfig)
                     else wire.PROTOCOL_CLEANUP_TIMING.reconnect_seconds)
         self.next_config_watch_retry = self.clock.monotonic() + interval
-        self.next_pass = min(self.next_pass, self.next_config_watch_retry)
+        if self.next_config_watch_retry < self.next_pass:
+            self.next_pass = self.next_config_watch_retry
+            self.timer_pass = False
 
     def _configuration_changed(self) -> bool:
         changed = False
@@ -12484,7 +12507,7 @@ done
         self.start()
         now = self.clock.monotonic()
         # While steps wait, the effective pass interval is the larger of the waiting interval and the minimum pass gap.
-        due = max(self.next_pass, self._pass_allowed_at())
+        due = max(self._pass_due_at(), self._pass_allowed_at())
         delay = min(timeout, max(0, min(due, self.next_source_check, self.next_config_watch_retry) - now))
         ready = self.epoll.poll(-1 if delay == float("inf") else delay)
         connections = {descriptor: ConnectionReadiness(connection, events) for descriptor, events in ready
@@ -12576,7 +12599,7 @@ done
                 self._prune_watches()
                 self._schedule_pass()
         self._finish_priority_roster()
-        if not self.stopped and self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
+        if not self.stopped and self.clock.monotonic() >= self._pass_due_at() and self._pass_gap_open():
             try:
                 _ = self.run_pass()
             except OSError as error:

@@ -6773,6 +6773,27 @@ class ReplyPublicationTests(unittest.TestCase):
             self.assertEqual(server.reply_bytes(reply), wire.encode_reply(reply).encode())
             self.assertIsInstance(server.pending_configuration, service.NoPass)
 
+    def test_a_running_reader_is_the_pass_clock_while_a_step_waits(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.hold_starts()
+            _ = fixture.server.handle_request(fixture.request())
+            server = fixture.server
+            evidence = server.system_evidence
+            assert isinstance(evidence, service.SystemEvidence)
+            server.system_reader = FixedSystemReader(evidence)
+            _ = server.run_pass()
+            configuration = server.configuration
+            assert isinstance(configuration, gate.UsableAdmissionConfiguration)
+            self.assertTrue(server.waiters)
+            with mock.patch.object(server, "run_pass", wraps=server.run_pass) as run_pass:
+                fixture.clock.advance(configuration.config.waiting_pass_seconds)
+                server.run_once(0)
+                # The due time alone runs no pass: the next reading is the clock.
+                self.assertEqual(run_pass.call_count, 0)
+                os.eventfd_write(server.reading_events, 1)
+                server.run_once(0)
+                self.assertEqual(run_pass.call_count, 1)
+
     def test_pass_uses_the_reader_evidence_without_operating_system_reads(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
