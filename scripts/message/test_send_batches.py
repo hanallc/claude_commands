@@ -557,6 +557,7 @@ class SendTests(SendFixture):
         self.assertIn(body, hold.path.read_text(encoding="utf-8"))
 
     def test_failed_pause_notice_releases_the_lock_before_reporting_the_lookup(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         identity = staff.StaffId("sdlc")
         paused = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
         self.staff_rows[identity] = staff.StaffRow(
@@ -1328,6 +1329,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_refused_staff_targets_do_not_deliver_or_queue(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         parent = staff.StaffRow(staff.StaffId("runner"), "showrunner", "builds", staff.StaffRoot(),
                                 current_session=staff.StaffId("runner"))
         rows = [parent, *(staff.StaffRow(staff.StaffId(identity), "unit", "resources", staff.ReportsTo(parent.id),
@@ -1401,7 +1403,7 @@ class SendTests(SendFixture):
                 with mock.patch.object(roster, "roster", return_value=roster.Roster([entry, director], [])):
                     errors = io.StringIO()
                     with redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
-                        _ = send.send(local_options(["--to", target, "--text", "hello", "--key", key]))
+                        _ = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello", "--key", key]))
                     self.assertEqual(stopped.exception.code, 2)
                     self.assertIn(target, errors.getvalue())
                     self.assertEqual(self.relayed, before)

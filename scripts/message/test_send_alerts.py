@@ -207,6 +207,7 @@ class SendTests(SendFixture):
                                                "staff:fixed": (started + timedelta(minutes=1)).isoformat()})
         self.assertEqual(len(self.relayed), 1)
     def test_pending_repeat_retains_a_settings_notice_until_a_retry_delivers(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         from scripts.settings import local_key_notices as notices
 
         self.session("recipient", "recipient")
@@ -283,6 +284,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 0)
 
     def test_pending_claim_uses_the_first_senders_effective_delivery_limit(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         started = send.now()
         for target, transport, limit in (("recipient", "relay", 120), ("user", "user", 205)):
@@ -337,6 +339,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 1)
 
     def test_staff_claim_blocks_its_successor_until_the_first_attempt_fails(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("before", "resources")
         member = staff.StaffRow(staff.StaffId("fixed"), "unit", "resources", staff.StaffRoot(),
                                current_session=staff.StaffId("before"), unit_type=staff.UnitDetails("direct"))
@@ -361,6 +364,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {"staff:fixed": (started + timedelta(minutes=31)).isoformat()})
 
     def test_failed_send_can_retry_after_a_socket_retry_skips_its_claim(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         self.staff_rows.clear()
         started = send.now()
@@ -385,6 +389,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {"session:recipient": (started + timedelta(seconds=2)).isoformat()})
 
     def test_failed_claim_keeps_another_recipients_claim_at_the_same_timestamp(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("first", "First")
         self.session("second", "Second")
         started = send.now()
@@ -422,6 +427,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 2)
 
     def test_failed_alias_claim_keeps_an_older_successful_logical_claim(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         entry = self.claude_row("recipient", "morty")
         self.staff_rows.clear()
         started = send.now()
@@ -741,6 +747,7 @@ class SendTests(SendFixture):
         self.assertIsInstance(send.claim(message, recipient, None, retry, delivery_limit=30), send.ClaimGranted)
 
     def test_a_failed_keyed_session_send_retries_but_a_delivered_send_keeps_its_window(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         options = local_options(["--to", "Recipient", "--from", "Sender", "--key", "result",
                                  "--repeat-minutes", "30", "--text", "The unit is back."])
@@ -884,6 +891,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_staff_successor_can_retry_after_a_definite_failure(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("bogus", "bogus")
         started = send.now()
         options = local_options(["--to", "bogus", "--from", "Sender", "--key", "result",
@@ -1294,6 +1302,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.emergencies()), 1)
 
     def test_log_keeps_full_text_for_every_outcome(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         sent = "sent heading\nsent detail"
         skipped = "skipped heading\nskipped detail"
         queued = "queued heading\nqueued detail"
@@ -1421,6 +1430,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(path.read_bytes(), original)
 
     def test_a_send_without_a_staff_row_uses_only_a_live_registry_name_without_a_named_queue(self) -> None:
+        _ = self.enterContext(mock.patch.object(failed_lookup, "report"))
         self.session("unowned", "registry-only", "former-only")
         self.staff_rows.clear()
         entry = roster.RosterEntry("machine", "claude", "freestanding", "", "running",
@@ -1434,14 +1444,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 errors = io.StringIO()
                 if target == "registry-only":
                     with redirect_stderr(errors):
-                        result = send.send(local_options(["--to", target, "--text", "anyone there"]))
+                        result = send.send(local_options(["--to", target, "--from", "session:test", "--text", "anyone there"]))
                     self.assertEqual(result.outcome, "sent")
                     self.assertEqual(errors.getvalue(), "")
                     self.assertEqual(self.relayed[-1].to, f"uds:{self.root / 'unowned.sock'}")
                     self.assertEqual({path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}, before)
                     continue
                 with self.assertRaises(SystemExit) as stopped, redirect_stderr(errors):
-                    _ = send.send(local_options(["--to", target, "--text", "anyone there"]))
+                    _ = send.send(local_options(["--to", target, "--from", "session:test", "--text", "anyone there"]))
                 self.assertEqual(stopped.exception.code, 2)
                 self.assertEqual(errors.getvalue(), f"send.py: no staff row or live session for {target!r}\n")
                 self.assertEqual({path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}, before)
@@ -1449,13 +1459,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertFalse(send.queue_path("unknown-claude").exists())
 
     def test_a_send_to_a_former_name_names_the_new_name(self) -> None:
+        _ = self.enterContext(mock.patch.object(failed_lookup, "report"))
         self.staff_rows = {"renamed": staff.StaffRow(
             staff.StaffId("renamed"), "producer", "newname", staff.StaffRoot(),
             current_session=staff.StaffId("renamed-session"), former_names=("oldname",))}
         _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([], [])))
         errors = io.StringIO()
         with self.assertRaises(SystemExit) as stopped, redirect_stderr(errors):
-            _ = send.send(local_options(["--to", "oldname", "--text", "anyone there"]))
+            _ = send.send(local_options(["--to", "oldname", "--from", "session:test", "--text", "anyone there"]))
         self.assertEqual(stopped.exception.code, 2)
         self.assertEqual(errors.getvalue(), "send.py: oldname is now newname; send to newname\n")
         self.assertEqual(self.relayed, [])
@@ -1479,6 +1490,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             report.assert_not_called()
 
     def test_closed_worker_without_option_keeps_missing_route_failure(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         output = io.StringIO()
         observed = roster.Roster([self.closed_codex_row()], [])
         with (redirect_stdout(output), mock.patch.object(roster, "roster", return_value=observed),
@@ -1490,6 +1502,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         report.assert_called_once()
 
     def test_skip_closed_reports_unreadable_codex_route(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         output = io.StringIO()
         observed = roster.Roster([self.closed_codex_row()], ["Codex daemon fixture: socket unreadable"])
         with (redirect_stdout(output), redirect_stderr(io.StringIO()),
@@ -1546,7 +1559,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
 
+    def test_submitted_account_move_timeout_logs_unconfirmed(self) -> None:
+        options = local_options(["--to", "codex:thread-one", "--from", "shutdown", "--text", "Resume."])
+        with (mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.QueueTimedOut(0.5, submitted=True)),
+              mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row("thread-one")], []))):
+            result = send.send(options._replace(acceptance=send.MovePromptAcceptance()))
+        self.assertIsInstance(result, send.UncertainRelayDelivery)
+        self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
+
     def test_codex_keeps_a_timeout_but_preserves_refusals_and_move_ownership(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         failures = (
             (codex_daemon.QueueFailed("thread is closed"), "thread is closed"),
             (codex_daemon.QueueTimedOut(0.5), "timed out after 0.5 s"),
@@ -1646,6 +1668,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(send.pending(address), "")
 
     def test_staff_daemon_rejection_and_timeout_have_distinct_receipts(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
         staff_path = self.root / "staff.json"
         with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
@@ -1999,6 +2022,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 budgets.append((delivery, retirement))
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
             self.assertEqual(budgets[1][1] - budgets[0][1], 60)
+
+    def test_unconfirmed_ssh_without_a_key_logs_unconfirmed(self) -> None:
+        message = send.Message("codex:remote", "session:origin", "Report", "Report.", None)
+        options = send.parse(["--machine", "mac", "--to", message.to, "--from", message.sender,
+                              "--skip-closed", "--text", message.text])
+        with mock.patch.object(send, "run", return_value=(255, "", "lost receipt")):
+            result = send.remote(message, "mac", options)
+        send.log(message, result, send.now())
+        self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
 
     def test_remote_reports_its_outcome_and_keeps_the_message_on_ssh_failure(self) -> None:
         commands: list[list[str]] = []
@@ -2929,6 +2961,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                           mock.patch.object(send, "run", return_value=(code, "", "delivery unavailable")),
                           redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                         self.assertEqual(registered_main(self.user_arguments(*extra)), 3)
+                    if remote and code is None:
+                        self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
                     marker = send.as_dict(send.loads(self.failure_marker().read_text()))
                     self.assertIs(marker["reviewed"], False)
                     self.assertEqual(marker["need"], need)

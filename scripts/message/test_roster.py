@@ -613,7 +613,7 @@ class RosterTests(unittest.TestCase):
                 self.assertEqual(observed.warnings, [])
                 with (mock.patch.object(roster, "peer_roster") as peer,
                       redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused):
-                    _ = send.send(send.parse(["--to", "peer-only", "--from", "fixture-reviewer", "--text", "fixture text"]))
+                    _ = send.send(send.parse(["--to", "peer-only", "--from", "session:fixture-reviewer", "--text", "fixture text"]))
                 self.assertEqual(refused.exception.code, 2)
                 peer.assert_not_called()
 
