@@ -269,7 +269,7 @@ def alert(breaks: Sequence[Break]) -> None:
     text = (f"prompt record: the daily chain check found {len(breaks)} breaks. First: {where}, {first.reason}. "
             "A break means a record line changed or went away. Read: scripts/lib/prompt_ledger.py check.")
     recipient = duty_alert.configured(conf.read("prompt_ledger"), "alert_to")
-    command = session_send.send_argv("--to", recipient.address, "--program", "--from", "prompt-ledger",
+    command = session_send.send_argv("--to", recipient.address, "--from", "prompt-ledger",
                                      "--text", recipient.message(text), urgent=False)
     _ = subprocess.run(command, stdin=subprocess.DEVNULL, check=False, timeout=60)
 

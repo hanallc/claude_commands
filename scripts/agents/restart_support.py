@@ -144,7 +144,6 @@ def send_message(
     repeat_minutes: int = 0,
     recipient_kind: staff.Kind | None = None,
     once_per_key: bool = False,
-    program: bool = False,
 ) -> MessageSendOutcome:
     """Send to a session and return the observed send outcome."""
     if recipient == "user":
@@ -158,8 +157,6 @@ def send_message(
         "--summary",
         summary,
     ]
-    if program:
-        command.append("--program")
     if recipient_kind is not None:
         command.extend(("--recipient-kind", recipient_kind))
     if key:

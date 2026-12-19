@@ -1867,7 +1867,7 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
         target = duty_alert.configured(settings, "unit_anomalies_to")
         message = "\n".join(lines)
         key = "unit-anomalies:" + hashlib.sha256(message.encode("utf-8")).hexdigest()[:12]
-        done = subprocess.run(session_send.send_argv("--to", target.address, "--program", "--from", "unit_phases.py",
+        done = subprocess.run(session_send.send_argv("--to", target.address, "--from", "unit_phases.py",
                                "--text", target.message(message),
                                "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
                                send_script=showrunners.SEND, urgent=False),

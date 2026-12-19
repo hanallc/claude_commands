@@ -186,7 +186,6 @@ class NativeHookEntryTests(unittest.TestCase):
             turn_end._report_hook_failure(event, herdr_types.HerdrFailure("agent_not_found"))  # pyright: ignore[reportPrivateUsage]
         log.assert_called_once_with(event, "turn hook failed: HerdrFailure: agent_not_found", "unknown")
         options = cast(send.Options, sent.call_args.args[0])
-        self.assertTrue(options.program)
         self.assertIn("director-id", repr(options.selection))
         self.assertEqual(options.text, "test211b: turn hook failed: HerdrFailure: agent_not_found")
 
@@ -926,7 +925,6 @@ class TurnEndTests(unittest.TestCase):
                 self.assertEqual(turn_end.report_ended_turns(), [])
                 receipt.assert_not_called()
         notice, = sent
-        self.assertTrue(notice.program)
         self.assertEqual((notice.key, notice.text), (f"worker-turn-ended:{row.id}:{instance}",
             f"{row.name}: the last turn of pass {instance} ended with no DONE. {worker.TURN_ERROR_LINE}{message}\n"
             + f"Run worker.py end {row.name} to save this in the reply file and end the pass."))
@@ -1664,12 +1662,10 @@ class TurnEndTests(unittest.TestCase):
                 event = turn_end.hook_event({"hook_event_name": "Stop", "session_id": thread,
                     "cwd": str(self.case.fixture.root), "last_assistant_message": reply})
                 with (staff.supplied_snapshot(missing),
-                      patch.object(send, "send", wraps=send.send) as report,
                       patch.dict(os.environ, {"UNIT_RUN_DIR": str(self.case.run_dir)})):
                     self.assertEqual(turn_end.handle(event), turn_end.TurnOutcome.IGNORED)
                 self.assertEqual(len(self.case.agent.notices), notices + count)
                 if count:
-                    self.assertTrue(cast(send.Options, report.call_args.args[0]).program)
                     message = self.case.agent.notices[-1]
                     self.assertIn(f"Thread {thread}", message)
                     self.assertIn(f"Directory {self.case.fixture.root}", message)

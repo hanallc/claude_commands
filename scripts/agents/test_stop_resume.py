@@ -4813,11 +4813,10 @@ class StopResumeTests(unittest.TestCase):
     def test_a_move_warning_stopped_by_its_send_limit_writes_one_stop_line(self) -> None:
         tab = herdr.TabSession("w1:p2", "alpha", "w1", "019b3a40-4250-7000-8000-000000000102")
         with (patch.object(stop_resume, "_tab_of", return_value=tab),
-              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send", 15)) as warning,
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send", 15)),
               patch.object(limit_stops, "record") as stop,
               self.assertRaises(subprocess.TimeoutExpired)):
             stop_resume._warn_session("alpha", "claude3", "quota", 30)  # pyright: ignore[reportPrivateUsage]
-        self.assertIn("--program", cast(list[str], warning.call_args.args[0]))
         stop.assert_called_once_with(limit_stops.CodeLimit("scripts/agents/stop_resume.py _WARN_SEND_SECONDS"), 15,
                                      "account move warning to alpha")
 

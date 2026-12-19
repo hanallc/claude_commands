@@ -2023,7 +2023,7 @@ class SendTests(SendFixture):
               mock.patch.object(review_hold, "start_kept_delivery")):
             self.assertEqual(send.send(send.parse(args)).outcome, "failed")
             with mock.patch.object(send, "_owner_released", return_value=True):
-                result = send.send(send.parse([*args, "--program"]))
+                result = send.send(send.parse(args))
             self.assertEqual(result.outcome, "kept", result.detail)
         self.assertEqual(len(self.relayed), 1)
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))

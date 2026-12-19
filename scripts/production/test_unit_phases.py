@@ -3021,7 +3021,6 @@ class UnitPhasesTests(unittest.TestCase):
         call = sender.call_args
         assert call is not None
         command = cast(list[str], call.args[0])
-        self.assertIn("--program", command)
         self.assertEqual(command[command.index("--to") + 1], f"staff:{owner.id}")
         self.assertRegex(command[command.index("--key") + 1], r"^unit-anomalies:[0-9a-f]{12}$")
         self.assertEqual(command[command.index("--repeat-minutes") + 1], "60")

@@ -1342,7 +1342,7 @@ def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> None:
 
     try:
         command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
-                   "--program", "--key", key or f"merge-line-{member}"]
+                   "--key", key or f"merge-line-{member}"]
         result = subprocess.run(command, input=text, capture_output=True, text=True, check=False)
     except OSError as error:
         print(f"land_queue: merge wake for {member} failed: {error}", file=sys.stderr)

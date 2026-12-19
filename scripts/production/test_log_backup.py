@@ -523,7 +523,6 @@ class MirrorSetupTests(unittest.TestCase):
             _ = write_config_fixture(conf.path("production_backup"),
                                      "failure_alert_recipient=backup-alerts\nfailure_alert_repeat_minutes=7\n")
             arguments = log_backup.failure_alert()
-        self.assertIn("--program", arguments)
         self.assertEqual(arguments[arguments.index("--to") + 1], f"staff:{holder.id}")
         self.assertEqual(arguments[arguments.index("--repeat-minutes") + 1], "7")
         with (patch.object(log_backup, "run", return_value=1),

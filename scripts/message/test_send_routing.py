@@ -2817,61 +2817,19 @@ class PaneWorkerMessageTests(unittest.TestCase):
         duty.assert_called_once_with(mock.ANY, staff.Duty.MESSAGE_OWNER_NOTICES)
         self.assertIn("Check the folder.", send.pending(send.staff_queue_key(self.fixture.parent.id)))
 
-    def test_stamped_program_failures_reach_the_reader(self) -> None:
-        groups = (
-            ("P02", "worker-turn-end"), ("P03", "worker-turn-end"), ("P04", "worker-turn-end"),
-            ("P08", "shutdown"), ("P12", "main-sync"), ("P13", "folder-audit"), ("P14", "prompt-ledger"),
-            ("P17", "build-admission"), ("P23", "sweep"), ("P23", "nightly"), ("P47", "gate"),
-            ("P48", "land_queue"), ("P49", "production-backup"), ("P55", "unit_phases.py"),
-            ("P72", "push template review"),
-        )
+    def test_agent_failure_names_the_reader_and_keeps_one_notice(self) -> None:
         reader = self.fixture.parent
-        queue = send.queue_path(send.staff_queue_key(reader.id))
-        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
-              mock.patch.object(review_hold, "start_kept_delivery")):
-            for row, sender in groups:
-                with self.subTest(row=row, sender=sender):
-                    body = f"Failed report from {sender} ({row})."
-                    args = ["--here", "--program", "--to", "session:gone", "--from", sender, "--text", body]
-                    if row in ("P04", "P17") or sender == "sweep":
-                        args.extend(("--key", row, "--once-per-key"))
-                    elif row in ("P02", "P03", "P12", "P48", "P49", "P55"):
-                        args.extend(("--key", row))
-                    if row == "P48":
-                        args.append("--urgent")
-                    options = send.parse(args)._replace(owner_generation=1)
-                    result = send.send(options)
-                    self.assertEqual(result.outcome, "kept", result.detail)
-                    notice, = [item for item in send.read_queue(queue) if body in item["text"]]
-                    self.assertTrue(notice.get("once_per_key"))
-                    self.assertIn("session:gone", notice["text"])
-        rows = [cast(send.LogEntry, json.loads(line)) for line in (self.state / "log.jsonl").read_text().splitlines()]
-        self.assertEqual([row.get("sender_native_id") for row in rows], [f"codex:{reader.current_session}"] * len(groups))
-
-    def test_python_program_keeps_one_notice_per_unkeyed_body(self) -> None:
-        reader = self.fixture.parent
-        options = send.parse(["--here", "--to", "session:gone", "--from", reader.name, "--text", "First."])
-        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
-              mock.patch.object(review_hold, "start_kept_delivery")):
-            for body in ("First.", "First.", "Second."):
-                result = send.send(options._replace(text=body, owner_generation=1), program=True)
-                self.assertEqual(result.outcome, "kept", result.detail)
-        notices = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
-        self.assertEqual([item["text"].splitlines()[-1] for item in notices], ["First.", "Second."])
-
-    def test_program_flag_preserves_recovery_by_the_caller(self) -> None:
-        options = send.parse(["--here", "--program", "--to", "session:gone", "--from", "job", "--text", "Read."])
-        for owned in (options._replace(review_delivery=True), options._replace(forwarded_kept=True),
-                      options._replace(kept_handoff=True), options._replace(no_accounting=True),
-                      options._replace(sender="shutdown", summary="agents lifecycle", once_per_key=True)):
-            self.assertFalse(send.program_sender(owned, staff.snapshot()))
-
-    def test_agent_failure_still_returns_exit_three(self) -> None:
+        address = send.staff_queue_key(reader.id)
         options = send.parse(["--here", "--to", self.row.id, "--from", "codex:agent", "--text", "Check the folder."])
-        with mock.patch.object(send, "_staff_delivery_owner", return_value=send.NoStaffRecipient()):
-            result = send.send(options._replace(owner_generation=1))
-        self.assertEqual(send.EXIT[result.outcome], 3)
-        self.assertFalse(send.pending(send.staff_queue_key(self.fixture.parent.id)))
+        with (mock.patch.object(send, "_staff_delivery_owner", return_value=send.NoStaffRecipient()),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            for _ in range(2):
+                result = send.send(options._replace(owner_generation=1))
+                self.assertEqual(result.outcome, "kept")
+                self.assertIn(address, result.detail)
+        notice, = send.read_queue(send.queue_path(address))
+        self.assertIn("Check the folder.", notice["text"])
+        self.assertTrue(notice.get("once_per_key"))
 
     def test_removed_worker_at_the_deadline_reaches_the_owner(self) -> None:
         worker = self.row
@@ -2962,9 +2920,18 @@ class PaneWorkerMessageTests(unittest.TestCase):
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(self.fixture.parent.id)))
         self.assertIn("Read this.", notice["text"])
 
-    def test_native_sender_with_an_unknown_name_is_an_agent(self) -> None:
+    def test_unknown_tool_inherits_the_agent_stamp_and_keeps_one_notice_per_body(self) -> None:
+        reader = self.fixture.parent
         options = send.parse(["--here", "--to", "session:gone", "--from", "unregistered", "--text", "Report."])
-        self.assertFalse(send.program_sender(options, staff.snapshot()))
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            for body in ("First.", "First.", "Second."):
+                result = send.send(options._replace(text=body, owner_generation=1))
+                self.assertEqual(result.outcome, "kept", result.detail)
+        notices = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertEqual([item["text"].splitlines()[-1] for item in notices], ["First.", "Second."])
+        logs = [cast(send.LogEntry, json.loads(line)) for line in (self.state / "log.jsonl").read_text().splitlines()]
+        self.assertEqual([row.get("sender_native_id") for row in logs], [f"codex:{reader.current_session}"] * 3)
 
     def test_duty_holder_failure_goes_to_another_reader(self) -> None:
         reader = self.fixture.parent
@@ -3051,7 +3018,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         address = "session:gone"
         options = send.parse(["--here", "--to", address, "--text", "Read this."])
         membership = staff.snapshot()
-        self.assertFalse(send.program_sender(options, membership))
+        self.assertTrue(send.keeps_failed_send(options))
         message = send.Message(address, send.default_sender(), "", "Read this.", None,
                                stamp=send.sender_stamp(), implicit_sender=True)
         send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)

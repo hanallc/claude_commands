@@ -3609,19 +3609,9 @@ class PlacementTests(unittest.TestCase):
                     else:
                         self.assertIn(behind.episode, fixture.server.reservations)
                         sent.assert_called_once()
-                        self.assertIs(sent.call_args.kwargs["program"], True)
                         recipient, message = cast(tuple[str, str], sent.call_args.args)
                         self.assertEqual(recipient, f"session:{head.identity.session_id}")
                         self.assertIn("has not asked the queue since", message)
-
-    def test_only_the_no_client_alert_leaves_recovery_to_send(self) -> None:
-        with PlacementFixture() as fixture, mock.patch.object(
-                admission_alerts, "run_admission_sender", return_value=subprocess.CompletedProcess([], 0)) as run:
-            sender = fixture.server.no_client_alert_send
-            self.assertTrue(sender.send("session:fixture", "No client.", once_key="client", program=True))
-            self.assertIn("--program", cast(list[str], run.call_args.args[0]))
-            self.assertTrue(fixture.server.reading_alert_send.send("session:fixture", "Reading.", once_key="reading"))
-            self.assertNotIn("--program", cast(list[str], run.call_args.args[0]))
 
     def test_the_no_client_notice_reaches_a_staff_member_by_its_staff_address(self) -> None:
         # A Codex worker's thread id is no Claude conversation, so a session address failed for it.

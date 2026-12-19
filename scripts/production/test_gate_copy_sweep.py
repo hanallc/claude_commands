@@ -173,7 +173,7 @@ class NightlyCopySweepTests(unittest.TestCase):
 
         def send(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.assertTrue(argv[1].endswith("send.py"))
-            self.assertEqual(list(argv[2:]), ["--to", f"staff:{holder.id}", "--program", "--from", "nightly"])
+            self.assertEqual(list(argv[2:]), ["--to", f"staff:{holder.id}", "--from", "nightly"])
             self.assertIs(options["check"], True)
             detail = options["input"]
             assert isinstance(detail, str)

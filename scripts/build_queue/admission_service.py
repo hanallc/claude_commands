@@ -510,12 +510,9 @@ class AdmissionAlertSend:
         self.active: threading.Lock = threading.Lock()
         self.urgent: bool = urgent
 
-    def send(self, recipient: str, message: str, once_key: str = "", *, program: bool = False) -> bool:
+    def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = ALERT_SEND.set(self)
         try:
-            if program:
-                return admission_alerts.send_admission_alert(recipient, message, once_key=once_key,
-                                                             urgent=self.urgent, program=True)
             if self.urgent:
                 return admission_alerts.send_admission_alert(recipient, message, once_key=once_key, urgent=True)
             # A plain alert keeps the calls that the alert tests patch.
@@ -5356,7 +5353,7 @@ class AdmissionServer:
 
             def notify(session: str = session, message: str = message, key: str = key) -> None:
                 # The staff read stays out of the admission pass.
-                _ = self.no_client_alert_send.send(run_owner_address(session), message, once_key=key, program=True)
+                _ = self.no_client_alert_send.send(run_owner_address(session), message, once_key=key)
 
             try:
                 thread = threading.Thread(target=notify, name="admission-no-client-alert", daemon=True)

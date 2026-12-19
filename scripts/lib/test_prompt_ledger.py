@@ -141,7 +141,6 @@ class PromptLedgerTests(unittest.TestCase):
             prompt_ledger.alert((prompt_ledger.Break("", 3, "broken chain"),))
         send.assert_called_once()
         command = cast(list[str], send.call_args.args[0])
-        self.assertIn("--program", command)
         self.assertEqual(command[command.index("--to") + 1], f"staff:{holder.id}")
         self.assertIn("broken chain", command[command.index("--text") + 1])
 

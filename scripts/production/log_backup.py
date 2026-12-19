@@ -513,7 +513,7 @@ def failure_alert() -> tuple[str, ...]:
     """The send.py arguments of the failure alert, from production_backup.conf."""
     settings = conf.read("production_backup")
     recipient = duty_alert.configured(settings, "failure_alert_recipient")
-    return ("--to", recipient.address, "--program", "--from", "production-backup",
+    return ("--to", recipient.address, "--from", "production-backup",
             "--key", "production-backup-failed",
             "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")),
             "--text", recipient.message(FAILURE_ALERT_TEXT))
