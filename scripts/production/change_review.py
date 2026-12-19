@@ -370,21 +370,6 @@ def merge_review_problem(message: str, *, is_merge: bool) -> str:
     return ""
 
 
-def _measure(words: tuple[str, ...]) -> None:
-    caller = sys._getframe(2)
-    while caller.f_code.co_name in ("_git", "<genexpr>", "<listcomp>", "<lambda>") and caller.f_back:
-        caller = caller.f_back
-    key = words[0]
-    if key == "rev-parse":
-        key += "/" + (words[1] if words[1].startswith("--") or words[1] == "HEAD" else "ref")
-    if key == "rev-parse/--git-path":
-        key += "/" + words[2].split("/")[0][:28]
-    if not os.path.isfile("/var/lib/gate-trial/boot.log"):
-        return
-    with open("/var/lib/gate-trial/boot.log", "a") as output:
-        _ = output.write("L643G ch " + caller.f_code.co_name + " " + key + "\n")
-
-
 @cache
 def git_step_timeout() -> float:
     """List 2607: the time limit of one git step of the change add; a hung step stops and frees the main push lock."""
@@ -396,7 +381,6 @@ def git_step(*arguments: str) -> subprocess.CompletedProcess[str]:
 
     Each caller then stops with its own refusal, such as the merge Stop, and never with a traceback.
     """
-    _measure(arguments[2:] if arguments[:1] == ("-C",) else arguments)
     try:
         return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, timeout=git_step_timeout())
     except subprocess.TimeoutExpired as error:
