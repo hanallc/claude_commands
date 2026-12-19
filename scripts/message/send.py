@@ -8147,7 +8147,7 @@ def parse(argv: list[str]) -> Options:
            if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin",
                            "reference", "recipient_identity", "silence_policy", "producer_release", "director_release",
                            "acceptance", "owner_generation", "delivery_id", "kept_batch_text", "socket_reply",
-                           "kept_entry", "kept_handoff"}}
+                           "kept_entry", "kept_handoff", "failure_log"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
