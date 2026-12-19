@@ -358,9 +358,13 @@ class ReviewPageTests(ReviewPageFixture):
         shared_state = self.fixture.temporary / 'shared-state'
         shared_state.mkdir()
         self.enterContext(patch.dict(os.environ, {'SHOWRUNNER_STATE_DIR': str(shared_state / 'showrunner')}))
+        # The first build writes its range index, so it makes the watched state folder after it stamps it.
+        # Without this first build, the worker always builds again, and the check below fails when the worker is first.
+        review_page.ReviewSnapshotCache(self.root, start_worker=False).close()
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02, start_worker=False)
         self.addCleanup(cache.close)
         previous = cache.get()
+        self.assertEqual(previous.source_watch.moved(), {})
         checked = threading.Event()
         built = threading.Event()
         title = 'A question filed after the snapshot?'
