@@ -23,6 +23,7 @@ from scripts.agents.detached_wait_test_support import private_run_roots, private
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf, module_budget, process_group, process_start, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.message import darwin_test_processes
 from scripts.message.process_test_support import OWNERS, direct_children, fixture_descendant_programs
@@ -116,6 +117,20 @@ def waiter_directory(*, prefix: str) -> Generator[str]:
 
 
 class DetachedWaitTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
+    def test_the_stop_watch_keeps_to_the_wait_memory_limit(self) -> None:
+        """The stop watch only waits for the signal file, so it uses 2 MB at most (List 2710)."""
+        with tempfile.TemporaryDirectory() as folder:
+            signaled = Path(folder) / "signaled"
+            # The watch reads its standard input as a pause, so keep a pipe open with no data.
+            with subprocess.Popen(["/bin/sh", "-c", detached_runs.STOP_WATCH, "stop-watch", str(signaled), "true"],
+                                  stdin=subprocess.PIPE) as watch:
+                with sampled(watch.pid) as peak:
+                    time.sleep(0.5)
+                    _ = signaled.write_text("")
+                    self.assertEqual(watch.wait(timeout=10), 0)
+            assert_waiter_memory(self, peak, "detached_runs stop watch")
+
     def test_launcher_leaves_the_loop_silently_when_the_stat_read_fails(self) -> None:
         script = SCRIPT.with_name("detached_wait.sh").read_text()
         loop = script[script.index("    while kill -0"):script.index("    case $locale in")]
