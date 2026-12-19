@@ -52,7 +52,7 @@ from scripts.aws_target.gpu_trial_records import (
     host_trial_folder, mapping, online_gpu_attempt_id, read_json, string_list, trial_lock_directory,
     CLOSURE_CACHE,
 )
-from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, ledger, machines, run_cost, s3_presign
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, key_refusal, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
@@ -1890,6 +1890,8 @@ def request_assigned_gpu_cleanup(trial: str) -> None:
     """Request reconciliation for a retained GPU claim without waiting for cleanup."""
     try:
         directory = target_config.ssh_target_state_directory('aws')
+        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            return
         with idle_gpu_worker(assigned_gpu_controller_lock(directory, trial)):
             rows = read_assigned_gpu_bookings(directory, trial)
         now = int(time.time())
@@ -1922,6 +1924,8 @@ def stop_assigned_gpu_service(trial: str) -> int:
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
                   execute: Callable[[Sequence[str]], int], *, assigned: bool = False) -> int:
+    if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+        raise ValueError(key_refusal.REFUSED_REASON)
     folder = host_trial_folder(folder)
     with held_trial(folder):
         prepared = validate_prepared(folder)

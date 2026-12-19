@@ -225,6 +225,7 @@ The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
 When the cloud gate is off, `run_cloud` returns the off reason and skips cleanup of open gates while the record exists.
 The Hana GPU route (`gpu_setup` and `gpu_step`) refuses the step with `key_refusal.REFUSED_REASON` before any AWS call.
+While the record exists, `request_assigned_gpu_cleanup` skips reconciliation and `start_service` refuses prepared GPU trials with `key_refusal.REFUSED_REASON`.
 The record clears only after one child sees every AWS machine off and a later child sees one on.
 Set the AWS switches to `off` in `build_targets.conf`. After one controller tick, set one switch to `on`.
 An unusable `enabled` value does not count as off for this rule.

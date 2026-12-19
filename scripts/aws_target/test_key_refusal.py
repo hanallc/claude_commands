@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr
+from decimal import Decimal
 from io import StringIO
 import json
 import subprocess
@@ -10,6 +11,7 @@ from typing import override
 from unittest import mock
 
 from scripts.aws_target import aws_target, cloud_gate, cloud_gate_run, hana_placement_adapter, key_refusal
+from scripts.aws_target import config, gpu_size_trial, ledger
 from scripts.aws_target.aws_cli import AwsUnavailable
 from scripts.aws_target.hana_placement import HanaStepRefused
 from scripts.aws_target.ledger_test_support import CostFixture, git_only
@@ -163,3 +165,31 @@ class KeyRefusalTests(CostFixture):
         self.assertEqual(outcome, cloud_gate.CloudDeclined(target_config.CLOUD_GATE_OFF_REASON, 'aws_closed'))
         self.assertEqual(cleanup.call_count, 1)
         service.assert_not_called()
+
+    def test_a_refused_key_stops_reconciliation_for_a_pending_gpu_cleanup(self) -> None:
+        directory = target_config.ssh_target_state_directory('aws')
+        pending = ledger.GateCleanupPending(ledger.GateCleanupTargets('us-east-1', ('i-fixture',)))
+        booking = ledger.GateReservation('attempt', 1000, 2000, Decimal(1), Decimal(1), cleanup=pending)
+        with (mock.patch.object(gpu_size_trial, 'read_assigned_gpu_bookings', return_value=(booking,)),
+              mock.patch.object(cloud_gate, 'start_reconcile_service') as start):
+            gpu_size_trial.request_assigned_gpu_cleanup('trial')
+            start.assert_called_once()
+            key_refusal.write(directory, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+            gpu_size_trial.request_assigned_gpu_cleanup('trial')
+            start.assert_called_once()
+
+    def test_a_refused_key_stops_a_prepared_hana_gpu_trial(self) -> None:
+        folder = config.gpu_trial_root() / 'trial'
+        folder.mkdir(parents=True)
+        execute = mock.Mock(return_value=0)
+        identity = gpu_size_trial.ValidatedManifestIdentity(folder.name, '0' * 64, (0, 0, 0, 0, 0), folder)
+        request = {'arguments': ['--workspace'], 'instance_types': ['g6.2xlarge']}
+        prepared = gpu_size_trial.ValidatedTrialManifest({'hana_nextest': request}, identity)
+        with mock.patch.object(gpu_size_trial, 'validate_prepared', return_value=prepared):
+            self.assertEqual(gpu_size_trial.start_service(folder, self.state, self.settings, execute), 0)
+            execute.assert_called_once()
+            key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+            with self.assertRaises(ValueError) as refusal:
+                _ = gpu_size_trial.start_service(folder, self.state, self.settings, execute)
+            self.assertEqual(str(refusal.exception), key_refusal.REFUSED_REASON)
+            execute.assert_called_once()
