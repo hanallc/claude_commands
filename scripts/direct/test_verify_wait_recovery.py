@@ -9,7 +9,7 @@ from pathlib import Path
 import signal
 import unittest
 from unittest.mock import patch
-from typing import cast, override
+from typing import ClassVar, NamedTuple, cast, override
 
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.direct.verify_mac_offload_test_support import RUNNER_STUB
@@ -60,7 +60,15 @@ claim.write_text(json.dumps(dict(claim_id="fixture", episode="fixture", attempt=
 """
 
 
+class RecoveryResult(NamedTuple):
+    step_exists: bool
+    state_exists: bool
+    diagnostics_exist: bool
+
+
 class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
+    recovery: ClassVar[RecoveryResult | None] = None
+
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -125,14 +133,21 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         self.check_next_call(record)
         self.assertFalse(holder.exists())
 
+    def resume_recovery(self) -> RecoveryResult:
+        cls = type(self)
+        if cls.recovery is None:
+            record, wait, diagnostics = self.stopped_exit_diagnostics()
+            step = Path(wait["step_record"])
+            self.assertTrue(step.is_file())
+            self.check_next_call(record)
+            cls.recovery = RecoveryResult(step.exists(), Path(wait["step_state"]).exists(), diagnostics.exists())
+            cls.addClassCleanup(setattr, cls, "recovery", None)
+        return cls.recovery
+
     def test_a_dead_wait_removes_the_step_record(self) -> None:
-        self.prepare_repository()
-        record, wait = self.run_at_gap(("check", "sample", "--target", "natedev"), side="resume")
-        step = Path(wait["step_record"])
-        self.assertTrue(step.is_file())
-        self.check_next_call(record)
-        self.assertFalse(step.exists())
-        self.assertFalse(Path(wait["step_state"]).exists())
+        result = self.resume_recovery()
+        self.assertFalse(result.step_exists)
+        self.assertFalse(result.state_exists)
 
     def stopped_exit_diagnostics(self) -> tuple[Path, dict[str, str], Path]:
         self.prepare_repository()
@@ -143,9 +158,7 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         return record, wait, diagnostics
 
     def test_a_dead_wait_removes_exit_diagnostics(self) -> None:
-        record, _, diagnostics = self.stopped_exit_diagnostics()
-        self.check_next_call(record)
-        self.assertFalse(diagnostics.exists())
+        self.assertFalse(self.resume_recovery().diagnostics_exist)
 
     def test_a_live_owner_keeps_exit_diagnostics(self) -> None:
         record, wait, diagnostics = self.stopped_exit_diagnostics()

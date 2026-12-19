@@ -1809,10 +1809,13 @@ The rules match the start of a command after Claude separates shell commands and
 The watcher uses the same prefix check as Top priority.
 It reads the target from `--to` before `--words`.
 A grep pattern, quoted example, message text or record body does not start a Delegate command.
-The newest human prompt in the caller's transcript must match the ledger entry with the newest prompt time across both sources.
-The command compares ledger entries of type `typed` and `queued`.
-This check includes queued prompts and refuses if the newest prompt has unreadable words.
-It requires the words to appear exactly in that prompt and fit on one line.
+The words must appear in a human prompt of the newest turn in the caller's transcript.
+The newest turn starts at the newest typed prompt. A typed prompt with unreadable words refuses the words.
+Queued prompts after the turn start also count, for example a prompt that Nate types while Delegate runs.
+An enqueue without a human attachment has no source proof. It does not count and does not refuse.
+The matching prompt must have a ledger entry of type `typed` or `queued` with the same digest, within the match time.
+The comparison joins each run of spaces, tabs and line breaks into one space, in the words and in the prompt.
+Delegate refuses empty words and other control characters. It types the words as one line.
 It refuses a Codex caller and any caller whose staff row is outside the producer role.
 The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 

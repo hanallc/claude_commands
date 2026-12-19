@@ -31,21 +31,19 @@ with open(os.environ["TEST_DETACHED_PACKAGE"] + "/scripts/lib/package_root.py") 
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
-from scripts.message import send
+from scripts.message import review_hold, send
 from scripts.production import session_staff
 from scripts.lib.atomic_file import write_text_atomic
 
-def deliver(options):
-    path = session_staff.inbox_path(options.to)
-    text = options.text
+def deliver(identity, run_id, text):
+    path = session_staff.inbox_path(identity)
     previous = json.loads(path.read_text()) if path.exists() else {}
     messages = previous.get("messages", [])
     messages.append(text.split("\\n", 1)[1])
     write_text_atomic(path, json.dumps({"messages": messages}))
-    return send.Result("queued", "private fixture")
 
-with (patch.object(send, "delivery_timeout", return_value=1.0),
-      patch.object(send, "send", side_effect=deliver)):
+with (patch.object(review_hold, "request_kept_delivery"),
+      patch.object(send, "queue_run_result", side_effect=deliver)):
     raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
 
@@ -108,9 +106,9 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
     def finished_record(self, path: Path) -> detached_runs.RunRecord:
         def finished() -> bool:
             record = cast(dict[str, object], json.loads(path.read_text()))
-            return record.get("status") == "finished" and bool(record.get("delivery"))
+            return record.get("status") == "finished"
 
-        # The finisher saves the exit before it sends the message.
+        # The finisher saves the message before it marks the run finished.
         wait_until(finished, path.parent, timeout=TEST_HANG_GUARD_SECS)
         return cast(detached_runs.RunRecord, json.loads(path.read_text()))
 

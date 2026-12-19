@@ -1256,7 +1256,15 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
-When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
+Claude calls the asynchronous `StopFailure` hook for a `rate_limit` error.
+On both machines, the hook reads only the event and starts a detached job.
+On the Mac, the job forwards the same command to natedev.
+On natedev, the job skips the refusal pass if another job holds the schedule lock.
+Otherwise, it runs the refusal pass immediately and records a successful pass in the usual schedule.
+The watcher checks the transcript and the group account before it starts a move.
+The first valid "hit your weekly limit" refusal on the current group account starts the head percent rule.
+The watcher starts the group batch before it records the next member’s refusal.
+Later refusals in the same group do not start another rule in that pass.
 The trigger does not require a fresh source reading or a completed hold.
 The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
 The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.
@@ -1448,7 +1456,19 @@ It refreshes only when the clean hash matches the staged blob.
 The guarded refresh checks the same input and staged hashes under Git's index lock.
 It preserves concurrent edits, staged content, unmerged entries, and executable-mode changes.
 A clean failure stops refresh and writes its diagnostic to the local error log.
-Promotion never hides an unrelated dirty setting.
+On both machines, promotion and `main_sync` merge `settings.json` and `.claude/settings.local.json` without stopping for different values.
+The merge compares each key with the previous commit and recurses into dictionaries.
+It preserves local values that the clean filter removes.
+If any version contains invalid JSON or lacks a top-level object, the update keeps the live file, logs the reason, and continues.
+
+1. If only one side changed a key, the merge takes that change.
+2. If both sides changed a single value, the live value wins. The log shows the file and key path once.
+3. If both sides changed a list, the merge starts with the update list.
+   It removes entries that Nate removed from the previous list.
+   It appends entries that Nate added if the update does not already contain them.
+
+The merge compares whole list entries.
+If Nate and the update change the same hook group, the result contains both groups.
 
 ## Runtime configuration and constraints
 

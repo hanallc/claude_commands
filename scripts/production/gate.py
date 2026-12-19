@@ -90,7 +90,7 @@ from scripts.lib import build_folders, cancellation, conf, file_lock, git_files,
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.copy_record import CopyError
-from scripts.lib.waiting_rows import SETTINGS_PATH, SettingsConflict, matching_worktree_entries, replay_settings_json
+from scripts.lib.waiting_rows import SETTINGS_PATHS, matching_worktree_entries, replay_settings_json
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_local_only_flag,
@@ -3279,14 +3279,12 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
         conflicts = ((staged | files) & promoted) - kept
         different_index = (staged & paths(*diff, "--cached", target, "--")
                            if staged & conflicts else set[str]())
-        if SETTINGS_PATH in conflicts - different_index and replay_settings_json(repo, "HEAD", target):
-            conflicts.remove(SETTINGS_PATH)
+        conflicts.difference_update({relative for relative in (conflicts - different_index).intersection(SETTINGS_PATHS)
+                                     if replay_settings_json(repo, "HEAD", target, relative)})
         conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
                 json.dumps(path) for path in sorted(conflicts))
-    except SettingsConflict as error:
-        return str(error)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return "promotion refused: tracked edit check failed: " + str(error)
     return ""
@@ -3484,8 +3482,6 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
                         raise GateRefused(f"promotion receipt changed: {path}")
                 try:
                     approved.install(main_repo, head)
-                except SettingsConflict as error:
-                    raise GateRefused(str(error)) from error
                 except (OSError, UnicodeError) as error:
                     raise GateRefused(f"promotion refused: {' '.join(str(error).split())}") from error
 

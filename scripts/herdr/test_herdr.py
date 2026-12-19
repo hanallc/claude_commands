@@ -131,6 +131,7 @@ class ClaudeForegroundSocket(NamedTuple):
     session: str
     pane: str
     pid: int
+    cwd: str | None = None
 
     @contextmanager
     def installed(self, root: Path) -> Generator[None]:
@@ -144,7 +145,10 @@ class ClaudeForegroundSocket(NamedTuple):
     def request(self, session: str, method: str, *, pane_id: str) -> dict[str, object]:
         if (session, method, pane_id) != (self.session, "pane.process_info", self.pane):
             raise AssertionError(f"unexpected session socket request: {(session, method, pane_id)}")
-        return {"process_info": {"foreground_processes": [{"pid": self.pid, "argv": ["claude"]}]}}
+        process: dict[str, object] = {"pid": self.pid, "argv": ["claude"]}
+        if self.cwd is not None:
+            process["cwd"] = self.cwd
+        return {"process_info": {"foreground_processes": [process]}}
 
 
 class CodexForegroundCase(NamedTuple):

@@ -462,6 +462,13 @@ class CopyOrderFixture(unittest.TestCase):
             if since_age:
                 self.assertLess(first.since, started_at - since_age / 2)
 
+    def private_verify_source(self) -> VerifyMacOffloadFixture:
+        from scripts.direct.verify_doc_test_support import install_verify_answers
+
+        tools = self.verify_source()
+        install_verify_answers(tools.home)
+        return tools
+
     def verify_source(self) -> VerifyMacOffloadFixture:
         tools = VerifyMacOffloadFixture()
         tools.root = self.root / "verify"

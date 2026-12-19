@@ -10,7 +10,7 @@ import sys
 import unittest
 from typing import cast, override
 
-from scripts.direct.verify_doc_test_support import VERIFY, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import VERIFY, PrivateVerifyDocFixture
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_marker import TEST_RUN_FOLDER_ENV
@@ -45,7 +45,7 @@ elif sys.argv[1] != "check":
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires the Linux admission fixture")
-class VerifyBuildPlacementTests(VerifyDocFixture):
+class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -64,7 +64,7 @@ class VerifyBuildPlacementTests(VerifyDocFixture):
         metadata = cast(dict[str, object], json.loads(env["TEST_METADATA"].replace(str(self.repo), str(checkout))))
         env["TEST_METADATA"] = json.dumps(metadata)
         flags = ["--attached"] if verb == "build" else []
-        return subprocess.run(["bash", str(VERIFY), verb, "alpha", *flags], cwd=checkout,
+        return subprocess.run(["bash", str(self.verify_script), verb, "alpha", *flags], cwd=checkout,
                               env=env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def cargo_events(self) -> list[tuple[str, Path, Path]]:

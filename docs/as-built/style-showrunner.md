@@ -506,8 +506,17 @@ It then replaces the phase or appends it under `## Phases`.
   Its change was not a pure move: `crates/tui_pane/src/backdrop/band.rs: a glob use`.
   On a ledger copy, widening those 17 paths let the gate pass in phase 60.
 
-  A renamed file must match the old file at `HEAD` with only approved rename edits.
-  Another finding on the old or new path removes this restriction.
+  The gate compares the renamed file with the file at `HEAD` after approved rename edits.
+  An approved extraction under `behavior-lives-in-its-most-cohesive-crate` can also change the same source.
+  The gate accepts the exact approved replacement and removal of simple imports that the replacement makes unused.
+  If the source remains, the worker must still rename it.
+  If both paths and both child module folders are absent, the gate checks the library import in the approved replacement.
+  The library must add all original definitions in its root or the module that directly exports the item.
+  The gate requires a readable Cargo manifest and the default library root at `src/lib.rs`.
+  The gate follows a literal `#[path]` and refuses an uncertain module path.
+  The gate compares Rust tokens, including imports, method bodies and inline tests.
+  It allows changes to comments, formatting, `pub(crate)` versus `pub`, and a leading `#[must_use]`.
+  The worker keeps both findings on the ticket.
   Failure reports `<new> (renamed from <old>: change is not only the rename)`.
   Each rename must be applied in the worktree.
   Failure reports `review: <id>: <before> -> <after> not applied in <path>`.
@@ -627,7 +636,10 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   The check reads the saved claims, ticket phase references and pending checkpoint publications.
   It scans the configured run roots and the runs that staff or the ledger name.
   It compares the directory lists before and after it reads the phase records.
-  A missing checkout in another run is skipped if the ledger does not name that run.
+  The ledger skips a missing phase checkout in another run if the ledger does not name that run.
+  For the merging unit's own run or a run the ledger names, the ledger checks the claim on the Berth board.
+  It skips the missing checkout if Berth reports a status other than active or outstanding.
+  An active or outstanding claim or an unreadable status keeps holder releases pending. The error names the phase record.
   The warning names the checkout and the phase record.
   A Berth board claim with a missing checkout is skipped with the same warning.
   A run whose recorded owner has no staff row is skipped with a warning that names the run and the phase record.

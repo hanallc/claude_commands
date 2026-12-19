@@ -2858,6 +2858,40 @@ print('two homes isolated; recorder lock retained; caller restored')
                             path.unlink()
                         (self.history_dir / "wait_attribution.jsonl").unlink()
 
+    def test_finish_external_wait_reads_once_when_the_file_is_unchanged(self) -> None:
+        wait_id = self.run_command("start-handoff-wait", "--production", "child", "--commit", "b" * 40,
+                                   "--owner-session", "parent", "--reason", "child tests", at=1020)
+        path = self.history_dir / "wait_attribution.jsonl"
+        read = progress_history._external_wait_events  # pyright: ignore[reportPrivateUsage]
+
+        with patch.object(progress_history, "_external_wait_events", wraps=read) as reader:
+            _ = self.run_command("finish-external-wait", "--wait-id", wait_id, at=1040)
+            reader.assert_called_once_with()
+        _ = self.run_command("finish-external-wait", "--wait-id", wait_id, at=1050)
+        _, finished = path.read_text().splitlines()
+        self.assertEqual(json.loads(finished)["wait_end"]["epoch"], 1040)
+
+    def test_finish_external_wait_reads_again_if_another_writer_finishes_first(self) -> None:
+        wait_id = self.run_command("start-handoff-wait", "--production", "child", "--commit", "b" * 40,
+                                   "--owner-session", "parent", "--reason", "child tests", at=1020)
+        path = self.history_dir / "wait_attribution.jsonl"
+        read = progress_history._external_wait_events  # pyright: ignore[reportPrivateUsage]
+
+        def concurrent_read() -> list[dict[str, object]]:
+            events = read()
+            if len(events) == 1:
+                with path.open("a") as output:
+                    _ = output.write(json.dumps(dict(events[0], event_type="wait_finished")) + "\n")
+            else:
+                with path.with_suffix(".lock").open() as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return events
+
+        with patch.object(progress_history, "_external_wait_events", side_effect=concurrent_read) as reader:
+            _ = self.run_command("finish-external-wait", "--wait-id", wait_id, at=1040)
+            self.assertEqual(reader.call_count, 2)
+        self.assertEqual(len(path.read_text().splitlines()), 2)
+
     def test_production_handoff_has_no_phase_attribution_or_phase_uncertainty(self) -> None:
         session = self.covered_wait_phase("handoff")
         wait_id = self.run_command("start-handoff-wait", "--production", "child-style", "--commit", "b" * 40,
@@ -3443,11 +3477,40 @@ print('two homes isolated; recorder lock retained; caller restored')
         commit = self.fixture_commit("shared checkpoint")
         voided = self.run_command("checkpoint", "--session-dir", str(first), "--phase", "6", "--commit", commit, at=1015)
         kept = self.run_command("checkpoint", "--session-dir", str(second), "--phase", "6", "--commit", commit, at=1016)
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            ambiguous = progress_history.resolve_checkpoint(commit, self.working_dir, "6")
+            assert isinstance(ambiguous, progress_history.UnresolvedWaitAttribution)
+            self.assertEqual(ambiguous.reason, f"checkpoint {commit} has 2 records and 2 valid phase matches")
+            self.assertCountEqual([item["run_id"] for item in ambiguous.candidates], [first.name, second.name])
         _ = self.run_command("void-checkpoint", "--session-dir", str(first), "--event-id", voided,
                              "--reason", "recorded in the wrong run", at=1020)
         with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
             events = progress_history.load_events({"checkpoint"})[0]
+            self.assertEqual(progress_history.resolve_checkpoint(commit, self.working_dir, "6"),
+                             progress_history.ResolvedCheckpointPhase(events[0]))
         self.assertEqual([(event["event_id"], event["run_id"]) for event in events], [(kept, second.name)])
+
+    def test_checkpoint_lookup_counts_unreadable_rows_with_unknown_or_selected_types(self) -> None:
+        session = self.covered_wait_phase("filtered-checkpoint")
+        commit = self.fixture_commit("filtered checkpoint")
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1015)
+        path = self.history_dir / "runs" / f"{session.name}.jsonl"
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            checkpoint = progress_history.load_events({"checkpoint"})[0][0]
+            expected = progress_history.ResolvedCheckpointPhase(checkpoint)
+            self.assertEqual(progress_history.resolve_checkpoint(commit, self.working_dir, "6"), expected)
+            with path.open("a") as output:
+                _ = output.write('{"event_type":"pass_started",\n')
+            self.assertEqual(progress_history.resolve_checkpoint(commit, self.working_dir, "6"), expected)
+            original = path.read_text()
+            for row in ('{"event_type":"checkpoint",', f'{{"checkpoint_commit":"{commit}","event_type":"check'):
+                with self.subTest(row=row):
+                    _ = path.write_text(original + row + "\n")
+                    refused = progress_history.resolve_checkpoint(commit, self.working_dir, "6")
+                    assert isinstance(refused, progress_history.UnresolvedWaitAttribution)
+                    reason = f"checkpoint {commit} has 1 records and 1 valid phase matches; 1 unreadable history rows"
+                    self.assertEqual(refused.reason, reason)
+                    self.assertEqual([item["checkpoint_commit"] for item in refused.candidates], [commit])
 
     def test_void_checkpoint_hides_the_wrong_checkpoint_from_every_reader(self) -> None:
         session = self.covered_wait_phase("void-checkpoint")

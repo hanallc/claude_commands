@@ -102,16 +102,23 @@ def statement_text(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
 def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]]:
     tree = ast.parse(source, filename=path)
     mac_file = Path(path).name in MAC_FILES
-    tree_parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents: dict[ast.AST, ast.AST] = {}
+    blocks: list[ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
+    pending: list[ast.AST] = [tree]
+    # Keep the breadth-first order of ast.walk so each owner supplies its aliases first.
+    for node in pending:
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            blocks.append(node)
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+            pending.append(child)
     scope_aliases: dict[ast.AST, dict[str, str]] = {}
-    for block in ast.walk(tree):
-        if not isinstance(block, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
+    for block in blocks:
         scope = "<module>" if isinstance(block, ast.Module) else block.name
         nodes = list(block_nodes(block))
-        parent = tree_parents.get(block)
+        parent = parents.get(block)
         while parent is not None and parent not in scope_aliases:
-            parent = tree_parents.get(parent)
+            parent = parents.get(parent)
         aliases = scope_aliases[parent].copy() if parent is not None else {}
         for node in nodes:
             if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
@@ -133,7 +140,6 @@ def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]
                 argv.add(name(target))
             if mac_ssh_process(value, argv, mac_file, aliases) or isinstance(value, ast.Name) and value.id in processes:
                 processes.add(name(target))
-        parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
         for node in nodes:
             if isinstance(node, ast.Attribute) and node.attr in STATUS_READS:
                 if name(node.value) not in processes and not mac_ssh_process(node.value, argv, mac_file, aliases):

@@ -747,6 +747,12 @@ class RefusedReservation:
     reason: str
 
 
+def crate_extraction(finding: HeldFinding) -> bool:
+    """Only the crate ownership rule can authorize a shared crate extraction."""
+    return (finding.kind == "restructure"
+            and base_rule(finding.rule) == "global:rust/behavior-lives-in-its-most-cohesive-crate.md")
+
+
 def ticket_file_renames(findings: Iterable[HeldFinding]) -> dict[str, tuple[FileRename, ...]] | RefusedReservation:
     """Read each finding's moves and require unique source and destination paths across the ticket."""
     plans: dict[str, tuple[FileRename, ...]] = {}
@@ -6420,7 +6426,7 @@ class Ledger:
                 except (OSError, ValueError) as error:
                     raise _HolderReleaseCheckRefused(f"ticket {ticket}: {error}") from error
                 checked.add(directory)
-            holders = phase_reservation.phase_claim_holders(checked, unit, self._reported_missing_holders)
+            holders = phase_reservation.phase_claim_holders(self.repo, checked, unit, self._reported_missing_holders)
             if self._has_berth_table("ticket_berth_claims"):
                 exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
                     "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "

@@ -523,6 +523,18 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "rate_limit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/stop_failure.py\"",
+            "async": true
+          }
+        ]
+      }
     ]
   },
   "statusLine": {
