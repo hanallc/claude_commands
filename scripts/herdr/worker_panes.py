@@ -2013,7 +2013,11 @@ def turn_end_command() -> list[str]:
 def _turn_end_arguments(kind: Literal["codex", "claude"]) -> list[str]:
     if kind == "codex":
         return []
-    hooks = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": shlex.join(turn_end_command()), "async": True}]}]}}
+    failure = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/stop_failure.py"'
+    hooks = {"hooks": {
+        "Stop": [{"hooks": [{"type": "command", "command": shlex.join(turn_end_command()), "async": True}]}],
+        "StopFailure": [{"matcher": "rate_limit", "hooks": [{"type": "command", "command": failure, "async": True}]}],
+    }}
     return ["--settings", json.dumps(hooks, separators=(",", ":"))]
 
 

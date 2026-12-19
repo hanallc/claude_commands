@@ -5,6 +5,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -16,6 +17,7 @@ from threading import Event
 from typing import cast, override
 from unittest.mock import ANY, patch
 
+from scripts.hooks import stop_failure
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import agent_notes_job as job
@@ -40,6 +42,35 @@ class JobTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(self.root),
             "XDG_STATE_HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True))
+
+    def test_rate_limit_starts_one_refusal_pass_while_the_job_lock_is_free(self) -> None:
+        def notify(error: str) -> None:
+            payload = json.dumps({"hook_event_name": "StopFailure", "error": error})
+            with patch.object(sys, "stdin", io.StringIO(payload)):
+                stop_failure.main()
+
+        def launch(command: list[str], **options: object) -> None:
+            self.assertEqual(command, [str(job.ROOT / "scripts/lib/py"), str(Path(job.__file__).resolve()),
+                                       "--refusals-if-idle"])
+            self.assertTrue(options["start_new_session"])
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            with patch.object(sys, "argv", command[1:]):
+                self.assertEqual(job.main(), 0)
+
+        def active(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
+            self.assertEqual(part, Part.REFUSALS)
+            self.assertEqual(run.call_count, 1)
+            notify("rate_limit")
+            return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
+
+        with (patch.object(subprocess, "Popen", side_effect=launch) as child,
+              patch.object(job, "run_part", side_effect=active) as run,
+              redirect_stdout(io.StringIO()) as output):
+            notify("authentication_failed")
+            child.assert_not_called()
+            notify("rate_limit")
+        run.assert_called_once_with(Part.REFUSALS, ANY, ANY)
+        self.assertIn("another pass is running", output.getvalue())
 
     def test_refusal_part_hands_moves_to_the_detached_batch_before_stopping(self) -> None:
         from scripts.accounts import refusal_watch, moves
