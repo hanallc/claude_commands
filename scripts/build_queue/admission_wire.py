@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 from stat import S_ISREG
+import sys
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold.shared_state_defaults import DEFAULT_ADMISSION_SOCKET as DEFAULT_ADMISSION_SOCKET
@@ -469,6 +470,16 @@ class MachinePinRequest(CallerCode):
     """
     request_id: str
     run: RunIdentity | NoRun = field(default=NO_RUN, kw_only=True)
+
+
+def parse_run_identity(value: str) -> RunIdentity | NoRun:
+    """Parse the run identity (BUILDLOG_RUN: pid and start time) at the client boundary."""
+    if sys.platform == "darwin":
+        return NO_RUN
+    pid, separator, start = value.partition(":")
+    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
+        return RunIdentity(int(pid), start)
+    return NO_RUN
 
 
 @dataclass(frozen=True)

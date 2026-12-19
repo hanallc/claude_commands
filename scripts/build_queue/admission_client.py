@@ -59,9 +59,11 @@ except FileNotFoundError:
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
+from scripts.build_queue.admission_wire import parse_run_identity as parse_run_identity
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
 from scripts.build_hold import owning_session
@@ -80,7 +82,7 @@ from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 ITEM_ENV = "BUILDLOG_ITEM"
 ITEM_SOURCE_ENV = "BUILDLOG_ITEM_SOURCE"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
-LOADED_ADMISSION_CODE_VERSION = os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code.admission_code_version()
+LOADED_ADMISSION_CODE_VERSION = admission_code.caller_code_version()
 
 class ClientClock(Protocol):
     def now(self) -> float: ...
@@ -1900,20 +1902,6 @@ def allow_machine(member: str, machine: str, until: float, words: str) -> wire.M
                       lambda waiting: None, report_refusal=False))
 
 
-def machine_pin() -> wire.MachinePin:
-    """Ask once which machine a producer pinned this caller's next run to (List 2602).
-
-    A queue that does not answer at once has no permission to give; the queue pins a permitted run's steps anyway.
-    """
-    try:
-        # The run key lets the queue skip a permission that found this run in line (L3152).
-        run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
-        reply = _query(wire.MachinePinRequest(uuid.uuid4().hex, run=run), wait_for_service=False)
-    except (OSError, wire.AdmissionUnavailable):
-        return wire.MachinePin("")
-    return reply if isinstance(reply, wire.MachinePin) else wire.MachinePin("")
-
-
 def permission_end(clock_time: str, now: datetime) -> datetime | None:
     """HH:MM today or YYYY-MM-DD HH:MM in the user's zone, or None when the text is not such a time."""
     day, _, time_of_day = clock_time.strip().rpartition(" ")
@@ -2373,16 +2361,6 @@ def save_wait_notice(path: Path, output: WaitOutput,
                                  output.elapsed_memory_seconds, output.last_provider_diagnostics,
                                  sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line)
     write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
-
-
-def parse_run_identity(value: str) -> wire.RunIdentity | wire.NoRun:
-    """Parse the run identity at the client boundary."""
-    if sys.platform == "darwin":
-        return wire.NO_RUN
-    pid, separator, start = value.partition(":")
-    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
-        return wire.RunIdentity(int(pid), start)
-    return wire.NO_RUN
 
 
 @dataclass(frozen=True)
