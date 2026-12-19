@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
@@ -87,25 +88,56 @@ class RestoredImportTests(unittest.TestCase):
     def test_uncertain_restore_skips_launch_imports(self) -> None:
         probe = """
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv.pop(1))
 from scripts.direct import assign, progress_history
+from scripts.production import staff
 
-args = assign.Arguments(role="review", resume_pass="saved")
-with (patch.object(assign, "require_live_director"),
-      patch.object(assign, "parse_arguments", return_value=args),
-      patch.object(progress_history, "restored_assignment", return_value=progress_history.UncertainDispatch("uncertain"))):
-    code = assign.main()
-for name in ("scripts.production.worker", "scripts.herdr.worker_panes"):
-    if name in sys.modules:
-        print(name)
-raise SystemExit(code)
+try:
+    with (patch.object(assign, "require_live_director"),
+          patch.object(assign, "recovery_options_allowed", return_value=True),
+          patch.object(progress_history.pass_recorder, "read_run_owner", return_value=None),
+          patch.object(staff, "authority_snapshot"),
+          patch.object(progress_history, "_recovery_worker", return_value=SimpleNamespace(parent=None)),
+          patch.object(staff, "assignment_delivery_evidence", return_value=None)):
+        raise SystemExit(assign.main())
+finally:
+    for name in ("scripts.production.worker", "scripts.herdr.worker_panes",
+                 "scripts.direct.phase_reservation", "scripts.worktree.worktree_records"):
+        if name in sys.modules:
+            print(name)
 """
-        result = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)], capture_output=True, text=True)
-        self.assertEqual(result.returncode, worker.ExitCode.UNCERTAIN, result.stderr)
-        self.assertEqual(result.stderr, "assign.sh: uncertain\n")
-        self.assertEqual(result.stdout, "")
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder).resolve()
+            instance = str(uuid4())
+            phase = {"id": "review", "instance_id": str(uuid4())}
+            prompt = run / "prompt.txt"
+            write_text_atomic(prompt, "Changed prompt")
+            line = f"Read the unchanged prompt file {json.dumps(str(prompt))}. "
+            command = [sys.executable, "-I", "-c", probe, str(ROOT), "--role", "review",
+                       "--session-dir", str(run), "--resume-pass", instance, "--dispatch-id", instance]
+            for delivery, code, reason in (
+                ("started", worker.ExitCode.UNCERTAIN, "The recorder cannot prove that the assignment is unsent"),
+                ("prepared", worker.ExitCode.REFUSED, "The restored assignment artifacts differ from the verified revision"),
+            ):
+                with self.subTest(delivery=delivery):
+                    record: dict[str, object] = {
+                        "instance_id": instance, "phase": phase, "status": "active", "kind": "review",
+                        "worker_id": str(uuid4()), "team_slot": "review", "prompt_file": str(prompt),
+                        "delivery": {"line": line, "completion_id": instance},
+                        "assignment_delivery_states": {instance: delivery},
+                        "assignment_recovery": {"completion_id": instance,
+                            "artifact_hashes": {str(prompt): hashlib.sha256(b"Original prompt").hexdigest()}},
+                    }
+                    write_text_atomic(pass_record.state_path(run), json.dumps({
+                        "run_id": "restore", "open_phases": [phase], "pass": {"review": record},
+                    }))
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertEqual(result.stderr, f"assign.sh: {reason}\n")
+                    self.assertEqual(result.stdout, "")
 
 
 @final
@@ -593,6 +625,7 @@ sys.setprofile(enter)
 import fcntl
 import os
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
