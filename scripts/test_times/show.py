@@ -320,17 +320,23 @@ def top_histories(connection: sqlite3.Connection, repo: Path, modules: set[tuple
 
 
 def showrunner_checkout(name: str) -> Path:
+    """Find the checkout of the showrunner that a staff ID or a name selects."""
     # Load staff and production documents only for a non-AWS module ranking.
     from scripts.production import session_staff, staff
+    from scripts.production.development_roles import base_kind
     from scripts.production.production_doc import Refusal
 
     try:
-        found = session_staff.MemberSources(()).member(session_staff.ShowrunnerMember(name), staff.snapshot())
+        record = staff.snapshot()
     except staff.StaffAbsent as error:
         raise ValueError(f"no staff record for showrunner {name!r}") from error
-    if isinstance(found, session_staff.NoSuchMember):
-        raise ValueError(f"showrunner {name!r} is missing from the staff record")
-    document = found.row.doc
+    row = record.by_id(staff.StaffId(name))
+    if row is None or row not in staff.active(record, row.kind) or base_kind(row.kind) != "showrunner":
+        found = session_staff.MemberSources(()).member(session_staff.ShowrunnerMember(name), record)
+        if isinstance(found, session_staff.NoSuchMember):
+            raise ValueError(f"showrunner {name!r} is missing from the staff record")
+        row = found.row
+    document = row.doc
     if isinstance(document, staff.DocUnfilled):
         raise ValueError(f"showrunner {name!r} has no production document in the staff record")
     try:

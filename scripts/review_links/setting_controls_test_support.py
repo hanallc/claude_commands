@@ -62,6 +62,8 @@ rate.lookback_minutes=60
 # whole: 1..
 rate.last_rise_reach_minutes=120
 # whole: 1..
+rate.restart_report_delay_minutes=5
+# whole: 1..
 usage_stale_minutes=10
 # range: 0..100
 next_move_percent=0

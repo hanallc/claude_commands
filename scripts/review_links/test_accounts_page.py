@@ -4432,6 +4432,33 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         read_moves.assert_called_once_with()
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
 
+    def test_rate_excludes_the_restart_cost_of_a_role_move(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\nrate.restart_report_delay_minutes=5\n")
+        start = AT - timedelta(minutes=38)
+        move_id = "a" * 32
+        path = accounts.roles_history_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"group": "units", "label": "claude4", "at": start.isoformat(),
+                                        "move_id": move_id}), encoding="utf-8")
+        duration = timedelta(minutes=4)
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoved(start + duration, duration, target="claude4"))
+        move = moves.MoveProgress(move_id, "units", "claude4", "", moves.MoveInitiator.HAND, start, (progress,))
+        stored = [run_out.Reading(start + timedelta(minutes=minute), 100 - left) for minute, left in
+                  ((0, 42), (2, 41), (5, 40), (7, 40), (9, 39), (19, 39), (29, 39), (31, 38))]
+        history = run_out.AccountReadingHistory({"claude4": stored}, {})
+        row = replace(status_row("claude4"), weekly_left_percent=38, read_at=AT, selected_roles=("units",),
+                      resets_at=AT + timedelta(days=1), running_since=start)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(run_out, "read_page_history", return_value=history):
+            arrivals = accounts.read_role_arrivals((move,), AT, account_config=conf.read("accounts"))
+            markup = accounts_page.board(reading, role_arrivals=arrivals)
+        self.assertIn(">2.1%</td>", markup.split('data-account-row="claude4"', 1)[1].split("</tr>", 1)[0])
+
+        _ = write_config_fixture(conf.path("accounts"), "rate.restart_report_delay_minutes=12\n")
+        arrivals = accounts.read_role_arrivals((move,), AT, account_config=conf.read("accounts"))
+        self.assertEqual(arrivals[0].restart_until, start + duration + timedelta(minutes=12))
+
     def test_rate_excludes_the_december_16_pair_across_a_departure(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         now = datetime.fromisoformat("2026-12-16T06:15:05.942237+00:00")
@@ -4447,7 +4474,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             self._write_rate_role_selections(("units", "claude1", before - timedelta(minutes=1)),
                                              ("units", "claude2", departure),
                                              ("units", "claude3", departure + timedelta(minutes=1)))
-            arrivals = accounts.read_role_arrivals((), now)
+            arrivals = accounts.read_role_arrivals((), now, account_config=conf.read("accounts"))
             markup = accounts_page.board(reading, role_arrivals=arrivals)
         self.assertNotIn(">37.7%</td>", markup)
         self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)

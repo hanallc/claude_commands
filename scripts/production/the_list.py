@@ -11476,12 +11476,24 @@ def main(argv: list[str] | None = None) -> int:
                 _open(current)
             elif uses_shown_id:
                 _require_open_for_shown_unlink(current)
+            from scripts.production import change_routing
             from scripts.review_links import review_items, review_link
 
-            needs_read = uses_shown_id or (name == "link" and any(selection.value not in current.reviews
-                                                                 for selection in selections))
-            known = ({item.key: item for item in review_items.read(review_link.review_root(), members=record)}
-                     if needs_read else {})
+            known: dict[str, review_items.ReviewItem] = {}
+            previous = change_routing.unrouted_alert_policy
+            change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+            try:
+                if uses_shown_id:
+                    # A shown ID can match several keys. Reuse this scan for mixed selections.
+                    known = {item.key: item for item in review_items.read(review_link.review_root(), members=record)}
+                elif name == "link":
+                    for selection in selections:
+                        key = selection.value
+                        if key not in current.reviews and key not in known:
+                            matches = review_items.records_by_key(review_link.review_root(), key, record)
+                            known.update((item.key, item) for item in matches)
+            finally:
+                change_routing.set_unrouted_alert_policy(previous)
             resolved: list[str] = []
             for selection in selections:
                 if isinstance(selection, ReviewByKey):
