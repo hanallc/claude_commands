@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from io import BytesIO
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
+import unicodedata
 import unittest
 
 from scripts.lib.source_scan_test_support import module_nodes, parse_module, repository_scan
@@ -131,10 +133,13 @@ def file_launches(path: Path, relative: str) -> list[tuple[LaunchSite, int]]:
     source = path.read_bytes()
     # Parse every file so a syntax error still fails the test.
     tree = parse_module(source, str(path))
-    # A coding declaration or Unicode identifier can change the spelling of a name.
-    if source.isascii() and b"coding" not in source and not any(
-            word in source for word in (b"fork", b"setsid", b"process_group", b"start_new_session")):
-        return []
+    # Only the first two lines can declare a different source encoding.
+    lines = BytesIO(source)
+    if b"coding" not in lines.readline() + lines.readline():
+        # Python normalizes identifiers before it builds the syntax tree.
+        text = unicodedata.normalize("NFKC", source.decode("utf-8"))
+        if not any(word in text for word in ("fork", "setsid", "process_group", "start_new_session")):
+            return []
     return bare_launches(relative, tree)
 
 
@@ -146,12 +151,15 @@ class LaunchScannerTests(unittest.TestCase):
                 ("from os import fork as start; start()", "os.fork"),
                 ("import os as system; system.setsid()", "os.setsid"),
                 ("os.ｆｏｒｋ()", "os.fork"),
+                ("launch(ｐrocess_group=0)", "launch"),
                 ("launch(process_group=0)", "launch"),
                 ("launch(start_new_session=True)", "launch"),
             ):
                 with self.subTest(call=call):
                     _ = path.write_text(call, encoding="utf-8")
                     self.assertEqual(file_launches(path, path.name), [(LaunchSite(path.name, "<module>", expected), 1)])
+            _ = path.write_bytes(b"#!/usr/bin/python\n# coding: utf-7\nos.+AGY-ork()")
+            self.assertEqual(file_launches(path, path.name), [(LaunchSite(path.name, "<module>", "os.fork"), 3)])
             _ = path.write_text("pass", encoding="utf-8")
             self.assertEqual(file_launches(path, path.name), [])
             _ = path.write_text("if", encoding="utf-8")
