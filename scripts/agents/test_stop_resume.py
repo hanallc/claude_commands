@@ -34,7 +34,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import parse_qs
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -2415,12 +2415,13 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(result, stop_resume.ResumeFailed("019b3a40-4250-7000-8000-000000000102", "never started"))
         stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "start_seconds"), 20.0,
                                      "resume of session 019b3a40-4250-7000-8000-000000000102: never started")
-        self.assertEqual(self.start.call_count, 1)
+        self.assertEqual(self.start.call_args_list, [
+            call("pane", "send-keys", "w1:p2", "ctrl+g"),
+            call("pane", "run", "w1:p2", ANY),
+        ])
         self.assertEqual(self.clock.elapsed, 20.0)
         _, script = shlex.split(cast(str, self.start.call_args.args[3]))
         Path(script).unlink()
-        self.assertEqual({invocation.args[2] for invocation in self.start.call_args_list}, {"w1:p2"})
-
 
     def test_batch_without_a_tab_reaches_the_shared_restore(self) -> None:
         up = stop_resume.ClaudeUp("saved", "new-pane", "claude4")
@@ -3558,6 +3559,7 @@ class StopResumeTests(unittest.TestCase):
         self.addCleanup(self.signal_guard.stop)
         _ = self.enterContext(patch.object(stop_resume, "Event", self.wait))
         cast(Mock, cast(Mock, self.wait.return_value).wait).side_effect = self.advance
+        _ = self.enterContext(patch.object(self.client, "read", return_value="fixture% "))
         _ = self.enterContext(patch.object(self.client, "run", self.pane_run))
         _ = self.enterContext(patch.object(self.client, "run_in_pane", self.run_in_pane))
         _ = self.enterContext(patch.object(self.client, "result", self.pane_result))
@@ -3618,6 +3620,9 @@ class StopResumeTests(unittest.TestCase):
         return reply
 
     def pane_run(self, *arguments: str) -> str:
+        if arguments[:2] == ("pane", "send-keys"):
+            self.assertEqual(arguments[3:], ("ctrl+g",))
+            return ""
         if arguments == ("session", "list", "--json"):
             return json.dumps({"sessions": [{"name": self.client.session, "running": True, "default": False,
                 "session_dir": str(self.root), "socket_path": str(self.root / "herdr.sock")}]})
