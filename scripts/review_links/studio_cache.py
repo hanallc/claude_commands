@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.production import record_store
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import settings_page, studio_page
+from scripts.review_links import record_table, settings_page, studio_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -474,12 +474,14 @@ class StudioDelta:
 
 class StudioDeltaPayload(TypedDict):
     base: str
+    sameShell: bool
     shell: str
     rows: str
     removed: tuple[str, ...]
     order: NotRequired[tuple[tuple[str, int], ...]]
 
 
+_REFRESH_FACTS = re.compile(r' data-(?:studio-etag|row-search-version|read-at|render-seconds|render-median|render-count)="[^"]*"')
 _ROW_START = re.compile(rb'<tbody data-list-item data-key="([^"]+)"[^>]*>')
 _ROW_END = b'</tbody>'
 _ROW_ORDER = re.compile(rb' data-order="(\d+)"')
@@ -533,6 +535,81 @@ def _list_markup(body: bytes) -> StudioListMarkup | NoStudioDelta:
     return StudioListMarkup((body[start:first] + body[last:end]).decode(), rows)
 
 
+_ROW_TITLE = re.compile(rb'<td data-label="Item">.*?<strong>([^<]*)</strong>', re.DOTALL)
+_ROW_FIELD = re.compile(rb' data-([a-z-]+)="([^"]*)"')
+
+
+@cache
+def _dataset_name(name: bytes) -> str:
+    first, *rest = name.decode().split("-")
+    return first + "".join(part.capitalize() for part in rest)
+
+
+@dataclass(frozen=True)
+class StudioScreen:
+    first: int
+    end: int
+    visible: tuple[tuple[int, int], ...]
+    deferred: tuple[tuple[int, int], ...]
+    index: bytes
+
+    def document(self, body: bytes) -> bytes:
+        rows = b"".join(body[start:stop] for start, stop in self.visible)
+        return (body[:self.first] + rows + b'</table><script type="application/json" data-studio-index>'
+                + self.index + b'</script>' + body[self.end + len(b'</table>'):])
+
+
+def _column(values: list[object]) -> list[object]:
+    """Send a value once when all rows share it."""
+    return values[:1] if values.count(values[0]) == len(values) else values
+
+
+def _row_index(rows: list[dict[str, str]]) -> bytes:
+    """Keep the filter and sort values in columns. Omit signed requests and card details."""
+    sorts = [cast(list[object], json.loads(row.pop("sortValues"))) for row in rows]
+    if all(row["key"].endswith("/L" + row["number"]) for row in rows):
+        for row in rows:
+            row["keeper"] = row.pop("key").rsplit("/", 1)[0]
+    fields = dict.fromkeys(name for row in rows for name in row)
+    columns = {name: _column([row.get(name) for row in rows]) for name in fields}
+    order = [_column(list(column)) for column in zip(*sorts, strict=True)]
+    index = json.dumps((len(rows), columns, order), ensure_ascii=False, separators=(',', ':')).encode()
+    return index.replace(b'<', b'\\u003c')
+
+
+def _screen(body: bytes, limit: int) -> StudioScreen | NoStudioDelta:
+    """Keep the filter and sort values for rows below the first screen."""
+    table = body.find(studio_page.LIST_TABLE_START.encode())
+    header = body.find(b'</thead>', table)
+    end = body.find(b'</table>', header)
+    if min(table, header, end) < 0:
+        return NoStudioDelta.ROWS_UNAVAILABLE
+    cursor = header + len(b'</thead>')
+    visible: list[tuple[int, int]] = []
+    deferred: list[tuple[int, int]] = []
+    rows: list[dict[str, str]] = []
+    while cursor < end:
+        start = _ROW_START.match(body, cursor, end)
+        if start is None or (close := body.find(_ROW_END, start.end(), end)) < 0:
+            return NoStudioDelta.ROWS_UNAVAILABLE
+        span = (cursor, close + len(_ROW_END))
+        # The Closed loader owns the other Closed rows. Keep an explicit Closed target with the page.
+        if b' data-state="Closed"' in start[0] or (len(visible) < limit and not start[0].endswith(b' hidden>')):
+            visible.append(span)
+        else:
+            deferred.append(span)
+            rows.append({_dataset_name(match[1]): html.unescape(match[2].decode())
+                         for match in _ROW_FIELD.finditer(start[0])
+                         if match[1] not in (b'title-request', b'title-token', b'list-card-version',
+                                             b'detail-revision', b'list-prose-version')})
+            if title := _ROW_TITLE.search(body, start.end(), close):
+                rows[-1]["displayTitle"] = html.unescape(title[1].decode())
+        cursor = close + len(_ROW_END)
+    if not deferred or len(visible) + len(deferred) <= limit:
+        return NoStudioDelta.ROWS_UNAVAILABLE
+    return StudioScreen(header + len(b'</thead>'), end, tuple(visible), tuple(deferred), _row_index(rows))
+
+
 @dataclass(frozen=True)
 class StudioPage:
     body: bytes
@@ -543,6 +620,7 @@ class StudioPage:
     rendered_at: float
     render_seconds: float
     previous: PreviousStudioRender | NoPreviousStudioRender
+    screen: StudioScreen | NoStudioDelta = NoStudioDelta.ROWS_UNAVAILABLE
 
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
         return self.inputs.same(inputs) and all(stamp(path) == saved for path, saved in self.stamps.items())
@@ -558,6 +636,7 @@ class StudioPage:
         changed = (row.markup for key, row in current.rows.items()
                    if key not in previous.rows or row.content() != previous.rows[key].content())
         payload: StudioDeltaPayload = {
+            "sameShell": _REFRESH_FACTS.sub("", current.shell) == _REFRESH_FACTS.sub("", previous.shell),
             "base": self.previous.etag, "shell": current.shell, "rows": b''.join(changed).decode(),
             "removed": tuple(key for key in previous.rows if key not in current.rows),
         }
@@ -581,6 +660,7 @@ class _QuerySlot:
             return 0
         previous = self.page.previous
         return (len(self.page.body) + len(self.page.gzip_body)
+                + (len(self.page.screen.index) if isinstance(self.page.screen, StudioScreen) else 0)
                 + (len(previous.body) if isinstance(previous, PreviousStudioRender) else 0)
                 + (len(self.delta.body) + len(self.delta.gzip_body) if self.delta is not None else 0))
 
@@ -836,8 +916,10 @@ class StudioPageCache:
             kept = slot.page
             previous = (PreviousStudioRender(kept.etag, kept.body) if kept is not None
                         else NoPreviousStudioRender.FIRST_RENDER)
+            # A navigation has no measured viewport yet. Use the table's minimum window.
+            screen = _screen(body, record_table.MIN_WINDOW_ROWS)
             page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag, inputs, stamps,
-                              started, time.monotonic() - started, previous)
+                              started, time.monotonic() - started, previous, screen)
             if self.report is not None:
                 cpu_seconds = time.thread_time() - cpu
                 with self._lock:
