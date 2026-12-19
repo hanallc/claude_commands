@@ -747,6 +747,12 @@ class RefusedReservation:
     reason: str
 
 
+def crate_extraction(finding: HeldFinding) -> bool:
+    """Only the crate ownership rule can authorize a shared crate extraction."""
+    return (finding.kind == "restructure"
+            and base_rule(finding.rule) == "global:rust/behavior-lives-in-its-most-cohesive-crate.md")
+
+
 def ticket_file_renames(findings: Iterable[HeldFinding]) -> dict[str, tuple[FileRename, ...]] | RefusedReservation:
     """Read each finding's moves and require unique source and destination paths across the ticket."""
     plans: dict[str, tuple[FileRename, ...]] = {}
