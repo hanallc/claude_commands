@@ -4503,7 +4503,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 with admission.serving():
                     with admission.loop_turn():
                         server._start_mac_berth_install(  # pyright: ignore[reportPrivateUsage]
-                            eligibility.probe_settings(conf.read(settings)))
+                            eligibility.probe_settings(conf.read(settings)), claude_head="fixture")
                         install = server.mac_berth_install
                         assert install is not None
                     install.thread.join(test_hang_guard.TEST_HANG_GUARD_SECS)
@@ -4523,21 +4523,25 @@ class LocalHoldPlacementTests(unittest.TestCase):
     def test_a_failed_mac_install_alerts_once_and_starts_again_only_after_a_change(self) -> None:
         # Before, each Mac probe (about 2 min) started the same failing install, and no alert went out.
         # Now a failed install alerts once for each failure text. The next install waits for a new cargo-liner
-        # or ~/.claude main commit, a Mac return or a service start.
+        # main commit, a new ~/.claude commit on the Mac, a Mac return or a service start.
         from scripts.mac_test import offload
 
         failure = "cargo-berth install failed during installed hook check: the new engine stays installed"
-        inputs = service.MacBerthInputs("cargo-liner-1", "claude-1")
+        cargo_liner = "cargo-liner-1"
 
-        def current_inputs(_root: Path) -> service.MacBerthInputs:
-            return inputs
+        def current_inputs(claude_head: str) -> service.MacBerthInputs:
+            return service.MacBerthInputs(cargo_liner, claude_head)
+
+        def mac_answers(claude_head: str) -> None:
+            fixture.probe.reply(offload.CommandOutput(
+                0, f"free_gib=1000\nhost=fixture-mac\nclaude_head={claude_head}\nrc=0\n", ""))
 
         with self.mac_backoff_fixture(backoff=False) as fixture, \
                 mock.patch.object(switch, "allowed", return_value=True), \
                 mock.patch.object(service, "_mac_berth_inputs", side_effect=current_inputs), \
                 mock.patch.object(offload, "refresh_cargo_berth", return_value=failure) as install:
             server = fixture.admission.server
-            fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
+            mac_answers("claude-1")
             server._mark_mac_berth_return("unreachable")  # pyright: ignore[reportPrivateUsage]
 
             def probe() -> None:
@@ -4558,11 +4562,15 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 held = server.mac_berth_return
                 assert held is not None
                 self.assertEqual(held.reason, f"{service.MAC_BERTH_INSTALL_FAILED}: {failure}")
-                inputs = service.MacBerthInputs("cargo-liner-2", "claude-1")
+                cargo_liner = "cargo-liner-2"
                 probe()
                 probe()
                 self.assertEqual(install.call_count, 2)
-                inputs = service.MacBerthInputs("cargo-liner-2", "claude-2")
+                # The fix is on natedev main, but the Mac copy lags: the Mac still answers claude-1, so no install.
+                probe()
+                self.assertEqual(install.call_count, 2)
+                # The Mac copy catches up: the next probe installs once.
+                mac_answers("claude-2")
                 probe()
                 probe()
                 self.assertEqual(install.call_count, 3)
@@ -4573,23 +4581,24 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 self.assertEqual({call.kwargs["once_key"] for call in alert.call_args_list},
                                  {f"mac-berth-install-failed:{failure}"})
 
-    def test_mac_install_inputs_read_the_local_main_refs(self) -> None:
+    def test_mac_install_inputs_pair_the_mac_claude_commit_with_cargo_liner_main(self) -> None:
         def git(repository: Path, *arguments: str) -> str:
             return subprocess.check_output(["git", "-C", str(repository), "-c", "user.name=fixture",
-                                            "-c", "user.email=fixture@example.invalid", *arguments], text=True).strip()
+                                            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                                            "-c", "core.hooksPath=/dev/null", *arguments], text=True).strip()
 
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
-            liner, claude = home / "rust" / "cargo-liner", home / "claude"
-            for repository in (liner, claude):
-                repository.mkdir(parents=True)
-                _ = git(repository, "init", "-q", "-b", "main")
-                _ = git(repository, "commit", "-q", "--allow-empty", "-m", "fixture")
+            liner = home / "rust" / "cargo-liner"
+            liner.mkdir(parents=True)
+            _ = git(liner, "init", "-q", "-b", "main")
+            _ = git(liner, "commit", "-q", "--allow-empty", "-m", "fixture")
             _ = git(liner, "update-ref", "refs/remotes/origin/main", "HEAD")
             with mock.patch.object(Path, "home", return_value=home):
-                self.assertEqual(service._mac_berth_inputs(claude),  # pyright: ignore[reportPrivateUsage]
-                                 service.MacBerthInputs(git(liner, "rev-parse", "HEAD"), git(claude, "rev-parse", "HEAD")))
-                self.assertEqual(service._mac_berth_inputs(home / "absent").claude,  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(service._mac_berth_inputs("mac-head"),  # pyright: ignore[reportPrivateUsage]
+                                 service.MacBerthInputs(git(liner, "rev-parse", "HEAD"), "mac-head"))
+            with mock.patch.object(Path, "home", return_value=home / "absent"):
+                self.assertEqual(service._mac_berth_inputs("mac-head").cargo_liner,  # pyright: ignore[reportPrivateUsage]
                                  "unavailable")
 
     def test_refused_mac_install_retries_on_the_next_probe_without_holding_natedev(self) -> None:

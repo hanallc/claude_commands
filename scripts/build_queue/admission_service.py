@@ -1913,17 +1913,19 @@ class MacBerthInputs:
     claude: str
 
 
-def _mac_berth_inputs(claude_root: Path) -> MacBerthInputs:
-    """Read the local main refs; a cargo-liner merge pushes from natedev, so its origin/main ref is current."""
-    def revision(repository: Path, ref: str) -> str:
-        try:
-            return subprocess.check_output(["git", "-C", str(repository), "rev-parse", "--verify", "--quiet", ref],
-                                           stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
-        except (OSError, subprocess.SubprocessError):
-            return "unavailable"
+def _mac_berth_inputs(claude_head: str) -> MacBerthInputs:
+    """Pair the Mac's ~/.claude commit from the probe with cargo-liner main.
 
-    return MacBerthInputs(revision(Path.home() / "rust" / "cargo-liner", "refs/remotes/origin/main"),
-                          revision(claude_root, "refs/heads/main"))
+    install.sh runs from the Mac's ~/.claude copy, which can lag natedev main, so the Mac commit is the input.
+    A cargo-liner merge pushes from natedev, so the origin/main ref of natedev is current; the install fetches it on the Mac.
+    """
+    try:
+        cargo_liner = subprocess.check_output(
+            ["git", "-C", str(Path.home() / "rust" / "cargo-liner"), "rev-parse", "--verify", "--quiet",
+             "refs/remotes/origin/main"], stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+    except (OSError, subprocess.SubprocessError):
+        cargo_liner = "unavailable"
+    return MacBerthInputs(cargo_liner, claude_head)
 
 
 @dataclass(frozen=True)
@@ -7268,7 +7270,7 @@ class AdmissionServer:
         self.mac_berth_return = MacBerthReturn(reason)
         self._save_mac_berth_return(reason)
 
-    def _start_mac_berth_install(self, _settings: eligibility.SshProbeSettings) -> None:
+    def _start_mac_berth_install(self, _settings: eligibility.SshProbeSettings, *, claude_head: str) -> None:
         """Start the install after a probe confirms the Mac can answer."""
         from scripts.mac_test import offload
 
@@ -7276,7 +7278,7 @@ class AdmissionServer:
             pending = self.mac_berth_return
             if pending is None or self.mac_berth_install is not None or self.closed:
                 return
-            inputs = _mac_berth_inputs(self.source_root)
+            inputs = _mac_berth_inputs(claude_head)
             if self.mac_berth_stopped_inputs == inputs:
                 return
             self.mac_berth_stopped_inputs = None
@@ -7333,7 +7335,8 @@ class AdmissionServer:
             detail = " ".join(failure.split())
             _ = self.settlement_alert_send.send_build_queue_alert(
                 f"Build queue: the cargo-berth install failed on the Mac, so Mac work waits.\nFailure: {detail}\n"
-                + "The next install starts after a new cargo-liner or ~/.claude main commit, a Mac return or a queue service reload.",
+                + "The next install starts after a new cargo-liner main commit, a new ~/.claude commit on the Mac,"
+                + " a Mac return or a queue service reload.",
                 once_key=f"mac-berth-install-failed:{detail}")
 
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest, *,
@@ -7497,7 +7500,7 @@ class AdmissionServer:
                 self._write_probe_backoff(name, configuration, retry=not recover)
                 return _MacHostExcluded("unreachable")
             if name == "mac" and enabled:
-                self._start_mac_berth_install(settings)
+                self._start_mac_berth_install(settings, claude_head=probe.claude_head)
             return probe
         finally:
             if recover:

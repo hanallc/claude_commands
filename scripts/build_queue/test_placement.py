@@ -5389,7 +5389,7 @@ class PlacementTests(unittest.TestCase):
             with mock.patch.object(offload, "refresh_cargo_berth", return_value=""):
                 with mock.patch.object(threading.Thread, "start", autospec=True):
                     fixture.server._start_mac_berth_install(  # pyright: ignore[reportPrivateUsage]
-                        eligibility.probe_settings(conf.read(settings)))
+                        eligibility.probe_settings(conf.read(settings)), claude_head="fixture")
                     installing = fixture.server.mac_berth_install
                     assert installing is not None
                 installing.thread.run()
