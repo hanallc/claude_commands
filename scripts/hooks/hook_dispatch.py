@@ -608,7 +608,11 @@ def codex_start(fields: dict[str, object]) -> DispatchResult:
     if (fields.get("hook_event_name") != "SessionStart" or not isinstance(session, str) or not session
             or fields.get("source") not in ("startup", "resume", "clear", "compact")):
         return DispatchResult(0, "", "")
-    return _run_hooks("session_start", CODEX_START, json.dumps({**fields, "native_family": "codex"}))
+    modules = ["scripts.production.staff", "scripts.agents.worker_lifecycle"]
+    if fields["source"] in ("compact", "resume"):
+        modules.extend(("scripts.message.sessions", "scripts.lib.unit_runs"))
+    payload = json.dumps({**fields, "native_family": "codex"})
+    return _preloaded_dispatch("session_start", CODEX_START, payload, modules)
 
 
 def codex_role_prompt(fields: dict[str, object]) -> None:
