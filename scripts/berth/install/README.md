@@ -48,7 +48,10 @@ The command builds `cargo-berth`, installs it in
 `${CARGO_HOME:-$HOME/.cargo}/bin`, and restores the preceding engine if
 publication fails.
 
-After an install, run `cd ~/.claude/scripts && python3 -m unittest berth.tests.check_installed_hooks`.
+As its last step, the command runs the installed-hook check, `berth.tests.check_installed_hooks` (4 tests).
+The output shows each failed test.
+A failed check makes the command exit 1. The new engine stays installed.
+To run the check alone, run `cd ~/.claude/scripts && ./lib/py -m unittest berth.tests.check_installed_hooks`.
 
 ## Registration
 
