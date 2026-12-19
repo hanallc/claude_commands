@@ -34,8 +34,8 @@ CONFIG = SCRIPT.parents[2] / "config/detached_runs.conf"
 
 
 
-FAKE_SEND = """from scripts.message import send
-send.send = lambda options: send.Result("failed", "private fixture")
+FAKE_SEND = """from scripts.message import review_hold
+review_hold.request_kept_delivery = lambda identity: None
 """
 
 
@@ -229,7 +229,7 @@ sleep() { exit 2; }
                     self.assertFalse([name for name in programs if "python" in name.lower()], programs)
                     print(f"waiter peak Pss + swap: {peak} KiB")
 
-                self.wait_for_finishes([path], lambda: bool(detached_run_record.read_detached_record(path).get("delivery")))
+                self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"] == "finished")
                 record = detached_run_record.read_detached_record(path)
                 self.assertEqual((record["status"], record.get("exit_code")), ("finished", 23))
                 self.assertNotIn("delivered_at", record)
@@ -475,8 +475,8 @@ wait
                     # Measure the real start. Only the finish process uses the sender fixture.
                     entry = private_waiter(root / "scripts", f"""
 if sys.argv[1] == 'finish':
-    from scripts.message import send
-    send.send = lambda options: send.Result("failed", "private fixture")
+    from scripts.message import review_hold
+    review_hold.request_kept_delivery = lambda identity: None
 with open({str(SCRIPT)!r}) as source:
     exec(compile(source.read(), __file__, "exec"))
 """).with_name("detached_runs.py")

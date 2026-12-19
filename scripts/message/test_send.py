@@ -4078,6 +4078,54 @@ class SendTests(SendFixture):
         self.assertEqual(result.outcome, "kept")
         start.assert_called_once()
 
+    def test_two_refusals_do_not_block_a_kept_group_or_start_an_immediate_retry(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_copy_limit=3")
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        at = send.now()
+        for text in ("First report.", "Second report."):
+            send.enqueue(send.Message(owner, "fixture", "", text, None), "busy", at,
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+        keys = [send.kept_attempt_key(item) for item in self.kept_entries(member)]
+        retries: dict[staff.StaffId, float] = {}
+        refusal = send.RefusedRelayRequest("refused", "claude1 has no credit")
+        with (mock.patch.object(send, "now", return_value=at) as clock, redirect_stderr(io.StringIO()),
+              mock.patch.object(send, "relay", return_value=refusal) as relay):
+            for attempt in (1, 2):
+                send.release_kept(member.id, retries)
+                send.release_kept(member.id, retries)
+                self.assertEqual(relay.call_count, attempt)
+                self.assertEqual(send.delivery_copies(keys, owner), 0)
+                self.assertGreater(retries[member.id], at.timestamp())
+                at = datetime.fromtimestamp(retries[member.id], timezone.utc)
+                clock.return_value = at
+        with mock.patch.object(send, "now", return_value=at):
+            send.release_kept(member.id, retries)
+        self.assertEqual(retries, {})
+        self.assertEqual(self.kept_entries(member), [])
+        delivered, = self.relayed
+        self.assertIn("First report.", delivered.text)
+        self.assertIn("Second report.", delivered.text)
+
+    def test_a_kept_group_stops_after_three_unconfirmed_submissions(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        for text in ("First report.", "Second report."):
+            send.enqueue(send.Message(owner, "fixture", "", text, None), "busy", send.now(),
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual([send.deliver_kept(member.id) for _ in range(4)], [3, 3, 0, 0])
+        self.assertEqual(len(self.relayed), 3)
+        rows = self.kept_entries(member)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row.get("delivered_unconfirmed") for row in rows))
+
     def test_ten_busy_timer_releases_cost_no_copies(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15")
         self.session("recipient", "Recipient")

@@ -2685,15 +2685,16 @@ def guard_worker_park(run: Path, run_ids: tuple[str, ...]) -> Generator[bool]:
 def confirm_worker_park(run: Path, worker: staff.StaffRow, passed: dict[str, object]) -> None:
     """Save the confirmed close for each pending run under the worker lock."""
     runs = run / DETACHED_RUNS_DIR
+    # A stop can save the result while the worker still holds the lock to park.
     for saved in _registered_runs(runs, worker.id):
-        if (saved.get("worker_park_confirmed") or saved["status"] == "finished"
+        if (saved.get("worker_park_confirmed") or (saved["status"] == "finished" and not _cancels_pass(saved))
                 or result_pass_ownership(saved, worker, run, passed) is not ResultPassOwnership.CURRENT):
             continue
         path = runs / f"{saved['run_id']}.json"
         with record_lock(path):
             record = _read_record_if_present(path)
             if (record is None or record["run_id"] != saved["run_id"] or record.get("worker_park_confirmed")
-                    or record["status"] == "finished"
+                    or (record["status"] == "finished" and not _cancels_pass(record))
                     or result_pass_ownership(record, worker, run, passed) is not ResultPassOwnership.CURRENT):
                 continue
             record["worker_park_confirmed"] = True

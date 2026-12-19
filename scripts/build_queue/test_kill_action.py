@@ -50,7 +50,7 @@ from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
-from scripts.message import send, send_budget
+from scripts.message import review_hold, send, send_budget
 from scripts.production import staff
 
 
@@ -77,17 +77,26 @@ class KillActionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(process_stop, "CGROUP_ROOT", self.root / "cgroups"))
         # Each test owns its message state and sends nothing, so no test reads the machine's message state.
         _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
+        _ = self.enterContext(patch.object(review_hold, "request_kept_delivery"))
         _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
         _ = self.enterContext(patch.object(send, "send", return_value=send.Result("sent", "fixture delivery")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
         # The test run source reads the machine's live queue; a test that needs it patches it again.
         _ = self.enterContext(patch.object(kill_action, "live_gate_targets", return_value={}))
 
+    def assert_queued_result(self, path: Path) -> None:
+        record = worker_lifecycle.read_json_object(path)
+        mailbox = send.queue_path(send.staff_queue_key(staff.StaffId(str(record["staff_id"]))))
+        entry, = send.read_queue(mailbox)
+        self.assertEqual(entry["key"], "detached-run:" + path.stem)
+        self.assertIn(f"exit {record['exit_code']}", entry["text"])
+
     def launch_record(self, caller: detached_runs.Caller, command: list[str],
                       launch_supervisor: Callable[[list[str], IO[bytes]], object]) -> Path:
         runs = self.root / detached_runs.DETACHED_RUNS_DIR
         before = set(runs.glob("*.json"))
         _ = write_config_fixture(self.root / "detached_runs.conf")
+        _ = write_config_fixture(self.root / "send.conf")
         popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def launch(argv: list[str], **options: object) -> object:
@@ -1868,6 +1877,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         events = process_stop.CGROUP_ROOT / member_scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 0\n")
         install_aws_fixture_settings(self.root)
+        _ = write_config_fixture(self.root / "send.conf")
         _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         folder = self.root / ("a" * 32)
@@ -2099,12 +2109,12 @@ from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.lib import process_stop
 
-from scripts.message import send
+from scripts.message import review_hold, send
 
 with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent / "cgroups"),
       patch.object(detached_runs, "_complete_stopped_run"),
-      patch.object(send, "delivery_timeout", return_value=1.0),
-      patch.object(send, "send", return_value=send.Result("sent", "fixture"))):
+      patch.object(send, "STATE", Path(sys.argv[2]).parent.parent / "message"),
+      patch.object(review_hold, "request_kept_delivery")):
     status = detached_runs.main(sys.argv[1:])
     sys.exit(detached_runs.FINISH_FAILED if sys.argv[1] == "finish" and status == 1 else status)
 """
@@ -2190,7 +2200,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(supervisor.wait(TEST_HANG_GUARD_SECS), 0, path.with_suffix(".log").read_text())
             record = worker_lifecycle.read_json_object(path)
             self.assertEqual((record["status"], record["exit_code"]), ("finished", 128 + signal.SIGTERM))
-            self.assertEqual(record["delivery"], "sent: fixture")
+            self.assert_queued_result(path)
             result = self.resume(expect_recovery=not finish_during_stop)
             if finish_during_stop:
                 self.assertEqual(result, outcome)
@@ -2355,7 +2365,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(record["hold_stop_requests"], [hold_request])
             self.assertNotIn("pending_hold_stop_requests", record)
             self.assertIn("finished_at", record)
-            self.assertEqual(record["delivery"], "sent: fixture delivery")
+            self.assert_queued_result(path)
 
         complete.assert_called_once()
         send.assert_called_once()

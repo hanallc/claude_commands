@@ -57,7 +57,7 @@ from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
-from scripts.message import send, sessions
+from scripts.message import review_hold, send, sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
 
@@ -632,14 +632,13 @@ class WorkerCommandTests(unittest.TestCase):
         opened, path, run = self.start_orphaned_worker_run()
         _ = self.fixture.world.stop(opened.row, self.fixture.world)
         folder = path.parent
-        delivery = send.Result("sent", "the holder received the result")
 
         def resume(_opened: worker_panes.OpenWorker, _plan: worker.WorkerResume) -> worker.ExitCode:
             saved = cast(dict[str, object], json.loads(path.read_text()))
             self.assertEqual(saved["status"], "finished")
             return worker.ExitCode.OK
 
-        with (patch.object(send, "send", return_value=delivery) as deliver,
+        with (patch.object(review_hold, "request_kept_delivery") as deliver,
               patch.object(detached_runs, "reap_orphans", wraps=detached_runs.reap_orphans) as reap,
               patch.object(unit_runs, "held", return_value=[str(self.run_dir)] * 2),
               patch.object(worker, "_resume_launcher", side_effect=resume)):
@@ -648,10 +647,11 @@ class WorkerCommandTests(unittest.TestCase):
                     code, output, errors = self.command("restore")
                     self.assertEqual((code, errors), (0, ""), errors)
                     self.assertEqual(output.count("reaped detached run orphan"), int(attempt == 0))
-            deliver.assert_called_once()
+            deliver.assert_called_once_with(opened.row.id)
             self.assertEqual(reap.call_args_list, [call(str(self.run_dir))] * 2)
         saved = worker_lifecycle.read_json_object(path)
-        self.assertEqual(saved["delivery"], f"sent: {delivery.detail}")
+        entry, = send.read_queue(send.queue_path(send.staff_queue_key(opened.row.id)))
+        self.assertIn(f"Detached run: {path.stem}", entry["text"])
         self.assertNotIn("delivered_at", saved)
 
         sibling = self.opened("review", "review")
@@ -667,7 +667,7 @@ class WorkerCommandTests(unittest.TestCase):
                     "log": str(folder / f"{identity}.log")}))
             sibling_before = paths[sibling.row.name].read_bytes()
             with (self.subTest(selection=selection),
-                  patch.object(send, "deliver_worker_text", return_value=delivery),
+                  patch.object(review_hold, "request_kept_delivery"),
                   patch.object(detached_runs, "reap_orphans", wraps=detached_runs.reap_orphans) as reap,
                   patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
@@ -1068,19 +1068,19 @@ class WorkerCommandTests(unittest.TestCase):
             resumed.append(plan)
             return worker.ExitCode.OK
 
-        def send_result(options: send.Options) -> send.Result:
-            self.assertEqual(options.to, row.id)
+        def send_result(identity: staff.StaffId) -> None:
+            self.assertEqual(identity, row.id)
+            entry, = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
             panes = [key for key in self.fixture.world.foreground if self.agent.row(key).id == row.id]
             if not panes:
-                return send.Result("failed", "no pane")
+                return
             target, = panes
             received.append(target)
-            self.agent.append(target, "user", send.body_text(options))
+            self.agent.append(target, "user", entry["text"])
             self.fixture.world.locations[target]["agent_status"] = "working"
-            return send.Result("sent", "private worker")
 
         report = worker.RestoreReport()
-        with (ExitStack() as context, patch.object(send, "send", side_effect=send_result),
+        with (ExitStack() as context, patch.object(review_hold, "request_kept_delivery", side_effect=send_result),
               patch.object(agent_accounts, "codex_account_home",
                            return_value=agent_accounts.CodexHomeHoldingLogin("codex2", target_home, "fixture"))):
             if cause == "unidentified at reap":
@@ -4409,7 +4409,8 @@ class WorkerCommandTests(unittest.TestCase):
 
     def finish_stopped_run(self, path: Path) -> None:
         atomic_file.write_text_atomic(path.with_suffix(".exit"), "143\n")
-        self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+        with patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
 
     def test_stopped_run_restores_the_worker_for_a_parked_worker(self) -> None:
         self.check_stopped_parked_worker(prior_done=True)
@@ -4519,15 +4520,14 @@ class WorkerCommandTests(unittest.TestCase):
 
         with (patch.object(worker_panes, "worker_lock", side_effect=finish_park_before_stop),
               patch.object(detached_runs, "_stopped_group_has_ended", return_value=True),
-              patch.object(send, "send", return_value=send.Result("sent", "fixture")) as sender):
+              patch.object(review_hold, "request_kept_delivery") as sender):
             self.finish_stopped_run(path)
         self.assertTrue(parked)
         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
         reopened, = (target for target in self.fixture.world.foreground if self.agent.row(target).id == row.id)
         self.assertNotEqual(reopened, pane)
         self.assertEqual(self.agent.row(reopened).current_session, row.current_session)
-        sender.assert_called_once()
-        self.assertEqual(cast(send.Options, sender.call_args.args[0]).to, row.id)
+        sender.assert_called_once_with(row.id)
 
     def check_stopped_parked_worker(self, *, prior_done: bool, close_pending: bool = False) -> None:
         self.agent.finish_after = 1
@@ -4574,17 +4574,16 @@ class WorkerCommandTests(unittest.TestCase):
 
             with (patch.object(process_stop, "slice_has_ended", return_value=True),
                   patch.object(process_stop, "release_slice"),
-                  patch.object(send, "send", return_value=send.Result("sent", "fixture")) as sender):
+                  patch.object(review_hold, "request_kept_delivery") as sender):
                 self.finish_stopped_run(path)
-                sender.assert_called_once()
-                options = cast(send.Options, sender.call_args.args[0])
-                self.assertEqual(options.to, row.id)
-                self.assertIn("Result: STOPPED (exit 143)", options.text or "")
-                self.assertIn("Stop reason: Stop the fixture check", options.text or "")
+                sender.assert_called_once_with(row.id)
+                entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+                self.assertIn("Result: STOPPED (exit 143)", entry["text"])
+                self.assertIn("Stop reason: Stop the fixture check", entry["text"])
                 reopened, = (target for target in self.fixture.world.foreground if self.agent.row(target).id == row.id)
                 self.assertEqual(self.agent.row(reopened).current_session, row.current_session)
                 self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
-                self.agent.append(reopened, "user", options.text or "")
+                self.agent.append(reopened, "user", entry["text"])
                 self.agent.append(reopened, "assistant", f"The stop result arrived.\nDONE {instance}")
                 self.fixture.world.locations[reopened]["agent_status"] = "done"
                 self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)

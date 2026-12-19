@@ -631,8 +631,17 @@ print(json.dumps([guard_site_probe.ready, 'NIX_PYTHONPATH' in os.environ,
                 guard.cancel(self.root, self.attempt())
             with patch.object(guard, "write_locked_atomic", side_effect=OSError("full")), patch.object(guard, "warn"):
                 self.assertEqual(self.persist(self.attempt(at=2)).copies, 0)
-            with patch.object(Path, "unlink", side_effect=OSError("busy")), patch.object(guard, "warn"):
+            refund, = self.root.glob("*.refunds/*.refund")
+            unlink = Path.unlink
+
+            def keep_refund(path: Path, missing_ok: bool = False) -> None:
+                if path == refund:
+                    raise OSError("busy")
+                unlink(path, missing_ok=missing_ok)
+
+            with patch.object(Path, "unlink", new=keep_refund), patch.object(guard, "warn"):
                 self.assertEqual(self.persist(self.attempt(at=3)).copies, 1)
+            self.assertTrue(refund.exists())
             self.assertEqual(self.persist(self.attempt(at=4)).copies, 2)
 
     def test_held_lock_and_reloadable_capacity_never_delay_or_split_a_sender(self) -> None:
