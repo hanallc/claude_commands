@@ -5315,7 +5315,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         attempt = ledger.text(self.request, 'attempt')
         self.request['placement_claim'] = attempt
         cloud_gate.save(self.folder / 'request.json', self.request)
-        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+        # The booking check, price read, credentials and three uploads must overlap.
+        ready = threading.Barrier(6, timeout=TEST_HANG_GUARD_SECS)
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if arguments[6] in ('put-object', 'describe-spot-price-history', 'export-credentials'):
+                _ = ready.wait()
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
         reader = ledger.GateSpendingReader(staging)
         proposal = ledger.gate_booking(cloud_gate.settings(), 'replacement', int(self.now), int(self.now) + 1200)
@@ -5329,6 +5337,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             final = bool(booking.client_token)
             checks.append((final, booking.client_token))
             if not final:
+                _ = ready.wait()
                 return recheck(settings_path, booking_attempt, now)
             self.assertEqual(booking.client_token, attempt + '-0')
             self.assertIsInstance(booking.owner, ledger.GateWorkerOwner)

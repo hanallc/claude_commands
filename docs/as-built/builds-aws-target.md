@@ -1539,6 +1539,11 @@ When the list names no configured type, the gate refuses before launch.
 A manifest without the list keeps every configured type.
 An `UnauthorizedOperation` refusal skips that type for the rest of the launch while another type remains.
 `launch.json` saves the skipped types in `unauthorized_types`.
+For a new unpinned CPU gate, the assigned worker reserves costs before it uploads the inputs.
+With the compact ledger, it checks the booking while it uploads inputs, reads Spot prices, and exports credentials.
+Trials and retries keep the serial order.
+The worker waits for all four operations before launch.
+It checks the booking again before it sends the launch request.
 Before its first ranking, it reads live Spot prices in parallel from each deployed region.
 Each region receives one Linux/UNIX request for the types of the run's deployed variants.
 `spot_price_live_read_timeout_s=3` bounds the whole parallel read in seconds.

@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import IntEnum, StrEnum
-from functools import cache, partial
+from functools import cache
 from itertools import chain
 import json
 from math import ceil
@@ -951,10 +951,18 @@ SERVICE_CLEANUP: Final = ServiceCleanup()
 type LaunchCleanup = InlineCleanup | ServiceCleanup
 
 
+@dataclass(frozen=True)
+class _LaunchInputs:
+    candidates: tuple[GateLaunchVariant, ...]
+    prices: tuple[RegionalLiveSpotRead, ...]
+    credentials: dict[str, object] = field(repr=False)
+
+
 @dataclass
 class _GateStart:
     owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown | None = None
     client_token: str = ''
+    inputs: _LaunchInputs | Literal['serial'] = 'serial'
 
 
 class GatePollExit(IntEnum):
@@ -1801,7 +1809,9 @@ class GateWorker:
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
         for variant in candidates:
             _ = self.dropped_offer_evidence.pop((variant.region, variant.instance_type, variant.zone), None)
-        readings = self.live_spot_prices(candidates)
+        prepared = start.inputs
+        readings = (prepared.prices if isinstance(prepared, _LaunchInputs) and prepared.candidates == candidates
+                    else self.live_spot_prices(candidates))
         self.price_read_evidence = tuple({'region': row.region, 'seconds': row.seconds, 'used': row.used}
                                          for row in readings)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
@@ -1846,7 +1856,8 @@ class GateWorker:
         @cache
         def startup_seconds() -> float | GateStartupUnmeasured:
             window = conf.read(self.settings_path).whole('run_cost_days') * 86400
-            return gate_startup_seconds(self.book.directory, self.clock(), window)
+            with self._cli_timing.step('startup_history'):
+                return gate_startup_seconds(self.book.directory, self.clock(), window)
 
         @cache
         def history_limit(vcpus: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
@@ -1856,7 +1867,8 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('named modules')
             targeted = (request.get('deadline_part') is True
                         or mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False))
-            return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+            with self._cli_timing.step(f'history_limit_{vcpus}'):
+                return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
 
         def record_deadline(offers: Sequence[GateLaunchVariant]) -> None:
             for offer in offers:
@@ -1867,13 +1879,19 @@ class GateWorker:
         modules = cast(list[str], request.get('modules', []))
         can_split = (len(modules) > 1 and not request.get('imports')
                      and not request.get('deadline_part') and not request.get('retry_launch'))
-        slow_history = cache(partial(slow_module_seconds, modules))
+
+        @cache
+        def slow_history(vcpus: int) -> dict[str, float]:
+            with self._cli_timing.step(f'slow_history_{vcpus}'):
+                return slow_module_seconds(modules, vcpus)
+
         full_run = _is_full_gate(gate_job, history_mode)
         affected = (gate_job.step if isinstance(gate_job, StepJob) else history_mode) == gate_routes.SuiteMode.TARGETED.value
 
         @cache
         def full_history(vcpus: int) -> float:
-            return _full_gate_seconds(vcpus, slow_history(vcpus) if affected else {})
+            with self._cli_timing.step(f'full_history_{vcpus}'):
+                return _full_gate_seconds(vcpus, slow_history(vcpus) if affected else {})
 
         def place(estimate_factor: float) -> str | CloudDeclined | None:
             with_headroom = estimate_factor > 1.0
@@ -1985,7 +2003,11 @@ class GateWorker:
                                              use_history_only=use_history_only, has_slow_estimate=bool(slow))
                         continue
                 links['gate_time_limit_s'] = str(seconds)
-                credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
+                if isinstance(start.inputs, _LaunchInputs):
+                    credentials = start.inputs.credentials
+                    start.inputs = 'serial'
+                else:
+                    credentials = self._credentials()
                 signing = s3_presign.SigningKey(ledger.text(credentials, 'AccessKeyId'), ledger.text(credentials, 'SecretAccessKey'),
                     ledger.text(credentials, 'SessionToken') if 'SessionToken' in credentials else '')
                 at = int(self.clock())
@@ -2214,8 +2236,11 @@ class GateWorker:
         return {ledger.text(row, 'Key'): ledger.text(row, 'ETag')
                 for row in ledger.rows({'Contents': listing.get('Contents', [])}, 'Contents')}
 
-    def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
-               new_launch: bool, start: _GateStart) -> str | CloudDeclined:
+    def _credentials(self) -> dict[str, object]:
+        return self.api.call('export-credentials', '--format', 'process', service='configure')
+
+    def _prepare_inputs(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
+                        new_launch: bool, parallel: bool) -> _LaunchInputs | CloudDeclined | Literal['serial']:
         with ExitStack() as stack:
             with self._cli_timing.step('launch_access'):
                 _ = stack.enter_context(self._launch_access(request, deployment))
@@ -2242,7 +2267,23 @@ class GateWorker:
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
                     uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
+                if parallel:
+                    policy = gate_spot_policy(settings())
+                    candidates = tuple(run_cost.deployed_gate_variants(deployment, policy.types).variants)
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        prices = pool.submit(self.live_spot_prices, candidates)
+                        credentials = pool.submit(self._credentials)
+                        self.upload_all(bucket, uploads)
+                    return _LaunchInputs(candidates, prices.result(), credentials.result())
                 self.upload_all(bucket, uploads)
+        return 'serial'
+
+    def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
+               new_launch: bool, start: _GateStart) -> str | CloudDeclined:
+        if start.inputs == 'serial':
+            prepared = self._prepare_inputs(folder, request, deployment, new_launch=new_launch, parallel=False)
+            if isinstance(prepared, CloudDeclined):
+                return prepared
         return self._launch(folder, request, deployment, start)
 
     @contextmanager
@@ -2372,9 +2413,25 @@ class GateWorker:
                     if previous is not None:
                         with step('charges'):
                             booking.saved_charges(self.settings_path)
-                    with step('check_launch_booking'):
-                        reason = booking.check_launch_booking(self.settings_path, attempt, int(self.clock()),
-                            close_before=lambda: not self.book.requires_gate_history())
+                    # The compact ledger releases its reservation lock before this check.
+                    parallel = (not paired and not self.cpu_trial_type and 'retry_launch' not in request
+                                and not saved_pin(request).pinned and self.book.requires_gate_history())
+                    with ExitStack() as work:
+                        preparation = None
+                        if parallel:
+                            pool = work.enter_context(ThreadPoolExecutor(max_workers=1))
+                            preparation = pool.submit(self._prepare_inputs, folder, request, deployment,
+                                                      new_launch=True, parallel=True)
+                        with step('check_launch_booking'):
+                            reason = booking.check_launch_booking(self.settings_path, attempt, int(self.clock()),
+                                close_before=lambda: not self.book.requires_gate_history())
+                        if preparation is not None and not reason:
+                            prepared = preparation.result()
+                            if isinstance(prepared, CloudDeclined):
+                                hold.close()
+                                self.settle_unlaunched(folder, request, start)
+                                return worker_declined(prepared)
+                            start.inputs = prepared
                     if reason:
                         hold.close()
                         self.settle_unlaunched(folder, request, start)
