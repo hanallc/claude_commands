@@ -150,7 +150,7 @@ Each producer loads the common command and reads its job and current work from i
 
 The commands live in `commands/producer/`.
 The List rules are in `docs/producer/list-producer.md`. Its operations document is `docs/producer/list-producer-operations.md`.
-The Codex command sync names the common skill `producer-produce` and the List skill `producer-morty`.
+The Codex command sync names the common skill `producer-produce`.
 `producer_folder_root` in `config/staff.conf` selects the document root, with default `~/rust/hanadocs`.
 Each producer uses `<root>/<name>/README.md`.
 The [shared resume path](shutdown-and-restart.md#producer-launch-and-admission) admits a first conversation through `staff.ensure`.
@@ -480,7 +480,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/producer_names.py` | read | snapshot gives the current and former names of each producer for the end check (List 3016), and of each showrunner and unit for `--sessions` (List 3019); UNIT_TYPES marks a kind word |
-| `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check and name each producer_map row that /tune saves |
+| `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check each producer_map row that /tune saves; the row holds staff IDs and no name |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |

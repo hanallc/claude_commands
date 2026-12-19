@@ -27,6 +27,7 @@ from scripts.message import rca, session_send
 from scripts.production import record_store, staff, update_registration
 
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
+_HOUR_SECONDS = 3600
 _MISSING_TRANSCRIPT_GRACE = 86400
 _COMMAND = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
 _RESUMED_EFFECT = 'The card gets a "work resumed" entry and closes. Review keeps the closed card.'
@@ -52,6 +53,9 @@ class PendingRefusal(ToolCommand):
     at: float
     reason: str
     notified: NotRequired[list[staff.StaffId]]
+    notified_at: NotRequired[float]
+    reminded: NotRequired[list[staff.StaffId]]
+    filed: NotRequired[bool]
 
 
 class LegacyPendingRefusal(TypedDict):
@@ -111,6 +115,12 @@ def _read_pending(saved: PendingRefusal | LegacyPendingRefusal, limits: RefusalC
     pending = PendingRefusal(**command, at=saved["at"], reason=saved["reason"])
     if "notified" in saved:
         pending["notified"] = saved["notified"]
+    if "notified_at" in saved:
+        pending["notified_at"] = saved["notified_at"]
+    if "reminded" in saved:
+        pending["reminded"] = saved["reminded"]
+    if "filed" in saved:
+        pending["filed"] = saved["filed"]
     return pending
 
 
@@ -350,7 +360,7 @@ def _discover(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan) ->
         sources = (*transcripts.transcript_paths(scan.projects, f"*/{session}.jsonl"),
                    *transcripts.claude_helper_transcripts(scan.projects, session))
         if sources or session == member.current_session:
-            if seen.get(session, 0) + 3600 <= scan.now:
+            if seen.get(session, 0) + _HOUR_SECONDS <= scan.now:
                 seen[session] = scan.now
         elif seen.setdefault(session, scan.now) + _MISSING_TRANSCRIPT_GRACE <= scan.now:
             state["sessions"].remove(session)
@@ -411,10 +421,17 @@ class RefusalNotice:
     member: staff.StaffRow
     identity: str
     recipient: staff.StaffId
+    reminder: bool = False
+
+
+def _received(member: staff.StaffId, recipient: staff.StaffId, sent: list[staff.StaffId]) -> bool:
+    if recipient == member:
+        return member in sent
+    return any(previous != member for previous in sent)
 
 
 def _collect_notices(state: UnitRefusals, member: staff.StaffRow, members: staff.StaffSnapshot,
-                     notices: list[RefusalNotice]) -> None:
+                     notices: list[RefusalNotice], now: float) -> None:
     if not state["refusals"]:
         return
     recipients = [member.id]
@@ -427,13 +444,23 @@ def _collect_notices(state: UnitRefusals, member: staff.StaffRow, members: staff
             recipients.append(owner.id)
     for identity, refusal in state["refusals"].items():
         notified = refusal.get("notified", [])
+        # Older records have no notice time. Start their hour on the first scan.
+        due = bool(notified) and not refusal.get("filed") and now >= refusal.setdefault("notified_at", now) + _HOUR_SECONDS
         for recipient in recipients:
-            if recipient == member.id:
-                already_sent = member.id in notified
-            else:
-                already_sent = any(previous != member.id for previous in notified)
-            if not already_sent:
+            if not _received(member.id, recipient, notified):
                 notices.append(RefusalNotice(member, identity, recipient))
+            elif due and not _received(member.id, recipient, refusal.get("reminded", [])):
+                notices.append(RefusalNotice(member, identity, recipient, reminder=True))
+
+
+def _has_question(member: staff.StaffId, identity: str) -> bool:
+    # Check older filings and filings that stopped before the state save.
+    for owner, paths in update_registration._refusal_paths_by_owner(member):  # pyright: ignore[reportPrivateUsage]
+        for path in paths:
+            record = update_registration.read_question_record(path, owner)
+            if update_registration._covers_refusal(record, member, identity):  # pyright: ignore[reportPrivateUsage]
+                return True
+    return False
 
 
 def _send_notice_text(job: RefusalScan, recipient_id: staff.StaffId, key: str, words: str, budget: float) -> None:
@@ -454,7 +481,15 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             return
         with _locked_state(job, member.id) as state:
             refusal = state["refusals"].get(notice.identity)
-            if refusal is None or notice.recipient in refusal.get("notified", []):
+            if refusal is None:
+                return
+            if notice.reminder:
+                if refusal.get("filed") or _received(member.id, notice.recipient, refusal.get("reminded", [])):
+                    return
+                if _has_question(member.id, notice.identity):
+                    refusal["filed"] = True
+                    return
+            elif _received(member.id, notice.recipient, refusal.get("notified", [])):
                 return
         budget = deadline - time.monotonic()
         if budget <= 0:
@@ -477,10 +512,18 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             '--answer "<answer>: <effect>" --answer "<answer>: <effect>"\n'
             f"{_RUN_ANSWER_HELP}"
         )
-        _send_notice_text(job, notice.recipient, f"{notice.identity}@{notice.recipient}", words, budget)
+        key = f"{notice.identity}@{notice.recipient}"
+        if notice.reminder:
+            key = f"reminder:{key}"
+            words = "One hour has passed. Resume or file.\n" + words
+        _send_notice_text(job, notice.recipient, key, words, budget)
         with _locked_state(job, member.id) as state:
             if (refusal := state["refusals"].get(notice.identity)) is not None:
-                refusal.setdefault("notified", []).append(notice.recipient)
+                if notice.reminder:
+                    refusal.setdefault("reminded", []).append(notice.recipient)
+                else:
+                    _ = refusal.setdefault("notified_at", time.time())
+                    refusal.setdefault("notified", []).append(notice.recipient)
 
 
 @contextmanager
@@ -510,7 +553,7 @@ def _send_notices(job: RefusalScan, notices: list[RefusalNotice]) -> None:
             return
         try:
             _send_notice(job, notice, deadline)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, update_registration.RegistrationFailure, subprocess.SubprocessError) as error:
             _log_member_error(notice.member, error)
 
 
@@ -748,7 +791,7 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: list[
             with _locked_state(job, member.id) as state:
                 if local:
                     _ = _discover(state, member, job)
-                _collect_notices(state, member, members, notices)
+                _collect_notices(state, member, members, notices, job.now)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
             _log_member_error(member, error)
         if time.monotonic() >= job.deadline:
@@ -876,6 +919,7 @@ def main(argv: list[str] | None = None) -> int:
                     options.why.strip(), answers, title, tool=refusal["tool"], omitted=refusal["omitted"])
                 card = update_registration.file_refusal_question(
                     member, datetime.fromtimestamp(job.now, user_zone()), draft, refuse_open=True)
+                refusal["filed"] = True
                 _remember_open(job.folder, card)
                 print(card.item.get("review_id", card.path.stem))
             else:

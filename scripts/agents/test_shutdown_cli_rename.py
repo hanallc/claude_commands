@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -33,6 +33,7 @@ from scripts.production import (
     unit_move, staff, unit_config, worker, change_review, production_admission, production_lifecycle,
     update_registration,
 )
+from scripts.production.admission_test_support import finished_move_receipt
 from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
@@ -1056,9 +1057,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.write(source, legacy.read_text()
                        + f"- **Repository:** `{self.checkout}`\n"
                        + f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
-            if form == "migrated":
-                production_admission.record_verified_move(read_production(owner), source)
-            owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
+            with finished_move_receipt(receipt, source) if form == "migrated" else nullcontext():
+                owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
             if form == "new":
                 production_admission.require_admission(read_production(owner))
 
@@ -1111,10 +1111,6 @@ class ProductionRenameTests(support.ProductionRenameFixture):
 
         if form in ("legacy", "migrated"):
             self.assertEqual(production_admission.capture_rollout_inventory([owner.id]).read_bytes(), frozen)
-        if form == "migrated":
-            rolled_back = staff.set_doc(owner.id, staff.LiveDoc(machine, legacy))
-            production_admission.require_admission(read_production(rolled_back))
-            _ = staff.set_doc(owner.id, binding)
         unrelated = self.checkout / "docs/plans/unrelated.md"
         self.write(unrelated, self.production_doc())
         for rejected in (staff.LiveDoc(machine, unrelated),

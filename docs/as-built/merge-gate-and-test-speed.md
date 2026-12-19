@@ -63,7 +63,7 @@ buildlog query "SELECT module, module_started_at, module_ended_at FROM gate_modu
 
 `show.py top` ranks live gate modules by median CPU time.
 It keeps passed, unrestarted attempts from the selected host, checkout and time window.
-It reads the checkout from the staff showrunner named by `slowest.claude_commands.showrunner`.
+It reads the checkout from the showrunner that `slowest.claude_commands.showrunner` selects by staff ID or by name.
 For `--host aws`, it uses the checkout in `slowest.claude_commands.aws_checkout`.
 The age limit comes from `slowest.nextest.max_age_days`.
 Each module uses one attempt per run, up to `slowest.claude_commands.runs`.
@@ -653,6 +653,12 @@ Its partial index requires a positive module count and a positive wall time.
 The limit excludes runs that contain only the `types` suite.
 The trend report lists these runs under `type check alone runs` for each place.
 It counts runs with both tests and type checks under `full suite runs`.
+
+The trend report calculates AWS costs from run IDs when it prints each table.
+If the first booking is absent or missing, the report reads the part bookings from `boxes` in the saved result.
+For a split run, it adds each box’s applied hourly rate times its lifetime in hours and its gate allowance.
+If any part lacks a price or confirmed termination, the report counts the entire run as missing a cost record.
+
 Both limits multiply the calculation by `gate_time_limit_factor`.
 The gate writes one line to the shared limit record when this deadline stops work.
 A CPU-slot wait that reaches the deadline uses the same stop.
@@ -1002,8 +1008,18 @@ A failed delivery prints its cause. A test failure keeps its marker after a fail
 
 `SharedMachine` is the default and keeps the existing shared scheduling behavior.
 `HoldExemptNamedModuleMachine` uses shared scheduling and skips the build hold.
-`WholeMachine` uses one job per CPU and runs every discovered module without reruns.
-It uses no admission service, hold check, queue reservation, memory governor, CPU pool, systemd scope, or test ledger.
+`WholeMachine` multiplies the CPU count by `whole_machine_jobs_per_cpu` in `config/gate.conf`.
+The gate rounds the result down to a minimum of one job.
+The default factor of 1.0 permits one job per CPU.
+The full run uses every discovered module without reruns.
+It uses no admission service, hold check, queue reservation, CPU pool, systemd scope, or test ledger.
+At 1.0, the gate uses no aggregate memory limit.
+Above 1.0, the gate reads `MemAvailable` before each additional job.
+It subtracts the part of each reservation that the latest memory sample does not cover.
+A job that started after the sample keeps its full reservation.
+It adds 20% to the recorded peak or to the 640 MiB estimate when no module has history.
+If the next job cannot fit, it waits until enough memory is available or it can run alone.
+AWS records the job limit separately from the CPU count. Mac Linux records only the job limit.
 All three modes use the same launch loop, commands, test environments, module timeouts, tripwires, and process cleanup.
 `WholeMachine` prints each completed job's name, exit status, and seconds.
 `WholeMachine.module_seconds` supplies recorded times to `module_order`, which places unknown modules first, then measured modules from slowest to fastest.

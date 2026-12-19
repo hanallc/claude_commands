@@ -281,14 +281,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         from scripts.accounts import accounts, role_map
         from scripts.lib import machines
         from scripts.lib.test_models_registry import write_registry
-        from scripts.review_links.test_accounts_page import status_row
 
         registry = self.root / "pilot.conf"
         _ = write_registry(registry, {"roles": {"unit": "claude:opus:high"}},
                            base_text=MODEL_CONFIG_FIXTURE)
-        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_status", side_effect=AssertionError("the move data ran a live status read")),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "notes"))),
+              patch.object(accounts, "codex_status_labels", return_value=frozenset()),
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())),
               patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(machines, "this_machine", return_value="registry-fixture"),
@@ -1757,7 +1757,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                                               "fixture, worker", "fixture", "worker")
         reference = run.reference
         targets = {reference: target}
-        actions = kill_action.KillActions(self.root, lambda: targets)
+        actions = kill_action.KillActions(self.root, lambda _: targets)
         handle = actions.handle(target)
         form = {"token": token, "reference": reference, "handle": handle, "words": "Use the next slot.",
                 "kill_number": "0"}
@@ -1886,7 +1886,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         run = kill_action.OutsideKillCandidate(17, "123", "check")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                               "fixture, worker", "fixture", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         queued = "a" * 64
         self.publish_kill_rows(queued, outside=(run.reference,))
         form = {"token": self.server.new_item_token, "reference": run.reference,

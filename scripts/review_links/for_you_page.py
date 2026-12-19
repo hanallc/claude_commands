@@ -470,6 +470,8 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    const previous=old.get(node.dataset.action);
    old.delete(node.dataset.action);
    if(previous && (pending.has(previous.dataset.action) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
+   const failure=previous?.querySelector('[data-go-failure]');
+   if(failure) node.querySelector('h2').parentElement.append(failure);
    previous?.replaceWith(node);
    return node;
   });
@@ -626,18 +628,27 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  bugFrame.addEventListener('studio-go',async event=>{
   const {path,body}=event.detail,data=new URLSearchParams(body);
   const key='list-go/'+[data.get('keeper'),data.get('id'),data.get('ask')].join('/');
-  if(!bugDialog.open || !cards.querySelector('[data-action="'+CSS.escape(key)+'"]')) return;
+  const card=cards.querySelector('[data-action="'+CSS.escape(key)+'"]');
+  if(!bugDialog.open || !card) return;
   event.preventDefault();
   if(pending.has(key) || cleared.has(key)) return;
-  const report=message=>{
-   notice.textContent=message+' ('+data.get('id')+')';
-   notice.hidden=false;
+  const report=(target,message)=>{
+   target.textContent=message+' ('+data.get('id')+')';
+   target.hidden=false;
   };
   const result=await sendGoAnswer(path,data,()=>{
+   card.querySelector('[data-go-failure]')?.remove();
    pending.add(key);
    drawCards();
    bugDialog.close();
-  },reason=>report('Not sent: '+reason),report);
+  },reason=>{
+   const failure=document.createElement('p');
+   failure.dataset.goFailure='';
+   failure.className='for-you-notice';
+   failure.setAttribute('role','alert');
+   card.querySelector('h2').parentElement.append(failure);
+   report(failure,'Not sent: '+reason);
+  },message=>report(notice,message));
   pending.delete(key);
   if(result) cleared.add(key);
   drawCards();

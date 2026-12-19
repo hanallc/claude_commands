@@ -23,7 +23,7 @@ import time
 from threading import Event, Timer, current_thread
 from types import SimpleNamespace
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import asdict, replace
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from typing import Literal, TextIO, cast, final, override
@@ -995,6 +995,9 @@ class WorkerCommandTests(unittest.TestCase):
                 finally:
                     _ = case.doCleanups()
 
+    def test_restore_checks_the_saved_result_receipt_on_a_second_invocation(self) -> None:
+        self.check_restore_parked_account("second restore")
+
     def check_restore_parked_account(self, cause: str) -> None:
         from scripts.whoami import agent_accounts
 
@@ -1024,6 +1027,13 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertNotIn("delivery", record)
         received: list[str] = []
         target_home = self.select_restore_account()
+        transcript = target_home / "sessions" / f"{row.current_session}.jsonl"
+        if cause == "second restore":
+            # The fixture starts a new account with no copy of the assignment transcript.
+            backend = staff.backend(row)
+            assert isinstance(backend, staff.CodexBackend)
+            source = worker_admission.transcript_source(row, backend)
+            atomic_file.write_bytes_atomic(transcript, source.read_bytes())
         started_panes: dict[staff.StaffId, str] = {}
         launches = len(self.fixture.world.launches)
         reap = detached_runs.reap_orphans
@@ -1080,7 +1090,7 @@ class WorkerCommandTests(unittest.TestCase):
             return send.Result("sent", "private worker")
 
         report = worker.RestoreReport()
-        with (ExitStack() as context, patch.object(send, "send", side_effect=send_result),
+        with (ExitStack() as context, patch.object(send, "send", side_effect=send_result) as deliver_result,
               patch.object(agent_accounts, "codex_account_home",
                            return_value=agent_accounts.CodexHomeHoldingLogin("codex2", target_home, "fixture"))):
             if cause == "unidentified at reap":
@@ -1097,6 +1107,32 @@ class WorkerCommandTests(unittest.TestCase):
                 _ = context.enter_context(patch.object(turn_end, "recover_completion", side_effect=close_during_recovery))
             outcome = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({row.id}),
                                      started_panes=started_panes, report=report)
+            if cause == "second restore":
+                self.assertIs(outcome, worker.ExitCode.OK, report.failures)
+                self.assertEqual(received, [started_panes[row.id]])
+                saved = worker_lifecycle.read_json_object(path)
+                self.assertEqual(saved["delivery"], "sent: private worker")
+                read = worker.transcript_receipt
+                receipts: list[worker.TranscriptReceipt] = []
+
+                def read_receipt(entries: Iterable[str | worker_admission.TornTranscriptRecord],
+                                 prompt: worker.DispatchPrompt, done: worker.DoneReply) -> worker.TranscriptReceipt:
+                    receipt = read(entries, prompt, done)
+                    if done.dispatch_id == active.instance_id:
+                        receipts.append(receipt)
+                    return receipt
+
+                report = worker.RestoreReport()
+                with patch.object(worker, "transcript_receipt", new=read_receipt):
+                    outcome = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({row.id}),
+                                             report=report)
+                self.assertTrue(receipts, "The second restore skipped the dispatch receipt.")
+                self.assertIsInstance(receipts[-1].receipt, worker.DispatchSubmitted)
+                self.assertEqual(receipts[-1].received_runs, {name})
+                self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), active)
+                deliver_result.assert_called_once()
+                self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], saved["delivery"])
+                self.assertEqual(len(self.fixture.world.launches), launches + 1)
         self.assertEqual(self.agent.submitted, [(pane, line)])
         if cause == "assignment changes after reap":
             self.assertTrue(replacement)

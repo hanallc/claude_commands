@@ -9,10 +9,24 @@ from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
-from scripts.lib import conf
+from scripts.build_queue.scheduled_runs import NIGHTLY
+from scripts.lib import conf, process_stop
 from scripts.lib.build_steps import TYPE_CHECK_BRANCH, read_step_names
 from scripts.production import nightly_schedule, showrunners
 from scripts.production.gate_modules import GateRefused
+
+
+TYPE_CHECK_REFUSAL = (
+    f"a full type check runs only in the nightly check ({NIGHTLY}). Run basedpyright on your changed files."
+)
+
+
+def started_by_nightly(pid: int) -> bool:
+    """Read the service name from the process cgroup."""
+    try:
+        return pid > 0 and process_stop.cgroup_path(pid).name == NIGHTLY
+    except OSError:
+        return False
 
 
 def git(repo: Path, *arguments: str, strip_output: bool = True) -> str:

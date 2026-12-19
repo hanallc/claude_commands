@@ -3739,7 +3739,7 @@ class StoppedPanePass:
 
 class PaneRunDeliveryTests(unittest.TestCase):
     fixture: pane_support.WorkerPaneTests = pane_support.WorkerPaneTests()
-    holder_sender: contextlib.ExitStack  # pyright: ignore[reportUninitializedInstanceVariable]
+    result_sender: contextlib.ExitStack  # pyright: ignore[reportUninitializedInstanceVariable]
     inputs: list[tuple[str, str]] = []
     notices: list[tuple[str, str]] = []
     interrupt_after_input: bool = False
@@ -3803,8 +3803,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
         _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
-        self.holder_sender = self.enterContext(contextlib.ExitStack())
-        _ = self.holder_sender.enter_context(patch.object(send, "_send", self.holder_notice))
+        _ = self.enterContext(patch.object(send, "_send", self.holder_notice))
 
         ordinary = send.send
         def send_fixture(options: send.Options) -> send.Result:
@@ -3812,7 +3811,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.inputs.append((options.to, options.text or ""))
                 return send.Result("sent", "fixture")
             return ordinary(options)
-        _ = self.enterContext(patch.object(send, "send", side_effect=send_fixture))
+        self.result_sender = self.enterContext(contextlib.ExitStack())
+        _ = self.result_sender.enter_context(patch.object(send, "send", side_effect=send_fixture))
 
     def holder_notice(self, options: send.Options, *,
                       membership: staff.StaffSnapshot | None = None) -> send.Result:
@@ -3885,6 +3885,51 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def test_finish_sends_one_ordinary_message_to_the_worker(self) -> None:
         self.check_one_send("open")
+
+    def test_a_result_that_ended_before_done_reaches_the_worker_once(self) -> None:
+        # Use the real sender and its key store. Simulate only the transport.
+        self.result_sender.close()
+        agent = test_worker.DispatchAgent(self.fixture)
+        row = self.fixture.worker("impl", family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, reply = self.begin_pane_pass(row)
+        delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        agent.append(pane, "user", delivery.line)
+        record = self.record(row, "before-done")
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        done = f"DONE {dispatch}"
+
+        send_result = detached_runs._send_result  # pyright: ignore[reportPrivateUsage]
+
+        def complete_before_send(path: Path, record: detached_runs.RunRecord, text: str) -> None:
+            agent.append(pane, "assistant", done)
+            self.fixture.world.locations[pane]["agent_status"] = "done"
+            event = turn_end.WorkerEvent(str(row.current_session), reply=done)
+            self.assertEqual(turn_end.handle(event), turn_end.TurnOutcome.DONE)
+            self.assertEqual(reply.read_text().strip(), done)
+            saved = detached_run_record.read_detached_record(path)
+            self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 23))
+            self.assertNotIn("delivery", saved)
+            send_result(path, record, text)
+
+        with (patch.object(detached_runs, "_send_result", new=complete_before_send),
+              patch.object(send, "send", wraps=send.send) as sender):
+            self.assertEqual(finish(path, 23), 0)
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
+            self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+        calls = [cast(send.Options, call.args[0]) for call in sender.call_args_list]
+        options, = [item for item in calls if item.sender == "detached-runs"]
+        self.assertEqual(options.to, row.id)
+        self.assertEqual(options.key, "detached-run:before-done")
+        self.assertTrue(options.once_per_key)
+        self.assertTrue(send.once_accepted("detached-run:before-done"))
+        self.assertEqual(detached_run_record.read_detached_record(path).get("delivery"),
+                         "sent: holder received the result")
+        self.assertIn("Detached run: before-done\n", options.text or "")
+        self.assertIn("Result: FAIL (exit 23)", options.text or "")
 
     def test_finish_sends_once_when_the_pane_is_gone(self) -> None:
         self.check_one_send("gone")

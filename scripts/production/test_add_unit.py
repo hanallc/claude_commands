@@ -1082,8 +1082,9 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn(screen, result.stderr)
         self.assertFalse(any(row[2:4] in (["server", "stop"], ["pane", "close"], ["tab", "close"])
                              for row in self.herdr_calls()))
-        self.assertFalse(any(row[2:4] in (["agent", "prompt"], ["pane", "send-keys"], ["pane", "send-text"])
-                             for row in self.herdr_calls()))
+        actions = [row[2:5] if row[2:4] == ["pane", "run"] else row[2:] for row in self.herdr_calls()
+                   if row[2:4] in (["agent", "prompt"], ["pane", "send-keys"], ["pane", "send-text"], ["pane", "run"])]
+        self.assertEqual(actions, [["pane", "send-keys", "w1:p1", "ctrl+g"], ["pane", "run", "w1:p1"]] * 2)
 
     def test_a_prompt_never_typed_closes_the_new_session_so_a_rerun_starts_it(self) -> None:
         for unit, typed, ending in (("alpha", False, "its session is closed: run the same command again"),

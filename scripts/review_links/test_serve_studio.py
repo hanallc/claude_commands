@@ -70,6 +70,35 @@ DOCUMENT_NAVIGATION = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
+    def test_saved_links_on_plain_http_without_fetch_metadata(self) -> None:
+        _, key, row = self.filed_studio_team_question()
+        destination = studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, row.item.number)
+        card = review_actions.studio_card_url(key)
+        attachment = review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "a123456789ab"})
+        address = "100.103.14.30"
+        with (patch.object(self.server, "bound_address", address),
+              patch.object(self.server, "verified_tailscale_address", address),
+              patch.object(self.server, "server_port", 8765)):
+            for path, target in (
+                (review_page.PAGE_PATH + "?" + urlencode({"body": key}), destination),
+                (attachment, destination),
+                (card, destination),
+                (console_paths.console_place_url("studio", card), console_paths.console_place_url("studio", destination)),
+            ):
+                for accept in ("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                               "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
+                    with self.subTest(path=path, accept=accept):
+                        connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
+                        try:
+                            connection.request("GET", path, headers={"Host": address + ":8765", "Accept": accept})
+                            response = connection.getresponse()
+                            body = response.read()
+                            self.assertIsNone(response.getheader("Location"))
+                            self.assertIn(f'data-saved-link="{html.escape(target)}"'.encode(), body)
+                            self.assertIn(b"window.top === window", body)
+                        finally:
+                            connection.close()
+
     def test_saved_query_links_open_the_list_item(self) -> None:
         _, key, row = self.filed_studio_team_question()
         destination = studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, row.item.number)
@@ -86,7 +115,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     reply = self.request(path, headers=DOCUMENT_NAVIGATION)
                     self.assertEqual((reply.status, reply.headers.get("location")), (303, target))
             for headers in (
-                dict[str, str](), {"Sec-Fetch-Dest": "image"}, {"Sec-Fetch-Dest": "document"},
+                dict[str, str](), {"Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
+                {"Accept": "*/*"}, {"Sec-Fetch-Dest": "image"}, {"Sec-Fetch-Dest": "document"},
                 {"Sec-Fetch-Mode": "navigate"}, {"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Mode": "navigate"},
                 {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "cors"},
             ):
@@ -103,25 +133,56 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         case = self.review_fixture()
         key = case.question("Stored layout Question")
         record = update_registration.read_question_record(case.question_path(key))
-        update_registration.write_question_record(replace(record, status="closed"))
+        parts = update_registration.QuestionParts(ask="Stored layout Question", context="Select a layout.",
+                                                  items=[], choices=["Wide", "Compact", "Default"], recommend="Wide")
+        update_registration.write_question_record(replace(record, status="closed", item={**record.item, "parts": parts}))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         origin = f"http://127.0.0.1:{self.port}"
         url = origin + review_page.PAGE_PATH + "#" + urlencode({"jump": key})
-        with patch.object(self.server, "review_cache", cache), tempfile.TemporaryDirectory() as folder:
+        send_head = serve.ReviewLinksHandler.send_head
+
+        def plain_http(handler: serve.ReviewLinksHandler) -> BinaryIO | None:
+            del handler.headers["Sec-Fetch-Dest"]
+            del handler.headers["Sec-Fetch-Mode"]
+            return send_head(handler)
+
+        with (patch.object(self.server, "review_cache", cache), tempfile.TemporaryDirectory() as folder,
+              patch.object(serve.ReviewLinksHandler, "send_head", plain_http)):
             browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
             try:
-                with browser.page(url, 1440, 900):
-                    browser.wait_for_load(origin + studio_page.PAGE_PATH)
-                    self.assertEqual(browser.script("""
+                for target in (url, origin + review_actions.studio_card_url(key),
+                               origin + review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key}),
+                               origin + review_page.PAGE_PATH + "?" + urlencode({"body": key})):
+                    with self.subTest(target=target), browser.page(target, 1440, 900):
+                        browser.wait_for_load(origin + studio_page.PAGE_PATH)
+                        self.assertEqual(browser.script("""
 const frame=document.querySelector('[data-list-review-dialog][open] iframe');
 if(!frame) return 'No open record';
 const doc=frame.contentDocument;
 const row=doc.querySelector('.list-row.open');
 if(!row || !doc.querySelector('[data-record-inline-detail]')) return 'No open item view';
 if(doc.querySelector('[data-review-form]')) return 'Editable question';
+const choices=doc.querySelectorAll('input[name=choice]');
+if(choices.length!==3) return 'Missing choices';
+for(const choice of choices){
+ choice.click();
+ if(!choice.disabled || choice.checked) return 'Active choice';
+ const style=doc.defaultView.getComputedStyle(choice.closest('label'));
+ if(style.cursor!=='default' || Number(style.opacity)>=1) return 'Active choice style';
+}
 return doc.body.innerText.includes('Stored layout Question');
 """, []), True)
+                        if target == url:
+                            card = origin + review_actions.studio_card_url(key)
+                            result = browser.command("WebDriver:ExecuteAsyncScript", {"args": [card], "script": """
+const [url,done]=arguments;
+const frame=document.createElement('iframe');
+frame.onload=()=>done(frame.contentWindow.location.href);
+frame.src=url;
+document.body.append(frame);
+"""})
+                            self.assertEqual(cast(dict[str, object], result)["value"], card)
             finally:
                 browser.close()
 
@@ -3592,6 +3653,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         studio = list_page.STUDIO_CARD_PATH
         shown_id = f'{review_items.name(source.record.owner, snapshot.members).lower()}/q8'
         attachment = html.unescape(review_page.attachment_url(key, image))
+        old_attachment = review_page.ATTACHMENT_PATH + '?' + urlencode({'key': key, 'id': image.id})
         with (patch.object(self.server.review_cache, 'get', return_value=snapshot),
               patch.object(self.server.review_cache, 'root', case.root),
               patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
@@ -3600,13 +3662,19 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
               patch.object(review_items, 'question_item', wraps=review_items.question_item) as project):
             destination = studio_page.PAGE_PATH + '#' + urlencode({'stored-question': key})
             for route in (review + '?' + urlencode({'body': key}), review_page.card_url(key),
-                          review_actions.studio_card_url(key)):
+                          review_actions.studio_card_url(key), old_attachment):
                 with self.subTest(route=route):
                     reply = self.request(route, headers=DOCUMENT_NAVIGATION)
                     self.assertEqual((reply.status, reply.headers.get('location')), (303, destination))
+                    plain = self.request(route, headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+                    self.assertIn(f'data-saved-link="{html.escape(destination)}"'.encode(), plain.body)
+            image_reply = self.request(old_attachment, headers={"Accept": "image/avif,image/webp,image/*,*/*;q=0.8"})
+            self.assertEqual(image_reply.body, png)
             console_card = console_paths.console_place_url("studio", review_actions.studio_card_url(key))
-            self.assertEqual(self.request(console_card, headers=DOCUMENT_NAVIGATION).headers.get("location"),
-                             console_paths.console_place_url("studio", destination))
+            console_target = console_paths.console_place_url("studio", destination)
+            self.assertEqual(self.request(console_card, headers=DOCUMENT_NAVIGATION).headers.get("location"), console_target)
+            plain_console = self.request(console_card, headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+            self.assertIn(f'data-saved-link="{html.escape(console_target)}"'.encode(), plain_console.body)
             for route, shown in (
                     (review + '?' + urlencode({'filed': key}), False),
                     (studio + '?' + urlencode({'stored-question': key}), False),

@@ -34,11 +34,21 @@ def page_url() -> str:
 
 
 def avatar_root() -> Path:
-    """The folder named by studio_avatar_root in config/review_links.conf."""
+    """The folder named by studio_avatar_root in config/review_links.conf.
+
+    A relative path is in the document folder of the List producer, so a producer rename changes no config (List 3019).
+    """
     root = Path(conf.read_or_repository("review_links").text("studio_avatar_root")).expanduser()
-    if not root.is_absolute():
-        raise ValueError(f"studio_avatar_root: {root}: expected an absolute path or a path that starts with ~")
-    return root.resolve()
+    if root.is_absolute():
+        return root.resolve()
+    try:
+        keeper_id = staff.list_keeper_id()
+    except staff.ListKeeperUnset as error:
+        raise ValueError(f"studio_avatar_root: {root}: {error}") from error
+    keeper = staff.snapshot().by_id(keeper_id)
+    if keeper is None or not isinstance(keeper.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        raise ValueError(f"studio_avatar_root: {root}: the List producer has no document folder")
+    return (keeper.doc.path / root).resolve()
 
 
 def pictures(root: Path, folder: str) -> tuple[str, ...]:

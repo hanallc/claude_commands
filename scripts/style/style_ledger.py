@@ -3438,6 +3438,8 @@ class Ledger:
         self._finding_anchors: dict[HeldFinding, FindingAnchor | NeedsJudgment] = {}
         self._site_maps: dict[tuple[str, str, str], dict[int, int]] = {}
         self._site_evidence: dict[tuple[HeldFinding, str], SiteEvidence] = {}
+        self._rust_sites: dict[HeldFinding, SiteEvidence] = {}
+        self._rust_sites_snapshot: tuple[str, int] | None = None
         self._follow_evidence: dict[tuple[HeldFinding, str], SiteEvidence] = {}
         self._follow_outcomes_only: bool = False
         self._follow_words: sqlite3.Connection | None = None
@@ -9105,11 +9107,34 @@ class Ledger:
         """The shared follow result consumed by filing and both refill rank gates."""
         return self.finding_sites((finding,), at)[finding.finding_id]
 
+    def _rust_finding_sites(self, requested: tuple[HeldFinding, ...], at: str) -> dict[str, SiteEvidence]:
+        """Share the batch proof with later filing checks at the same tip and ledger revision."""
+        revision = self.selection_revision()
+        if self.synced_commit() != at:
+            raise ChangedBeforeLock("the synced tip changed before Rust read the sites")
+        if revision is None or self._rust_sites_snapshot != (at, revision):
+            self._rust_sites.clear()
+            self._rust_sites_snapshot = None if revision is None else (at, revision)
+        ids = tuple(dict.fromkeys(item.finding_id for item in requested if item not in self._rust_sites))
+        if ids:
+            findings = self._requested_findings(ids)
+            rows = self._rust_follow_rows(findings, at, revision, lambda _: False)
+            try:
+                evidence = {finding: _rust_site_evidence(row["site_evidence"])
+                            for finding, row in zip(findings, rows, strict=True)}
+            except (KeyError, ValueError, style_reader.ReaderError) as error:
+                raise LedgerError(f"cannot decode cargo style finding site evidence: {error}") from error
+            self._rust_sites.update(evidence)
+        return {item.finding_id: self._rust_sites.get(item, NeedsJudgment("finding changed while reading"))
+                for item in requested}
+
     def finding_sites(self, findings: Iterable[HeldFinding], at: str) -> dict[str, SiteEvidence]:
         """Read missing site evidence together; changed rows never borrow another row's proof."""
         requested = tuple(findings)
         if not requested:
             return {}
+        if self._finding_source == style_config.ReaderSource.RUST:
+            return retry_on_change(lambda: self._rust_finding_sites(requested, at))
         self._refresh_site_rows()
         with self.on_demand_tip_facts():
             tip = self._tip(at)
@@ -10145,12 +10170,9 @@ class Ledger:
         # Selection effects can read changes in their open transaction.
         return self._finding_source == style_config.ReaderSource.RUST and not self._publishing_selection
 
-    def _proposal_declarations(self, ids: tuple[str, ...], at: str,
-                               approved: Callable[[Path], bool]) -> tuple[DeclarationReading, Mapping[str, str]]:
-        if not ids:
-            return DeclarationReading(at, ()), {}
-        revision = self.selection_revision()
-        findings = self._requested_findings(ids)
+    def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
+                          approved: Callable[[Path], bool]) -> tuple[dict[str, object], ...]:
+        ids = tuple(finding.finding_id for finding in findings)
         pins: dict[str, set[str]] = defaultdict(set)
         for finding in findings:
             pins[base_rule(finding.rule)].add(finding.rule_blob)
@@ -10161,14 +10183,29 @@ class Ledger:
             pins[base_rule(rule)].add(pin)
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved)
+        except (KeyError, ValueError, style_reader.ReaderError) as error:
+            raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
+        try:
             self._check_finding_reply(reply, revision)
-            if reply.tip != at:
-                raise ChangedBeforeLock("the synced tip changed while Rust read declaration proofs; rerun")
-            outcomes = tuple(_rust_declaration_outcome(finding, row) for finding, row in zip(findings, reply.rows, strict=True))
+        except KeyError as error:
+            raise LedgerError(f"missing field in cargo style finding reply: {error}") from error
+        if reply.tip != at:
+            raise ChangedBeforeLock("the synced tip changed while Rust read declaration proofs; rerun")
+        return reply.rows
+
+    def _proposal_declarations(self, ids: tuple[str, ...], at: str,
+                               approved: Callable[[Path], bool]) -> tuple[DeclarationReading, Mapping[str, str]]:
+        if not ids:
+            return DeclarationReading(at, ()), {}
+        revision = self.selection_revision()
+        findings = self._requested_findings(ids)
+        rows = self._rust_follow_rows(findings, at, revision, approved)
+        try:
+            outcomes = tuple(_rust_declaration_outcome(finding, row) for finding, row in zip(findings, rows, strict=True))
             if self._follow_outcomes_only:
                 outcomes = tuple(map(_follow_outcome_summary, outcomes))
             anchors = {finding.finding_id: _rust_finding_anchor(row).commit if row["status"] == "anchored" else ""
-                       for finding, row in zip(findings, reply.rows, strict=True)}
+                       for finding, row in zip(findings, rows, strict=True)}
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot decode cargo style finding declaration proofs: {error}") from error
         return DeclarationReading(at, outcomes), anchors

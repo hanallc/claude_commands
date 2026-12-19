@@ -1138,6 +1138,8 @@ __BUILDS_PAGE_DIALOGS__
 </dialog>
 <script>
 let latest = null;
+// The refit that runs when the bar and cap motion ends; a newer render replaces it.
+let motionRefit = 0;
 // shared:step-tip:start — the step tooltip rows and their HTML; the Disks page uses this code too (disks_page.shared_step_tip).
 function field(label, value, kind = 'field', group = false) {
   return {kind, label, value: String(value ?? ''), group};
@@ -3296,7 +3298,6 @@ function render(d) {
   $("swap-reserve").textContent = `Swap coming back: ${swap.covered.text}`;
   $("cap-reason").textContent = hasCap(d) ? "" : capUnavailableNote(shown);
   latest = d;
-  setTimeout(fitLabels, 650);
 
   showQueue(d);
   renderBuildLimits(d.build_limits);
@@ -3306,6 +3307,9 @@ function render(d) {
   placeOutsideKillDialog();
   restoreReportView(view);
   if (before) moveCap(before);
+  // The bars and the cap move for --memory-motion; the labels fit again when they stop. With no motion, the fit above holds.
+  clearTimeout(motionRefit);
+  if (document.getAnimations().length) motionRefit = setTimeout(fitLabels, 650);
 }
 
 const buildLimitIcons = __BUILD_LIMIT_ICONS__;

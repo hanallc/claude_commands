@@ -2987,7 +2987,7 @@ class PlacementTests(unittest.TestCase):
                 source = mac_linux.CandidateSource("head", "commit", "tree", "main", "url", "runner",
                                                    frozenset(), ModuleCoverage.COMPLETE)
                 job = GateJobResult("fixture", "test_first.py", status, 1, "")
-                result = mac_linux.MacLinuxGateRun((job,), 1, 0, bundle_bytes=1, module_skips={},
+                result = mac_linux.MacLinuxGateRun((job,), 1, 0, max_jobs=1, bundle_bytes=1, module_skips={},
                     bundle_form=mac_linux.BundleForm.FIRST, bundle_reason=mac_linux.BundleReason.FIRST_RUN)
                 head = "other-head" if checkout_change == "head" else source.head
                 tree = "other-tree" if checkout_change == "tree" else source.tree

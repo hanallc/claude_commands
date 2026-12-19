@@ -61,6 +61,17 @@ class GateBoxTests(unittest.TestCase):
                                 input=queries[-1][8:], stdout=subprocess.PIPE, check=True, timeout=3)
         self.assertEqual(sha256(result.stdout).digest(), sha256(expected).digest())
 
+    def test_the_process_list_keeps_60_rows_and_the_filter_writes_its_whole_input(self) -> None:
+        secrets = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'transfer-secrets'
+        _ = secrets.write_text('')
+        # The box ignores SIGPIPE, so a reader that stops early makes the filter report a write error.
+        script = "trap '' PIPE; perl -e \"$1\" \"$2\" - | awk \"$3\""
+        result = subprocess.run(['bash', '-c', script, 'log-push', gate_box.GATE_RECORD_FILTER, str(secrets),
+                                 gate_box.PROCESS_LIST_AWK], input='process row\n' * 20000, capture_output=True,
+                                text=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.splitlines(), ['process row'] * 60)
+        self.assertEqual(result.stderr, '')
+
     def test_boot_carries_the_controller_source_and_guest_payload_identity(self) -> None:
         links = {"step": "size", "production": "1", "expires": "2000000000"}
         source = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gate_box.py"
@@ -1536,6 +1547,12 @@ esac
                 record = gate_box.completion_record(
                     run, "attempt", "commit", "tree", "remote-host", 9, 15, mode, split=True)
                 self.assertEqual(record["selection"], "subset")
+
+        for jobs in (16, 24, 32):
+            with self.subTest(jobs=jobs), mock.patch.object(os, "cpu_count", return_value=16):
+                suite = gate.GateSuiteRun((job,), 2, 0, max_jobs=jobs)
+                record = gate_box.completion_record(suite, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
+                self.assertEqual((record["vcpus"], record["max_jobs"]), (16, jobs))
 
     def test_controller_reclassifies_an_older_guest_record_before_import(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
