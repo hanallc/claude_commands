@@ -7,6 +7,7 @@ try:
 except FileNotFoundError:
     pass
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from typing import override
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 INSTALL_SCRIPT = Path(__file__).resolve().parents[1] / "install/install.sh"
-CHECK_MODULE = "berth.tests.check_installed_hooks"
+CHECK_MODULE = "scripts.berth.tests.check_installed_hooks"
 FAKE_CARGO = """#!/usr/bin/env bash
 mkdir -p "$CARGO_TARGET_DIR/release"
 printf '#!/bin/sh\\n' > "$CARGO_TARGET_DIR/release/cargo-berth"
@@ -87,7 +88,12 @@ class InstallCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.endswith("Checking the installed hooks\n"))
         self.assertEqual(self.call_file.read_text(encoding="utf-8").splitlines(),
-                         [str(self.scripts.resolve()), "-m", "unittest", CHECK_MODULE])
+                         [str(self.scripts.parent.resolve()), "-m", "unittest", CHECK_MODULE])
+
+    def test_the_check_module_name_loads_from_the_checkout_root(self) -> None:
+        # The fake check above takes any name, so prove the real name loads; "berth" alone is no package.
+        self.assertIsNotNone(importlib.util.find_spec(CHECK_MODULE))
+        self.assertIsNone(importlib.util.find_spec("berth"))
 
     def test_a_failed_check_shows_in_the_install_output_and_fails_the_install(self) -> None:
         result = self.install(check_fails=True)
