@@ -490,7 +490,7 @@ class ListPageFixture(unittest.TestCase):
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
-                        and self.headers.get("Sec-Fetch-Mode") == "navigate"):
+                        and self.is_page_load()):
                     content = content.replace(b'</body>', probe + b'</body>')
                     prepared = b''
                 super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
