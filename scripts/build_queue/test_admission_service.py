@@ -14414,6 +14414,21 @@ class ServiceTests(unittest.TestCase):
             self.assertNotEqual(granted.reservation, later.reservation)
             self.assertEqual(set(fixture.server.reservations), {second.episode})
 
+    def test_an_owner_exit_that_changes_nothing_runs_no_pass(self) -> None:
+        # A watch can outlive the waiter or run of its owner; its exit then changes no decision (L2074).
+        with AdmissionFixture() as fixture:
+            request = fixture.request()
+            server = fixture.server
+            server._watch_owner(request.owner)  # pyright: ignore[reportPrivateUsage]
+            _ = server.run_pass()
+            due = server.next_pass
+            fixture.proc.kill(request.owner)
+            with mock.patch.object(server, "run_pass", wraps=server.run_pass) as passes:
+                server.run_once(0)
+            passes.assert_not_called()
+            self.assertEqual(server.next_pass, due)
+            self.assertNotIn(service.OwnerWatch(request.owner), server.watchers.values())
+
     def test_owner_exit_removes_waiter_and_unscoped_reservation_through_pidfd(self) -> None:
         for waiting in (True, False):
             with self.subTest(waiting=waiting), AdmissionFixture() as fixture:
