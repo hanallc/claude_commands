@@ -591,8 +591,12 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
-Pass close and the next start in that folder delete each delivered run's record and log.
-The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
+Cleanup runs at pass close and at the next start in that folder.
+Before cleanup deletes a finished record, it moves the log to `~/.local/state/buildlog/detached_runs/<run-id>.log`.
+`BUILDLOG_DIR` overrides the buildlog root.
+If the move fails, cleanup reports the error and keeps the run files for the next attempt.
+Buildlog keeps the log and the gate result indefinitely.
+The `gate_runs` index gives the commit, tree, status, selection and module count.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
