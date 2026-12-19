@@ -419,16 +419,30 @@ class ShutdownRepositoryFixture(unittest.TestCase):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
 
-    @classmethod
-    def release_repository(cls, root: Path) -> None:
-        shutil.rmtree(root)
-        cls.available_roots.append(root)
+    removal_error: OSError | None = None
+
+    def release_repository(self, root: Path) -> None:
+        try:
+            shutil.rmtree(root)
+        except OSError as error:
+            error.add_note(f"Failed to remove repository {root}")
+            self.removal_error = error
+            raise
+        type(self).available_roots.append(root)
+
+    @override
+    def doCleanups(self) -> None:
+        # unittest discards exceptions when a nested fixture has no test result.
+        super().doCleanups()
+        error, self.removal_error = self.removal_error, None
+        if error is not None and getattr(self, "_outcome", None) is None:
+            raise error
 
     def restore_repository(self) -> None:
         cls = type(self)
         if cls.available_roots:
             self.root = cls.available_roots.pop()
-            self.addCleanup(cls.release_repository, self.root)
+            self.addCleanup(self.release_repository, self.root)
             _ = shutil.copytree(self.root.with_suffix(".snapshot"), self.root)
             self.bind_repository()
         else:
