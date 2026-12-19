@@ -24,7 +24,7 @@ def read_modules(run_id: str) -> list[ModuleRun]:
                     continue
                 record = cast(dict[str, object], json.loads(line))
                 if record.get("id") == run_id and record.get("kind") == "gate_run":
-                    return cast(list[ModuleRun], record["modules"])
+                    return cast("list[ModuleRun]", record["modules"])
     raise SystemExit(f"No AWS gate record for {run_id} in {folder}")
 
 
