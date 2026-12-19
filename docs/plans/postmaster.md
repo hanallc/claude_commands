@@ -487,3 +487,10 @@ nate: no send ends failed; a second copy is acceptable; no sender sends again by
 4. heldfds (postmaster-heldfds-r1 a570eba8b5, merge 4639448a85): gate runs pass a private environment copy without WAIT_HELD_FDS.
 
 Open minor points go to one later List item through morty.
+
+## Phase wunconf — an unconfirmed worker prompt ends kept, not failed (List 3100)  · status: done (on main cdcabdd5b9)
+1. Cut (postmaster-wunconf-r1 af920054d1, main cdcabdd5b9): a worker prompt that send.py cannot confirm keeps one copy in the worker queue and logs "kept". The once-per-key claim stays accepted.
+2. The kept copy is delivered when the worker is next idle. After the copy limit (3) or the retry deadline, it goes to the director.
+3. A worker removed before the deadline (M1a) is fixed in phase noread cut A.
+
+Open minor points go to one later List item through morty.
