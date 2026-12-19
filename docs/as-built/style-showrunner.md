@@ -507,7 +507,16 @@ It then replaces the phase or appends it under `## Phases`.
   On a ledger copy, widening those 17 paths let the gate pass in phase 60.
 
   A renamed file must match the old file at `HEAD` with only approved rename edits.
-  Another finding on the old or new path removes this restriction.
+  The gate accepts an extraction in place of a rename only when both files and both child module folders are absent.
+  The ticket must hold an approved restructure for the old path under `behavior-lives-in-its-most-cohesive-crate`.
+  The gate checks that other permitted Rust files add the original named definitions by kind and name.
+  It excludes modules and macro calls from this check.
+  It requires at least one definition.
+  If the source remains, the ticket still requires the rename.
+  When a yield would release every finding, `ticket yield --finding` can defer only the named file renames.
+  Each rename must have one move and no recorded needs.
+  The remaining findings must all be approved crate extractions and cover each source path.
+  The ledger keeps the extractions on the ticket and leaves the renames filed for later work.
   Failure reports `<new> (renamed from <old>: change is not only the rename)`.
   Each rename must be applied in the worktree.
   Failure reports `review: <id>: <before> -> <after> not applied in <path>`.

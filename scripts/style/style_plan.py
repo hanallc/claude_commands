@@ -1553,6 +1553,29 @@ def gate(repo: Path, ticket_id: str) -> int:
         return 1
 
 
+def extracted_sources(repo: Path, approved: ApprovedTicket, edits: frozenset[str]) -> frozenset[str]:
+    """Require an approved extraction and the old definitions at new sites in the ticket."""
+    sources = {finding.path for finding in approved.findings if style_ledger.crate_extraction(finding)}
+    removed = {move.old for move in approved.moves if move.old in sources
+               and not any(os.path.lexists(repo / path) for path in (move.old, move.new, *move.module_folders))}
+    if not removed:
+        return frozenset()
+
+    def definitions(text: str) -> set[str]:
+        items = style_footprint.source_items(tuple(token.value for token in style_footprint.tokens(text)))
+        return {item.title for item in items or () if item.name and item.kind not in {"mod", "macro"}}
+
+    head = style_footprint.RevisionTree(repo, "HEAD")
+    added: set[str] = set()
+    for path in edits:
+        target = repo / path
+        if path.endswith(".rs") and not target.is_symlink() and target.is_file():
+            previous = definitions(head.text(path)) if path in head.paths else set[str]()
+            added.update(definitions(target.read_text()) - previous)
+    return frozenset(path for path in removed if path in head.paths
+                     and (original := definitions(head.text(path))) and original <= added)
+
+
 def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_base: str = "") -> int:
     """Read source from repo and approvals from the original ledger."""
     ticket = ledger.ticket_get(ticket_id)
@@ -1578,7 +1601,8 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     approved = approved_ticket(ledger, ticket_id, origin)
     findings, moves, allowed = approved.findings, approved.moves, set(approved.allowed)
     # Widened paths and recorded needs permit edits without the reference checks for outside files.
-    outside = changed_files(repo) - allowed - set(origin.widened)
+    edits = changed_files(repo)
+    outside = edits - allowed - set(origin.widened)
     bindings = binding_pairs(findings)
     binding_checks = binding_worktree_checks(
         repo, bindings, origin.base, split_paths=frozenset(finding.path for finding in findings if finding.kind == "restructure"))
@@ -1597,6 +1621,8 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         if refused:
             raise style_ledger.LedgerError("files outside approved findings: " + ", ".join(
                 outside_refusal(path, moves) for path in refused))
+    extracted = extracted_sources(repo, approved, edits & (approved.allowed | frozenset(origin.widened)))
+    moves = tuple(move for move in moves if move.old not in extracted)
     changed: list[FileRename] = []
     for move in moves:
         if not os.path.lexists(repo / move.new) and os.path.lexists(repo / move.old):
@@ -1632,6 +1658,10 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     moved_sources = {move.old: move.new for move in moves}
     for finding in findings:
         if finding.kind != "rename":
+            continue
+        # The move loop verified each companion that the extraction did not replace.
+        if extracted and any(move.old in extracted for move in approved_renames.stated_file_renames(
+                finding.kind, finding.path, finding.after, before=finding.before)):
             continue
         rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
         check = (binding_checks[finding.path][rename] if isinstance(rename, BindingRename)

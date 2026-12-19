@@ -393,6 +393,55 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(result, 1, output)
         self.assertIn(self.RENAMED_REFUSAL, output)
 
+    def extraction_ticket(self, rule_name: str = "behavior-lives-in-its-most-cohesive-crate") -> str:
+        rename, extraction = self.rule("file-rename"), self.rule(rule_name)
+        old = "crates/alpha/src/probe.rs"
+        decision = self.file_rename_decision(rename, ((old, "Rename probe.rs to sample.rs."),))
+        shared = self.approved_decision(extraction, (old,), "restructure", name="shared")
+        with self.ledger() as ledger:
+            findings = ledger.proposal_findings(decision) + ledger.proposal_findings(shared)
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha",
+                              [old], [rename, extraction], proposal=str(decision), proposals=(shared,),
+                              finding_ids=tuple(finding.finding_id for finding in findings))
+            ledger.ticket_assign(ticket, "main")
+        self.widen_for_pipeline(ticket, "crates/beta/src/shared.rs")
+        return ticket
+
+    def test_approved_extraction_replaces_a_missing_file_rename(self) -> None:
+        ticket = self.extraction_ticket()
+        old, new = "crates/alpha/src/probe.rs", "crates/alpha/src/sample.rs"
+        (self.repo / old).unlink()
+        self.assertEqual(self.reference_gate(ticket)[0], 1)
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+        self.write(new, "pub fn unrelated() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        (self.repo / new).unlink()
+        issue = self.root / "issues/shared.md"
+        _ = issue.write_text(issue.read_text().replace("plan: approved", "style_answer: declined"))
+        self.assertEqual(self.reference_gate(ticket)[0], 1)
+
+    def test_another_restructure_does_not_replace_a_missing_rename(self) -> None:
+        ticket = self.extraction_ticket("other-restructure")
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_yield_defers_the_rename_of_a_file_the_extraction_still_edits(self) -> None:
+        ticket = self.extraction_ticket()
+        ledger = self.ledger()
+        rename, extraction = ledger.ticket_get(ticket)["finding_ids"]
+        self.write("crates/alpha/src/probe.rs", "pub use shared::sample;\n")
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.assertIn("file rename not applied", self.reference_gate(ticket)[1])
+        with self.assertRaisesRegex(style_ledger.LedgerError, "every finding"):
+            _ = ledger.ticket_yield_findings(ticket, (rename, extraction))
+        yielded = ledger.ticket_yield_findings(ticket, (rename,))
+        self.assertEqual([entry.finding_id for entry in yielded], [rename])
+        self.assertEqual(ledger.ticket_get(ticket)["finding_ids"], [extraction])
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
     def test_approved_file_rename_refuses_a_copy_or_a_removed_file(self) -> None:
         old, new = "crates/alpha/src/ledger/lock.rs", "crates/alpha/src/ledger/mutation_lock.rs"
         ticket = self.file_rename_ticket()
