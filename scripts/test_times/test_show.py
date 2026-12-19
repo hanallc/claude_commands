@@ -1047,6 +1047,16 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         output = self.report("top", "--repo", str(self.repo))
         self.assertEqual(self.cell(output, self.line(output, "tools/test_beta.py"), "median s"), "9.000")
 
+    def test_top_reads_the_showrunner_by_its_staff_id(self) -> None:
+        other, _ = self.repository("other")
+        self.record_showrunner("alternate", other)
+        identity = next(row.id for row in staff.snapshot().rows if row.name == "alternate")
+        self.write_run([module_run("test_alpha.py", 8.0)])
+        self.write_run([module_run("test_beta.py", 9.0)], checkout=str(other))
+        _ = write_config_fixture(self.config / "test_times.conf", f"slowest.claude_commands.showrunner={identity}")
+        output = self.report("top", "--repo", str(self.repo))
+        self.assertEqual(self.cell(output, self.line(output, "tools/test_beta.py"), "median s"), "9.000")
+
     def test_top_reports_a_missing_staff_showrunner(self) -> None:
         self.write_run([module_run("test_alpha.py", 8.0)])
         _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.showrunner=unlisted")
