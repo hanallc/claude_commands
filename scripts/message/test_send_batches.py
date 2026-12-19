@@ -1335,7 +1335,7 @@ class SendTests(SendFixture):
                 enqueue.assert_not_called()
         self.assertEqual(self.relayed, [])
 
-    def test_refused_staff_targets_do_not_deliver_or_queue(self) -> None:
+    def test_refused_staff_targets_keep_only_reader_notices(self) -> None:
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         parent = staff.StaffRow(staff.StaffId("runner"), "showrunner", "builds", staff.StaffRoot(),
                                 current_session=staff.StaffId("runner"))
@@ -1355,9 +1355,9 @@ class SendTests(SendFixture):
             for target in targets:
                 with self.subTest(target=target):
                     errors = io.StringIO()
-                    with redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
-                        _ = send.send(local_options(["--to", target, "--text", "hello"]))
-                    self.assertEqual(stopped.exception.code, 2)
+                    with redirect_stderr(errors):
+                        result = send.send(local_options(["--to", target, "--text", "hello"]))
+                    self.assertEqual(result.outcome, "kept", result.detail)
                     self.assertIn(reason.format(target=target), errors.getvalue())
         errors = io.StringIO()
         with (mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture"}), redirect_stderr(errors),
@@ -1369,7 +1369,12 @@ class SendTests(SendFixture):
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn(f"session:{retired.current_session}: planner is a retired producer", errors.getvalue())
         self.assertEqual(self.relayed, [])
-        self.assertFalse((self.root / "queue").exists())
+        path, = (send.STATE / "queue").glob("*.jsonl")
+        self.assertTrue(path.name.startswith("staff_"))
+        notices = send.read_queue(path)
+        self.assertEqual(len(notices), sum(len(targets) for targets, _ in cases))
+        for notice in notices:
+            self.assertIn("hello", notice["text"])
 
     def test_missing_staff_row_delivers_a_live_registry_name_without_queue(self) -> None:
         entry = replace(self.claude_row("unregistered", "resources"), name="",
@@ -1409,9 +1414,9 @@ class SendTests(SendFixture):
                 before = list(self.relayed)
                 with mock.patch.object(roster, "roster", return_value=roster.Roster([entry, director], [])):
                     errors = io.StringIO()
-                    with redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
-                        _ = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello", "--key", key]))
-                    self.assertEqual(stopped.exception.code, 2)
+                    with redirect_stderr(errors):
+                        result = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello", "--key", key]))
+                    self.assertEqual(result.outcome, "kept", result.detail)
                     self.assertIn(target, errors.getvalue())
                     self.assertEqual(self.relayed, before)
                     result = send.send(local_options(["--to", "session:free-session", "--text", "hello", "--key", key]))

@@ -206,7 +206,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {**native_claims,
                                                "staff:fixed": (started + timedelta(minutes=1)).isoformat()})
         self.assertEqual(len(self.relayed), 1)
-    def test_pending_repeat_retains_a_settings_notice_until_a_retry_delivers(self) -> None:
+    def test_pending_repeat_retains_a_settings_notice_until_the_reader_accepts_it(self) -> None:
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         from scripts.settings import local_key_notices as notices
 
@@ -240,20 +240,14 @@ class SendTests(SendFixture):
               mock.patch.object(send, "now", return_value=started), redirect_stderr(io.StringIO())):
             with mock.patch.object(send, "relay", overlap):
                 notices.deliver(self.root, "fixture")
-            self.assertEqual(outcomes, ["pending", "failed"])
-            self.assertEqual(notices.read_history(ledger)["fixture"]["firstKey"], "pending")
+            self.assertEqual(outcomes, ["pending", "kept"])
+            self.assertEqual(notices.read_history(ledger)["fixture"]["firstKey"], "accepted")
             with mock.patch.object(send, "now", return_value=started + timedelta(seconds=2)):
                 notices.deliver(self.root, "fixture")
-            self.assertEqual(outcomes, ["pending", "failed", "sent"])
-            self.assertEqual(notices.read_history(ledger)["fixture"]["firstKey"], "accepted")
-            notices.deliver(self.root, "fixture")
-        self.assertEqual(len(self.relayed), 1)
-        key = self.relayed[0].key
-        assert key is not None
-        with mock.patch.object(send, "now", return_value=started + timedelta(seconds=3)):
-            self.assertEqual(self.send("--to", "staff:recipient", "--key", key, "--repeat-minutes", "30",
-                                       "--text", "The settings notice.").outcome, "skipped")
-        self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(outcomes, ["pending", "kept"])
+        self.assertEqual(self.relayed, [])
+        notice, = (self.root / "queue").glob("*.jsonl")
+        self.assertIn("Settings key firstKey is local on fixture.", send.read_queue(notice)[0]["text"])
 
     def test_pending_remote_result_releases_the_originating_claim(self) -> None:
         options = send.parse(["--machine", "mac", "--to", "session:recipient", "--from", "test",
@@ -316,7 +310,7 @@ class SendTests(SendFixture):
                 with (mock.patch.object(review, "user_send_seconds", return_value=205),
                       mock.patch.object(send, "now", return_value=started),
                       mock.patch.object(send, transport, side_effect=overlap) as first):
-                    self.assertEqual(send.send(options).outcome, "failed")
+                    self.assertEqual(send.send(options).outcome, "kept" if target == "recipient" else "failed")
                     first.assert_called_once()
                 with mock.patch.object(send, "now", return_value=started + timedelta(seconds=limit + 2)):
                     self.assertEqual(send.send(options).outcome, "sent" if target == "recipient" else "skipped")
@@ -356,7 +350,7 @@ class SendTests(SendFixture):
                 successor.assert_not_called()
             return send.Result("failed", "earlier delivery failed")
         with mock.patch.object(send, "now", return_value=started), mock.patch.object(send, "relay", overlap):
-            self.assertEqual(send.send(options).outcome, "failed")
+            self.assertEqual(send.send(options).outcome, "kept")
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=31)):
             self.assertEqual(send.send(options).outcome, "sent")
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=32)):
@@ -380,7 +374,7 @@ class SendTests(SendFixture):
             return send.Result("failed", "The first delivery failed.")
 
         with mock.patch.object(send, "now", return_value=started), mock.patch.object(send, "relay", overlap):
-            self.assertEqual(send.send(options).outcome, "failed")
+            self.assertEqual(send.send(options).outcome, "kept")
         self.assertEqual(self.claims("notice"), {})
         self.assertEqual(self.relayed, [])
         with mock.patch.object(send, "now", return_value=started + timedelta(seconds=2)):
@@ -402,7 +396,7 @@ class SendTests(SendFixture):
             return send.Result("failed", "The first recipient is unavailable.")
 
         with mock.patch.object(send, "now", return_value=started), mock.patch.object(send, "relay", overlap):
-            self.assertEqual(send.send(options).outcome, "failed")
+            self.assertEqual(send.send(options).outcome, "kept")
         self.assertEqual(self.claims("notice"), {"staff:second": started.isoformat()})
         self.assertEqual(send.send(options._replace(selection=send.RosterLookup("second"))).outcome, "skipped")
         self.assertEqual(len(self.relayed), 1)
@@ -446,7 +440,7 @@ class SendTests(SendFixture):
                 self.assertEqual(send.send(options).outcome, "sent")
             with (mock.patch.object(send, "now", return_value=started + timedelta(seconds=1)),
                   mock.patch.object(send, "relay", overlap)):
-                self.assertEqual(send.send(options._replace(selection=send.RosterLookup("session:recipient"), repeat_minutes=0)).outcome, "failed")
+                self.assertEqual(send.send(options._replace(selection=send.RosterLookup("session:recipient"), repeat_minutes=0)).outcome, "kept")
             self.assertEqual(send.send(options).outcome, "skipped")
         self.assertEqual(self.claims("notice"), {"morty": started.isoformat(), "session:recipient": started.isoformat()})
         self.assertEqual(len(self.relayed), 1)
@@ -754,7 +748,7 @@ class SendTests(SendFixture):
         started = send.now()
         self.outcome = send.Result("failed", "transport refused the message")
         with mock.patch.object(send, "now", return_value=started):
-            self.assertEqual(send.send(options).outcome, "failed")
+            self.assertEqual(send.send(options).outcome, "kept")
         self.outcome = send.Result("sent", "delivered")
         with mock.patch.object(send, "now", return_value=started + timedelta(seconds=1)):
             self.assertEqual(send.send(options).outcome, "sent")
@@ -908,7 +902,7 @@ class SendTests(SendFixture):
                 successor.assert_not_called()
             return send.Result("failed", "earlier delivery failed")
         with mock.patch.object(send, "now", return_value=started), mock.patch.object(send, "relay", overlap):
-            self.assertEqual(send.send(options).outcome, "failed")
+            self.assertEqual(send.send(options).outcome, "kept")
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=31)):
             self.assertEqual(send.send(options).outcome, "sent")
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=32)):
@@ -1727,7 +1721,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                       mock.patch.object(roster, "roster", return_value=roster.Roster([entry], []))):
                     result = send.send(options)
                     if reject:
-                        self.assertEqual(result.outcome, "failed", result.detail)
+                        self.assertEqual(result.outcome, "kept", result.detail)
                         self.assertIn("thread is closed", result.detail)
                         self.assertFalse(staff.delivery_recorded(identity, key))
                         self.assertEqual(send.read_queue(send.queue_for(address)), [])

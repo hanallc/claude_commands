@@ -1788,6 +1788,22 @@ def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
     return entry
 
 
+def _notice_windows(at: datetime) -> KeyStates | None:
+    """Read only the active notice windows under the queue lock."""
+    limits = repeat_guard.configuration()
+    if not isinstance(limits, repeat_guard.Limits):
+        return None
+    try:
+        states = read_key_states(require_readable=True)
+        windows = states.setdefault("failure-windows", {"last": {}})
+        cutoff = (at - timedelta(seconds=limits.window_seconds)).isoformat()
+        windows["last"] = {key: start for key, start in windows["last"].items() if start > cutoff}
+        return states
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"send.py: cannot read notice windows: {error}", file=sys.stderr)
+        return None
+
+
 def enqueue(message: Message, reason: str, at: datetime, *,
             recipient: StableRecipient | TransportQueueOwner = TRANSPORT_QUEUE_OWNER,
             order: QueueOrder | LegacyQueueOrder = LEGACY_QUEUE_ORDER,
@@ -1869,9 +1885,24 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["once_per_key"] = True
     with locked():
         path.parent.mkdir(parents=True, exist_ok=True)
-        if (message.once_per_key and message.key and message.key.startswith(("missing-recipient:", "detached-run:"))
-                and _once_accepted_locked(message.key)):
-            return
+        windowed = False
+        window_states: KeyStates | None = None
+        if message.once_per_key and message.key and message.key.startswith(("missing-recipient:", "detached-run:")):
+            windowed = kept_after_busy and message.key.startswith("missing-recipient:") and message.key.endswith(":window")
+            if windowed:
+                window_states = _notice_windows(at)
+                if window_states is not None:
+                    windows = window_states["failure-windows"]["last"]
+                    if message.key in windows:
+                        return
+                    windows[message.key] = at.isoformat()
+                # Each window has its own retry budget. The queue remains durable without the index.
+                assert "kept_id" in entry
+                notice_key = message.key + ":" + entry["kept_id"]
+                message = replace(message, key=notice_key)
+                entry["key"] = notice_key
+            elif _once_accepted_locked(message.key):
+                return
         queues = [(path, _read_queue_rows(path))]
         if message.key is not None and isinstance(recipient, StableRecipient) and not director_group:
             for previous in path.parent.glob("*.jsonl"):
@@ -1909,7 +1940,10 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         _write_queue(path, kept)
         if len(kept) <= len(queues[0][1]):
             log_replaced_locked(queues[0][1], kept)
-        if message.once_per_key and message.key is not None and not director_group:
+        if windowed:
+            if window_states is not None:
+                write_key_states(window_states)
+        elif message.once_per_key and message.key is not None and not director_group:
             record_once_locked((message.key,))
         elif kept_after_busy and not director_group and message.key is not None and isinstance(recipient, StableRecipient):
             states = read_key_states(require_readable=True)
@@ -7745,7 +7779,7 @@ def remote(message: Message, host: str, options: Options) -> Result:
                 # Keep the peer receipt open until the peer confirms delivery.
                 notice = keep_for_reader(options.to, message.sender, message.text, no_notice.detail,
                                          failure_receipt(options, message.sender, message.text), staff.snapshot())
-                return ArchivedRemoteReply("failed", notice.detail)
+                return ArchivedRemoteReply("pending", notice.detail)
             owner = "peer:" + peer_receipt
             enqueue(replace(message, to=target), f"ssh {host}: {why}", queued_at, recipient=StableRecipient(owner),
                     order=new_queue_order(), kept_after_busy=True, peer_host=host)
@@ -9320,6 +9354,9 @@ def keeps_failed_send(options: Options) -> bool:
     # The account move caller saves the prompt after it checks the transport evidence.
     if isinstance(options.acceptance, MovePromptAcceptance):
         return False
+    # A broadcast with a receipt owns its retry.
+    if options.delivery_id.startswith("broadcast:"):
+        return False
     if options.once_per_key and options.sender == "shutdown" and options.summary == "agents lifecycle":
         return False
     if (options.to == USER or options.retains_body or options.review_delivery
@@ -9330,20 +9367,7 @@ def keeps_failed_send(options: Options) -> bool:
 
 def failure_receipt(options: Options, sender: str, body: str) -> str:
     receipt = text_hash(repr((options.to, sender, options.key, body)))
-    if options.key:
-        return receipt
-    limits = repeat_guard.configuration()
-    if not isinstance(limits, repeat_guard.Limits):
-        return uuid.uuid4().hex
-    # Start the window at the first failure, even across a clock boundary.
-    with key_states(require_readable=True) as states:
-        state = states.setdefault("failure-window:" + receipt, {"last": {}})
-        at = now()
-        start = state["last"].get(options.to)
-        if start is None or (at - datetime.fromisoformat(start)).total_seconds() >= limits.window_seconds:
-            start = at.isoformat()
-            state["last"][options.to] = start
-        return text_hash(receipt + start)
+    return receipt if options.key else receipt + ":window"
 
 
 PENDING_READER = staff.StaffId("pending-message-reader")
@@ -11941,7 +11965,7 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
 
             if options.retains_body:
                 log_unrouted_kept(options, error.reason)
-            elif options.failure_log is None:
+            elif options.failure_log is None and not options.no_accounting:
                 failed_lookup.report(options.sender or default_sender(), options.to, f"send.py: {error.reason}")
             raise
         except SystemExit as error:
@@ -12511,7 +12535,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     _save_transport_proof(message.acceptance, "rejected")
                     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
                     return QueuedHandoff("kept", route.reason)
-            if not options.retains_body and options.failure_log is None:
+            if not options.retains_body and options.failure_log is None and not options.no_accounting:
                 _ = notices.callback(failed_lookup.report, sender, options.to, f"FAILED: {route.reason}")
             result = RecipientNotReached("failed", route.reason)
         elif isinstance(route, RemoteDelivery):

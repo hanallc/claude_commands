@@ -779,7 +779,7 @@ class SendTests(SendFixture):
                         self.assertEqual(first.outcome, "pending", first.detail)
                         self.assertIn(delivery_id, retry.detail)
                     else:
-                        self.assertEqual(first.outcome, "failed", first.detail)
+                        self.assertEqual(first.outcome, "kept", first.detail)
                         self.assertEqual(send.send(options).outcome, "skipped")
                     with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)),
                           mock.patch.object(send, "relay", side_effect=relay_batch)):
@@ -878,17 +878,18 @@ class SendTests(SendFixture):
         self.assertEqual(retry.getvalue().count(body), 1)
         self.assertFalse(path.exists())
 
-    def test_once_send_retries_definite_failure_and_stops_after_acceptance(self) -> None:
+    def test_once_send_stops_after_the_reader_keeps_a_definite_failure(self) -> None:
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         key = "test-continuation"
         options = local_options(["--to", "session:recipient", "--key", key, "--once-per-key",
                                  "--text", "Continue where you stopped."])
         self.outcome = send.Result("failed", "fixture delivery failure")
-        self.assertEqual(send.send(options), send.Result("failed", send.BEFORE_ACCEPTANCE + "fixture delivery failure"))
-        self.assertFalse(send.once_accepted(key))
+        result = send.send(options)
+        self.assertEqual(result.outcome, "kept")
+        self.assertIn("fixture delivery failure", result.detail)
+        self.assertTrue(send.once_accepted(key))
         self.outcome = send.Result("sent", "fixture delivery confirmed")
-        self.assertEqual(send.send(options).outcome, "sent")
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
 
     def test_accepted_legacy_once_key_skips_without_reading_staff(self) -> None:
@@ -1578,8 +1579,8 @@ class SendTests(SendFixture):
         with (mock.patch.object(staff, "snapshot", side_effect=unreadable),
               mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
-            with self.assertRaises(send.RecipientStaffLookupFailed):
-                _ = send.main(args)
+            self.assertEqual(send.main(args), 0)
+            self.assertIn("KEPT:", output.getvalue())
             self.assertEqual(self.relayed, [])
             self.assertEqual(send.main([*args, "--announcement"]), 0, output.getvalue())
         delivered, = self.relayed
@@ -1923,7 +1924,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         for code, flags, expected in (
             (SEND_ABSENT_EXIT, ("--skip-closed",), SEND_ABSENT_EXIT),
             (SEND_ABSENT_EXIT, (), 0),
-            (3, ("--skip-closed",), 0),
+            (3, ("--skip-closed",), 3),
         ):
             with (self.subTest(code=code, flags=flags),
                   mock.patch.object(send, "run", return_value=(code, reply, ""))):
@@ -1931,6 +1932,8 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual((status, errors), (expected, ""), output)
             if expected == SEND_ABSENT_EXIT:
                 self.assertEqual(output, "ABSENT: on mac: no live Codex session has address codex:gone\n")
+            elif expected == 3:
+                self.assertTrue(output.startswith("FAILED: ssh mac:"), output)
             else:
                 self.assertTrue(output.startswith("KEPT: "), output)
 
@@ -2447,8 +2450,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
               mock.patch.object(self.fixture.world, "run", side_effect=run), redirect_stdout(output)):
             code = send.main(["--here", "--to", row.name, "--from", "fixture", "--urgent",
                               "--forwarded-shown-sender", "fixture", "--text", "Read the failure report."])
-        self.assertEqual(code, 3)
-        self.assertEqual(output.getvalue(), "FAILED: agent_prompt_stalled: private pane did not start\n")
+        self.assertEqual(code, 0)
+        self.assertTrue(output.getvalue().startswith("KEPT:"))
+        self.assertIn("agent_prompt_stalled: private pane did not start", output.getvalue())
         self.assertEqual(send.pending(f"staff:{row.id}"), "")
 
     def test_keyed_codex_pane_retry_stays_pending_after_lost_confirmation(self) -> None:
@@ -2715,7 +2719,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                           replace(observed.entries[0], thread=roster.NoCodexThread())):
                 read_roster.return_value = roster.Roster([entry], [])
                 result = self.deliver(address, "Do not submit this report.", "--announcement")
-                self.assertEqual(result.outcome, "failed", result.detail)
+                self.assertEqual(result.outcome, "kept", result.detail)
         prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertEqual(prompt[2], pane)
         self.assertIn("Read the report.", prompt[3])
@@ -2874,6 +2878,38 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 result = send.send(options._replace(owner_generation=1))
                 self.assertEqual(result.outcome, "kept", result.detail)
                 self.assertEqual(len(send.read_queue(queue)), count)
+
+        windows = send.read_key_states()["failure-windows"]["last"]
+        self.assertEqual(list(windows.values()), [(start + timedelta(seconds=60)).isoformat()])
+
+    def test_unreadable_keys_do_not_lose_the_notice_or_overwrite_the_key_file(self) -> None:
+        reader = self.fixture.parent
+        options = send.parse(["--here", "--to", "session:gone", "--from", "tool", "--text", "Report."])
+        path = self.state / "keys.json"
+        write_text_atomic(path, "unreadable")
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery") as start, redirect_stderr(io.StringIO())):
+            result = send.send(options._replace(owner_generation=1))
+        self.assertEqual(result.outcome, "kept", result.detail)
+        start.assert_called_once_with(reader.id)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("Report.", notice["text"])
+        self.assertEqual(path.read_text(), "unreadable")
+
+    def test_peer_leaves_both_lookup_notices_to_the_origin(self) -> None:
+        with (mock.patch.object(failed_lookup, "report") as report, redirect_stderr(io.StringIO()),
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            for target in ("missing-agent", "codex:missing"):
+                options = send.parse(["--here", "--to", target, "--from", "job", "--text", "Report."])
+                with self.subTest(target=target):
+                    try:
+                        result = send.send(options._replace(no_accounting=True))
+                    except send.RecipientNameMissing as error:
+                        self.assertIn(target, error.reason)
+                    else:
+                        self.assertEqual(result.outcome, "failed", result.detail)
+            report.assert_not_called()
+            start.assert_not_called()
 
     def test_removed_worker_at_the_deadline_reaches_the_owner(self) -> None:
         worker = self.row
@@ -3386,9 +3422,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
         direct = fixture_worker("missing", collision.id)
         self.fixture.world.add(direct, "w2:p2", tab="w2:t2", workspace="w2")
         with (redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()),
-              self.assertRaises(SystemExit) as refused):
-            _ = send.main(["--here", "--to", "worker:unit/missing", "--from", "fixture", "--text", "Keep this scoped."])
-        self.assertEqual(refused.exception.code, 2)
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            code = send.main(["--here", "--to", "worker:unit/missing", "--from", "fixture", "--text", "Keep this scoped."])
+        self.assertEqual(code, 0)
         self.assertIn("worker:unit/missing", errors.getvalue())
         self.assertEqual(self.fixture.world.commands, [])
         self.assertEqual(send.pending(f"staff:{direct.id}"), "")
@@ -3521,9 +3557,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual([command[2] for command in prompts], ["w1:p1", "w1:p3"])
         before = self.fixture.world.commands.copy()
         with (redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()),
-              self.assertRaises(SystemExit) as refused):
-            _ = send.main(["--here", "--to", "worker:unit/missing", "--from", "fixture", "--text", "Keep this private."])
-        self.assertEqual(refused.exception.code, 2)
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            code = send.main(["--here", "--to", "worker:unit/missing", "--from", "fixture", "--text", "Keep this private."])
+        self.assertEqual(code, 0)
         self.assertIn("worker:unit/missing", errors.getvalue())
         self.assertEqual(self.fixture.world.commands, before)
         self.assertEqual(send.pending(f"session:{self.fixture.parent.current_session}"), "")
