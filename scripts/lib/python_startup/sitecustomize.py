@@ -295,8 +295,58 @@ class DataclassCodeFinder:
         return spec
 
 
+def measure_python_child(log: str, arguments: list[str]) -> None:
+    """Record only this interpreter's CPU time. Never change its exit status."""
+    try:
+        if "_l643_exit_registered" in vars(sys):
+            return
+        import atexit
+        import resource
+
+        initial = resource.getrusage(resource.RUSAGE_SELF)
+        startup = initial.ru_utime + initial.ru_stime
+        parent = os.getppid()
+        original = os.getpid()
+        test = os.environ.get("L643_TEST", "")
+        program = arguments[0] if arguments else "-"
+        if program == "-m":
+            for index, option in enumerate(sys.orig_argv[:-1]):
+                if option.startswith("-") and option.endswith("m"):
+                    program = "-m " + sys.orig_argv[index + 1]
+                    break
+        elif (__name__ == "_shim_python_startup" and "-c" in sys.orig_argv
+              and sys.orig_argv[sys.orig_argv.index("-c") + 3] == "m"):
+            program = "-m " + program
+
+        def record() -> None:
+            try:
+                usage = resource.getrusage(resource.RUSAGE_SELF)
+                pid = os.getpid()
+                fork = pid != original
+                import json
+
+                line = json.dumps(dict(pid=pid, ppid=os.getppid() if fork else parent,
+                                       test=test, program=program, fork=fork,
+                                       cpu_s=usage.ru_utime + usage.ru_stime,
+                                       startup_cpu_s=0.0 if fork else startup))
+                fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+                try:
+                    _ = os.write(fd, (line + "\n").encode())
+                finally:
+                    os.close(fd)
+            except BaseException:
+                return
+
+        _ = atexit.register(record)
+        setattr(sys, "_l643_exit_registered", True)
+    except BaseException:
+        return
+
+
 def start_process(arguments: list[str]) -> str:
     """Select the checkout and register the direct test boundary."""
+    if log := os.environ.get("L643_CHILD_LOG"):
+        measure_python_child(log, arguments)
     selected = select_checkout(arguments)
     if (os.environ.get("CLAUDE_DISABLE_DATACLASS_CODE_CACHE") != "1"
             and "dataclasses" not in sys.modules

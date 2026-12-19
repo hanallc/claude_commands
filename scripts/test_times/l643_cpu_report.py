@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 from scripts.lib.terminal_cells import print_table, seconds
 
 if TYPE_CHECKING:
-    from scripts.test_times.gate_record import ModuleRun
+    from scripts.test_times.gate_record import ModuleRun, PythonChild
 
 
 def read_modules(run_id: str) -> list[ModuleRun]:
@@ -28,66 +28,44 @@ def read_modules(run_id: str) -> list[ModuleRun]:
     raise SystemExit(f"No AWS gate record for {run_id} in {folder}")
 
 
-def report(modules: list[ModuleRun]) -> None:
-    startup: defaultdict[str, float] = defaultdict(float)
-    fixtures: defaultdict[str, float] = defaultdict(float)
-    starts: Counter[str] = Counter()
-    estimates: defaultdict[str, float] = defaultdict(float)
-    per_test: dict[str, list[int]] = defaultdict(list)
-    tests: list[tuple[float, str, dict[str, int]]] = []
-    total = own = children = unassigned = 0.0
-    missing = 0
-    for module in modules:
-        name = f"{module['suite']}/{module['module']}"
-        total += module["cpu_s"]
-        if "startup_cpu_s" not in module:
-            missing += 1
-            continue
-        startup[name] += module["startup_cpu_s"]
-        fixtures[name] += sum(row["cpu_s"] for row in module.get("fixtures", []))
-        starts.update(module.get("starts", {}))
-        for test in module["tests"]:
-            if test.get("kind") == "fixture":
-                continue
-            cpu = test.get("cpu_s", 0.0)
-            child = test.get("child_cpu_s", 0.0)
-            own += cpu - child
-            children += child
-            counts = test.get("starts", {})
-            tests.append((cpu, f"{name} {test['test']}", counts))
-            starts.update(counts)
-            count = sum(counts.values())
-            if not count:
-                unassigned += child
-            for program, number in counts.items():
-                per_test[program].append(number)
-                estimates[program] += child * number / count
+def python_start(key: str) -> bool:
+    program = key.partition(" ")[0]
+    return program == "py" or program.startswith(("python", "pypy")) or program.endswith(".py")
 
-    if not startup:
-        raise SystemExit("The gate record has no L643 measurements.")
-    rest = total - sum(startup.values()) - sum(fixtures.values()) - own - children
-    print_table(["CPU source", "CPU s"], [
-        ["startup (imports)", seconds(sum(startup.values()))], ["fixtures", seconds(sum(fixtures.values()))],
-        ["tests own", seconds(own)], ["tests child", seconds(children)],
-        ["rest", seconds(rest)], ["total", seconds(total)]])
-    if missing:
-        print(f"The rest includes {missing} module attempts without measurements.")
-    print(f"Tests without recorded starts used {seconds(unassigned)} child CPU seconds.")
-    print("Starts include imports and fixtures. CPU estimates use only starts during tests.\n")
-    programs: list[list[str]] = []
-    for program, count in starts.most_common():
-        samples = per_test[program]
-        median = f"{statistics.median(samples):g}" if samples else "—"
-        programs.append([str(count), seconds(estimates[program]), str(len(samples)), median, program])
-    print_table(["starts", "estimated CPU s", "tests", "median starts per test", "program"], programs, "No starts.")
-    for label, totals in (("startup", startup), ("fixture", fixtures)):
-        print()
-        top = sorted(totals.items(), key=lambda row: row[1], reverse=True)[:30]
-        print_table([f"{label} CPU s", "module"], [[seconds(cpu), name] for name, cpu in top])
-    print()
-    print_table(["CPU s", "module and test", "starts"], [
-        [seconds(cpu), name, ", ".join(f"{key} × {n}" for key, n in sorted(counts.items())) or "—"]
-        for cpu, name, counts in sorted(tests, key=lambda row: row[0], reverse=True)[:30]], "No tests.")
+
+def report(modules: list[ModuleRun]) -> None:
+    audit: Counter[str] = Counter()
+    children: list[PythonChild] = []
+    total = sum(module["cpu_s"] for module in modules)
+    for module in modules:
+        audit.update(module.get("starts", {}))
+        for test in module["tests"]:
+            if test.get("kind") != "fixture":
+                audit.update(test.get("starts", {}))
+        children.extend(module.get("python_children", []))
+    starts = sum(count for key, count in audit.items() if python_start(key))
+    forks = [row for row in children if row["fork"]]
+    lines = [row for row in children if not row["fork"]]
+    direct = [row for row in lines if python_start(row["launch"])]
+    print("Module attempts without child records:", sum("python_children" not in m for m in modules))
+    print("Audit starts:", starts, "exit lines:", len(lines), "matched by PID:", len(direct))
+    print("Forks:", len(forks), "CPU s:", sum(row["cpu_s"] for row in forks))
+    if not starts or not direct or not total:
+        raise SystemExit("No matched child measurements.")
+    print(f"Coverage {len(direct) / starts:.2%}, missing {starts - len(direct)}")
+    for label, rows in (("Direct Python starts", direct), ("All recorded Python starts", lines)):
+        cpu = sorted(row["cpu_s"] for row in rows)
+        startup = [row["startup_cpu_s"] for row in rows]
+        print(label, len(rows), "CPU s:", sum(cpu), "run CPU s:", total, f"share {sum(cpu) / total:.2%}")
+        print("Median", statistics.median(cpu), "mean", statistics.mean(cpu), "p95", cpu[(95 * len(cpu) - 1) // 100])
+        print("Startup median", statistics.median(startup), "mean", statistics.mean(startup))
+        programs: defaultdict[str, list[float]] = defaultdict(list)
+        for row in rows:
+            programs[row["program"]].append(row["cpu_s"])
+        top = sorted(programs.items(), key=lambda item: sum(item[1]), reverse=True)[:10]
+        print_table(["starts", "mean CPU s", "CPU s", "program"], [
+            [str(len(values)), f"{statistics.mean(values):.6f}", seconds(sum(values)), name]
+            for name, values in top])
 
 
 if __name__ == "__main__":

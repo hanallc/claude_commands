@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Protocol
 import unittest
 import unittest.case as unittest_case
 
-from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
+from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent, measure_python_child
 
 if TYPE_CHECKING:
     from scripts.lib import conf
@@ -78,6 +78,26 @@ def program_key(argv: Sequence[str | bytes]) -> str:
 
 module_starts: dict[str, int] = {}
 active_starts = module_starts
+child_log: Path | None = None
+child_programs: dict[int, str] = {}
+
+
+def child_measures() -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    if child_log is None:
+        return rows
+    try:
+        with child_log.open("rb") as lines:
+            for line in lines:
+                try:
+                    row = cast(dict[str, object], json.loads(line))
+                    row["launch"] = child_programs.get(cast(int, row["pid"]), "")
+                    rows.append(row)
+                except Exception:
+                    continue
+    except OSError:
+        pass
+    return rows
 
 
 def count_start(event: str, arguments: tuple[object, ...]) -> None:
@@ -902,7 +922,9 @@ import sys
 from importlib.machinery import PathFinder
 from importlib.util import module_from_spec
 
-""" + getsource(install_live_config_guard)
+""" + getsource(measure_python_child)
+        + "\nif log := os.environ.get('L643_CHILD_LOG'):\n    measure_python_child(log, sys.argv)\n"
+        + getsource(install_live_config_guard)
         + f"\ninstall_live_config_guard({str(folder)!r}, {str(violation_log)!r}, __file__)\n"
         + used_hook
         + """
@@ -989,6 +1011,7 @@ class TimedResult(TimedResultBase):
     def startTest(self, test: unittest.TestCase) -> None:
         global active_starts
         test_id = test.id()
+        os.environ["L643_TEST"] = test_id
         active_starts = self.starts[test_id] = {}
         self.test_cpu_started, self.child_cpu_started = cpu_sample()
         self.open_test = OpenTest(test_id)
@@ -1004,6 +1027,7 @@ class TimedResult(TimedResultBase):
         global active_starts
         total, child = cpu_sample()
         active_starts = module_starts
+        _ = os.environ.pop("L643_TEST", None)
         test_id = test.id()
         self.cpu_times[test_id] = total - self.test_cpu_started
         self.child_times[test_id] = child - self.child_cpu_started
@@ -1175,7 +1199,10 @@ def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) ->
 
     @wraps(initialize)
     def launch(process: object, *arguments: object, **options: object) -> None:
-        if additions := shift_environment():
+        additions = shift_environment()
+        if child_log is not None:
+            additions = {**additions, "L643_CHILD_LOG": str(child_log), "L643_TEST": os.getenv("L643_TEST", "")}
+        if additions:
             positional = len(arguments) > env_index
             supplied = arguments[env_index] if positional else options.get("env")
             if supplied is not None or any(os.environ.get(key) != value for key, value in additions.items()):
@@ -1197,6 +1224,12 @@ def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) ->
                 else:
                     options["env"] = environment
         initialize(process, *arguments, **options)
+        if child_log is not None:
+            try:
+                child = cast("subprocess.Popen[bytes]", process)
+                child_programs[child.pid] = program_key(cast(Sequence[str | bytes], child.args))
+            except Exception:
+                pass
 
     setattr(popen, "__init__", launch)
     try:
@@ -1319,6 +1352,7 @@ def write_times(path: Path, result: TimedResult, wall_s: float, startup: float,
             "cpu_s": startup_cpu_s + own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime,
             "startup_cpu_s": startup,
             "starts": module_starts,
+            "python_children": child_measures(),
             "tests_s": sum(test["s"] for test in tests),
             "tests_run": result.testsRun,
             "failures": len(result.failures),
@@ -1454,6 +1488,7 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
 
 
 def main(owner: RunnerFolderOwner, run_root: Path) -> None:
+    global child_log
     sys.addaudithook(count_start)
     # The record switch is for this runner alone: start_watch read it before the test process started.
     # A test that starts gate code or a nested runner must not inherit the gate's recording state.
@@ -1473,6 +1508,10 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
     with ExitStack() as cleanup:
         temporary = (owner.root / "config-reads" if isinstance(owner, GateModuleLease)
                      else cleanup.enter_context(runner_folder(owner, "config-reads")))
+        child_log = temporary / f"python-{os.getpid()}.jsonl"
+        child_log.touch(mode=0o600)
+        os.environ["L643_CHILD_LOG"] = str(child_log)
+        _ = os.environ.pop("L643_TEST", None)
         log = temporary / "reads"
         log.touch()
         TimedResult.shift_directory = log.parent

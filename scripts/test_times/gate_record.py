@@ -50,7 +50,19 @@ class FixtureTime(TypedDict):
     cpu_s: float
 
 
+class PythonChild(TypedDict):
+    pid: int
+    ppid: int
+    test: str
+    program: str
+    launch: str
+    fork: bool
+    cpu_s: float
+    startup_cpu_s: float
+
+
 class ModuleProfile(TypedDict, total=False):
+    python_children: list[PythonChild]
     startup_cpu_s: float
     fixtures: list[FixtureTime]
     starts: dict[str, int]
@@ -480,6 +492,7 @@ def read_module_times(path: Path) -> ModuleTimes | NoModuleTimes:
             times["startup_cpu_s"] = _seconds(fields["startup_cpu_s"])
             times["fixtures"] = [_fixture_time(row) for row in cast(list[object], fixtures)]
             times["starts"] = _starts(fields["starts"])
+            times["python_children"] = cast(list[PythonChild], fields.get("python_children", []))
         reads = module_read_record(fields.get("config_reads"), fields.get("folder_scans"), fields.get("content_reads"))
         if isinstance(reads.config_reads, RecordedConfigReads):
             times["config_reads"] = sorted(reads.config_reads.stems)
@@ -534,6 +547,7 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
                 module["startup_cpu_s"] = times["startup_cpu_s"]
                 module["fixtures"] = times.get("fixtures", [])
                 module["starts"] = times.get("starts", {})
+                module["python_children"] = times.get("python_children", [])
             reads = module_read_record(times.get("config_reads"), times.get("folder_scans"), times.get("content_reads"))
             if isinstance(reads.config_reads, RecordedConfigReads):
                 module["config_reads"] = sorted(reads.config_reads.stems)
