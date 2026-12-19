@@ -476,6 +476,33 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 - **Verdict.** `Weighted usage per checkpointed phase: before …; after …; <change>` compares the whole `Before` window with the last `After` piece, with notes for different weight versions, unweighted turns left out, and the Mac's freshness (`Mac as of <time>` or `Mac never read in full`). It is the last line, after the `Sources` block from `usage_report.sources(db, UTC)`.
 - **Switches.** A switch is a change of the account holding the `workers` role (`accounts.CODEX_ROLE`) in `account_role_changes`, read by `store_switch_history(db) -> RoleSwitchHistory(start, switches)`. Readings before the stored history begins still count reading-label changes. `credits_per_day` sums each account's own decreases.
 
+### Codex context alert
+
+Alert 39 runs automatically only when one of the four reports collects usage.
+A manual collector pass with arguments also runs the check.
+The hourly start skips it.
+
+After a successful pass, the collector keeps the lock and starts `scripts/usage/waste_watch.py` in a separate process.
+The process has 300 seconds to finish.
+Reports send the output to stderr. The manual collector keeps the output on stdout.
+A failure prints one error line on stderr and preserves the pass result.
+
+The check reads the last two hours of Codex requests in time order.
+The latest role identifies workers (`impl`, `test`, `fix`, `review`, `worker` or unassigned).
+Five consecutive requests in one thread must each exceed the compaction limit for their model.
+Context includes input and cached input.
+The check reads `models_cache.json` under `CODEX_HOME` or `~/.codex`.
+It uses 90% of the model window or a lower `auto_compact_token_limit`.
+An unknown limit or a request at or below the limit breaks the sequence.
+
+The check groups threads by unit and prefers a running showrunner who lists the unit.
+It records the time in `<state_dir()>/waste_watch.json` and limits alerts to one per unit every six hours.
+A queued message counts as delivery. If no showrunner is available, the check prints the alert and records the time.
+If the send fails, it prints the alert and leaves the time unchanged.
+The Alerts page switch controls delivery.
+The `--dry-run` option and nondefault stores print destinations and alerts without sending or changing state.
+Dry runs ignore the six-hour limit.
+
 ### Key files
 
 | File | Role |
@@ -484,6 +511,7 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 | `scripts/hooks/session-start-agents-log.py` | `SessionStart` / `SubagentStart` hook: `interactive` or `subagent` |
 | `settings.json` | The two hook registrations |
 | `scripts/usage/collect.py` | Collector: schema, `STORE_VERSION`, keys, attribution, cursors, both halves of the Mac read, pass lock |
+| `scripts/usage/waste_watch.py` | Codex context alert for the unit showrunner |
 | `scripts/usage/rollouts.py` | Codex rollout parser, standard library only, sent to the Mac |
 | `scripts/usage/activity.py` | Request activity classifier, standard library only, sent to the Mac |
 | `scripts/usage/outcomes.py` | Checkpoints and their mapping, readings, baseline readings, account role changes; `default_sources`, `repositories` |
@@ -510,7 +538,7 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 - An outcome count is grouped to one row per group before it joins turns; a row-for-row join multiplies weighted sums.
 - Every stored time is UTC text ending `+00:00`; day arithmetic, dated weights and key order compare that text.
 - A Codex key is text, compared as text; no code reads a number out of it.
-- The collector sends no alerts.
+- The context alert goes only to the unit showrunner.
 - A change to a refusal's exit status or text changes its test in the same commit; a new refusal gets its own test.
 - A roster writer that changes an entry in place advances `revision`. The next revision is computed in `_advance_roster_revision` and `_write_roster_record`, which change together; the not-measured size is encoded in `command_compact` and read back in `_write_roster_record`, which also change together.
 
@@ -555,15 +583,6 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 ## Why
 
 - **Request activity stored per request.** Codex workers spent about half their weighted usage waiting on builds for days, and nothing recorded what a request did, so it went unseen until an account used a week's usage in 20 hours.
-- **The watch's thresholds.** The measured median is 2.1M weighted tokens per folder per two hours.
-  A request uses about 19K weighted tokens, so 1M represents about 50 requests.
-  Below that minimum, a few waiting requests can dominate the share.
-  The shipped 10% threshold requires more than 100K weighted tokens of waiting usage.
-  This exceeds the cost of the showrunner alert.
-  Five consecutive requests above the model compaction limit trigger a context alert.
-  The `gpt-6.1-sol` cache window of 500,000 tokens gives a compaction limit of 450,000 tokens.
-  Six hours between alerts limits repeated messages.
-
 - **SQLite on natedev.** SQLite joins requests with roles and outcomes. The next successful pass reads any missing Mac data.
 - **Roles recorded at assignment.** The log preserves role changes after a run folder disappears.
   Current run records do not store role history.

@@ -88,10 +88,15 @@ class CollectTests(CollectorFixture):
             yield
 
     def test_collect_now_writes_default_turns_and_keeps_source_lines_off_stdout(self) -> None:
-        with self.default_sources(), redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
-            collect.collect_now()
-        self.assertEqual(errors.getvalue(), "usage: collecting new usage data first\n")
-        self.assertEqual(output.getvalue(), "")
+        with self.default_sources():
+            watch = Path(os.environ["USAGE_WASTE_WATCH_SCRIPT"])
+            for script, note in (("", ""), ('print("context alert")', "context alert\n")):
+                with (self.subTest(script=script), redirect_stdout(io.StringIO()) as output,
+                      redirect_stderr(io.StringIO()) as errors):
+                    _ = watch.write_text(script)
+                    collect.collect_now()
+                    self.assertEqual(errors.getvalue(), "usage: collecting new usage data first\n" + note)
+                    self.assertEqual(output.getvalue(), "")
         self.assertEqual(self.all_values(self.rows("SELECT kind, COUNT(*) FROM turns GROUP BY kind ORDER BY kind")),
                          [("session", 4), ("subagent", 2), ("thread", 4)])
 

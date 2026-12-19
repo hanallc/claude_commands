@@ -2304,6 +2304,33 @@ def _default_arguments() -> CommandLine:
                        defaults.claude_repo, defaults.production_docs)
 
 
+WASTE_WATCH_TIMEOUT_SECONDS = 300
+
+
+def watch_waste(args: CommandLine) -> None:
+    """Run the context alert in a separate process. A failure does not change the pass result."""
+    script = os.environ.get("USAGE_WASTE_WATCH_SCRIPT") or str(Path(__file__).with_name("waste_watch.py"))
+    command = [str(Path(__file__).resolve().parents[1] / "lib/py"), script, "--db", str(args.db)]
+    if isinstance(args.production_docs, Path):
+        command.extend(("--production-docs", str(args.production_docs)))
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=WASTE_WATCH_TIMEOUT_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        reason = f"timed out after {WASTE_WATCH_TIMEOUT_SECONDS} s"
+    except (OSError, UnicodeError) as error:
+        reason = " ".join(str(error).split()) or type(error).__name__
+    else:
+        _ = sys.stdout.write(result.stdout)
+        if result.returncode == 0:
+            _ = sys.stderr.write(result.stderr)
+            return
+        detail = " ".join(line.strip().removeprefix("waste_watch: ")
+                          for line in result.stderr.splitlines() if line.strip())
+        reason = f"exit {result.returncode}" + (f": {detail}" if detail else "")
+    print(f"waste_watch: {reason}", file=sys.stderr)
+
+
 def collect_now() -> None:
     """Wait for the pass lock and refresh the ledger before a report reads it."""
     print("usage: collecting new usage data first", file=sys.stderr)
@@ -2314,6 +2341,9 @@ def collect_now() -> None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             with redirect_stdout(None):
                 status = collect_pass(args)
+            if status == 0:
+                with redirect_stdout(sys.stderr):
+                    watch_waste(args)
         if status:
             print(f"usage: collection failed with status {status}. Reading stored data.", file=sys.stderr)
     except Exception as error:
@@ -2358,7 +2388,10 @@ def main(argv: Sequence[str] = ()) -> int:
             except BlockingIOError:
                 print("usage collect: another pass is running")
                 return 0
-            return collect_pass(args)
+            status = collect_pass(args)
+            if status == 0:
+                watch_waste(args)
+            return status
     except StorePredatesFileNamedCodexKeys as error:
         print(f"collect: store version {error.version} predates file-named Codex keys; "
               + f"delete {args.db} and run the collector again to rebuild it", file=sys.stderr)
