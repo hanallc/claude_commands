@@ -5852,6 +5852,9 @@ def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: 
     _print_unknown_phase_statuses(unknown_statuses)
     if not retry and numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
         return plan
+    # A run plan with no phase headings may start numbered phases, but says so (List 2821).
+    if not retry and numbered_phase and not phases:
+        print(f"plan: no phase heading read in {plan}; phase {phase_id} starts with no heading", file=sys.stderr)
     return None
 
 

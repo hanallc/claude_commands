@@ -8141,6 +8141,17 @@ with patch.object(fcntl, "flock", admission):
         phase = recorder_state.open_phases(self.read_state(session_dir))[-1]
         self.assertEqual(phase["id"], "final")
 
+    def test_start_phase_names_a_run_plan_with_no_phase_heading(self) -> None:
+        session_dir = self.start_run("no-headings", 0)
+        plan_path = self.working_dir / "docs" / "no-headings.md"
+        _ = self.run_command(
+            "start-phase", "--session-dir", str(session_dir), "--phase-id", "1",
+            "--phase-title", "First phase", at=70_000,
+        )
+        self.assertEqual(self.last_recorder_stderr.splitlines(),
+                         [f"plan: no phase heading read in {plan_path.resolve()}; phase 1 starts with no heading"])
+        self.assertEqual([phase["id"] for phase in recorder_state.open_phases(self.read_state(session_dir))], ["1"])
+
     def test_start_phase_and_progress_report_unknown_plan_statuses(self) -> None:
         session_dir = self.start_run("plan-status", 0)
         plan = self.working_dir / "docs" / "plan-status.md"
