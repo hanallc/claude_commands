@@ -46,7 +46,7 @@ rate.last_rise_reach_minutes=180
 # whole: 1..
 rate.restart_report_delay_minutes=5
 # whole: 1..
-move_status_count=10
+move.status_count=10
 # whole: 1..
 transcript_chunk_bytes=65536
 # whole: 1..

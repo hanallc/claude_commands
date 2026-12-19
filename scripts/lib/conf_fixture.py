@@ -100,6 +100,7 @@ def write_session_retries_fixture(directory: Path) -> None:
 # Explicit fixture settings take precedence.
 TEST_CONFIG_DEFAULTS = {
     "accounts.conf": (
+        "# whole: 1..300\nmove.stop_margin_seconds=3\n"
         "usage_stale_minutes=10\n"
         "notes_directory=~/rust/hanadocs/agents\n"
         "quota_relay_timeout_seconds=30\n"
@@ -790,7 +791,6 @@ TEST_CONFIG_DEFAULTS = {
     "shutdown.conf": (
         "stop_grace_seconds=2\n"
         "kill_grace_seconds=5\n"
-        "move_stop_margin_seconds=3\n"
         "start_seconds=20\n"
         "opening_prompt_seconds=30\n"
         "stay_seconds=10\n"

@@ -1159,7 +1159,7 @@ def _mac_codex_home(directory: Path | ProcessNotEligible, homes: dict[Path, Acco
     return homes[directory]
 
 
-def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shutdown: conf.ConfigRead
+def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, account_config: conf.ConfigRead
                              ) -> moves.ObservedAdmittedMoveClaim | moves.NoAdmittedMemberMove:
     """Read an admitted claim for this exact leader within its own deadline."""
     from scripts.accounts import moves
@@ -1168,7 +1168,7 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
 
     pid = leader.lifetime.pid
     try:
-        check_seconds = shutdown.number("mac.codex_claim_check_seconds")
+        check_seconds = account_config.number("move.mac_codex_claim_check_seconds")
         with operation_deadline.within(time.monotonic() + check_seconds):
             if not any(moves.member_move_claim_folder().glob("native-*")):
                 return moves.NoAdmittedMemberMove.NONE
@@ -1182,7 +1182,7 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
                 row = staff.local_snapshot().by_current_session(identity)
             except (OSError, ValueError, staff.StaffRefused, RecursionError):
                 row = None
-            lease_seconds = shutdown.number("moves.admitted_claim_lease_seconds")
+            lease_seconds = account_config.number("move.admitted_claim_lease_seconds")
             claim = (moves.observe_member_move_claim(row.id, identity, lease_seconds)
                      if row is not None else moves.NoAdmittedMemberMove.NONE)
             if isinstance(claim, moves.NoAdmittedMemberMove):
@@ -1259,7 +1259,7 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
         def check() -> None:
             from scripts.accounts import moves
 
-            claim = _observe_mac_codex_claim(reader, leader, shutdown)
+            claim = _observe_mac_codex_claim(reader, leader, account_config)
             if isinstance(claim, moves.ObservedAdmittedMoveClaim):
                 claim_checks[leader.lifetime] = claim
 
@@ -1272,6 +1272,7 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
     if agent == "claude":
         selection = _mac_claude_selection(reader, account, move_guard)
     elif isinstance(account, AccountDirectory):
+        account_config = conf.read("accounts")
         selection = _mac_codex_selection(reader, account, start_claim_check)
     else:
         raise ValueError("a Codex stop needs a Codex home")

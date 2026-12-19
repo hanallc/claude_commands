@@ -5353,7 +5353,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         notice = unit_watchdog.RestartFailureNotice(account="claude2", generation="first",
                                                     session=row.name, reference=row.name)
         changes: list[str] = []
-        window = str(conf.read("shutdown").whole("move_alert_repeat_minutes"))
+        window = str(conf.read("accounts").whole("move.alert_repeat_minutes"))
         stay = timedelta(seconds=conf.read("shutdown").number("stay_seconds"))
         now = datetime.now(timezone.utc)
 
@@ -5387,7 +5387,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         notice = unit_watchdog.RestartFailureNotice(account="claude2", generation="first",
                                                     session=row.name, reference=row.name)
         outcomes: list[str] = []
-        window = str(conf.read("shutdown").whole("move_alert_repeat_minutes"))
+        window = str(conf.read("accounts").whole("move.alert_repeat_minutes"))
         stay = timedelta(seconds=conf.read("shutdown").number("stay_seconds"))
         now = datetime.now(timezone.utc)
         elapsed = 0.0

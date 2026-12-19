@@ -222,6 +222,21 @@ class WaitingRowsTests(unittest.TestCase):
         with waiting_rows.locked_journal(journal) as pending:
             self.assertEqual(pending.accepted["example"]["amount"], waiting_rows.AcceptedOrder(2))
 
+    def test_next_move_rename_keeps_the_save_order_and_rejects_an_older_mac_write(self) -> None:
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({
+            "last_order": 82, "register": {"accounts": {"next_move_percent": {"order": 82}}}, "changes": [],
+        }))
+        path = self.checkout / "config/accounts.conf"
+        _ = write_config_fixture(path, "move.next_percent=0\n")
+        before = path.read_text()
+        with mock.patch.dict(os.environ, {"LIVE_SETTINGS_SAVE_ORDER": "81"}):
+            self.assertEqual(live_settings.main(["accounts", "move.next_percent", "2.5"]), 0)
+        self.assertEqual(path.read_text(), before)
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.accepted["accounts"], {"move.next_percent": waiting_rows.AcceptedOrder(82)})
+
     def test_journal_read_renames_the_aws_refresh_keys(self) -> None:
         journal = waiting_rows.journal_path()
         journal.parent.mkdir(parents=True, exist_ok=True)

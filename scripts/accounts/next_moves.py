@@ -870,7 +870,7 @@ def add_next_move(group: NextMoveGroup, at_percent: float, to: str,
 
 def console_next_move_percent() -> float:
     """Read the default percent for an empty next-move form."""
-    return conf.read("accounts").number("next_move_percent")
+    return conf.read("accounts").number("move.next_percent")
 
 
 def set_first_next_move(group: NextMoveGroup, at_percent: float, to: str, *,
