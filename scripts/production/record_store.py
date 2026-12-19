@@ -235,6 +235,26 @@ FileStamp = tuple[int, int, int, int, int, int]
 MISSING_STAMP: FileStamp = (0, 0, 0, 0, 0, 0)
 
 
+def newest_revision[T](build: Callable[[Path, FileStamp], T]) -> Callable[[Path, FileStamp], T]:
+    """Keep one result for each path: the result for its last revision read.
+
+    A result keyed by every revision kept each old revision of a changed file, so the console grew (List 2921).
+    """
+    kept: dict[Path, tuple[FileStamp, T]] = {}
+    lock = Lock()
+
+    def read(path: Path, revision: FileStamp) -> T:
+        with lock:
+            saved = kept.get(path)
+        if saved is not None and saved[0] == revision:
+            return saved[1]
+        result = build(path, revision)
+        with lock:
+            kept[path] = revision, result
+        return result
+    return read
+
+
 class ReviewSourceRevisionChanged(OSError):
     """A prepared source changed before Review could publish it."""
 
