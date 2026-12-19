@@ -17,9 +17,9 @@ A finished build hold still blocks work:
 `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id build_hold.blocking --value "sender=<your session>" --value "machine=natedev" --value "holder=<holding session>" --value "reason=a compiler check" --value "finished=09:10 EST" --clears-when "<command that exits 0 after release>"`
 
 Other work stopped on the user:
-`~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id alert.blocked --value "sender=<your session>" --value "title=Hana crashes at start on the Mac" --value "action=On the Mac, tell <your session> to roll back or keep the Bevy update" --value "body=Hana stops at start with a shader error since the Bevy update at 09:10. Mac screenshots wait until it starts again." --clears-when "<command that exits 0 when fixed>"`
+`~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id alert.blocked --value "sender=<your session>" --value "title=Hana crashes at start on the Mac" --value "action=On the Mac, tell the <your session> tab to roll back or keep the Bevy update" --value "body=Hana stops at start with a shader error since the Bevy update at 09:10. Mac screenshots wait until it starts again." --clears-when "<command that exits 0 when fixed>"`
 
 A choice only the user can make:
-`~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id alert.decision --value "sender=<your session>" --value "title=Keep the old build cache?" --value "action=Say keep or delete in <your session>" --value "body=The old build cache uses 120 GiB. Deleting it frees the space; the next build of each repo takes about 10 minutes longer."`
+`~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py --to user --text-id alert.decision --value "sender=<your session>" --value "title=Keep the old build cache?" --value "action=Say keep or delete in the <your session> tab" --value "body=The old build cache uses 120 GiB. Deleting it frees the space; the next build of each repo takes about 10 minutes longer."`
 
 One alert per block. Never for progress, finished work, or a choice a session can make. `blocked` is only for an action the user must take now; its clear command stops repeats when fixed. The review refuses agent-written fields when a fixed template fits. On `FAILED` (exit 3), report the failure; no alternate push path.
