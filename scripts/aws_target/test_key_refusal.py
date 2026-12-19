@@ -14,6 +14,7 @@ from unittest import mock
 from scripts.aws_target import aws_target, cloud_gate, cloud_gate_run, hana_placement_adapter, key_refusal
 from scripts.aws_target import aws_trial, config, gpu_size_trial, ledger
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
+from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING
 from scripts.aws_target.hana_placement import HanaStepRefused
 from scripts.aws_target.ledger_test_support import CostFixture, git_only
 from scripts.build_targets import target_config
@@ -230,6 +231,10 @@ class KeyRefusalTests(CostFixture):
             reconcile.assert_called_once()
             self.assertEqual(status, 1)
             self.assertIn(key_refusal.REFUSED_REASON, errors.getvalue())
+            (self.state / LEDGER_MIGRATION_PENDING).touch()
+            self.assertEqual(cloud_gate.main(), 1)
+            reconcile.assert_called_once()
+            self.assertEqual(errors.getvalue().count(key_refusal.REFUSED_REASON), 2)
 
     def worker_with_expired_gate(self) -> cloud_gate.GateWorker:
         book = ledger.CostLedger(self.state)
@@ -246,6 +251,17 @@ class KeyRefusalTests(CostFixture):
 
         api = AwsCli('fixture', 'us-east-1', 1, execute=refuse_call)
         return cloud_gate.GateWorker(api, book, self.settings, self.root / 'sidecar', clock=lambda: 2201)
+
+    def test_a_refused_key_stops_the_expired_trial_sweep(self) -> None:
+        worker = self.worker_with_expired_gate()
+        current = self.state / 'paired-trials' / 'current'
+        expired = current.parent / 'previous' / 'expired'
+        current.mkdir(parents=True)
+        expired.mkdir(parents=True)
+        cloud_gate.save(expired / 'request.json', {'attempt': 'expired', 'expires': 2200})
+        with mock.patch.object(aws_trial, 'AwsCli', return_value=worker.api), redirect_stderr(StringIO()) as errors:
+            self.assertEqual(aws_trial.coordinate_trial(current, self.state, self.settings), 1)
+        self.assertIn(key_refusal.REFUSED_REASON, errors.getvalue())
 
     def test_a_refused_key_stops_paired_trial_reconciliation(self) -> None:
         worker = self.worker_with_expired_gate()

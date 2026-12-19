@@ -32,7 +32,7 @@ from scripts.aws_target.gate_box import (
     boot_trap as boot_trap, log_push_loop as log_push_loop,
     RUN_FIELDS as RUN_FIELDS, validate_paired_result as validate_paired_result,
 )
-from scripts.aws_target import cloud_gate, cloud_gate_run, gate_source, launch_watch, ledger
+from scripts.aws_target import cloud_gate, cloud_gate_run, gate_source, key_refusal, launch_watch, ledger
 from scripts.aws_target.s3_presign import SigningKey as SigningKey, presign as presign
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable
 from scripts.aws_target.config import read_settings, account_settings_path, gate_deployment, gate_regions, trial_spot_policy
@@ -496,6 +496,9 @@ COORDINATOR_IS_CALLER = CoordinatorIsCaller()
 def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                      caller: Owner | CoordinatorIsCaller = COORDINATOR_IS_CALLER) -> int:
     """Launch all modules after every slot and cost reservation succeeds."""
+    if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+        print('paired trial: ' + key_refusal.REFUSED_REASON, file=sys.stderr)
+        return 1
     from scripts.aws_target.aws_target import control_lock
     started_at = time.time()
     policy = conf.read(settings_path)

@@ -1483,6 +1483,10 @@ class GateWorker:
         """Clean expired or dead attempts while preserving live workers."""
         if isinstance(key_refusal.read(self.book.directory), key_refusal.KeyRefused):
             raise AwsUnavailable(key_refusal.REFUSED_REASON)
+        with ledger_writer(self.book.directory):
+            _ = cleanup_attempts(self._due_cleanup_attempts(), self)
+
+    def _due_cleanup_attempts(self) -> list[GateCleanupAttempt]:
         attempts: list[GateCleanupAttempt] = []
         for reservation in self.book.read_open_gate_evidence().gate_reservations:
             if not self.cleanup_due(reservation):
@@ -1504,7 +1508,7 @@ class GateWorker:
                     print(f'Gate cleanup could not read {launch_path}: {detail}', file=sys.stderr)
                     continue
             attempts.append(GateCleanupAttempt(reservation, launch, checked, launch_record_read))
-        _ = cleanup_attempts(attempts, self)
+        return attempts
 
     def record_spot_pause(self, attempt: str, owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown,
                           code: str) -> None:
@@ -2927,8 +2931,7 @@ def main() -> int:
 
     if reconcile:
         try:
-            with ledger_writer(directory):
-                gate_worker().reconcile()
+            gate_worker().reconcile()
         except AwsUnavailable as error:
             print(error, file=sys.stderr)
             return 1
