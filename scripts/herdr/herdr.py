@@ -2134,7 +2134,14 @@ class Herdr(pane_reader.HerdrReader):
                 matches = pane_launch.reference_panes(pane_launch.StaffLaunchReference(identity), membership, self, entries,
                     evidence=pane_launch.NativePaneEvidence(panes, scan))
                 for pane in matches:
-                    if isinstance(self.pane_activity(pane_reader.json_text(pane.get("pane_id"), "pane id")), PaneAtShell):
+                    # The new tab does not exist yet. These panes belong to earlier launches.
+                    try:
+                        activity = self.pane_activity(pane_reader.json_text(pane.get("pane_id"), "pane id"))
+                    except HerdrFailure as error:
+                        if error.code == "pane_not_found":
+                            continue
+                        raise
+                    if isinstance(activity, PaneAtShell):
                         _ = candidates.setdefault(space, pane_reader.json_text(pane.get("workspace_id"), "herdr workspace id"))
         return candidates
 

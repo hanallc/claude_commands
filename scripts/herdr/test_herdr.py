@@ -9952,6 +9952,20 @@ class RowTabTests(StaffTestCase):
         self.assertFalse(self.client.move_row_tabs(self.rows["unit"].id))
         self.assertEqual(self.client.commands, [])
 
+    def test_workspace_skips_a_closed_pane_but_the_claimed_pane_fails(self) -> None:
+        reference = pane_launch.StaffLaunchReference(self.rows["unit"].id)
+        missing = herdr_types.HerdrFailure("pane closed", "pane_not_found")
+        with (patch.object(pane_launch, "read", return_value={"p0": {}}),
+              patch.object(pane_launch, "launch_reference", return_value=reference),
+              patch.object(pane_launch, "reference_panes", return_value=self.client.tabs[:2]),
+              patch.object(self.client, "pane_activity", side_effect=[missing, herdr.PaneAtShell()]) as activity):
+            _ = self.client.open_tab("new-production", "child", "/repo", {})
+            self.assertEqual(activity.call_args_list, [call("p0"), call("p1")])
+        failure = json.dumps({"error": {"code": "pane_not_found", "message": "pane not found"}})
+        with (patch.object(pane_reader, "run_program", return_value=subprocess.CompletedProcess([], 1, failure, "")),
+              self.assertRaisesRegex(herdr_types.HerdrFailure, "herdr pane process-info --pane own: pane_not_found")):
+            _ = herdr.Herdr("fixture").pane_activity("own")
+
     def test_a_staff_root_has_no_parent_workspace(self) -> None:
         before = self.staff_file.read_bytes()
         with self.assertRaisesRegex(herdr_types.HerdrFailure, "has no parent workspace"):
