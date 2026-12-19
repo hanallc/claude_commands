@@ -866,14 +866,22 @@ def _union(values: list[PythonValue]) -> PythonValue:
     return alternatives[0] if len(alternatives) == 1 else PossibleValues(tuple(alternatives))
 
 
-def _join_bindings(target: dict[str, PythonValue], branches: list[dict[str, PythonValue]]) -> None:
+class BranchBindings(dict[str, PythonValue]):
+    """A branch inherits all names. Only assignments can change them."""
+
+    def __init__(self, incoming: dict[str, PythonValue]) -> None:
+        super().__init__(incoming)
+        self.written: set[str] = set()
+
+    @override
+    def __setitem__(self, key: str, value: PythonValue) -> None:
+        self.written.add(key)
+        super().__setitem__(key, value)
+
+
+def _join_bindings(target: dict[str, PythonValue], branches: list[BranchBindings]) -> None:
     first, *rest = branches
-    every = set(first).union(*rest)
-    # A name that every branch holds with the target's own value keeps that value, so only other names join.
-    keys = {key for branch in branches for key, value in branch.items() if target.get(key) is not value}
-    for branch in branches:
-        if len(branch) != len(every):
-            keys.update(every - branch.keys())
+    keys = {key for branch in branches for key in branch.written}
     for key in keys:
         value = first.get(key)
         # Branches copy one incoming scope, so most names keep one value; its union is that value.
@@ -999,6 +1007,9 @@ def _function_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[tuple
         elif isinstance(part, ast.Name):
             if isinstance(part.ctx, (ast.Store, ast.Del)):
                 names.add(part.id)
+            continue
+        elif isinstance(part, ast.Constant) or not part._fields:
+            continue
         elif part is not node and isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             if not isinstance(part, ast.Lambda):
                 names.add(part.name)
@@ -1117,6 +1128,8 @@ class PythonPolicy:
         return NoForbiddenOperation()
 
     def expression(self, node: ast.AST, bindings: dict[str, PythonValue], helpers: dict[str, GitForwarder]) -> None:
+        if isinstance(node, (ast.Name, ast.Constant)) or not node._fields:
+            return
         if isinstance(node, ast.Call):
             outcome = self.call(node, bindings, helpers)
             if self.inspection is not None:
@@ -1199,17 +1212,17 @@ class PythonPolicy:
                 iterable = statement.iter
                 values = ([_python_value(element, bindings) for element in iterable.elts]
                           if isinstance(iterable, (ast.List, ast.Tuple)) else [ArgumentVector((ForwardedArguments("iteration input"),))])
-                branches = [dict(bindings)]
+                branches = [BranchBindings(bindings)]
                 for value in values:
-                    branch = dict(bindings)
+                    branch = BranchBindings(bindings)
                     if isinstance(statement.target, ast.Name):
                         branch[statement.target.id] = value
                     self.statements(statement.body, branch, dict(helpers))
                     branches.append(branch)
                 _join_bindings(bindings, branches)
-                after_else = dict(bindings)
+                after_else = BranchBindings(bindings)
                 self.statements(statement.orelse, after_else, dict(helpers))
-                _join_bindings(bindings, [dict(bindings), after_else])
+                _join_bindings(bindings, [BranchBindings(bindings), after_else])
             elif isinstance(statement, (ast.If, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)):
                 incoming = dict(bindings)
                 suites: list[list[ast.stmt]] = []
@@ -1222,9 +1235,9 @@ class PythonPolicy:
                         self.expression(item.context_expr, bindings, helpers)
                 else:
                     suites.extend(handler.body for handler in statement.handlers)
-                branches: list[dict[str, PythonValue]] = []
+                branches: list[BranchBindings] = []
                 for suite in suites:
-                    branch = dict(incoming)
+                    branch = BranchBindings(incoming)
                     self.statements(suite, branch, dict(helpers))
                     if isinstance(statement, (ast.Try, ast.TryStar)) and suite is statement.body:
                         self.statements(statement.orelse, branch, dict(helpers))
