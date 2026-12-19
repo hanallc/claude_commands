@@ -42,9 +42,10 @@ def avatar_root() -> Path:
     if root.is_absolute():
         return root.resolve()
     try:
-        keeper = staff.snapshot().by_id(staff.list_keeper_id())
+        keeper_id = staff.list_keeper_id()
     except staff.ListKeeperUnset as error:
         raise ValueError(f"studio_avatar_root: {root}: {error}") from error
+    keeper = staff.snapshot().by_id(keeper_id)
     if keeper is None or not isinstance(keeper.doc, (staff.LiveDoc, staff.WrappedDoc)):
         raise ValueError(f"studio_avatar_root: {root}: the List producer has no document folder")
     return (keeper.doc.path / root).resolve()
