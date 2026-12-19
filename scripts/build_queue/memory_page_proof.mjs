@@ -96,10 +96,11 @@ const laneLimitsProof = previousPage === '--lane-limits';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
 const queueConflictProof = previousPage === '--queue-conflict';
-const newItemProof = previousPage === '--new-item-focus';
-const swapFocusProof = previousPage === '--swap-focus';
+const focusProof = previousPage === '--focus-controls';
+const newItemProof = focusProof || previousPage === '--new-item-focus';
+const swapFocusProof = focusProof || previousPage === '--swap-focus';
 const capMotionProof = previousPage === '--cap-motion';
-const parentSpaceProof = previousPage === '--parent-space';
+const parentSpaceProof = focusProof || previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const waitingReasonsProof = previousPage === '--waiting-reasons';
@@ -1023,6 +1024,8 @@ try {
   const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
   const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
     ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
+    : sharedFixture && process.env.CHROME_DEBUGGER && process.env.PAGE_PROOF_SOCKET_SETTINGS
+    ? JSON.parse(process.env.PAGE_PROOF_SOCKET_SETTINGS)
     : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
       'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
       {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
@@ -1974,10 +1977,14 @@ try {
           console.log(JSON.stringify({shots,output:folder}));
           break browserProof;
         }
+        const focusChecks = [];
         if (newItemProof) {
           await checkNewItem(navigate, evaluate, call);
-          console.log(JSON.stringify({pass:true,proof:'New item focus'}));
-          break browserProof;
+          focusChecks.push('New item focus');
+          if (!focusProof) {
+            console.log(JSON.stringify({pass:true,proof:'New item focus'}));
+            break browserProof;
+          }
         }
         if (swapFocusProof) {
           await navigate('memory_live.html', false);
@@ -1992,8 +1999,11 @@ try {
             return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
           })()`);
           assert.deepEqual(focus, {before:true, replaced:true, restored:true});
-          console.log(JSON.stringify({pass:true,proof:'Swap focus'}));
-          break browserProof;
+          focusChecks.push('Swap focus');
+          if (!focusProof) {
+            console.log(JSON.stringify({pass:true,proof:'Swap focus'}));
+            break browserProof;
+          }
         }
         if (parentSpaceProof) {
           await navigate('memory_live.html');
@@ -2016,7 +2026,8 @@ try {
             return checked;
           })()`);
           assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
-          console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
+          focusChecks.push('Parent Space');
+          console.log(JSON.stringify(focusProof ? {pass:true,proofs:focusChecks} : {pass:true,proof:'Parent Space'}));
           break browserProof;
         }
         if (runningTipProof) {
@@ -3946,21 +3957,21 @@ try {
           await call('Input.insertText', {text:'Hello world'});
           await evaluate('draft.setSelectionRange(5, 5)');
         };
-        const draftState = () => evaluate(`({
+        const draftState = `({
           focus:document.activeElement === draft ? 'textarea' : document.activeElement.id,
           caret:draft.selectionStart, end:draft.selectionEnd,
           text:draft.value
-        })`);
+        })`;
         const expected = {focus:'textarea',caret:5,end:5,text:'Hello world'};
         await openDraft();
-        assert.deepEqual(await draftState(), expected);
+        assert.deepEqual(await evaluate(draftState), expected);
         await evaluate('render({...latest, read_at:latest.read_at+1})');
-        const queue = await draftState();
+        const queue = await evaluate(draftState);
         await evaluate("draft.focus(); renderReport({kind:'IndexUnavailable', reason:'Proof report update'})");
-        const report = await draftState();
+        const report = await evaluate(draftState);
         await call('Input.dispatchKeyEvent', {type:'keyDown', code:'Space', key:' ', text:' ', windowsVirtualKeyCode:32});
         await call('Input.dispatchKeyEvent', {type:'keyUp', code:'Space', key:' ', windowsVirtualKeyCode:32});
-        const space = {...await draftState(), paused:await evaluate('paused')};
+        const space = await evaluate(`({...${draftState}, paused})`);
         assert.deepEqual({queue,report,space}, {
           queue:expected, report:expected,
           space:{focus:'textarea',caret:6,end:6,text:'Hello  world',paused:false},
@@ -5873,8 +5884,8 @@ try {
               }
               if(state==='unavailable') tokenReading.tokens={kind:'TokenPoolUnavailable',reason:'steve exited 1.'};
               await show(tokenReading);
-              await evaluate("showTip('tokens',200,200)");
               const tokenView=await evaluate(`(() => {
+                showTip('tokens',200,200);
                 const tip=document.querySelector('#tip');
                 const box=tip.getBoundingClientRect();
                 return {rows:tooltipRows('tokens',latest),grids:tip.querySelectorAll('dl.tip').length,
@@ -6428,7 +6439,9 @@ try {
               return rows.map(({row,index})=>{
                 const chart=document.querySelector('.wrow[data-run="'+proofRun(index)+'"]');
                 const table=document.querySelector('.walk-table tr[data-tip="'+proofTip('row',index)+'"]');
-                return {name:chart.querySelector('.name').textContent,stage:table.querySelector('.place').textContent,
+                return {owner:chart.querySelector('.owner').textContent,
+                  jobs:document.querySelector('tr[data-tip="'+proofTip('row',index)+'"] .vcpus').textContent,
+                  name:chart.querySelector('.name').textContent,stage:table.querySelector('.place').textContent,
                   step:table.querySelector('.step').textContent,percent:table.querySelector('.done').textContent,
                   underBar:!!chart.querySelector('.progress-amount'),
                   used:chart.querySelector('.seg-remote').getBoundingClientRect().width,
@@ -6443,11 +6456,8 @@ try {
             assert.deepEqual(macProof.map(row=>row.name),['trunk-p172-assembly-rows','trunk','cargo-liner']);
             assert.deepEqual(macProof.map(row=>row.percent),['60.4%','64.7%','98.3%']);
             assert.deepEqual(macProof.map(row=>row.step),['build','nextest','nextest']);
-            const macLabels=await evaluate(`latest.walk.map((row,index)=>({row,index})).filter(({row})=>row.kind==='mac-build').map(({index})=>({
-              owner:document.querySelector('.wrow[data-run="'+proofRun(index)+'"] .owner').textContent,
-              jobs:document.querySelector('tr[data-tip="'+proofTip('row',index)+'"] .vcpus').textContent}))`);
-            assert.deepEqual(macLabels.map(row=>row.owner),['','hana','']);
-            assert.deepEqual(macLabels.map(row=>row.jobs),['—','12','6']);
+            assert.deepEqual(macProof.map(row=>row.owner),['','hana','']);
+            assert.deepEqual(macProof.map(row=>row.jobs),['—','12','6']);
             for(const row of macProof) {
               assert.equal(row.stage,'building');
               assert.ok(Math.abs(row.used-row.expected)<1);
@@ -7762,7 +7772,7 @@ try {
         // Compare every global legend reference in both covered and shortfall states.
         for(const state of [mockState,readings.head_memory,readings.head_shortfall,readings.head_swap_shortfall]) {
           await show(state);
-          const references = await evaluate(`(() => {
+          const {references,swapNote,capSums} = await evaluate(`(() => {
             const legend = Object.fromEntries([
               ...RAM_BLOCKS.map(([key,name])=>[name,document.getElementById('v-'+key).textContent]),
               ['Builds',document.querySelector('#v-g-builds').textContent],
@@ -7772,18 +7782,19 @@ try {
               ['Everything else',document.querySelector('#v-g-else').textContent]]);
             const keys=Object.keys(TIPS).filter(key=>key!=='shortfall')
               .concat(latest.waiters.flatMap((row,index)=>row.head_room?[proofTip('wait',index)]:[]));
-            return keys.flatMap(key=>tooltipRows(key,latest).flatMap(row=> {
+            const references = keys.flatMap(key=>tooltipRows(key,latest).flatMap(row=> {
               const label=row.label.replace(/^[+−=] /,'');
               return label in legend ? [{key,label,value:row.value,legend:legend[label]}] : [];
             }));
+            const swapNote = document.querySelector('#swap-reserve').textContent;
+            const capSums = Object.keys(TIPS).concat((latest.waiters||[]).map((row,index)=>proofTip('wait',index)))
+              .map(key=>({key,rows:tooltipRows(key,latest)})).filter(tip=>tip.rows.some(row=>row.label==='Queue cap'));
+            return {references,swapNote,capSums};
           })()`);
           for(const reference of references) assert.equal(reference.value,reference.legend,
             'A tooltip changes a legend amount: '+JSON.stringify(reference));
-          const swapNote = await evaluate("document.querySelector('#swap-reserve').textContent");
           const swapLegend = references.find(reference=>reference.key==='swap' && reference.label==='Swap coming back');
           assert.equal(swapNote,`Swap coming back: ${swapLegend.legend}`);
-          const capSums=await evaluate(`Object.keys(TIPS).concat((latest.waiters||[]).map((row,index)=>proofTip('wait',index)))
-            .map(key=>({key,rows:tooltipRows(key,latest)})).filter(tip=>tip.rows.some(row=>row.label==='Queue cap'))`);
           for(const tip of capSums) assert.ok(!tip.rows.some(row=>/Safety net|Swap coming back/.test(row.label)),
             'A cap sum includes a system reserve: '+tip.key);
           if (comparisonImages) comparisons.push({legendReferences:references});
