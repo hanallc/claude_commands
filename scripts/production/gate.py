@@ -2886,6 +2886,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         began = time.monotonic()
         started_at = datetime.now(UTC).timestamp()
         deadline = began + time_limit.seconds if isinstance(time_limit, gate_record.GateTimeLimit) else float("inf")
+        if (isinstance(suite_location, GateBoxParent) and isinstance(selected, SelectedModules)
+                and selected.paths == ("scripts/test_times/test_module_cost.py",)):
+            measure = cast(Callable[[Path, Path, float], None], import_module("scripts.test_times.l643_pair").measure)
+
+            measure(repo, temporary, deadline - 45)
         initial_hold_seconds = hold.seconds if hold is not None else 0.0
         environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": mode.value}
         if not shared and isinstance(suite_location, (GateBoxParent, MacLinuxGuestGateParent)):
