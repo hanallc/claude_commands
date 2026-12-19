@@ -160,10 +160,7 @@ class WaitingChangeRecord(TypedDict):
 
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
-    key = key.lower()
-    if stem == "accounts" and key == "next_move_percent":
-        return stem, "move.next_percent"
-    return stem, conf.current_setting_key(stem, key)
+    return stem, conf.current_setting_key(stem, key.lower())
 
 
 def journal_path() -> Path:

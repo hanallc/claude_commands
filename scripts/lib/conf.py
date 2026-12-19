@@ -35,9 +35,12 @@ if TYPE_CHECKING:
 _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
 RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
-_AWS_TARGET_KEY_RENAMES = {
-    "refresh_interval_s": "account_refresh_interval_seconds",
-    "refresh_timeout_s": "account_refresh_timeout_seconds",
+_SETTING_KEY_RENAMES = {
+    "accounts": {"next_move_percent": "move.next_percent"},
+    "aws_target": {
+        "refresh_interval_s": "account_refresh_interval_seconds",
+        "refresh_timeout_s": "account_refresh_timeout_seconds",
+    },
 }
 
 
@@ -590,10 +593,11 @@ def _parse(source: str) -> dict[str, Setting]:
 
 def current_setting_key(stem: str, key: str) -> str:
     """Return the current key and keep its host suffix."""
-    if stem != "aws_target":
+    renames = _SETTING_KEY_RENAMES.get(stem)
+    if renames is None:
         return key
     name, dot, host = key.partition(".")
-    return _AWS_TARGET_KEY_RENAMES.get(name, name) + dot + host
+    return renames.get(name, name) + dot + host
 
 
 def may_have_host_override(source: str) -> bool:
