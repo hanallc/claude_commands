@@ -2387,8 +2387,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         key = 'page-owner/C1'
         old = the_list.add(keeper, 'Original work', owner=owner, source='test', changes={})
         _ = the_list.link(keeper, old.id, (key,), source='test')
-        change_review.save_item_link(self.fixture.review_list, 'C1', old.id, self.fixture.production)
         _ = the_list.close(keeper, old.id, 'Finished', source='test')
+        # Older closed items can still have pending changes.
+        change_review.save_item_link(self.fixture.review_list, 'C1', old.id, self.fixture.production)
         current = the_list.add(keeper, 'Current work', owner=owner, source='test', changes={})
         _ = the_list.link(keeper, current.id, (key,), source='test')
         closed = list_records.load(keeper, old.id)
@@ -2453,7 +2454,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_validation_filing_keeps_the_closed_items_review_link(self) -> None:
         keeper = fixture_member('producer', name='morty')
         original = self.publish_validation_change(keeper.id)
+        # Restore the link after close to represent a pending change on an older closed item.
+        change_review.save_item_link(self.fixture.review_list, 'C4', '', self.fixture.production)
         closed = the_list.close(keeper.id, original.id, 'Finished', source='nate')
+        change_review.save_item_link(self.fixture.review_list, 'C4', original.id, self.fixture.production)
         key = 'page-owner/C4'
 
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
