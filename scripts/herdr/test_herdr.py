@@ -5603,22 +5603,6 @@ class HerdrTests(unittest.TestCase):
             client.send_keys(pane, *keys, target=session)
         transport.assert_called_once()
 
-    def test_recap_escape_requires_the_claimed_process_on_the_same_terminal(self) -> None:
-        client = self.herdr
-        process = herdr.AgentProcessIdentity(4242, 123)
-        target = herdr.StartingCodexTarget("terminal", process)
-        with (patch.object(herdr, "check_target", side_effect=[False, True]) as check,
-              patch.object(client, "pane_agent_process", return_value=herdr.AgentProcessIdentity(4242, 124)) as foreground,
-              patch.object(client, "run") as transport):
-            with self.assertRaises(herdr_types.HerdrFailure):
-                client.send_keys("w1:p1", "Escape", target=target)
-            check.assert_called_once_with(process, action="keys", place=herdr.HerdrPlace(client.session, "w1:p1"))
-            foreground.assert_not_called()
-            with self.assertRaises(herdr_types.HerdrFailure):
-                client.send_keys("w1:p1", "Escape", target=target)
-            foreground.assert_called_once_with("w1:p1", target.terminal)
-            transport.assert_not_called()
-
     def test_send_keys_leaves_no_mark_for_control_keys(self) -> None:
         from scripts.lib import script_prompts
 
@@ -9964,21 +9948,17 @@ class RowTabTests(StaffTestCase):
         self.assertFalse(self.client.move_row_tabs(self.rows["unit"].id))
         self.assertEqual(self.client.commands, [])
 
-    def test_showrunner_workspace_skips_a_closed_pane_but_the_claimed_pane_fails(self) -> None:
+    def test_workspace_skips_a_closed_pane_but_the_claimed_pane_fails(self) -> None:
         reference = pane_launch.StaffLaunchReference(self.rows["unit"].id)
         missing = herdr_types.HerdrFailure("pane closed", "pane_not_found")
         with (patch.object(pane_launch, "read", return_value={"p0": {}}),
               patch.object(pane_launch, "launch_reference", return_value=reference),
               patch.object(pane_launch, "reference_panes", return_value=self.client.tabs[:2]),
-              patch.object(self.client, "pane_activity", side_effect=[missing, herdr.PaneAtShell(), missing]) as activity):
-            with herdr.codex_showrunner_start():
-                _ = self.client.open_tab("new-production", "child", "/repo", {})
-                self.assertEqual(activity.call_args_list, [call("p0"), call("p1")])
-            with self.assertRaises(herdr_types.HerdrFailure):
-                _ = self.client.open_tab("new-production", "child", "/repo", {})
+              patch.object(self.client, "pane_activity", side_effect=[missing, herdr.PaneAtShell()]) as activity):
+            _ = self.client.open_tab("new-production", "child", "/repo", {})
+            self.assertEqual(activity.call_args_list, [call("p0"), call("p1")])
         failure = json.dumps({"error": {"code": "pane_not_found", "message": "pane not found"}})
-        with (herdr.codex_showrunner_start(),
-              patch.object(pane_reader, "run_program", return_value=subprocess.CompletedProcess([], 1, failure, "")),
+        with (patch.object(pane_reader, "run_program", return_value=subprocess.CompletedProcess([], 1, failure, "")),
               self.assertRaisesRegex(herdr_types.HerdrFailure, "herdr pane process-info --pane own: pane_not_found")):
             _ = herdr.Herdr("fixture").pane_activity("own")
 

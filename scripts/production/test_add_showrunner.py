@@ -123,12 +123,6 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
 
 
 class AddShowrunnerTests(AddShowrunnerFixture):
-    def test_pending_codex_recap_gets_the_first_turn_in_the_claimed_pane(self) -> None:
-        from scripts.production.staff_test_support import use_test_tree
-
-        _ = use_test_tree(staff.showrunner_owner("top"))
-        self.check_named_codex_child("recap", None, [True])
-
     def test_a_named_codex_child_uses_its_native_home_and_profile(self) -> None:
         from scripts.production.staff_test_support import use_test_tree
 
@@ -175,9 +169,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         environment: dict[str, str] = {}
         observed_attempts: list[bool] = []
         first_turn = conf.read("direct").text("worker_first_turn_text")
-        recap = case == "recap"
         ready = False
-        dialog = recap
         native_process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(native), "fixture-start", environment)
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
@@ -203,21 +195,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             entry.update(pid=pid, proc_start=native_process.started)
             return entry
 
-        run = herdr.Herdr.run
-
-        def command(client: herdr.Herdr, *args: str, deadline: float = math.inf) -> str:
-            nonlocal dialog
-            if args[:2] not in (("pane", "read"), ("pane", "send-keys")):
-                return run(client, *args, deadline=deadline)
-            if args[:2] == ("pane", "read"):
-                return "Your 2026 Codex Recap" if dialog else ""
-            self.assertEqual(args, ("pane", "send-keys", pane, "Escape"))
-            dialog = False
-            return ""
-
         def finish_turn(_pane: str, _timeout: int) -> herdr.ObservedAgentState:
             nonlocal ready
-            self.assertFalse(dialog)
             ready = True
             return herdr.ObservedAgentState(herdr.AgentStatus.IDLE)
 
@@ -260,37 +239,15 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertIn("missing codex test account", refused.stderr)
             start.assert_not_called()
             _ = groups.write_text('{"test":{"codex":"codex9"}}')
-            if recap:
-                child = read_new_production(doc, name)
-                path = add_showrunner.pending_codex_claim(child)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                write_text_atomic(path, json.dumps({
-                    "caller": "top", "resume": "", "home": str(codex), "profile": "codex:gpt-test:medium",
-                    "started_at": datetime.now(timezone.utc).isoformat(), "herdr_session": "agents",
-                    "pane": pane, "terminal": "fixture-terminal",
-                }))
-                environment.update(CODEX_HOME=str(codex), HERDR_SESSION="agents", HERDR_PANE_ID=pane)
-                arguments.extend(["codex", "--model", "gpt-test", "-c", 'model_reasoning_effort="medium"', "-C", folder])
-                write_process(self.env, pid, 1, arguments, environment, started="123")
-                with (patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "fixture-terminal"}),
-                      patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
-                      patch.object(herdr.Herdr, "run", command)):
-                    result = self.run_command(name)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertFalse(path.exists())
-                prompt.assert_called_once_with(pane, "fixture-terminal", first_turn)
-                start.assert_not_called()
-            else:
-                result = self.run_command(name)
-                start.assert_called_once()
-                prompt.assert_not_called()
+            result = self.run_command(name)
+            prompt.assert_not_called()
             turn.assert_called_once()
             if first_outcome is not None:
                 self.assertEqual(result.returncode, add_showrunner.SESSION_NOT_READY, result.stderr)
                 self.assertIn(first_outcome.reason, result.stderr)
                 result = self.run_command(name)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(start.call_count, 0 if recap else 1)
+        start.assert_called_once()
         self.assertEqual(observed_attempts, attempts)
         self.assertIn('model_reasoning_effort="medium"', arguments)
         self.assertEqual(environment["CODEX_HOME"], str(codex))

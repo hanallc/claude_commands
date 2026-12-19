@@ -9249,7 +9249,7 @@ class DiagnosticStream(io.StringIO):
 
 
 _QUERY_LIMIT_SECONDS = r"[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?"
-_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info): no answer after ({_QUERY_LIMIT_SECONDS}) s")
+_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info)(?: --pane \S+)?: no answer after ({_QUERY_LIMIT_SECONDS}) s")
 _PANE_SCAN_TIMEOUT_REASON = re.compile(
     r"(?:The Herdr pane scan|The Herdr pane list query|A Herdr pane process query) reached its time limit of"
     + r" [0-9]+\.[0-9]{3} s\. Elapsed scan time was [0-9]+\.[0-9]{3} s\."

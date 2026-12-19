@@ -1635,10 +1635,9 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
         options.extend(("resume", resume))
     else:
         options = codex_director_arguments(settings, folder, resume, fields)
-    with herdr.codex_showrunner_start():
-        launched = herdr.launch_agent(host, space, name, str(folder), environment, kind="codex", agent=agent,
-            agent_arguments=options, opening=herdr.NoOpeningPrompt(),
-            timeout_ms=timeout_ms, configured=configured)
+    launched = herdr.launch_agent(host, space, name, str(folder), environment, kind="codex", agent=agent,
+        agent_arguments=options, opening=herdr.NoOpeningPrompt(),
+        timeout_ms=timeout_ms, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     place = herdr.HerdrPlace(host, launched.pane)
@@ -2164,11 +2163,9 @@ def complete_codex_first_turn(client: herdr.Herdr, fields: dict[str, str], home:
     else:
         first_pid = pane.launch.get("pid")
         starting_reason = ""
-    legacy = pending is None and not marker
     if pending is None and pane is not None and (not startup or pane.arguments[-2:] != ["--", startup]):
         return pane, client.pane_agent_process(pane_id, terminal)
-    claimed = (client.pane_agent_process(pane_id, terminal) if legacy else
-               claimed_codex_process(client, pane_id, terminal, saved, marker))
+    claimed = claimed_codex_process(client, pane_id, terminal, saved, marker)
     if claimed is None or claimed.pid != first_pid:
         if pending is None and starting_reason:
             raise Refusal(starting_reason)
@@ -2183,21 +2180,12 @@ def complete_codex_first_turn(client: herdr.Herdr, fields: dict[str, str], home:
         fields["first_turn_start"] = str(process.start_ticks)
         if pending is not None:
             write_text_atomic(pending, json.dumps(fields) + "\n")
-        if not legacy and pane is None and (not startup_arguments or pane_record.process_arguments(process.pid)[-2:] != startup_arguments):
+        if pane is None and (not startup_arguments or pane_record.process_arguments(process.pid)[-2:] != startup_arguments):
             raise Refusal(stop_first_turn(process, "the launch did not include the first prompt"))
         seconds = min(timeout, conf.read("direct").number("worker_first_turn_seconds"))
         try:
-            if legacy:
-                # The old showrunner command omitted the first prompt.
-                screen = client.read(pane_id, herdr.VISIBLE_SCREEN_LINES, joined=False, ansi=False)
-                if "Codex Recap" in screen:
-                    client.send_keys(pane_id, "Escape", target=herdr.StartingCodexTarget(terminal, process))
-                if client.pane_agent_process(pane_id, terminal) != process:
-                    raise inspect_codex_pane(client, pane_id, "the Codex process changed")
-                native = worker_panes.first_turn_session(client, pane_id, terminal)
-            else:
-                native = worker_panes.wait_first_turn(client, pane_id, time.monotonic() + seconds,
-                                                      session=pane.transcript.session_id if pane is not None else "")
+            native = worker_panes.wait_first_turn(client, pane_id, time.monotonic() + seconds,
+                                                  session=pane.transcript.session_id if pane is not None else "")
         except (herdr_types.HerdrFailure, TimeoutError, subprocess.TimeoutExpired) as error:
             raise Refusal(stop_first_turn(process, str(error))) from error
         pane = verify()

@@ -1155,13 +1155,6 @@ class AgentProcessIdentity:
 
 
 @dataclass(frozen=True)
-class StartingCodexTarget:
-    """Identify the claimed terminal before Codex reports a conversation."""
-    terminal: str
-    process: AgentProcessIdentity
-
-
-@dataclass(frozen=True)
 class AgentProcessPresent:
     """An identified agent process is still alive, including after exec."""
 
@@ -1886,18 +1879,6 @@ def _continuation_prompt(screen: str) -> bool:
     return re.fullmatch(r"(?:[a-z]+ )*[a-z]*>", line) is not None
 
 
-_showrunner_start: ContextVar[bool] = ContextVar("showrunner_start", default=False)
-
-
-@contextmanager
-def codex_showrunner_start() -> Generator[None]:
-    token = _showrunner_start.set(True)
-    try:
-        yield
-    finally:
-        _showrunner_start.reset(token)
-
-
 class Herdr(pane_reader.HerdrReader):
     def __init__(self, session: str) -> None:
         super().__init__(session)
@@ -2157,7 +2138,7 @@ class Herdr(pane_reader.HerdrReader):
                     try:
                         activity = self.pane_activity(pane_reader.json_text(pane.get("pane_id"), "pane id"))
                     except HerdrFailure as error:
-                        if _showrunner_start.get() and error.code == "pane_not_found":
+                        if error.code == "pane_not_found":
                             continue
                         raise
                     if isinstance(activity, PaneAtShell):
@@ -2565,10 +2546,6 @@ class Herdr(pane_reader.HerdrReader):
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 if isinstance(error, HerdrFailure) and error.code == "pane_not_found":
                     sessions = pane_reader.PaneProcessNotFound(str(error))
-                elif isinstance(error, HerdrFailure) and isinstance(error.__cause__, subprocess.TimeoutExpired):
-                    # The scan names the pane. Accounts matches the exact query timeout.
-                    sessions = pane_reader.PaneSessionsUnknown(str(error).replace(
-                        f"herdr pane process-info --pane {key[1]}:", "herdr pane process-info:", 1))
                 elif isinstance(error.__cause__, pane_reader.NativeRegistryChanging):
                     sessions = pane_reader.PaneSessionsChanging()
                 else:
@@ -3892,19 +3869,14 @@ class Herdr(pane_reader.HerdrReader):
             arguments.extend(["--format", "ansi"])
         return self.run(*arguments, deadline=deadline)
 
-    def send_keys(self, pane: str, *keys: str, target: str | StartingCodexTarget, expected_text: str = "",
+    def send_keys(self, pane: str, *keys: str, target: str, expected_text: str = "",
                   confirm: Callable[[], bool] | None = None) -> None:
-        if isinstance(target, StartingCodexTarget):
-            if (keys != ("Escape",) or not check_target(target.process, action="keys", place=HerdrPlace(self.session, pane))
-                    or self.pane_agent_process(pane, target.terminal) != target.process):
-                raise HerdrFailure(f"{pane}: the Codex process changed", "wrong_target")
-        else:
-            if not target:
-                raise HerdrFailure(f"{pane}: would send keys without a named target session")
-            row = self.pane_row(pane)
-            if not check_target(target, action="keys", place=HerdrPlace(self.session, pane),
-                                pane_info=row, client=self, text=expected_text):
-                raise HerdrFailure(f"{pane}: would send keys to an unproved target instead of session {target}")
+        if not target:
+            raise HerdrFailure(f"{pane}: would send keys without a named target session")
+        row = self.pane_row(pane)
+        if not check_target(target, action="keys", place=HerdrPlace(self.session, pane),
+                            pane_info=row, client=self, text=expected_text):
+            raise HerdrFailure(f"{pane}: would send keys to an unproved target instead of session {target}")
         if confirm is not None and not confirm():
             raise HerdrFailure(f"{pane}: the permission prompt changed before the key press")
         characters = tuple(_printable_key(key) for key in keys)
