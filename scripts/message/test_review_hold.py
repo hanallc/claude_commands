@@ -564,6 +564,15 @@ class ClearReviewHoldTests(StaffTestCase):
 class ReleaseScopeTests(unittest.TestCase):
     """A release starts outside the caller's cgroup (rca 261215-1)."""
 
+    def test_release_worker_does_not_inherit_the_callers_claude_account(self) -> None:
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
+              mock.patch.object(process_stop, "user_scope_available", return_value=False),
+              mock.patch.object(subprocess, "Popen") as launch):
+            review_hold.start_kept_delivery(STAFF_ID)
+            child = cast(dict[str, str], launch.call_args.kwargs.get("env", os.environ))
+            self.assertNotIn("CLAUDE_CONFIG_DIR", child)
+            self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], "/fixture/claude1")
+
     def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
               mock.patch.object(subprocess, "Popen") as launch):

@@ -6889,6 +6889,8 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
         if role == "worker":
             route = reading.workers_claude
             if not isinstance(route, role_map.NamedWorkersClaudeAccount) or datetime.now(timezone.utc) >= route.until:
+                if not os.environ.get("CLAUDE_CONFIG_DIR") and "showrunners" in reading.groups:
+                    return accounts.account_for_group_launch("showrunner", resume=False)
                 return _staff_relay_fallback()
             selected = accounts.claude_workers_account(route.label)
         else:
@@ -12683,9 +12685,12 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
         write_atomic(path, f"{retries[identity]} {delay}")
 
 
-def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -> dict[staff.StaffId, float]:
+def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
+                            successor: bool = False, until: float = math.inf) -> dict[staff.StaffId, float]:
     mailboxes: set[staff.StaffId] = set()
     for path in (STATE / "unresolved-replies").glob("*.jsonl"):
+        if time.monotonic() >= until:
+            return {}
         identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
         request.unlink(missing_ok=True)
@@ -12693,17 +12698,21 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -
     socket_mailboxes: set[staff.StaffId] = set()
     notices = restore_kept_notices(mailboxes, socket_mailboxes=socket_mailboxes)
     for identity in sorted(mailboxes):
+        if time.monotonic() >= until:
+            return notices
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
         try:
             request.unlink()
         except FileNotFoundError:
-            release_kept(identity, retries, ready=identity not in socket_mailboxes)
+            release_kept(identity, retries, ready=not successor and identity not in socket_mailboxes)
         else:
             release_kept(identity, retries, ready=True)
         # The scan can remove a row or find that its sender needs no notice.
         if identity in notices:
             notices[identity] = 0.0
     for key in review_hold.batches_without_timers():
+        if time.monotonic() >= until:
+            break
         try:
             if review_hold.wait_for_release_turn(key):
                 result = release_producer_batch(key, worker=True)
@@ -12717,9 +12726,11 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -
 
 
 def drain_release_requests(folder: Path, owner_unit: str = "",
-                           retries: dict[staff.StaffId, float] | None = None) -> set[staff.StaffId]:
+                           retries: dict[staff.StaffId, float] | None = None, *, until: float = math.inf) -> set[staff.StaffId]:
     notices: set[staff.StaffId] = set()
     for request in sorted(folder.glob("*.json"), key=lambda path: path.stat().st_mtime_ns):
+        if time.monotonic() >= until:
+            break
         try:
             args = cast(list[str], json.loads(request.read_text(encoding="utf-8")))
             if (len(args) < 2 or args[0] not in ("deliver-kept", "release-producer-batch")
@@ -12752,9 +12763,11 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
     return notices
 
 
-def next_kept_notice(notices: dict[staff.StaffId, float]) -> float | None:
+def next_kept_notice(notices: dict[staff.StaffId, float], *, until: float = math.inf) -> float | None:
     at = now().timestamp()
     for identity, deadline in tuple(notices.items()):
+        if time.monotonic() >= until:
+            break
         if deadline > at:
             continue
         try:
@@ -12769,8 +12782,10 @@ def next_kept_notice(notices: dict[staff.StaffId, float]) -> float | None:
     return min(notices.values(), default=None)
 
 
-def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> int:
+def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, successor: bool = False) -> int:
     """One machine owns this inbox. New requests wake the owner through the pipe."""
+    # Refresh the worker after one session batch interval, even when requests keep it busy.
+    until = time.monotonic() + conf.read("send").number("session_batch_minutes") * 60
     pipe = folder / "wake"
     with suppress(FileExistsError):
         os.mkfifo(pipe, 0o600)
@@ -12778,23 +12793,40 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
           selectors.DefaultSelector() as selector):
         _ = selector.register(wake, selectors.EVENT_READ)
         retries: dict[staff.StaffId, float] = {}
-        notices = release_waiting_batches(retries)
+        notices = release_waiting_batches(retries, successor=successor, until=until)
         while True:
-            for identity in drain_release_requests(folder, owner_unit, retries):
+            for identity in drain_release_requests(folder, owner_unit, retries, until=until):
                 notices[identity] = 0.0
-            due = next_kept_notice(notices)
+            due = next_kept_notice(notices, until=until)
             for identity, deadline in tuple(retries.items()):
+                if time.monotonic() >= until:
+                    break
                 if review_hold.arm_kept_timer(identity, deadline):
                     del retries[identity]
                 else:
                     # Use the inbox timer if the system timer service is unavailable.
                     due = min(deadline, due if due is not None else math.inf)
             timeout = 2 * review_hold.batch_retry_seconds() if due is None else max(0.0, due - now().timestamp())
-            if selector.select(timeout):
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                # The child inherits the locked file. It reads the requests and retry times from disk.
+                try:
+                    _ = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "resume-release", owner_unit],
+                                         stdin=descriptor, close_fds=True, start_new_session=True)
+                    return 0
+                except OSError as error:
+                    print(f"release worker restart: {error}", file=sys.stderr)
+                    until = time.monotonic() + review_hold.batch_retry_seconds()
+                    continue
+            if selector.select(min(timeout, remaining)):
                 _ = os.read(wake.fileno(), 65536)
+                continue
+            if time.monotonic() >= until and (due is not None or any(folder.glob("*.json"))):
                 continue
             if due is not None:
                 for identity, deadline in tuple(retries.items()):
+                    if time.monotonic() >= until:
+                        break
                     if deadline <= now().timestamp():
                         release_kept(identity, retries)
                 continue
@@ -12848,11 +12880,13 @@ def release_entry(argv: list[str]) -> int:
     if argv == ["check-reply-timers"]:
         check_reply_timers()
         return 0
-    if argv[:1] in (["deliver-kept"], ["release-producer-batch"]):
+    if argv[:1] in (["deliver-kept"], ["release-producer-batch"], ["resume-release"]):
         folder = review_hold.release_inbox()
         lock = folder / "owner"
         if lock.exists() and os.path.samestat(os.fstat(0), lock.stat()):
             fcntl.flock(0, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if argv[0] == "resume-release" and len(argv) == 2:
+                return run_release_worker(folder, 0, argv[1], successor=True)
             return run_release_worker(folder, 0, argv[2] if len(argv) == 3 else "")
         if len(argv) == 3 and argv[0] == "release-producer-batch":
             key = review_hold.BatchRecipientKey(argv[1])
