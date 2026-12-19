@@ -225,7 +225,7 @@ class CodexProcessThreads:
             native = pane_reader.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
             return herdr.ProvedMatch(native.current_identity)
         except pane_reader.CodexPaneStarting as error:
-            return UnreportedCodexPane(place, str(error), missing=False)
+            return UnreportedCodexPane(place, unit_lookup.codex_launch_reason(error), missing=False)
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             if isinstance(error, herdr_types.HerdrFailure) and error.code == "pane_not_found":
                 return UnreportedCodexPane(place, str(error), missing=True)
