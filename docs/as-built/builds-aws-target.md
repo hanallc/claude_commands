@@ -1627,11 +1627,12 @@ It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
 The worker keeps the whole gate on one box.
-If no offer fits with headroom, the worker tries the same estimates at factor 1.0.
-A capacity or API refusal in the first pass prevents the second pass.
+If the first pass starts no box, the worker tries offers that exceeded the time budget at factor 1.0.
+A capacity refusal excludes that offer from the second pass.
 If no offer fits at factor 1.0, the worker refuses the request before launch.
 The reason gives the shortest estimate with its reserve, the box lifetime and the remaining time.
 The queue ends the request and shows the reason.
+A resumed controller returns the saved refusal without submitting the request again.
 If the request expires during placement, the worker returns `The gate request expired before launch`.
 A gate that reaches its time limit fails with the results from that box.
 The caller starts no extra box for unfinished modules.

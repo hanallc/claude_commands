@@ -1391,25 +1391,33 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(outcome['status'], 'complete')
         self.assertEqual(len(self.fake.launches), 1)
 
-    def test_capacity_refusal_does_not_start_the_pass_without_headroom(self) -> None:
-        self.configure_gate('result_margin_s=218.79')
-        self.fake.spot_history['fixture-region'] = [
-            dict(InstanceType=size, AvailabilityZone='a', SpotPrice=price,
-                 Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
-            for size, price in (('m7a.8xlarge', '0.20'), ('m7a.4xlarge', '0.30'))]
-        self.fake.refusals = ['InsufficientInstanceCapacity']
+    def test_capacity_refusal_preserves_other_offers_without_headroom(self) -> None:
+        for second_seconds, status, sizes in (
+            (1000.0, 'fallback', ['m7a.8xlarge']),
+            (900.0, 'complete', ['m7a.8xlarge', 'm7a.4xlarge']),
+        ):
+            with self.subTest(second_seconds=second_seconds):
+                fixture = CloudGateTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                fixture.configure_gate('result_margin_s=218.79')
+                fixture.fake.spot_history['fixture-region'] = [
+                    dict(InstanceType=size, AvailabilityZone='a', SpotPrice=price,
+                         Timestamp=datetime.fromtimestamp(fixture.now, UTC).isoformat())
+                    for size, price in (('m7a.8xlarge', '0.20'), ('m7a.4xlarge', '0.30'))]
+                fixture.fake.refusals = ['InsufficientInstanceCapacity']
 
-        def slow_times(modules: Sequence[str], vcpus: int) -> dict[str, float]:
-            return dict.fromkeys(modules, 700.0 if vcpus == 32 else 900.0)
+                def slow_times(modules: Sequence[str], vcpus: int) -> dict[str, float]:
+                    return dict.fromkeys(modules, 700.0 if vcpus == 32 else second_seconds)
 
-        with (mock.patch.object(gate_record, 'read_time_limit', return_value=gate_record.GateTimeLimit(2000, 2.0)),
-              mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
-              mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
-            outcome = self.execute()
+                with (mock.patch.object(gate_record, 'read_time_limit', return_value=gate_record.GateTimeLimit(2000, 2.0)),
+                      mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
+                      mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
+                    outcome = fixture.execute()
 
-        self.assertEqual(outcome['status'], 'fallback')
-        self.assertEqual([launch['InstanceType'] for launch in self.fake.launches], ['m7a.8xlarge'])
-        self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['variant'], 1)
+                self.assertEqual(outcome['status'], status)
+                self.assertEqual([launch['InstanceType'] for launch in fixture.fake.launches], sizes)
+                self.assertEqual(cloud_gate.read(fixture.folder / 'launch.json')['variant'], 1)
 
     def test_gate_without_a_history_limit_does_not_check_startup(self) -> None:
         self.request['expires'] = int(self.now + 20)
@@ -8370,7 +8378,9 @@ print('200', end='')
 
         def history_limit(_vcpus: int, modules: Sequence[str], _jobs: int, _targeted: bool
                           ) -> gate_record.NoGateTimeLimit | gate_record.GateTimeLimit:
-            if missing in modules:
+            if missing_history:
+                self.assertIn(missing, modules)
+            if missing in modules and not history_run_s:
                 return gate_record.NoGateTimeLimit('a fixture module has no history')
             return gate_record.GateTimeLimit(2 * history_run_s, 2.0)
 
@@ -8479,16 +8489,32 @@ print('200', end='')
                 self.assertNotIn('Use the previous admission check.', output)
 
     def test_one_box_refuses_an_oversized_estimate(self) -> None:
-        for seconds, missing, estimate in ((900, False, 1350), (900, True, 1294), (930, False, 1395), (1140, False, 1710)):
-            with self.subTest(seconds=seconds, missing=missing):
+        for seconds, missing, history, estimate in (
+            (900, False, 950, 1350),
+            (900, True, 0, 1294),
+            # The missing module adds its share of 950 s to the 23 known modules.
+            (900, True, 950, 1334),
+            (930, False, 950, 1395),
+            (1140, False, 950, 1710),
+        ):
+            with self.subTest(seconds=seconds, missing=missing, history=history):
                 fixture = self.retry_fixture()
                 outcome, boxes, output = fixture.run_gate_with_slow_history(
-                    seconds, missing_history=missing, history_run_s=950, initial_test_budget_s=980.21)
+                    seconds, missing_history=missing, history_run_s=history, initial_test_budget_s=980.21)
                 self.assertEqual(outcome, cloud_gate.CloudDeclined(
                     f'The one-box estimate is {estimate} s plus 61 s of reserve. '
                     + 'The box lifetime is 1200 s with 1041 s left.', 'run_ends'))
                 self.assertEqual(boxes, [])
                 self.assertNotIn('Use the previous admission check.', output)
+                root = Path(gate.checked_git(fixture.repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates'))
+                folder = root / ledger.text(cloud_gate.read(root / 'current.json'), 'attempt')
+                record = folder / 'fixture.controller'
+                service = mock.Mock(side_effect=AssertionError('A refused gate must not submit another request'))
+                with (mock.patch.dict(os.environ, {waits.WAIT_RESUME_ENV: str(record), waits.WAIT_END_ENV: 'ended'}),
+                      mock.patch.object(process_stop.GateController, 'resume') as resume):
+                    self.assertEqual(fixture._run_gate_for_resume(service), outcome)
+                resume.assert_called_once_with(record)
+                service.assert_not_called()
 
     def test_one_box_guest_error_ends_the_gate_red_without_a_retry(self) -> None:
         error = 'The fixture guest failed before the tests ran'

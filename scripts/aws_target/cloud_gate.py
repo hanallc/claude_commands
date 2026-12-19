@@ -1848,13 +1848,21 @@ class GateWorker:
         def full_history(vcpus: int) -> float:
             return _full_gate_seconds(vcpus, slow_history(vcpus) if affected else {})
 
+        # Only offers skipped for time can benefit from a second pass.
+        without_headroom: list[int] = []
+        offer_refused = False
+
         def place(estimate_factor: float) -> str | CloudDeclined | None:
+            nonlocal offer_refused
             with_headroom = estimate_factor > 1.0
             shortest_s = float('inf')
             time_refusal = CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
 
-            def record_estimate(estimate: float, reserve: float) -> None:
+            def record_estimate(offset: int, estimate: float, reserve: float) -> None:
                 nonlocal shortest_s, time_refusal
+                if with_headroom:
+                    without_headroom.append(offset)
+                    return
                 if estimate + reserve < shortest_s:
                     shortest_s = estimate + reserve
                     lifetime = values.whole('lifetime_minutes') * 60
@@ -1864,8 +1872,8 @@ class GateWorker:
                         + f'The box lifetime is {lifetime} s with {remaining} s left.', 'run_ends')
 
             skipped_for_time = False
-            offer_refused = False
-            for offset in range(next_variant, launch_end):
+            offsets = without_headroom if not with_headroom and without_headroom else range(next_variant, launch_end)
+            for offset in offsets:
                 earlier_call_may_have_launched = False
                 variant = variants[offset]
                 pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
@@ -1939,7 +1947,7 @@ class GateWorker:
                     if self.clock() > latest_launch:
                         record_deadline((variant,))
                         skipped_for_time = True
-                        record_estimate(expected_run_s, reserve_s)
+                        record_estimate(offset, expected_run_s, reserve_s)
                         continue
                 links['gate_time_limit_s'] = str(seconds)
                 credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
@@ -2136,11 +2144,11 @@ class GateWorker:
                     # The time check stopped the send. Clear the launch marker before the next variant.
                     record_deadline((variant,))
                     skipped_for_time = True
-                    record_estimate(expected_run_s, reserve_s)
+                    record_estimate(offset, expected_run_s, reserve_s)
                     # Keep the original cursor for a time-only second pass.
                     cursor = next_variant if with_headroom and not offer_refused else offset + 1
                     save(path, launch_order(cursor))
-            if with_headroom and skipped_for_time and not offer_refused and self.clock() < expires:
+            if with_headroom and without_headroom and self.clock() < expires:
                 return None
             if skipped_for_time:
                 record_lifetime_stop(request, 'launch refused')

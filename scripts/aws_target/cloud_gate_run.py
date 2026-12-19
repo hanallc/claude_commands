@@ -1156,6 +1156,10 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
         if not same_request or not isinstance(retry_missing_verdict(folder, book, str(error)), CloudMachineFailure):
             raise
         saved_result = gate_availability.read(result_path)
+    if recovery and saved_result.get('status') == gate_dispatch.RUN_WORD_REFUSED:
+        attempt.identifier = folder.name
+        attempt.outcome_path = result_path
+        return cloud_gate.CloudDeclined(ledger.text(saved_result, 'reason'), 'run_ends')
     booking = saved_booking(book, folder.name) if same_request and saved_result.get('status') != 'complete' else None
     ended = booking is not None and not ledger.gate_is_open(booking)
     launch_path = folder / 'launch.json'
