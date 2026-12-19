@@ -5,6 +5,8 @@ from decimal import Decimal
 from enum import StrEnum
 from html import escape
 
+from scripts.review_links import latest_save
+
 
 class SwitchHook(StrEnum):
     """Name the data attribute that a switch action reads."""
@@ -170,7 +172,7 @@ async function requestSettingSave(fields,undoText=''){
 
 REQUEST_ASSET = f"<script>{REQUEST_SCRIPT}</script>"
 
-SCRIPT = REQUEST_SCRIPT + r'''
+SCRIPT = latest_save.SCRIPT + REQUEST_SCRIPT + r'''
 const pageSettingControls=(()=>{
  function connectSlider(root){
   const input=root.querySelector('input');
@@ -210,13 +212,13 @@ const pageSettingControls=(()=>{
   const cancel=root.querySelector('[data-setting-cancel]');
   const error=root.querySelector('[data-setting-error]');
   const currency=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'});
-  let chosen, saving=false;
+  let chosen;
   function close(){
    line.hidden=true;
    go.setAttribute('aria-expanded','false');
   }
   function cancelConfirmation(){
-   if(!saving && !line.hidden){
+   if(!line.hidden){
     const moveFocus=line.contains(document.activeElement);
     close();
     if(moveFocus) go.focus();
@@ -239,41 +241,40 @@ const pageSettingControls=(()=>{
   });
   slider.input.addEventListener('input',cancelConfirmation);
   amount?.addEventListener('input',cancelConfirmation);
-  confirm.addEventListener('click',async()=>{
-   if(saving || line.hidden) return;
+  // The Now mark moves at the press of Confirm; a failed save moves it back and shows the failure.
+  let note='';
+  const save=pageLatestSave({
+   saved:slider.live,
+   show:value=>slider.setLive(value,Number(value)===Number(chosen?.value) ? note : ''),
+   send:async value=>{
+    const {response,result}=await requestSettingSave({page:root.dataset.page,key:root.dataset.key,value:String(value)});
+    const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
+    if(!response.ok || result.state!=='saved'){
+     // A refusal can name the live value; the Now mark goes there.
+     if(Number.isFinite(live)) save.saved(live);
+     throw new Error(typeof result.reason==='string' ? result.reason : '');
+    }
+    if(!Number.isFinite(live)) throw new Error('The live value is not available.');
+    root.dispatchEvent(new CustomEvent('setting-saved',{bubbles:true,detail:{value:live}}));
+    return live;
+   },
+   failed:failure=>{
+    error.textContent=failure instanceof Error && failure.message.trim()
+     ? failure.message.trim().replace(/\s+/g,' ') : 'The setting could not be saved.';
+   },
+  });
+  confirm.addEventListener('click',()=>{
+   if(line.hidden) return;
    if(chosen.value!==slider.input.value || chosen.live!==slider.live || chosen.amount!==amount?.value){
     cancelConfirmation();
     return;
    }
-   saving=true;
-   const controls=[go,confirm,cancel,slider.input,amount].filter(Boolean);
-   const disabled=controls.map(control=>control.disabled);
-   controls.forEach(control=>control.disabled=true);
-   let saved=false;
-   try{
-    const {response,result}=await requestSettingSave({
-     page:root.dataset.page,key:root.dataset.key,value:chosen.value
-    });
-    const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
-    if(Number.isFinite(live) && live!==slider.live){
-     slider.setLive(live,live===Number(chosen.value) ? chosen.liveNote : '');
-    }
-    if(!response.ok || result.state!=='saved'){
-     throw new Error(typeof result.reason==='string' ? result.reason : '');
-    }
-    saved=Number.isFinite(live);
-    if(!saved) error.textContent='The live value is not available.';
-   }catch(failure){
-    error.textContent=failure instanceof Error && failure.message.trim()
-     ? failure.message.trim().replace(/\s+/g,' ') : 'The setting could not be saved.';
-   }finally{
-    saving=false;
-    const moveFocus=line.contains(document.activeElement) || document.activeElement===document.body;
-    close();
-    controls.forEach((control,index)=>control.disabled=disabled[index]);
-    if(moveFocus) go.focus();
-   }
-   if(saved) root.dispatchEvent(new CustomEvent('setting-saved',{bubbles:true,detail:{value:slider.live}}));
+   const moveFocus=line.contains(document.activeElement) || document.activeElement===document.body;
+   close();
+   if(moveFocus) go.focus();
+   error.textContent='';
+   note=chosen.liveNote;
+   save(Number(chosen.value));
   });
   return {setLabel(label){go.textContent=label;},cancelConfirmation};
  }

@@ -33,7 +33,7 @@ from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
-from scripts.review_links import list_question_delivery
+from scripts.review_links import for_you_page, list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
@@ -2060,9 +2060,7 @@ def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today
             + f'<a class="go-ask" data-record-jump href="{href}">Ask a question</a>'
             + f'<small id="{card_id}-note">Go sends your go to {agent}.</small>'
             + '<p class="go-pending" role="status" hidden></p><p class="go-failure" role="status" hidden></p></div>'
-            + f'<template data-go-done="go">{go_sent_html(ask, names)}</template>'
-            + f'<template data-go-done="no"><p class="list-go-sent" role="status"><b>No sent to</b> {agent}. '
-            + 'The team drops this step.</p></template></li>')
+            + '</li>')
 
 
 def report_state_time(item: list_records.ListItem, today: datetime) -> str:
@@ -4924,7 +4922,7 @@ def save_go_no(root: Path, body: str) -> GoNo:
     return GoNo(keeper, item, the_list.close_go_no(keeper, identity, ask_id, source="nate"))
 
 
-def deliver_go_no(closed: GoNo) -> None:
+def deliver_go_no(closed: GoNo) -> str:
     """Tell the team of a Go request that nate pressed No, so that it drops the step."""
     keeper, item, ask = closed
     team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
@@ -4940,6 +4938,8 @@ def deliver_go_no(closed: GoNo) -> None:
         _ = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=text,
                                                 recipients=owners, attempt=ask.ask_id + "-no",
                                                 title="List No needs attention")
+        return "The team did not receive No."
+    return "The sender has not confirmed delivery." if failures else ""
 
 
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:
@@ -6360,8 +6360,7 @@ cursor:pointer;list-style:none}
 .go-box ol{display:grid;gap:10px;margin:12px 0 0;padding:0;list-style:none}
 .go-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;align-items:start;padding:13px 16px;
 border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:10px}
-.go-card:has(>.list-go-sent){display:block;padding:0;border:0}
-.go-card>.list-go-sent{margin:0}
+.go-box[hidden]{display:none}
 .go-card h3{margin:0;font-size:1.06rem;overflow-wrap:anywhere}
 .go-who{margin:0 0 6px;color:var(--ink-2);font-size:.9rem}
 .go-card dl{display:grid;grid-template-columns:62px minmax(0,1fr);gap:3px 10px;margin:0;font-size:.92rem}
@@ -7078,7 +7077,7 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + TAG_SCRIPT + '''
+''' + for_you_page.GO_SCRIPT + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
 const etaLines=new RegExp(''' + json.dumps("^" + ETA_LINES.pattern + "$") + r''');
 function showEtaLines(span,text){
@@ -10135,40 +10134,77 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
 }
 
-// A Go form sends nate's Go or Approved for one ask; the server closes the ask.
+// The Go box is one closed line. The Go entry of the menu opens the Studio at #go-requests, and the box opens there.
+function openGoBox(){
+ if(location.hash==='#go-requests') content.querySelector('[data-go-box]')?.setAttribute('open','');
+}
+openGoBox();
+addEventListener('hashchange',openGoBox);
+function goNotice(data,message){
+ const line=document.createElement('p');
+ line.className='go-failure';
+ line.setAttribute('role','alert');
+ line.textContent=message+' ('+data.get('id')+')';
+ content.before(line);
+}
 document.addEventListener('submit',async event=>{
- const form=event.target instanceof Element ? event.target.closest('form[data-go-form]') : null;
+ const form=event.target instanceof Element ? event.target.closest('form[data-go-form],form[data-go-box-form]') : null;
  if(!form) return;
  const view=listOverlay.contains(form) ? activeListCard()?.view : tableView;
  if(!view || (view===tableView && !content.contains(form))) return;
  event.preventDefault();
- const item=recordFromDetail(form),box=form.closest('[data-ask]'),button=form.querySelector('button');
- if(button.disabled) return;
- const key=item.dataset.key,hadFocus=box.contains(document.activeElement);
- const data=new URLSearchParams(new FormData(form));
- const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
+ const card=form.closest('[data-go-card]'),box=card ?? form.closest('[data-ask]');
+ const data=new URLSearchParams(new FormData(form)),path=form.action;
  data.set('page',location.href);
- data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
- const wordsPath={path:form.action,go:true};
- button.disabled=true;
+ if(card && window.frameElement && !window.frameElement.dispatchEvent(new CustomEvent('studio-go',{
+  cancelable:true,detail:{path,body:data.toString()}
+ }))) return;
+ const item=card ? null : recordFromDetail(form),key=item?.dataset.key;
+ const hadFocus=box.contains(document.activeElement),asks=box.parentElement;
+ const group=card?.closest('[data-go-box]');
+ const placeholder=document.createComment('Go');
+ const pending=card?.querySelector('.go-pending');
+ const failure=box.querySelector('.go-failure');
+ if(item){
+  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
+  data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
+ }
+ function countRequests(){
+  if(!group) return;
+  const count=group.querySelectorAll('[data-go-card]').length;
+  group.querySelector('.go-count').textContent=String(count);
+  group.hidden=!count;
+ }
  startListSave();
- const submission=view.startAction(item);
- let saved=false,refused=false,refreshListToken=false;
+ const submission=item && view.startAction(item);
+ let refreshListToken=false,result;
  try{
-  const response=await fetch(form.action,{method:'POST',body:data});
-  refused=!response.ok && response.status<500;
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
-  if(result.words_receipt) void checkActionWords(item,submission,data,{...wordsPath,check:result.delivery});
-  saved=true;
+  result=await sendGoAnswer(path,data,()=>{
+   if(failure) failure.hidden=true;
+   if(pending) pending.textContent=form.dataset.goBoxForm==='go' ? 'Sending your Go…' : 'Sending your No…';
+   box.replaceWith(placeholder);
+   countRequests();
+  },(reason,refused)=>{
+   placeholder.replaceWith(box);
+   countRequests();
+   if(!box.isConnected) goNotice(data,'Not sent: '+reason);
+   else if(failure){
+    failure.textContent='Not sent: '+reason;
+    failure.hidden=false;
+   }else{
+    refreshListToken=refused && reason===listTokenRefusal;
+    view.showActionResult(item,submission,'Item '+item.dataset.number,
+     {kind:'failure',message:'Not sent: '+unsentListWords(reason,data.get('words'))});
+   }
+   if(item && !refused && data.get('words').trim())
+    void checkActionWords(item,submission,data,{path,go:true,unknown:true});
+  },message=>goNotice(data,message));
+  if(!result) return;
+  placeholder.remove();
+  if(card) return;
+  if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
   view.preserveRecordRowTop(()=>{
-   const asks=box.parentElement;
-   // A Go box becomes the line that says where the Go went; an approval box goes away.
-   const sent=box.querySelector('template[data-go-sent]');
-   if(sent) box.replaceWith(sent.content.cloneNode(true));
-   else box.remove();
-   if(!asks.children.length) asks.remove();
-   // The row's feedback form applies the saved state, so a Go that sets Working moves the row as Mark read does.
+   if(!asks.childNodes.length) asks.remove();
    recordDetails(item).querySelector('[data-feedback-form]')?.applySavedState?.(result);
    view.applyAction();
    if(item.hidden && view.opened.has(key)){view.closeCard(key);view.applyAction();}
@@ -10177,57 +10213,9 @@ document.addEventListener('submit',async event=>{
    if(item.hidden) focusAfterQuestion(item);
    else (recordDetails(item)?.querySelector('[data-go-form] button') ?? item.querySelector('.list-toggle')).focus();
   }
- }catch(error){
-  button.disabled=false;
-  const reason=error instanceof Error ? error.message : String(error);
-  refreshListToken=refused && reason===listTokenRefusal;
-  view.showActionResult(item,submission,'Item '+item.dataset.number,
-   {kind:'failure',message:refused ? 'Not sent: '+unsentListWords(reason,data.get('words')) : 'Send not confirmed: '+reason});
-  if(!refused && data.get('words').trim())
-   void checkActionWords(item,submission,data,{...wordsPath,unknown:true});
  }finally{
   saving--;
-  refreshAfterListSave(saved || refreshListToken);
- }
-});
-// The Go box is one closed line. The Go entry of the menu opens the Studio at #go-requests, and the box opens there.
-function openGoBox(){
- if(location.hash==='#go-requests') content.querySelector('[data-go-box]')?.setAttribute('open','');
-}
-openGoBox();
-addEventListener('hashchange',openGoBox);
-// A Go box form sends Go or No for one request. The card shows where the answer went; the next refresh drops it.
-document.addEventListener('submit',async event=>{
- const form=event.target instanceof Element ? event.target.closest('form[data-go-box-form]') : null;
- if(!form || !content.contains(form)) return;
- event.preventDefault();
- const card=form.closest('[data-go-card]'),buttons=[...card.querySelectorAll('[data-go-box-form] button')];
- if(buttons.some(button=>button.disabled)) return;
- const failure=card.querySelector('.go-failure'),pending=card.querySelector('.go-pending');
- const data=new URLSearchParams(new FormData(form));
- // The save can take many seconds. Show at once that the press is taken.
- pending.textContent=form.dataset.goBoxForm==='go' ? 'Sending your Go…' : 'Sending your No…';
- pending.hidden=false;
- data.set('page',location.href);
- buttons.forEach(button=>{button.disabled=true;});
- failure.hidden=true;
- startListSave();
- let saved=false;
- try{
-  const response=await fetch(form.action,{method:'POST',body:data,signal:listRequestSignal()});
-  const result=await response.json();
-  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
-  saved=true;
-  const done=card.querySelector('template[data-go-done="'+form.dataset.goBoxForm+'"]');
-  card.replaceChildren(done.content.cloneNode(true));
- }catch(error){
-  buttons.forEach(button=>{button.disabled=false;});
-  pending.hidden=true;
-  failure.textContent='Not sent: '+(error instanceof Error ? error.message : String(error));
-  failure.hidden=false;
- }finally{
-  saving--;
-  refreshAfterListSave(saved);
+  refreshAfterListSave(Boolean(result) || refreshListToken);
  }
 });
 let listCounts=null,reviewSaveVersion=0;
