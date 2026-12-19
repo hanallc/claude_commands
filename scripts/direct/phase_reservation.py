@@ -1701,14 +1701,14 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
     if not checkpoints:
         raise StateRefused(f"Phase {phase} has no recorded checkpoint for reservation {reservation}")
 
-    for checkpoint, merged, _ in _phase_receipts(phase):
+    for checkpoint, merged in _phase_receipts(phase):
         if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
                 and _checkpoint_matches(repo, found, checkpoint, merged)):
             return checkpoint
     raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
 
 
-def _phase_receipts(phase: str) -> Generator[tuple[str, str, str]]:
+def _phase_receipts(phase: str) -> Generator[tuple[str, str]]:
     from scripts.direct import pass_record, plan_history
 
     path = plan_history.history_root() / "merge_receipts.jsonl"
@@ -1718,20 +1718,16 @@ def _phase_receipts(phase: str) -> Generator[tuple[str, str, str]]:
                 receipt = pass_record.json_object(line)
                 if receipt is None or (receipt.get("event_type"), receipt.get("phase_id")) != ("merge_receipt", phase):
                     continue
-                yield (_string(receipt.get("source_checkpoint")), _string(receipt.get("merge_commit")),
-                       _string(receipt.get("target_branch")))
+                yield _string(receipt.get("source_checkpoint")), _string(receipt.get("merge_commit"))
     except FileNotFoundError:
         return
 
 
-def _checkpoint_on_main(repo: Path, phase: str, checkpoint: str) -> bool:
-    """Accept either the remote main ref or a receipt for a push to main."""
+def _checkpoint_on_main(repo: Path, checkpoint: str) -> bool:
+    """Keep the open phase claim unless origin/main contains the checkpoint."""
     try:
-        if _is_ancestor(repo, checkpoint, "refs/remotes/origin/main"):
-            return True
-        return any(source == checkpoint and target == "main" and _is_ancestor(repo, checkpoint, merged)
-                   for source, merged, target in _phase_receipts(phase))
-    except (OSError, UnicodeError, ValueError):
+        return _is_ancestor(repo, checkpoint, "refs/remotes/origin/main")
+    except (OSError, ValueError):
         return False
 
 
@@ -2132,7 +2128,7 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         if checkout is not None and _finished_checkpoints(directory, work.phase) is None:
             if state.get("kind") == ACTIVE and _recorded_checkpoint(directory, include_finished=True) != checkpoint:
                 return ""
-            if not _checkpoint_on_main(root if root.is_dir() else repository or root, work.phase, checkpoint):
+            if not _checkpoint_on_main(root if root.is_dir() else repository or root, checkpoint):
                 return ""
         if state.get("kind") == ACTIVE and (checkout is not None or work.instance):
             # Keep the original record until Berth confirms the checkpoint.

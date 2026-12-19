@@ -1023,8 +1023,8 @@ class WorktreeAttributionTests(unittest.TestCase):
     def test_checkout_removal_releases_an_open_phase_on_main(self) -> None:
         self.check_open_checkout("main", release=True)
 
-    def test_checkout_removal_accepts_a_merge_receipt_for_an_open_phase(self) -> None:
-        self.check_open_checkout("receipt", release=True)
+    def test_checkout_removal_ignores_another_projects_receipt_for_an_open_phase(self) -> None:
+        self.check_open_checkout("receipt", release=False)
 
     def test_checkout_removal_keeps_an_open_phase_with_a_checkpoint(self) -> None:
         self.check_open_checkout("unmerged", release=False)
@@ -1061,7 +1061,7 @@ class WorktreeAttributionTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             _ = path.write_text("".join(json.dumps(event) + "\n" for event in events))
             if proof == "receipt":
-                receipt = {"target_branch": "main",
+                receipt = {"project": "other", "target_branch": "main",
                            "event_type": "merge_receipt", "phase_id": "2", "source_checkpoint": head, "merge_commit": head}
                 _ = (plan_history.history_root() / "merge_receipts.jsonl").write_text(json.dumps(receipt) + "\n")
             released = {"status": "released_after_checkpoint", "protected_tip": head}
