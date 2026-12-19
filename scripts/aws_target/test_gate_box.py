@@ -796,6 +796,7 @@ curl() {
 
     def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
         self.production_boot_stubs(('', 'final log upload'), compressed=True)
+        self.production_boot_stubs(('',), candidate_change='old transfer', compressed=True)
 
     def test_transfer_failures_remove_signed_urls_from_boot_and_result(self) -> None:
         self.production_boot_stubs(('source download', 'timings download', 'final log upload',

@@ -28,6 +28,7 @@ import stat
 from statistics import median
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import zlib
 from typing import Final, Literal, cast, final, get_args
@@ -261,7 +262,6 @@ def save(path: Path, row: dict[str, object]) -> None:
 def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, object]:
     """Read legacy JSON or a gzip stream. Keep the local result in JSON for recovery.
 
-    >>> from tempfile import TemporaryDirectory
     >>> with TemporaryDirectory() as directory:
     ...     path = Path(directory) / RESULT_FILE
     ...     raw = b'{"tests": 3}'
@@ -2599,18 +2599,26 @@ class GateWorker:
                     poll.next_instance_check = min(poll.next_instance_check, poll.test_deadline)
             # The final log can arrive between the list and the result PUT.
             # Read the result immediately in that case. A missing key leaves the normal poll active.
-            received_at = None
+            receipt = None
             log_read = None
             if result_key in etags or final_log:
                 with ExitStack() as reads:
                     if log_changed and poll.downloaded_log_etag and not final_log and not stop_reason:
                         pool = reads.enter_context(ThreadPoolExecutor(max_workers=1))
                         log_read = pool.submit(self.download, bucket, log_key, folder / 'gate.log')
-                    if self.download(bucket, result_key, folder / RESULT_FILE):
+                    # The trial coordinator reads only complete JSON during recovery.
+                    pending = Path(reads.enter_context(TemporaryDirectory(dir=folder))) / RESULT_FILE
+                    if self.download(bucket, result_key, pending):
                         received_at = self.clock()
-            if received_at is not None:
+                        try:
+                            result = read_guest_result(pending)
+                        except (ValueError, KeyError, TypeError) as error:
+                            raise GateMachineLost(str(error)) from error
+                        _ = pending.replace(folder / RESULT_FILE)
+                        receipt = received_at, result
+            if receipt is not None:
+                received_at, result = receipt
                 try:
-                    result = read_guest_result(folder / RESULT_FILE)
                     validate_result(result, request, instance=instance)
                 except LogUploadFailed as error:
                     return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}

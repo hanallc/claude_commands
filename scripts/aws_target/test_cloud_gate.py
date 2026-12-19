@@ -6713,6 +6713,55 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(row['box'] == 'i-fixture' for row in ledger.rows(result, 'runs')))
         self.assertNotIn('record', result)
 
+    def test_paired_recovery_after_corrupt_gzip(self) -> None:
+        self.check_rejected_trial_result(gzip.compress(b'{}')[:-4], 'Invalid compressed cloud gate result')
+
+    def test_paired_recovery_after_oversized_gzip(self) -> None:
+        self.check_rejected_trial_result(gzip.compress(b'{}' + b' ' * 4096), 'The cloud gate result exceeds the size limit')
+
+    def check_rejected_trial_result(self, payload: bytes, reason: str) -> None:
+        from contextlib import redirect_stdout
+        cohort = self.root / 'trials' / 'cohort'
+        cohort.mkdir(parents=True)
+        self.folder = self.folder.rename(cohort / 'attempt')
+        self.request.update(task='paired', base={'commit': 'base', 'tree': 'base-tree'},
+                            changed={'commit': 'commit', 'tree': 'tree'}, module='fixture/test_ok.py', rounds=1)
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        sample = {'module': 'fixture/test_ok.py', 'variant': 'base', 'round': 1, 'cpu_s': 1.0,
+                  'peak_mib': 1.0, 'wall_s': 1.0, 'status': 0, 'tests': 1, 'failures': 0, 'errors': 0,
+                  'instance_type': 'g4dn.2xlarge', 'box': 'i-fixture'}
+        self.fake.log = json.dumps(sample) + '\n'
+        _ = (self.folder / 'gate.log').write_text(self.fake.log)
+        downloads: list[Path] = []
+        download = cloud_gate.GateWorker.download
+
+        def transfer(worker: cloud_gate.GateWorker, bucket: str, key: str, path: Path) -> bool:
+            if key.endswith('/result.json'):
+                downloads.append(path)
+                _ = path.write_bytes(payload)
+                return True
+            return download(worker, bucket, key, path)
+
+        with (mock.patch.object(cloud_gate.GateWorker, 'download', new=transfer),
+              mock.patch.object(cloud_gate, 'read_guest_result', new=partial(cloud_gate.read_guest_result, limit=128))):
+            outcome = self.execute()
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': reason})
+        self.assertTrue(self.fake.terminated)
+        self.assertFalse((self.folder / cloud_gate.RESULT_FILE).exists())
+        pending, = downloads
+        self.assertFalse(pending.exists())
+        cloud_gate.save(self.folder / 'outcome.json', outcome)
+        slot = cloud_gate_run.CloudReservation(self.folder / 'reservation.cgroup')
+        with (mock.patch.object(cloud_gate_run, 'cloud_reservation', return_value=nullcontext(slot)),
+              mock.patch.object(cloud_gate.GateWorker, 'charges'), mock.patch.object(cloud_gate.GateWorker, 'reconcile'),
+              mock.patch.object(time, 'time', return_value=self.now), redirect_stdout(StringIO()) as output):
+            self.assertEqual(aws_trial.coordinate_trial(cohort, self.state, self.settings), 1)
+        recovered, module, summary = [ledger.mapping(cast(object, json.loads(line))) for line in output.getvalue().splitlines()]
+        self.assertEqual(recovered, sample)
+        self.assertIs(module['all_passed'], False)
+        self.assertEqual(set(summary), {'total_cost_usd', 'cost_basis', 'cleanup_complete'})
+        self.assertIs(summary['cleanup_complete'], True)
+
     def test_paired_worker_resume_keeps_a_missing_job(self) -> None:
         request = {**self.request, 'task': 'paired', 'base': {'commit': 'base', 'tree': 'base-tree'},
                    'changed': {'commit': 'commit', 'tree': 'tree'}, 'module': 'fixture/test_ok.py', 'rounds': 1}
