@@ -1089,9 +1089,13 @@ If the snapshot is missing, stale, or unreadable, the page uses its current read
 The next readings write rebuilds the snapshot.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
 The page measures from the start of the lookback or the latest role move in the lookback.
+The role history sets the move time even if the role has no members or all restarts fail.
+A separate member move does not change the role move time.
+When a role moves, the page excludes restart costs from the destination account’s rate.
+The delay starts when the last moved session restarts.
+The key `rate.restart_report_delay_minutes` in `config/accounts.conf` sets the delay to 5 minutes by default.
+The page uses the first weekly reading at or after the end of the delay as the baseline.
 The rate includes valid spans before and after a weekly reset.
-The role history sets the time even if the role has no members or the members fail to restart.
-A later member move does not change that time.
 When the role map knows the source label, it writes `source_account` in `roles.jsonl`.
 The move reason supplies the source label when it names a numbered account.
 Otherwise, the role map uses the previous selection, including a resolved legacy Claude selection.
