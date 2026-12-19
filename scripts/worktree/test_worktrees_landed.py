@@ -522,6 +522,49 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state(), before)
         self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
 
+    def test_finish_discard_refuses_a_round_branch_without_the_recorded_tip(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.commit(tree, "original.txt", "original\n")
+        self.publish(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-x", "main")
+        _ = self.commit(tree, "other.txt", "other\n")
+        self.publish(tree, "renamed-x")
+        before = self.repository_state()
+        revision = self.record_path(tree).stat().st_mtime_ns
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("HEAD is refs/heads/renamed-x; expected refs/heads/renamed", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+        self.assertEqual(self.record_path(tree).stat().st_mtime_ns, revision)
+        self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
+
+    def test_finish_keeps_the_record_when_another_worktree_uses_the_round_branch(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-r1")
+        _ = self.on_main(tree, "renamed-r1")
+        peer = self.trees / "peer"
+        _ = self.git(self.repository, "worktree", "add", "--force", str(peer), "renamed-r1")
+        before = self.repository_state()
+        revision = self.record_path(tree).stat().st_mtime_ns
+
+        for discard in (False, True):
+            with self.subTest(discard=discard):
+                result = self.finish_worktree(tree, discard=discard)
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"Git registers branch renamed-r1 at {peer}", result.stdout)
+                self.assertNotIn("the record now names", result.stdout)
+                self.assertEqual(self.repository_state(), before)
+                self.assertEqual(self.record_path(tree).stat().st_mtime_ns, revision)
+
     def test_finish_refuses_a_round_branch_in_another_repository_before_adoption(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.workspace={self.trees}\n")

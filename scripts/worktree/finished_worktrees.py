@@ -313,12 +313,13 @@ def finish(path: Path, *, discard: bool = False,
         adopted = worktrees.adopt_head_branch(path, record, discard=discard)
         if isinstance(adopted, worktrees.Kept):
             return adopted
+        if (refusal := check_finish(path, adopted, discard=discard)) is not None:
+            return refusal
         if adopted != record:
+            worktrees.write_record(adopted)
             print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
                   + f"the record now names {adopted.branch}, and branch {record.branch} stays")
             record, revision = adopted, worktrees.worktree_record_revision(record_path)
-        if (refusal := check_finish(path, record, discard=discard)) is not None:
-            return refusal
         if (kept := remove_checkout(path, record, discard=discard)) is not None:
             return kept
     if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
