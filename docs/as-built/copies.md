@@ -66,6 +66,8 @@ When no local source remains, removal exports the rescue into a sibling bare rep
 Removal verifies the exported rescue before it deletes the workspace.
 `clone()` keeps its task-owned return-a-path API and uses the maker outside the numbered copy root.
 Its Git children inherit the destination lease and busy lock.
+A Git child that only reads the source checkout takes no exclusive hold on it.
+A Git child that changes a checkout waits up to `locks.probe_wait_seconds` for a short hold of another run.
 Before `copies.py clone` creates a checkout, it selects clone folders by the owner's prefix.
 The task record ties each clone path to its owner, repository, and session.
 The guard checks that identity against the local mirror record and any readable registry record for that path.

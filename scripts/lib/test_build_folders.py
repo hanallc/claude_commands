@@ -2654,6 +2654,41 @@ class BuildFolderTests(unittest.TestCase):
                 self.assertIsNotNone(child)
                 self.assertTrue(descriptors)
 
+    def test_git_reads_of_a_copy_start_take_no_exclusive_hold(self) -> None:
+        # Two copies.py runs that start from one checkout read it at the same time (L2887).
+        for arguments in (("config", "--null", "--list"), ("config", "--get-regexp", "remote"),
+                          ("remote", "get-url", "origin"), ("hash-object", "--no-filters", "--", ".envrc"),
+                          ("ls-remote", "origin", "refs/heads/main"), ("cat-file", "-e", "HEAD"), ("show", "-s", "HEAD")):
+            with self.subTest(arguments=arguments):
+                self.assertTrue(folders.git_read_only(arguments))
+        for arguments in (("config", "core.bare", "false"), ("hash-object", "-w", "--", ".envrc"),
+                          ("remote", "set-url", "origin", "url"), ("fetch", "-q", "origin")):
+            with self.subTest(arguments=arguments):
+                self.assertFalse(folders.git_read_only(arguments))
+
+    def test_a_copies_git_change_waits_for_a_short_hold_of_another_run(self) -> None:
+        from scripts.copies import copies
+
+        repo = folders.build_root() / "fixed-source"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        held, release = threading.Event(), threading.Event()
+
+        def other_run() -> None:
+            with folders.hold_path_changes((repo,)):
+                held.set()
+                _ = release.wait(TEST_HANG_GUARD_SECS)
+                time.sleep(0.05)
+
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(other_run)
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            release.set()
+            _ = copies.git(repo, "config", "copies.wait", "done")
+            other.result()
+        self.assertEqual(copies.git(repo, "config", "--get", "copies.wait").decode().strip(), "done")
+
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
