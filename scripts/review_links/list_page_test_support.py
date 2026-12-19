@@ -378,7 +378,7 @@ class ListPageFixture(unittest.TestCase):
  window.fetch=async(path,options)=>{
   if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
   const response=await fetchPage(path,options);
-  if(path===location.pathname && options?.method!=='POST'){
+  if(path===location.pathname && options?.method!=='POST' && !options?.headers?.['X-Studio-Rows']){
    responseType=response.headers.get('Content-Type');
    etag=response.headers.get('ETag');
    const headers=new Headers(options.headers);
@@ -390,6 +390,12 @@ class ListPageFixture(unittest.TestCase):
   return response;
  };
  try{
+  check(!row(24),'The first response omits the last row.');
+  const bug=document.querySelector('[data-filter-row="type"] [data-filter-value="bug"]');
+  check(bug.dataset.filterCount==='1' && document.querySelector('[data-list-count]').textContent.startsWith('24 of 24'),
+   'The filters count all items before the other rows arrive.');
+  await wait(()=>row(24));
+  check(document.querySelectorAll('[data-list-item]').length===24,'All 24 rows arrive once.');
   const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
   card().querySelector('.list-toggle').click();
   await wait(words);
@@ -414,6 +420,11 @@ class ListPageFixture(unittest.TestCase):
   check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('?counts=1')),
    'The first render needs no counts request.');
   const {titleRequest,titleToken}=card().dataset;
+  const tasks=[];
+  const observer=PerformanceObserver.supportedEntryTypes.includes('longtask') ?
+   new PerformanceObserver(list=>tasks.push(...list.getEntries())) : null;
+  observer?.observe({type:'longtask'});
+  const table=original.parentNode;
   let shown=etag;
   for(const [step,applied,number] of [
    ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
@@ -437,7 +448,13 @@ class ListPageFixture(unittest.TestCase):
     step+' keeps the open card, draft and focus.');
    check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
    check(row(4)===kept && !original.isConnected,step+' replaces only the changed rows.');
-   if(step==='change') check(nodes()===initialNodes,'A title change keeps the node count stable.');
+   if(step==='change'){
+    tasks.push(...(observer?.takeRecords() ?? []));
+    observer?.disconnect();
+    check(tasks.every(task=>task.duration<=100),'No changed refresh task exceeds 100 ms.');
+    check(table===row(3).parentNode && initial.isConnected,'A title change keeps the table and the list in place.');
+    check(nodes()===initialNodes,'A title change keeps the node count stable.');
+   }
    shown=etag;
   }
   const filter=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
