@@ -19,6 +19,97 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 @final
 class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
+    def test_waiting_episode_ignores_state_rewrites_and_wakes_on_assignment(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        admission = root / "admission"
+        marker = admission / "episodes" / "step-1"
+        marker.parent.mkdir(parents=True)
+        _ = marker.write_text("waiting\n")
+        state = admission / "state.json"
+        _ = state.write_text("{}")
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
+            watch = local_release_wait.check_local_release("call", marker.name, wait_for_assignment=True)
+            assert watch is not None
+            self.assertIn(f"watch {marker}", watch)
+            self.assertNotIn(f"watch {marker.parent}", watch)
+            self.assertNotIn(f"watch {state}", watch)
+            self.assertNotIn(f"watch {admission / 'queue.json'}", watch)
+            _ = state.write_text('{"current_assignments":{"other":"key"}}')
+            self.assertEqual(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True), watch)
+            replacement = marker.with_suffix(".new")
+            _ = replacement.write_text("assigned local natedev\n")
+            _ = replacement.replace(marker)
+            self.assert_stamp_moved(watch)
+            self.assertIsNotNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True), "the marker cannot grant permission")
+            _ = state.write_text('{"current_assignments":{"step-1":"key"},' +
+                                 '"assignments":{"key":{"assignment":{"destination":{"provider":"local"}}}}}')
+            self.assertIsNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True))
+
+    def test_unsupported_episode_names_keep_the_state_watch(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
+            for episode in ("../step", ".", "..", "step:1", "step 1", "é"):
+                with self.subTest(episode=episode):
+                    watch = local_release_wait.check_local_release("call", episode, wait_for_assignment=True)
+                    assert watch is not None
+                    self.assertIn(f"watch {root / 'admission/state.json'}", watch)
+                    self.assertFalse(any("/admission/episodes" in line for line in watch))
+
+    def test_missing_episode_reads_state_once_and_watches_for_creation(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        admission = root / "admission"
+        marker = admission / "episodes" / "step-1"
+        marker.parent.mkdir(parents=True)
+        state = admission / "state.json"
+        _ = state.write_text("{}")
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}), \
+             mock.patch.object(local_release_wait, "episode_is_assigned",
+                               wraps=local_release_wait.episode_is_assigned) as fallback:
+            watch = local_release_wait.check_local_release("call", marker.name, wait_for_assignment=True)
+            fallback.assert_called_once_with(state, marker.name)
+            assert watch is not None
+            self.assertIn(f"watch {marker.parent}", watch)
+            self.assertIn(f"watch {marker}", watch)
+            self.assertNotIn(f"watch {state}", watch)
+            _ = state.write_text('{"current_assignments":{"step-1":"key"},' +
+                                 '"assignments":{"key":{"permission":{"kind":"PermissionAvailable"}}}}')
+            self.assertIsNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True))
+            _ = marker.write_text("waiting\n")
+            self.assert_stamp_moved(watch)
+            self.assertIsNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True), "the state takes precedence over a stale marker")
+
+    def test_only_evidence_without_an_episode_watches_the_queue(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        queue = f"watch {root / 'admission/queue.json'}"
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
+            for episode, evidence in (("", True), ("", False), ("step-1", True)):
+                with self.subTest(episode=episode, evidence=evidence):
+                    watch = local_release_wait.check_local_release(
+                        "call", episode, provider_evidence_pending=evidence, wait_for_assignment=True)
+                    assert watch is not None
+                    self.assertEqual(queue in watch, evidence and not episode)
+
+    def publish_episode(self, episode: str, record: str) -> None:
+        """Simulate the queue writer in the private admission fixture."""
+        marker = Path(self.environment["BUILDLOG_DIR"]) / "admission/episodes" / episode
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        replacement = marker.with_suffix(".new")
+        _ = replacement.write_text(record + "\n")
+        _ = replacement.replace(marker)
+
     def test_local_release_before_routing_watcher_starts_needs_no_retry_wait(self) -> None:
         from scripts.direct import local_release_wait
 
@@ -62,6 +153,7 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                                                                        wait_for_assignment=True)
                         self.assertIsNotNone(watch, "no assignment yet: the call must wait")
                         assign()
+                        self.publish_episode(request.episode, "assigned local natedev")
                         self.assert_stamp_moved(watch)
                         self.assertIsNone(local_release_wait.check_local_release(
                             call_id, request.episode, wait_for_assignment=True))
@@ -113,6 +205,7 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 watch = local_release_wait.check_local_release(call_id, request.episode, wait_for_assignment=True)
                 self.assertIsNotNone(watch, "a consumed remote assignment must not wake the waiter")
                 replace_consumed()
+                self.publish_episode(request.episode, "available mac mac")
                 self.assert_stamp_moved(watch)
                 self.assertIsNone(local_release_wait.check_local_release(
                     call_id, request.episode, wait_for_assignment=True))

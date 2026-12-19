@@ -9,6 +9,7 @@ except FileNotFoundError:
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Final, cast
 
@@ -95,9 +96,17 @@ def check_local_release(call_id: str, episode: str = "", *, provider_evidence_pe
     from scripts.buildlog import store
 
     state_file = store.root() / "admission/state.json"
-    wake_files = (state_file,) if episode else ()
-    if provider_evidence_pending:
-        wake_files += (state_file.with_name("queue.json"),)
+    wake_files: tuple[Path, ...] = ()
+    if episode:
+        # The service publishes wake signals only for single, safe file names.
+        if episode in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", episode):
+            wake_files = (state_file,)
+        else:
+            marker = state_file.parent / "episodes" / episode
+            # Keep the file watch during startup so a replacement after creation also wakes the shell.
+            wake_files = (marker,) if marker.exists() else (marker, marker.parent)
+    elif provider_evidence_pending:
+        wake_files = (state_file.with_name("queue.json"),)
     paths = watch_paths(build_hold.holder_directory(), build_hold.release_directory(), wake_files)
     # Stamp before reading state: a change after the read moves the stamp the shell compares.
     stamps = [line for path in paths if (line := stamp_line(path))] if sys.platform == "linux" else []
