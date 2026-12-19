@@ -1328,6 +1328,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_refused_staff_targets_do_not_deliver_or_queue(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         parent = staff.StaffRow(staff.StaffId("runner"), "showrunner", "builds", staff.StaffRoot(),
                                 current_session=staff.StaffId("runner"))
         rows = [parent, *(staff.StaffRow(staff.StaffId(identity), "unit", "resources", staff.ReportsTo(parent.id),

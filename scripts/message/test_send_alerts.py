@@ -207,6 +207,7 @@ class SendTests(SendFixture):
                                                "staff:fixed": (started + timedelta(minutes=1)).isoformat()})
         self.assertEqual(len(self.relayed), 1)
     def test_pending_repeat_retains_a_settings_notice_until_a_retry_delivers(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         from scripts.settings import local_key_notices as notices
 
         self.session("recipient", "recipient")
@@ -283,6 +284,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 0)
 
     def test_pending_claim_uses_the_first_senders_effective_delivery_limit(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         started = send.now()
         for target, transport, limit in (("recipient", "relay", 120), ("user", "user", 205)):
@@ -337,6 +339,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 1)
 
     def test_staff_claim_blocks_its_successor_until_the_first_attempt_fails(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("before", "resources")
         member = staff.StaffRow(staff.StaffId("fixed"), "unit", "resources", staff.StaffRoot(),
                                current_session=staff.StaffId("before"), unit_type=staff.UnitDetails("direct"))
@@ -361,6 +364,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {"staff:fixed": (started + timedelta(minutes=31)).isoformat()})
 
     def test_failed_send_can_retry_after_a_socket_retry_skips_its_claim(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         self.staff_rows.clear()
         started = send.now()
@@ -385,6 +389,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {"session:recipient": (started + timedelta(seconds=2)).isoformat()})
 
     def test_failed_claim_keeps_another_recipients_claim_at_the_same_timestamp(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("first", "First")
         self.session("second", "Second")
         started = send.now()
@@ -422,6 +427,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 2)
 
     def test_failed_alias_claim_keeps_an_older_successful_logical_claim(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         entry = self.claude_row("recipient", "morty")
         self.staff_rows.clear()
         started = send.now()
@@ -741,6 +747,7 @@ class SendTests(SendFixture):
         self.assertIsInstance(send.claim(message, recipient, None, retry, delivery_limit=30), send.ClaimGranted)
 
     def test_a_failed_keyed_session_send_retries_but_a_delivered_send_keeps_its_window(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         options = local_options(["--to", "Recipient", "--from", "Sender", "--key", "result",
                                  "--repeat-minutes", "30", "--text", "The unit is back."])
@@ -884,6 +891,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_staff_successor_can_retry_after_a_definite_failure(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("bogus", "bogus")
         started = send.now()
         options = local_options(["--to", "bogus", "--from", "Sender", "--key", "result",
@@ -1294,6 +1302,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.emergencies()), 1)
 
     def test_log_keeps_full_text_for_every_outcome(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         sent = "sent heading\nsent detail"
         skipped = "skipped heading\nskipped detail"
         queued = "queued heading\nqueued detail"
@@ -1481,6 +1490,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             report.assert_not_called()
 
     def test_closed_worker_without_option_keeps_missing_route_failure(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         output = io.StringIO()
         observed = roster.Roster([self.closed_codex_row()], [])
         with (redirect_stdout(output), mock.patch.object(roster, "roster", return_value=observed),
@@ -1492,6 +1502,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         report.assert_called_once()
 
     def test_skip_closed_reports_unreadable_codex_route(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         output = io.StringIO()
         observed = roster.Roster([self.closed_codex_row()], ["Codex daemon fixture: socket unreadable"])
         with (redirect_stdout(output), redirect_stderr(io.StringIO()),
@@ -1557,6 +1568,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
 
     def test_codex_keeps_a_timeout_but_preserves_refusals_and_move_ownership(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         failures = (
             (codex_daemon.QueueFailed("thread is closed"), "thread is closed"),
             (codex_daemon.QueueTimedOut(0.5), "timed out after 0.5 s"),
@@ -1656,6 +1668,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(send.pending(address), "")
 
     def test_staff_daemon_rejection_and_timeout_have_distinct_receipts(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
         staff_path = self.root / "staff.json"
         with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),

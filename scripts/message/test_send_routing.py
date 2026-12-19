@@ -695,6 +695,7 @@ class SendTests(SendFixture):
         self.assertIn(f"saved review messages: {source}:", errors.getvalue())
 
     def test_producer_batch_recovers_keys_after_acceptance(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         at = self.producer_batch()
         args = ("--key", "producer-acceptance", "--repeat-minutes", "30")
         self.assertEqual(self.send_producer("Report to accept once.", *args).outcome, "kept")
@@ -866,6 +867,7 @@ class SendTests(SendFixture):
         self.assertFalse(path.exists())
 
     def test_once_send_retries_definite_failure_and_stops_after_acceptance(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         key = "test-continuation"
         options = local_options(["--to", "session:recipient", "--key", key, "--once-per-key",
@@ -2771,7 +2773,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
             results = [send.deliver_worker_text(self.row, staff.snapshot(), "Run complete.", sender="detached-runs",
                                                 timeout=5, reason="offline", handoff_key="kept:result")
                        for _ in range(2)]
-        self.assertEqual([result.outcome for result in results], ["kept", "skipped"])
+        self.assertEqual([result.outcome for result in results], ["queued", "skipped"])
         entry, = send.read_queue(send.queue_path(send.staff_queue_key(self.fixture.parent.id)))
         self.assertEqual(entry["key"], "kept-handoff:kept:result")
 
@@ -2870,7 +2872,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         options = send.parse(["--here", "--to", "session:gone", "--from", "job",
                               "--key", "status", "--repeat-minutes", "5", "--text", "Read this."])
         with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": ""}),
-              mock.patch.object(send, "_attempt_send", side_effect=SystemExit(2)),
+              mock.patch.object(send, "resolve_recipient", side_effect=SystemExit(2)),
               mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent),
               mock.patch.object(review_hold, "start_kept_delivery")):
             for _ in range(2):

@@ -192,7 +192,7 @@ class DetachedRunsTests(unittest.TestCase):
                                                         "BUILDLOG_ITEM_SOURCE": "STANDING"}))
         config = self.root / "config"
         config.mkdir()
-        for name in ("detached_runs", "send", "postmaster", "codex_daemon", "direct", "shutdown"):
+        for name in ("detached_runs", "send", "postmaster", "codex_daemon", "direct", "shutdown", "user_zone"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{name}.conf",
                                          config / f"{name}.conf")
         write_session_retries_fixture(config)
@@ -1667,7 +1667,8 @@ sys.exit(1)
                         "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop",
                         "gone controller folders"):
             with (self.subTest(outcome=outcome), tempfile.TemporaryDirectory(dir=self.root) as runtime,
-                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}), contextlib.ExitStack() as descriptors):
+                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}), contextlib.ExitStack() as descriptors,
+                  patch.object(send, "STATE", Path(runtime) / "messages")):
                 if outcome == "gone controller folders":
                     path, cgroups, events = self.record_populated_slice()
                     _ = events.write_text("populated 0\n")
@@ -2927,13 +2928,13 @@ sys.exit(1)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
 
         with self.subTest(state="dead supervisor and command with a saved stop"):
-            path = self.record(["bash", "verify.sh", "lint", "stopped"])
+            path = self.record(["bash", "verify.sh", "lint", "stopped"], run_id="stopped")
             self.update_record(path, pid=DEAD_PID, supervisor_started="old-supervisor",
                                command_pid=DEAD_PID + 1, command_started="old-command",
                                stop_pass_requested=True, exit_code=143, stop_reason="Stop the orphan.")
             sent = len(self.sent)
             self.assertEqual(detached_runs.live_runs(path.parent, WORKER, identity=self.worker_id), [])
-            self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["r1"])
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["stopped"])
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
             self.assertEqual(len(self.sent), sent + 1)
             self.assertIn("Result: STOPPED (exit 143)", self.sent[-1])
@@ -3367,7 +3368,7 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         self.assertNotIn("delivery", detached_run_record.read_detached_record(first.with_name("second.json")))
 
     def test_failure_and_done_message_rules(self) -> None:
-        path = self.record(["/bin/sh", "-c", "exit 4"])
+        path = self.record(["/bin/sh", "-c", "exit 4"], run_id="failed")
         record = self.supervise(path)
         self.assertIn("Result: FAIL (exit 4)", cast(list[str], self.pending()["messages"])[0])
         self.assertEqual(record.get("exit_code"), 4)
@@ -3388,10 +3389,10 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         self.assertIn(f"Stop reason: {reason}", message)
         self.assertEqual(record.get("stop_reason"), reason)
         (session_staff.inbox_path(self.worker_id)).unlink()
-        record = self.supervise(self.record(["false"], done=str(done)))
+        record = self.supervise(self.record(["false"], run_id="fail-done", done=str(done)))
         self.assertIn("Result: FAIL", cast(list[str], self.pending()["messages"])[0])
         session_staff.inbox_path(self.worker_id).unlink()
-        _ = self.supervise(self.record(["true"], done=str(done)))
+        _ = self.supervise(self.record(["true"], run_id="pass-done", done=str(done)))
         self.assertEqual(self.pending()["messages"], ["Stage 2: go"])
 
     def test_stop_reason_after_supervisor_completion_preserves_the_saved_result(self) -> None:
@@ -3440,7 +3441,7 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
                                  ("during recheck", ""), ("during scope retry", "")):
             with self.subTest(cancellation=timing, previous=previous):
                 session_staff.inbox_path(self.worker_id).unlink(missing_ok=True)
-                path = self.record(["true"])
+                path = self.record(["true"], run_id=f"cancel-{timing}-{bool(previous)}".replace(" ", "-"))
                 cancelled = Event()
                 if timing == "before publication":
                     if previous:
@@ -3611,7 +3612,7 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         self.assertLessEqual(len(message), text_chars)
         self.assertIn(f"{'29' * (line_chars // 2)} [cut: {10_000 - line_chars} more characters]", message)
         self.assertTrue(message.endswith("\nlast line"))
-        _ = self.supervise(self.record([sys.executable, "-c", "print('x' * 1_100_000)"]))
+        _ = self.supervise(self.record([sys.executable, "-c", "print('x' * 1_100_000)"], run_id="long-line"))
         message = cast(list[str], self.pending()["messages"])[-1]
         self.assertIn(f"{'x' * line_chars} [cut: {1_100_000 - line_chars} more characters]", message)
         self.assertLessEqual(len(message), text_chars)

@@ -640,7 +640,9 @@ SenderStamp = ClaudeSender | CodexSender | UnavailableSender
 
 @dataclass(frozen=True)
 class RuntimeSender:
-    """Read the sender identity from this process."""
+    """Use the same native identity for routing and failure handling."""
+
+    stamp: SenderStamp | None = None
 
 
 @dataclass(frozen=True)
@@ -7579,6 +7581,10 @@ def transfer_parked_peer(identity: staff.StaffId) -> bool:
     return True
 
 
+class ArchivedReply(Result):
+    """The socket sender needs the archive path and the original failure status."""
+
+
 def reply_without_notice(message: Message, started: datetime, membership: staff.StaffSnapshot | None = None) -> Result | None:
     if not message.socket_reply or not isinstance(message.stamp, UnavailableSender):
         return None
@@ -7591,7 +7597,7 @@ def reply_without_notice(message: Message, started: datetime, membership: staff.
     reason = "The reply has no address for a delivery notice."
     _write_queue(archive, [_new_queue_row(_queue_entry(message, reason, started))])
     _save_transport_proof(message.acceptance, "rejected")
-    return Result("failed", f"{reason} Archived the reply in {archive}")
+    return ArchivedReply("failed", f"{reason} Archived the reply in {archive}")
 
 
 def remote(message: Message, host: str, options: Options) -> Result:
@@ -9285,18 +9291,24 @@ def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
     return reader_address(entry["from"], membership, native)
 
 
+def origin_stamp(origin: RuntimeSender | ForwardedSender | BatchSender) -> SenderStamp:
+    if isinstance(origin, (RuntimeSender, ForwardedSender)) and origin.stamp is not None:
+        return origin.stamp
+    return sender_stamp()
+
+
 def program_sender(options: Options, membership: staff.StaffSnapshot) -> bool:
     # The account move caller saves the prompt after it checks the transport evidence.
     if isinstance(options.acceptance, MovePromptAcceptance):
+        return False
+    if options.sender == "shutdown" and options.summary == "agents lifecycle":
         return False
     if (options.to == USER or options.human or options.retains_body or options.review_delivery
             or not isinstance(options.selection, RosterLookup) or options.no_accounting):
         return False
     if options.sender and reader_address(options.sender, membership):
         return False
-    origin = options.sender_origin
-    stamp = origin.stamp if isinstance(origin, ForwardedSender) else sender_stamp()
-    return isinstance(stamp, UnavailableSender)
+    return isinstance(origin_stamp(options.sender_origin), UnavailableSender)
 
 
 def program_receipt(options: Options, sender: str) -> str:
@@ -9362,18 +9374,22 @@ class StaleContinuation(Result):
 
 
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
+    if isinstance(options.sender_origin, RuntimeSender) and options.sender_origin.stamp is None and options.to != USER:
+        options = options._replace(sender_origin=RuntimeSender(sender_stamp()))
     if not program_sender(options, membership):
         return _attempt_send(options, membership=membership)
     failures: list[tuple[Message, datetime, Route]] = []
     text = body_text(options)
     try:
         result = _attempt_send(options._replace(text=text, failure_log=failures), membership=membership)
-    except SystemExit as error:
-        if error.code != 2:
-            raise
-        result = Result("failed", error.reason if isinstance(error, RecipientResolutionFailed)
-                        else "the recipient could not be resolved")
-    if result.outcome not in ("failed", "refused") or isinstance(result, StaleContinuation):
+    except RecipientResolutionFailed as error:
+        result = Result("failed", error.reason)
+    if result.outcome not in ("failed", "refused"):
+        return result
+    if isinstance(result, (StaleContinuation, ArchivedReply, UnconfirmedPostmasterDelivery)):
+        if failures:
+            message, started, route = failures[-1]
+            log(message, result, started, route)
         return result
     if failures:
         message, started, route = failures[-1]
@@ -11828,7 +11844,7 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
         membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in running))
     records = [record for record in running if sessions.messaging_socket_exists(record)]
     origin = options.sender_origin
-    source_stamp = origin.stamp if isinstance(origin, ForwardedSender) else sender_stamp()
+    source_stamp = origin_stamp(origin)
     batch_sender = isinstance(origin, BatchSender)
     stamp = UnavailableSender() if batch_sender else source_stamp
     fixed = isinstance(options.selection, FixedStaffLookup)
@@ -11891,6 +11907,10 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
             else:
                 failed_lookup.report(options.sender or default_sender(), options.to, f"send.py: {error.reason}")
             raise
+        except SystemExit as error:
+            if error.code != 2 or isinstance(error, RecipientResolutionFailed):
+                raise
+            raise RecipientResolutionFailed("the recipient could not be resolved") from error
     if options.kept_entry is not None and isinstance(options.scope, LocalThenPeer):
         if isinstance(member, staff.StaffRow) and isinstance(route, (QueuedStaffRecipient, RecipientLookupFailed)):
             host = staff.member_machine(member)
