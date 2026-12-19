@@ -53,6 +53,9 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
 
     def assert_lint_start_count(self, fixture: VerifyLintCacheFixture) -> None:
         _ = fixture.enable_cache()
+        # Keep all seven steps on one helper until the test timeout.
+        waits = Path(fixture.environment["CONF_DIR"]) / "waits.conf"
+        _ = write_config_fixture(waits, f"size.fast.seconds={TEST_HANG_GUARD_SECS}\n")
         trace = fixture.root / "python-starts.tsv"
         fixture.environment["VERIFY_PY_TRACE"] = str(trace)
         fixture.environment["TEST_CLIPPY_STATUSES"] = "[101, 0]"
