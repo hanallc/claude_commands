@@ -1595,6 +1595,7 @@ if (sysopen my $wake, "$root/wake", O_WRONLY | O_NONBLOCK) {
 }
 open STDIN, '>>', "$root/owner" or die $!;
 flock STDIN, LOCK_EX | LOCK_NB or exit 0;
+delete $ENV{CLAUDE_CONFIG_DIR};
 exec @ARGV or die $!;
 """
 
@@ -1836,7 +1837,11 @@ def _start_release(command: list[str]) -> None:
                 except BlockingIOError:
                     return
                 descriptor = owner.fileno()
+            environment = os.environ.copy()
+            if descriptor != subprocess.DEVNULL:
+                _ = environment.pop("CLAUDE_CONFIG_DIR", None)
             _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command], stdin=descriptor, close_fds=True,
+                                 env=environment,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
         print(f"producer batch release: {error}", file=sys.stderr)

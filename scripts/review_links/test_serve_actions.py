@@ -2202,6 +2202,9 @@ check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy co
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
  await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
+ page().querySelector('[data-for-you-retry]').click();
+ check(page().querySelector('[data-for-you-unavailable]').hidden,'Retry hides the failure at the press.');
+ await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
  check(!page().querySelector('[data-copy-code]'),'A failed refresh removes the previous Copy control.');
  check(!entry.hidden && entry.hasAttribute('data-stale'),'The badge marks the last count stale.');
 })();
