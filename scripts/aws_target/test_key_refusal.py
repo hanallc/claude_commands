@@ -12,8 +12,9 @@ from typing import override
 from unittest import mock
 
 from scripts.aws_target import aws_target, cloud_gate, cloud_gate_run, hana_placement_adapter, key_refusal
-from scripts.aws_target import config, gpu_size_trial, ledger
-from scripts.aws_target.aws_cli import AwsUnavailable
+from scripts.aws_target import aws_trial, config, gpu_size_trial, ledger
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
+from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING
 from scripts.aws_target.hana_placement import HanaStepRefused
 from scripts.aws_target.ledger_test_support import CostFixture, git_only
 from scripts.build_targets import target_config
@@ -218,9 +219,10 @@ class KeyRefusalTests(CostFixture):
         self.assert_gpu_service_refused('--cleanup')
 
     def test_a_refused_key_stops_cloud_gate_reconciliation_at_service_entry(self) -> None:
+        ledger.CostLedger(self.state).record_inventory(ledger.ResourceInventory(999, (), 'fixture', builder_removed=True))
         arguments = ['cloud_gate', '--reconcile', '--directory', str(self.state), '--settings', str(self.settings)]
         with (mock.patch.object(sys, 'argv', arguments),
-              mock.patch.object(cloud_gate.GateWorker, 'reconcile') as reconcile,
+              mock.patch.object(cloud_gate, 'cleanup_attempts') as reconcile,
               redirect_stderr(StringIO()) as errors):
             self.assertEqual(cloud_gate.main(), 0)
             reconcile.assert_called_once()
@@ -229,3 +231,49 @@ class KeyRefusalTests(CostFixture):
             reconcile.assert_called_once()
             self.assertEqual(status, 1)
             self.assertIn(key_refusal.REFUSED_REASON, errors.getvalue())
+            (self.state / LEDGER_MIGRATION_PENDING).touch()
+            self.assertEqual(cloud_gate.main(), 1)
+            reconcile.assert_called_once()
+            self.assertEqual(errors.getvalue().count(key_refusal.REFUSED_REASON), 2)
+
+    def worker_with_expired_gate(self) -> cloud_gate.GateWorker:
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(999, (), 'fixture', builder_removed=True))
+        book.observe(ledger.InstanceObservation(999, 'terminated', 'fixture'))
+        booking = ledger.GateReservation('expired', 1000, 2200, Decimal('.8'), Decimal('.02'), region='us-east-1')
+        self.assertIsInstance(book.reserve_gate(self.settings, booking), ledger.GateReserved)
+        with mock.patch('time.time', return_value=1000):
+            book.resolve_gate('expired', ledger.GateRunning('i-expired'), instance_type='m7a.8xlarge')
+        key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 2000, off_seen=False))
+
+        def refuse_call(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.fail(f'AWS call after key refusal: {arguments}')
+
+        api = AwsCli('fixture', 'us-east-1', 1, execute=refuse_call)
+        return cloud_gate.GateWorker(api, book, self.settings, self.root / 'sidecar', clock=lambda: 2201)
+
+    def test_a_refused_key_stops_the_expired_trial_sweep(self) -> None:
+        worker = self.worker_with_expired_gate()
+        current = self.state / 'paired-trials' / 'current'
+        expired = current.parent / 'previous' / 'expired'
+        current.mkdir(parents=True)
+        expired.mkdir(parents=True)
+        cloud_gate.save(expired / 'request.json', {'attempt': 'expired', 'expires': 2200})
+        with mock.patch.object(aws_trial, 'AwsCli', return_value=worker.api), redirect_stderr(StringIO()) as errors:
+            self.assertEqual(aws_trial.coordinate_trial(current, self.state, self.settings), 1)
+        self.assertIn(key_refusal.REFUSED_REASON, errors.getvalue())
+
+    def test_a_refused_key_stops_paired_trial_reconciliation(self) -> None:
+        worker = self.worker_with_expired_gate()
+        with self.assertRaises(AwsUnavailable) as refusal:
+            aws_trial.reserve_trial(worker, [{'attempt': 'base'}, {'attempt': 'changed'}])
+        self.assertEqual(str(refusal.exception), key_refusal.REFUSED_REASON)
+
+    def test_a_refused_key_stops_reconciliation_after_a_service_timeout(self) -> None:
+        worker = self.worker_with_expired_gate()
+        with (mock.patch.object(cloud_gate, 'start_reconcile_service',
+                                side_effect=subprocess.TimeoutExpired('systemd-run', 1)) as start,
+              redirect_stderr(StringIO()), self.assertRaises(AwsUnavailable) as refusal):
+            worker.start_reconcile()
+        start.assert_called_once()
+        self.assertEqual(str(refusal.exception), key_refusal.REFUSED_REASON)
