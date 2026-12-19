@@ -6113,7 +6113,7 @@ class ChangePageTests(unittest.TestCase):
     def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
         markup = self.browser()[2].replace(
             '<div data-showrunner-filter>', '<p role="status">Source unavailable. '
-            '<button type="button" data-retry-review-read>Retry</button></p><div data-showrunner-filter>')
+            + '<button type="button" data-retry-review-read>Retry</button></p><div data-showrunner-filter>')
         self.assertEqual(source_retry_results(markup), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
