@@ -9373,6 +9373,10 @@ def keeps_failed_send(options: Options) -> bool:
     # The account move caller saves the prompt after it checks the transport evidence.
     if isinstance(options.acceptance, MovePromptAcceptance):
         return False
+    # pass_notices keeps the original result until the director accepts it.
+    if (isinstance(options.sender_origin, ForwardedSender) and isinstance(options.recipient_identity, LogicalRecipientIdentity)
+            and options.recipient_identity.name.startswith(STAFF_PREFIX) and (options.key or "").startswith("worker-completion:")):
+        return False
     # A broadcast with a receipt owns its retry.
     if options.delivery_id.startswith("broadcast:"):
         return False
