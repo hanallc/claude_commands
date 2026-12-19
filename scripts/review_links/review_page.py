@@ -4834,7 +4834,7 @@ function bindCard(row,zone,settings){
    deliveryFailed:report,
    undone:message=>{
     report(message);
-    if(boxFrame) boxFrame.dataset.focusReviewDraft='';
+    if(boxFrame?.hidden) boxFrame.dataset.focusReviewDraft='';
     else form.elements.feedback.focus();
    },
    displayFailed:()=>finishSave('Saved; the item could not refresh.'),
