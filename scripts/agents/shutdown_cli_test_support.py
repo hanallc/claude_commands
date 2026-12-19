@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -382,7 +382,32 @@ def setup_pinned_panes(world: PaneWorld, test: StaffTestCase) -> None:
         SETUP_PANES(world, test)
 
 
-class ShutdownStaffFixture(StaffTestCase):
+class ShutdownFixture(unittest.TestCase):
+    root: Path = Path()
+
+    @cached_property
+    def nested_cleanups(self) -> ExitStack:
+        return ExitStack()
+
+    @override
+    def addCleanup[**P](self, function: Callable[P, object], /, *args: P.args, **kwargs: P.kwargs) -> None:
+        # unittest discards cleanup errors when a nested fixture has no test result.
+        if getattr(self, "_outcome", None) is None:
+            _ = self.nested_cleanups.callback(function, *args, **kwargs)
+        else:
+            super().addCleanup(function, *args, **kwargs)
+
+    @override
+    def doCleanups(self) -> None:
+        super().doCleanups()
+        try:
+            self.nested_cleanups.close()
+        except Exception as error:
+            error.add_note(f"Failed to clean up fixture at {self.root}")
+            raise
+
+
+class ShutdownStaffFixture(ShutdownFixture, StaffTestCase):
     owner_server: ClassVar[SharedStaffOwner]
 
     @cached_property
@@ -391,9 +416,9 @@ class ShutdownStaffFixture(StaffTestCase):
         return self.owner_server
 
 
-class ShutdownRepositoryFixture(unittest.TestCase):
-    available_roots: ClassVar[list[Path]] = []
+class ShutdownRepositoryFixture(ShutdownFixture):
     root: Path = Path()
+    available_roots: ClassVar[list[Path]] = []
     checkout: Path = Path()
     worktree: Path = Path()
     doc: Path = Path()
@@ -419,24 +444,9 @@ class ShutdownRepositoryFixture(unittest.TestCase):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
 
-    removal_error: OSError | None = None
-
     def release_repository(self, root: Path) -> None:
-        try:
-            shutil.rmtree(root)
-        except OSError as error:
-            error.add_note(f"Failed to remove repository {root}")
-            self.removal_error = error
-            raise
+        shutil.rmtree(root)
         type(self).available_roots.append(root)
-
-    @override
-    def doCleanups(self) -> None:
-        # unittest discards exceptions when a nested fixture has no test result.
-        super().doCleanups()
-        error, self.removal_error = self.removal_error, None
-        if error is not None and getattr(self, "_outcome", None) is None:
-            raise error
 
     def restore_repository(self) -> None:
         cls = type(self)
@@ -753,8 +763,8 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
     def setUp(self) -> None:
         _ = self.enterContext(fake_cargo_output_roots(children=True))
         self.staff = ShutdownStaffFixture()
-        self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
+        self.staff.setUp()
         self.restore_repository()
         from scripts.production.staff_test_support import private_publication_peer
 
