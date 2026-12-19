@@ -11066,7 +11066,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.direct import progress_history
         from scripts.lib.test_models_registry import write_registry
         from scripts.production import worker
-        from scripts.message import send
+        from scripts.message import review_hold, send
+
+        _ = write_config_fixture(self.root / "conf/send.conf")
+        _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
 
         cases: tuple[tuple[str, Literal["claude", "codex"]], ...] = (
             ("live-claude", "claude"), ("live-codex", "codex"), ("parked", "claude"),
@@ -11142,23 +11145,21 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 record.update(session_dir=str(self.run_dir), label="fixture gate", done_message_file="")
                 atomic_file.write_text_atomic(Path(record["log"]), "The detached check passed.\n")
 
-                def deliver(options: send.Options) -> send.Result:
-                    self.assertEqual(options.to, row.id)
+                def deliver(identity: staff.StaffId) -> None:
+                    self.assertEqual(identity, row.id)
                     member = staff.by_id(row.id)
                     assert member is not None
-                    text = send.body_text(options)
+                    entry, = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
                     pane = next(pane for pane, process in self.world.foreground.items()
                                 if self.world.processes[process[0]].current_identity == member.current_session)
                     self.assertEqual(self.process_home(self.world.foreground[pane][0],
                         "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR", "." + family + "1"),
                         self.account_home(family + "2"))
-                    self.world.prompt(pane, text, target=str(member.current_session))
-                    return send.Result("sent", "moved worker received the result")
+                    self.world.prompt(pane, entry["text"], target=str(member.current_session))
 
                 atomic_file.write_text_atomic(run_record, json.dumps(record))
                 atomic_file.write_text_atomic(run_record.with_suffix(".exit"), "0\n")
-                with (patch.object(send, "delivery_timeout", return_value=1.0),
-                      patch.object(send, "send", side_effect=deliver) as delivery):
+                with patch.object(review_hold, "request_kept_delivery", side_effect=deliver) as delivery:
                     self.assertEqual(detached_runs.main(["finish", str(run_record)]), 0)
                 delivery.assert_called_once()
                 result_prompt = next(command[-1] for command in reversed(self.world.commands)
