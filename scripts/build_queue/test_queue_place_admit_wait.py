@@ -84,6 +84,8 @@ class WaitForGrantTests(unittest.TestCase):
                             return_value=constraints) as build:
                 placed = queue.local_placement_request(fixture.request(), fixture.root)
             self.assertEqual(placed.constraints.candidates, (local,))
+            # The queue makes the candidates itself; the fact keeps the step on this machine (L5641).
+            self.assertEqual(placed.identity.facts.count("local-only"), 1)
             # The fixture step is a nextest run, which the placement takes as a test.
             self.assertEqual(build.call_args.args[2], "test")
             with (mock.patch("scripts.build_targets.build_targets.fixed_placement_constraints",

@@ -1233,8 +1233,11 @@ def local_placement_request(local: wire.AdmitRequest, repo: Path) -> wire.Placem
     if not candidates:
         raise QueuePlaceRefused("build_targets.conf names no local target")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
+    # The queue makes the candidates itself (List 2760); local-only keeps the step on this machine (L5641).
+    facts = local.identity.facts if "local-only" in local.identity.facts else (*local.identity.facts, "local-only")
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
-                                 replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
+                                 replace(constraints, candidates=candidates), identity=replace(local.identity, facts=facts),
+                                 run=local.run,
                                  local=local_context(local), plan=local.plan)
 
 

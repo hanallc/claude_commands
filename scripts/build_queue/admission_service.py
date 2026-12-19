@@ -10926,8 +10926,8 @@ done
                 unproved = self._unproved_macos(placing, role, peer)
                 if unproved:
                     return wire.Refused(named_machines.fact_refusal(fact, unproved))
-        # A tree write stays on natedev, and a step with no run of its own holds no permission.
-        if permission is None or named_machines.writes_tree(placing):
+        # A tree write and a local-only step stay on natedev, and a step with no run of its own holds no permission.
+        if permission is None or named_machines.writes_tree(placing) or named_machines.local_only(placing):
             return placing
         pinned = named_machines.pinned_request(self.permitted_candidates(placing, permission), permission)
         if isinstance(pinned, wire.Refused) and fact is not None:
@@ -11015,6 +11015,10 @@ done
             if not isinstance(built, str) and fact == target_config.StepFact.LINUX_ONLY:
                 linux = target_config.linux_targets(registry)
                 built = tuple(candidate for candidate in built if candidate.destination.target in linux)
+            if not isinstance(built, str) and named_machines.local_only(request):
+                # The step's wait can run only a local grant (L5641).
+                built = tuple(candidate for candidate in built if candidate.destination.provider == "local") or (
+                    "it names no local machine for a local-only step")
         except (OSError, conf.Unusable, target_config.ConfigError) as error:
             built = str(error)
         if isinstance(built, str):

@@ -123,6 +123,8 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
         # The queue kept only the Linux machines; when the local machine is the only one, the step keeps the local
         # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
         return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
+    if local_only(request):
+        return target_config.LocalRequired(target_config.ASKING_MACHINE_LOCAL_REASON)
     if writes_tree(request):
         return target_config.WRITES_TREE
     if "macos" in request.identity.facts:
@@ -153,6 +155,14 @@ def unreadable_refusal(why: str, role: NotProducer) -> str:
 def writes_tree(request: wire.PlacementRequest) -> bool:
     """True when the step writes the tree (cargo fmt, a --fix repair): it runs on natedev, also in a pinned run."""
     return "tree-write" in request.identity.facts and target_config.command_writes_tree(request.constraints.command)
+
+
+def local_only(request: wire.PlacementRequest) -> bool:
+    """True when a step that is not a gate runs only on the machine that asked; it names no machine (L5641).
+
+    queue_place sends it for a local cargo step: the wait of that step can run only a local grant.
+    """
+    return "local-only" in request.identity.facts and request.identity.gate_targets is None
 
 
 def local_machine() -> str:
