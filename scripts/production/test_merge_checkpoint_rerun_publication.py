@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import final
 from unittest.mock import patch
-import shutil
 import unittest
 
 from scripts.production import change_review, merge_checkpoint
@@ -22,13 +21,19 @@ class MergeGroupRerunTests(MergeGroupRerunFixture):
             (merge_checkpoint, "promote_local_checkout", merge_checkpoint.promote_local_checkout),
             (merge_checkpoint, "finish_checkpoint", merge_checkpoint.finish_checkpoint),
         )
-        for index, (module, name, action) in enumerate(steps):
+        rows = self._three_rows()
+        snapshot = self.save_fixture("three-rows")
+        environment = self.env.copy()
+        for module, name, action in steps:
             for after in (False, True):
                 with self.subTest(action=name, after=after):
-                    if index or after:
-                        shutil.rmtree(self.root)
-                        self.setUp()
-                    rows = self._three_rows()
+                    self.restore_fixture(snapshot)
+                    self.env = environment.copy()
+                    self.queued_commits.clear()
+                    self.gates.clear()
+                    self.extra_markers.clear()
+                    self.reload_part.reset_mock()
+                    self.last_batch_output = ""
                     with self.gate(self._verdict):
                         with patch.object(module, name, side_effect=self._stop_at(action, after=after)), self.assertRaises(Killed):
                             _ = self.batch(*rows)
