@@ -1877,7 +1877,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             fields = parse_qs(route.query)
-            if fields.get("page") == ["studio"] and len(fields.get("at.studio", [])) == 1:
+            if (self.is_document_navigation() and fields.get("page") == ["studio"]
+                    and len(fields.get("at.studio", [])) == 1):
                 place = fields["at.studio"][0]
                 if place.startswith(list_page.STUDIO_CARD_PATH + "?"):
                     card = parse_qs(urlsplit(place).query, keep_blank_values=True)
@@ -2090,8 +2091,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     include_done_link = 'body' not in fields or fields.get('view') == ['card']
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
                     if item and fields.get('from') != ['studio-question']:
-                        location = snapshot.saved_item_url(item) or snapshot.filed_item_url(
-                            root, item, include_done=include_done_link, allow_shown_id=allow_shown_id)
+                        if self.is_document_navigation():
+                            location = snapshot.saved_item_url(item)
+                        if not location:
+                            location = snapshot.filed_item_url(
+                                root, item, include_done=include_done_link, allow_shown_id=allow_shown_id)
                         if not location and 'body' not in fields and change_page.change_review.split_row_key(item) is not None:
                             location = review_page.card_url(item)
                 if filed is None and not location:
@@ -2428,6 +2432,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links error page: {render_error}", file=sys.stderr)
             content = change_page.fallback_answer(page, change_page.answer_notice(page, body, reason))
         self.html_response(status, content)
+
+    def is_document_navigation(self) -> bool:
+        return (self.headers.get("Sec-Fetch-Dest") == "document"
+                and self.headers.get("Sec-Fetch-Mode") == "navigate")
 
     def redirect(self, location: str) -> None:
         self.send_response(303)
@@ -3664,7 +3672,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
-                    and self.headers.get("Sec-Fetch-Dest", "document") == "document"
+                    and self.is_document_navigation()
                     and (url := server.review_cache.get().saved_item_url(fields["key"][0], attachment=True))):
                 self.redirect(url)
                 return None
@@ -3748,7 +3756,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         media = "text/html; charset=utf-8"
         try:
             snapshot = server.review_cache.get()
-            if item is None and list_copy is None and list_item is None and (url := snapshot.saved_item_url(key)):
+            if (item is None and list_copy is None and list_item is None
+                    and self.is_document_navigation() and (url := snapshot.saved_item_url(key))):
                 self.redirect(url)
                 return
             version = snapshot.version
