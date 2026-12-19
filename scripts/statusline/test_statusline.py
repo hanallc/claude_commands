@@ -987,42 +987,91 @@ class RoleTests(RoleFixture):
         self.assertIn("5-hour 5% left", self.footer_text(footer))
         self.assertNotIn("weekly", self.footer_text(footer))
 
-    def test_codex_footer_loop_reuses_rows_and_stays_under_ten_mb(self) -> None:
-        config = self.prepare_codex_footer()
-        record = self.write_staff(OWNER, UNIT)
+    def test_codex_footer_server_holds_only_its_own_module(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        probe = ("import json, sys; sys.path.insert(0, sys.argv[1]); "
+                 "from scripts.statusline import codex_footer as footer; "
+                 "tree = footer.respond('resources/read', {'uri': footer.URI, '_meta': {footer.STATE: "
+                 "{'thread': {'id': sys.argv[2], 'workspace': {'cwd': sys.argv[3]}}}}}); "
+                 "print(json.dumps(sorted(name for name in sys.modules if name.startswith('scripts')))); "
+                 "print(json.loads(tree['contents'][0]['text'])['type'])")
+        self.codex_note("codex1", "codex1@example.invalid")
+        home = self.codex_login("codex1@example.invalid")
+        reply = subprocess.run(
+            [sys.executable, "-I", "-B", "-S", "-c", probe, str(conf.repository_root()), UNIT.current_session,
+             str(self.home)],
+            env={"HOME": str(self.home), "PATH": os.environ["PATH"], "CONF_DIR": str(self.runtime / "config"),
+                 "STAFF_FILE": str(self.home / ".local/state/staff/staff.json"), "CODEX_HOME": str(home),
+                 "AGENT_NOTES_DIR": str(self.home / "notes"), **ZONE_FILES},
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        modules, kind = reply.stdout.splitlines()
+        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer",
+                                               "scripts.statusline.render_cache"])
+        self.assertEqual(kind, "col")
+
+    def test_codex_footer_reuses_the_saved_rows_without_assignment(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
         snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
-        expected = self.codex_tree(snapshot)
-        saved = self.home / f".local/state/showrunner/counts/statusline-render-v2/s-{UNIT.current_session}"
-        stamp = saved.stat().st_mtime_ns
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "CONF_DIR": str(config.parent),
-               "STAFF_FILE": str(record), "FOR_YOU_ACTIONS_DIR": str(fixture_actions(self.home)),
-               "CODEX_HOME": str(self.home / ".codex1"), "AGENT_NOTES_DIR": str(self.home / "notes"), **ZONE_FILES}
-        params = {"uri": codex_footer.URI, "_meta": {codex_footer.STATE: snapshot}}
-        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": params})
-        server = Path(codex_footer.__file__).with_suffix(".sh")
-        with subprocess.Popen(["sh", str(server), sys.executable], cwd=self.home, env=env,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as loop:
-            assert loop.stdin is not None and loop.stdout is not None
-            print('{"jsonrpc":"2.0","method":"notifications/initialized"}', file=loop.stdin)
-            for _ in range(2):
-                start = time.perf_counter()
-                print(request, file=loop.stdin, flush=True)
-                reply = cast(dict[str, object], json.loads(cast(str, loop.stdout.readline())))
-                elapsed = time.perf_counter() - start
-                self.assertLess(elapsed, codex_footer.render_timeout())
-                self.assertEqual(reply["id"], 1)
-                contents = cast(list[dict[str, str]], cast(dict[str, object], reply["result"])["contents"])
-                self.assertEqual(json.loads(contents[0]["text"]), expected)
-            rss = subprocess.check_output(["ps", "-o", "rss=", "-p", str(loop.pid)], text=True)
-            self.assertLess(int(rss) * 1024, 10_000_000)
-        self.assertEqual(loop.returncode, 0)
-        self.assertEqual(saved.stat().st_mtime_ns, stamp)
+        first = self.codex_tree(snapshot)
+        with patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell:
+            second = self.codex_tree(snapshot)
+        environment = cast(dict[str, str], shell.call_args.args[1])
+        self.assertIn("STATUSLINE_FIELDS", environment)
+        self.assertEqual(second, first)
+
+    def test_codex_footer_reuses_its_last_footer_until_an_input_or_the_minute_changes(self) -> None:
+        _ = self.prepare_codex_footer()
+        _ = self.write_staff(OWNER, UNIT)
+        snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
+        minute = 29_000_000
+        with patch.object(time, "time", return_value=minute * codex_footer.FOOTER_SECONDS):
+            _ = self.codex_tree(snapshot)
+            first = self.codex_tree(snapshot)
+            with patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell:
+                self.assertEqual(self.codex_tree(snapshot), first)
+                shell.assert_not_called()
+                changed: dict[str, object] = {"thread": {**cast(dict[str, object], snapshot["thread"]),
+                                                         "model": {"display_name": "Other"}}}
+                self.assertNotEqual(self.codex_tree(changed), first)
+                self.assertEqual(shell.call_count, 1)
+        with (patch.object(time, "time", return_value=(minute + 1) * codex_footer.FOOTER_SECONDS),
+              patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell):
+            self.assertEqual(self.codex_tree(snapshot), first)
+            self.assertEqual(shell.call_count, 1)
+
+    def test_codex_footer_releases_previous_threads(self) -> None:
+        sources = assignment.RenderSources()
+        sources.watch(Path(render_cache.IMPLEMENTATION))
+        sources.deadline = int(time.time()) + 60
+
+        def shell(_folder: str, _env: dict[str, str], _payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
+            _ = os.write(key_write, b"fixture-key\n")
+            return subprocess.CompletedProcess([], 0, stdout="Sample")
+
+        with (patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.home)}),
+              patch.object(codex_footer, "run_status_line", side_effect=shell)):
+            for index in range(100):
+                session = f"thread-{index}"
+                target = render_cache.cache_file(session)
+                assert target is not None
+                assignment.publish_render(target, "fixture-key", {"for_you": "0"}, sources)
+                state: dict[str, object] = {"thread": {"id": session, "workspace": {"cwd": str(self.home)}}}
+                first = codex_footer.render(state)
+                self.assertEqual(codex_footer.render(state), first)
+                self.assertEqual(codex_footer.render(state), first)
+            current = {("thread-99", str(self.home))}
+            self.assertEqual(set(codex_footer.SAVED_KEYS), current)
+            self.assertEqual(set(codex_footer.LAST_FOOTERS), current)
+            self.assertEqual(len(render_cache.PARSED_ROWS), 1)
 
     def test_saved_rows_hold_until_a_watched_file_changes(self) -> None:
         watched = self.home / "watched"
         _ = watched.write_text("one", encoding="utf-8")
         sources = assignment.RenderSources()
-        sources.watch(render_cache.IMPLEMENTATION)
+        sources.watch(Path(render_cache.IMPLEMENTATION))
         sources.watch(watched)
         sources.watch(self.home / "absent")
         sources.deadline = int(time.time()) + 60

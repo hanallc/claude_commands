@@ -1,4 +1,8 @@
-"""Answer one Codex MCP request. The shell owns the input stream."""
+"""Serve the shared status line as a Codex MCP resource.
+
+The server holds only the standard library and render_cache.py. It reuses the saved session rows itself and runs
+statusline.sh to format them, or to read and save them when they are out of date.
+"""
 from __future__ import annotations
 
 import json
@@ -6,14 +10,38 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
-from typing import TypedDict, cast
+import time
 
+from scripts.statusline import render_cache
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import TypedDict, cast
+
+    class FooterPayload(TypedDict):
+        session_id: str
+        cwd: str
+        model: dict[str, str]
+        effort: dict[str, str]
+        context_window: dict[str, int]
+        rate_limits: dict[str, dict[str, object]]
+else:
+    FooterPayload = dict
+    cast = render_cache.cast
+
+STATUSLINE = os.path.dirname(os.path.abspath(__file__))
 SERVER = "local-statusline"
 URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
 # The render time limit in statusline.conf, the config file that statusline.sh reads.
 RENDER_TIMEOUT_KEY = "codex.render_timeout"
+# The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
+SAVED_KEYS: dict[tuple[str, str], str] = {}
+# The last footer of each session and folder, with the inputs that made it. A read with the same inputs reuses it.
+LAST_FOOTERS: dict[tuple[str, str], tuple[str, dict[str, object]]] = {}
+# The footer shows times to the minute, and statusline.jq compares stored quota times with the clock.
+# The minute is an input, so a reused footer is never older than its minute.
+FOOTER_SECONDS = 60
 TOOL_NAME = "statusline"
 TOOL: dict[str, object] = {
     "name": TOOL_NAME,
@@ -34,15 +62,6 @@ def fields(value: object) -> dict[str, object]:
 
 def text(value: object) -> str:
     return CONTROL.sub(" ", value) if isinstance(value, str) else ""
-
-
-class FooterPayload(TypedDict):
-    session_id: str
-    cwd: str
-    model: dict[str, str]
-    effort: dict[str, str]
-    context_window: dict[str, int]
-    rate_limits: dict[str, dict[str, object]]
 
 
 def quota_windows(account: dict[str, object]) -> dict[str, dict[str, object]]:
@@ -136,8 +155,8 @@ def styled_row(row: str) -> dict[str, object]:
 
 def render_timeout() -> int:
     """Read the render time limit from the config folder of statusline.sh."""
-    folder = Path(os.environ.get("CONF_DIR") or Path(__file__).parents[2] / "config")
-    with (folder / "statusline.conf").open(encoding="utf-8") as config:
+    folder = os.environ.get("CONF_DIR") or os.path.join(STATUSLINE, "../../config")
+    with open(os.path.join(folder, "statusline.conf"), encoding="utf-8") as config:
         for line in config:
             name, separator, value = line.rstrip("\n").partition("=")
             if separator and name == RENDER_TIMEOUT_KEY and value.isdecimal() and int(value) > 0:
@@ -145,10 +164,10 @@ def render_timeout() -> int:
     raise ValueError(f"statusline.conf has no valid {RENDER_TIMEOUT_KEY}")
 
 
-def run_status_line(folder: Path, env: dict[str, str], payload: str) -> subprocess.CompletedProcess[str]:
+def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
-        input=payload, cwd=folder, env=env, capture_output=True, text=True,
+        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", STATUSLINE],
+        input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
         timeout=render_timeout(), check=False,
     )
 
@@ -156,19 +175,47 @@ def run_status_line(folder: Path, env: dict[str, str], payload: str) -> subproce
 def render(state: dict[str, object]) -> dict[str, object]:
     """Reuse the saved rows when they hold; else statusline.sh reads and saves them, as for the Claude footer."""
     payload = footer_payload(state)
-    account_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-    folder = Path(payload["cwd"])
-    if not folder.is_dir():
-        folder = Path.cwd()
+    account_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    folder = payload["cwd"]
+    if not os.path.isdir(folder):
+        folder = os.getcwd()
     env = {name: value for name, value in os.environ.items()
            if name not in ("CONF_READ_LOG", "STATUSLINE_FIELDS", "STATUSLINE_KEY_FD")}
-    env.update(STATUSLINE_CODEX_HOME=str(account_home), PWD=str(folder))
-    result = run_status_line(folder, env, json.dumps(payload))
+    env.update(STATUSLINE_CODEX_HOME=account_home, PWD=folder)
+    reader = (payload["session_id"], folder)
+    # The displayed thread and folder identify the live reader of this MCP connection.
+    if reader not in SAVED_KEYS:
+        SAVED_KEYS.clear()
+        LAST_FOOTERS.clear()
+        render_cache.clear_rows()
+    rows_file = render_cache.cache_path(payload["session_id"]) if payload["session_id"] else None
+    saved = render_cache.fresh_rows(rows_file) if rows_file is not None and reader in SAVED_KEYS else None
+    inputs = ""
+    if saved is not None and saved.key == SAVED_KEYS[reader]:
+        env["STATUSLINE_FIELDS"] = json.dumps(saved.fields)
+        # List 2924: the same payload, rows and minute give the same footer, so no shell starts.
+        inputs = json.dumps([payload, saved.key, saved.fields, int(time.time()) // FOOTER_SECONDS])
+        last = LAST_FOOTERS.get(reader)
+        if last is not None and last[0] == inputs:
+            return last[1]
+    key_read, key_write = os.pipe()
+    env["STATUSLINE_KEY_FD"] = str(key_write)
+    try:
+        result = run_status_line(folder, env, json.dumps(payload), key_write)
+    finally:
+        os.close(key_write)
+        with os.fdopen(key_read, encoding="utf-8") as told:
+            key = told.readline().rstrip("\n")
+    if key:
+        SAVED_KEYS[reader] = key
     if result.returncode:
         return {"type": "text", "children": ["Status line unavailable"]}
-    return {"type": "col", "props": {"gap": 0}, "children": [
+    tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [
         styled_row(row) for row in result.stdout.rstrip("\n").split("\n")
     ]}
+    if inputs:
+        LAST_FOOTERS[reader] = (inputs, tree)
+    return tree
 
 
 def respond(method: str, params: dict[str, object]) -> dict[str, object]:
@@ -201,8 +248,7 @@ def respond(method: str, params: dict[str, object]) -> dict[str, object]:
             raise KeyError(method)
 
 
-def main() -> None:
-    line = sys.stdin.buffer.readline()
+def answer(line: bytes) -> None:
     reply: dict[str, object] = {"jsonrpc": "2.0", "id": None}
     try:
         request = fields(cast(object, json.loads(line)))
@@ -223,6 +269,11 @@ def main() -> None:
     print(json.dumps(reply), flush=True)
 
 
+def main() -> None:
+    for line in sys.stdin.buffer:
+        answer(line)
+        del line
+
+
 if __name__ == "__main__":
-    # Existing Codex registrations start this module with runpy.
-    os.execlp("sh", "sh", str(Path(__file__).with_suffix(".sh")), sys.executable)
+    main()

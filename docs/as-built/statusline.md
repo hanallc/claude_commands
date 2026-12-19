@@ -1,25 +1,14 @@
 # Codex status line
 
-Codex selects the `statusline` tool from the `local-statusline` MCP server.
-The server provides the resource `ui://local-statusline/footer`.
+Codex starts a Python MCP server for the status line.
+Each resource read supplies the displayed thread in `com.openai/codex-statusline-state`.
+The server uses the thread ID and working folder to identify the current reader.
 
-## Launch and refresh
+The server keeps the row key, parsed rows and styled footer for the current reader.
+When the thread or folder changes, the server clears all three caches.
+Other threads can remain open in Codex. Their saved rows stay on disk.
+When a thread returns, `statusline.sh` checks its saved rows and supplies its key again.
 
-The local Codex configs start `scripts.statusline.codex_footer` with Python and `runpy`.
-The module replaces that process with `scripts/statusline/codex_footer.sh`.
-The shell keeps the selected Python path and the working directory.
-
-The shell reads one JSON request per line.
-It starts Python with `-I -B -S` and imports the renderer from the same checkout.
-The renderer answers one request and exits. Notifications need no reply.
-
-For a resource read, the renderer passes the thread and quota data to `statusline.sh`.
-That script checks the session key, file stamps and deadline on Linux.
-It uses the saved rows when they match. Otherwise, `assignment.py` builds the rows.
-The renderer converts the styled output to the Codex footer.
-The existing `codex.render_timeout` value in `config/statusline.conf` limits the shell render.
-
-## Memory and time
-
-Only the shell remains idle. Python can exceed 10 MB during a refresh.
-Each request pays the Python startup cost. The server keeps no session history in memory.
+The server checks the watched files and deadline before it reuses parsed rows.
+It reuses a footer only when the payload, row key, fields and minute match.
+After each reply, the server releases the input line and decoded request before it reads again.
