@@ -49,7 +49,7 @@ def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]], *
         return False
 
     from scripts.lib.process_failure import failure_detail
-    from scripts.message import send_budget
+    from scripts.message import send_budget, session_send
     from scripts.notify import push_texts, review
 
     key = f"nightly-result:{result_id}" if result_id else "nightly-result"
@@ -57,7 +57,7 @@ def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]], *
     if result_id:
         # Keep the key valid if the sender accepts the push and the gate cannot save the receipt.
         command.extend(["--repeat-minutes", str(timedelta.max.days * 1440)])
-    sent = subprocess.run(command, capture_output=True, text=True, check=False,
+    sent = subprocess.run(command, capture_output=True, text=True, check=False, env=session_send.notice_environment(),
                           timeout=send_budget.user_seconds(review.user_send_seconds()))
     if sent.returncode:
         raise GateRefused(failure_detail(sent))

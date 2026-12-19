@@ -96,6 +96,7 @@ from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_local_only_flag,
     read_step_names,
 )
+from scripts.message.session_send import notice_environment as notice_environment
 from scripts.production import affected_modules  # noqa: E402
 from scripts.production.gate_modules import (
     FAST_TRACK_IMPORTS, GateRefused, discover_test_modules, is_test_module, read_import_paths, test_module_name,
@@ -698,20 +699,6 @@ def gate_memory_limit_gib() -> float:
 # The Gate memory stop and Gate time limit rows on the Alerts page.
 MEMORY_STOP_ALERT = 61
 GATE_TIME_ALERT = 62
-
-
-def notice_environment() -> dict[str, str]:
-    """Keep test isolation and let live notices use the installed herdr."""
-    environment = os.environ.copy()
-    _ = environment.pop(file_lock.HELD_FDS_ENV, None)
-    # The merge command can set the test path before the gate creates any test modules.
-    if any(marker in environment for marker in (build_folders.GATE_MODULE_FOLDER_ENV,
-                                                build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV)):
-        if not environment.get("HERDR_BIN"):
-            environment["HERDR_BIN"] = MISSING_HERDR_BIN
-    elif environment.get("HERDR_BIN") == MISSING_HERDR_BIN:
-        del environment["HERDR_BIN"]
-    return environment
 
 
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
@@ -3614,7 +3601,7 @@ def notify_style(repo: Path, branch: str, tip: str) -> None:
         _ = sys.stdout.flush()
         result = subprocess.run(
             [python, script, "notify", "--repo-dir", str(repo), "--branch", branch, "--tip", tip],
-            capture_output=True, text=True, check=False, timeout=30,
+            capture_output=True, text=True, check=False, timeout=30, env=notice_environment(),
         )
         if result.returncode or result.stdout.strip() or result.stderr.strip():
             detail = failure_detail(result)

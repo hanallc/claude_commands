@@ -2618,7 +2618,7 @@ def notify_style(checkout: Path, branch: str, tip: str) -> bool:
         _ = sys.stdout.flush()
         result = subprocess.run(
             [PYTHON, script, "notify", "--repo-dir", str(checkout), "--branch", branch, "--tip", tip],
-            capture_output=True, text=True, check=False, timeout=30,
+            capture_output=True, text=True, check=False, timeout=30, env=session_send.notice_environment(),
         )
         if result.returncode or result.stdout.strip() or result.stderr.strip():
             detail = failure_detail(result)
@@ -6120,7 +6120,7 @@ def send_showrunner_message(recipient: str, sender: str, message: str, failure_l
             "--text", message,
             "--timeout", f"{delivery_seconds:g}", send_script=Path(script), python_interpreter=PYTHON,
             urgent=urgent,
-        ), capture_output=True, text=True, check=False, timeout=process_timeout)
+        ), capture_output=True, text=True, check=False, timeout=process_timeout, env=session_send.notice_environment())
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
         return True

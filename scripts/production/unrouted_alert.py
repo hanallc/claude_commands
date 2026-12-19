@@ -42,7 +42,8 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
     command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
-    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout,
+                            env=session_send.notice_environment())
     error = (result.stderr or result.stdout).strip() or "message delivery failed"
     if result.returncode == send_result.EXIT["refused"] and not result.stdout.strip():
         # send.py refuses a usage or roster fault on stderr alone, before transport.
