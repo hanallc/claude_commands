@@ -202,7 +202,8 @@ A quote or a repeated prompt after DONE cannot hide the reply.
 For a two-stage review, the first prompt starts the search for results from both stages.
 It processes the retained replies and results in order without another read.
 It reads forward from the start if it cannot find the prompt or the stream cannot seek.
-Each cursor saves the stream, the byte offset after the record, and the SHA-256 digest of the original line.
+Each cursor saves the stream, the byte offset after the record, and the SHA-256 digest of the line.
+Both values include the final newline, even before the writer adds it to a valid JSON record.
 Recovery retains the verified reply and received and pending runs from old files.
 A cursor with a prefix digest cannot match a byte offset.
 A matching DONE in the transcript replaces that old reply and its list of pending runs.

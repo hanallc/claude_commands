@@ -1629,11 +1629,12 @@ class WorkerCommandTests(unittest.TestCase):
             def __next__(self) -> bytes:
                 raise AssertionError("The reader read the pass twice.")
 
-        def receipt(tail: bytes, line: str = "Work.") -> worker.DispatchReceipt:
+        def receipt(tail: bytes, line: str = "Work.", *, save: bool = False) -> worker.DispatchReceipt:
             data = old + boundary + tail
             with (patch.object(worker_panes, "TRANSCRIPT_TAIL_CHUNK", len(boundary) + len(tail) + 1),
                   patch.object(worker_panes, "open_transcript", return_value=TailOnly(data))):
-                return worker.dispatch_receipt(row, line, "test", run=self.run_dir, pane_pass=passed)
+                return worker.dispatch_receipt(row, line, "test", run=self.run_dir, pane_pass=passed,
+                    verify=worker.VerifyPassDone("pass") if save else worker.ReadPassDone.READ)
 
         self.assertEqual(receipt(prompt + done), worker.DispatchComplete("DONE test"))
         codex = (b'{"type":"event_msg","payload":{"type":"user_message","message":"Work."}}\n'
@@ -1641,11 +1642,13 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(receipt(codex), worker.DispatchComplete("DONE test"))
         fallback = b'{"type":"user","message":{"content":"End your final reply with DONE test."}}\n'
         self.assertEqual(receipt(fallback + done, "End your final reply with DONE test."), worker.DispatchComplete("DONE test"))
-        self.assertEqual(receipt(prompt + done + result), worker.DispatchComplete("DONE test"))
         compacted = receipt(prompt + b'{"type":"compacted"}\n')
         assert isinstance(compacted, worker.DispatchSubmitted)
         self.assertTrue(compacted.compacted_after_prompt)
         self.assertIsInstance(receipt(prompt + done + b'{"type":'), worker.DispatchEvidenceUnknown)
+        self.assertEqual(receipt(prompt + done + result, save=True), worker.DispatchComplete("DONE test"))
+        path, = self.run_dir.glob(".*.pass-done.json")
+        self.assertEqual(worker_lifecycle.read_json_object(path)["received_runs"], ["example"])
 
     def test_task_complete_before_the_pass_clock_keeps_done(self) -> None:
         row = self.opened().row
@@ -1711,6 +1714,43 @@ class WorkerCommandTests(unittest.TestCase):
                                               for role, text in records))
                 self.assertEqual(worker.dispatch_receipt(row, prompt, "test", run=self.run_dir),
                                  worker.DispatchComplete("DONE test"))
+
+    def test_newline_keeps_saved_done_and_notice_positions(self) -> None:
+        row = self.opened().row
+        source = self.run_dir / "newline.jsonl"
+        passed = worker_panes.PassDetachedResults("pass", 0, True)
+
+        def receipt(positions: worker.NoticePositions = worker.NO_NOTICE_POSITIONS) -> worker.DispatchReceipt:
+            with patch.object(worker_admission, "transcript_source", return_value=source):
+                return worker.dispatch_receipt(row, "Work.", "test", run=self.run_dir, pane_pass=passed,
+                                               verify=worker.VerifyPassDone("pass", positions))
+
+        _ = source.write_text('{"type":"user","message":{"content":"Work."}}\n'
+                              + '{"type":"assistant","message":{"content":"Checking."}}')
+        first = receipt()
+        assert isinstance(first, worker.DispatchSubmitted) and isinstance(first.turn, worker.TranscriptTurn)
+        positions = worker.NoticePositions(first.turn.cursor, first.turn.cursor)
+        with source.open("a") as output:
+            _ = output.write("\n")
+        confirmed = receipt(positions)
+        assert isinstance(confirmed, worker.DispatchSubmitted) and isinstance(confirmed.turn, worker.TranscriptTurn)
+        self.assertEqual(confirmed.turn.cursor, first.turn.cursor)
+        self.assertEqual(confirmed.turn.delivered, first.turn.cursor)
+
+        with source.open("a") as output:
+            _ = output.write('{"type":"assistant","message":{"content":"DONE test"}}')
+        self.assertEqual(receipt(positions), worker.DispatchComplete("DONE test"))
+        path, = self.run_dir.glob(".*.pass-done.json")
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["reply"], "DONE test")
+        with source.open("a") as output:
+            _ = output.write('\n{"type":"user","message":{"content":"Detached run: pending"}}\n'
+                             + '{"type":"assistant","message":{"content":"Finished.\\nDONE test"}}\n')
+        self.assertEqual(receipt(positions), worker.DispatchComplete("Finished.\nDONE test"))
+        later = worker_lifecycle.read_json_object(path)
+        self.assertEqual(later["reply"], "Finished.\nDONE test")
+        self.assertEqual(later["received_runs"], ["pending"])
+        self.assertEqual(later["pending_runs"], [])
 
     def test_pass_keeps_a_saved_done_with_a_prefix_cursor(self) -> None:
         row = self.opened().row

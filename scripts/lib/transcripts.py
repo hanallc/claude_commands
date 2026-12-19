@@ -181,10 +181,10 @@ def _rollout_files(root: Path, threads: frozenset[str]) -> Generator[tuple[str, 
                 yield folder, name
 
 
-ALL_THREADS: frozenset[str] = frozenset()
+_ALL_THREADS: frozenset[str] = frozenset()
 
 
-def transcript_stems(root: Path, threads: frozenset[str] = ALL_THREADS) -> list[str]:
+def transcript_stems(root: Path, threads: frozenset[str] = _ALL_THREADS) -> list[str]:
     """Name each matching plain or compressed transcript once."""
     return list(dict.fromkeys(name.removesuffix(".zst").removesuffix(".jsonl")
                               for _, name in _rollout_files(root, threads)))
