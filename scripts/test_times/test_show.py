@@ -137,10 +137,11 @@ def write_trend_ledger(directory: Path, reservations: Sequence[ledger.GateReserv
          "usd_per_hour": str(row.usd_per_hour), "allowance_usd": str(row.allowance_usd),
          "applied_usd_per_hour": str(row.rate.usd_per_hour), "rate_source": row.rate.source,
          "instance_type": row.instance_type,
-         "state": {"kind": "terminated", "at": row.state.at, "instance_id": row.state.instance_id},
+         "state": ({"kind": "absent", "at": row.state.at} if isinstance(row.state, ledger.GateAbsent) else
+                   {"kind": "terminated", "at": row.state.at, "instance_id": row.state.instance_id}),
          **({"booked_allowance": {"usd": str(row.booked_allowance.usd), "source": row.booked_allowance.source}}
             if isinstance(row.booked_allowance, ledger.GateAllowance) else {})}
-        for row in reservations if isinstance(row.state, ledger.GateTerminated)]
+        for row in reservations if isinstance(row.state, (ledger.GateAbsent, ledger.GateTerminated))]
     _ = book.path.write_text(json.dumps(document))
 
 
@@ -1420,6 +1421,38 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertEqual(output.count("2 of 5 runs have no cost record."), 1)
         self.assertNotIn("aws-build full suite runs", output)
         self.assertNotIn("aws-unpriced full suite runs", output)
+
+    def test_trend_sums_split_gate_cost_only_when_both_boxes_have_prices(self) -> None:
+        from scripts.build_targets import target_config
+
+        state = target_config.ssh_target_state_directory("aws")
+        state.mkdir(parents=True)
+        self.write_run([module_run("test_alpha.py", 10)], host="ip-10-1-1-1")
+        _ = show.index.update()
+        with closing(sqlite3.connect(index_path_in(self.log))) as writer:
+            writer.execute("UPDATE gate_modules SET run_id='gate-split'").close()
+            writer.execute("UPDATE gate_runs SET id='gate-split'").close()
+            writer.commit()
+        result = {"boxes": [{"attempt": "left"}, {"attempt": "right"}]}
+        _ = record.keep_result(json.dumps(result).encode(), store.CLOUD_GATE_PLACE, EPOCH, "gate-split")
+        start = int(EPOCH)
+        first = ledger.GateReservation("split", start, start + 10000, Decimal(9), Decimal(0),
+                                       ledger.GateAbsent(start))
+        left = ledger.GateReservation("left", start, start + 10000, Decimal(9), Decimal("0.02"),
+            ledger.GateTerminated(start + 3600, "i-left"), rate=ledger.BoxRate(Decimal("0.3"), "applied price"))
+        for source, expected in (("applied price", "$1.350"), ("not priced", "—")):
+            with self.subTest(source=source):
+                right = ledger.GateReservation("right", start, start + 10000, Decimal(9), Decimal("0.03"),
+                    ledger.GateTerminated(start + 7200, "i-right"),
+                    rate=ledger.BoxRate(Decimal("0.5") if source == "applied price" else Decimal(0), source))
+                write_trend_ledger(state, [first, left, right])
+                status, output, errors = report_without_update("trend")
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(trend_tables(output)["aws full suite runs"][1][-3:], [expected] * 3)
+                if source == "applied price":
+                    self.assertNotIn("runs have no cost record.", output)
+                else:
+                    self.assertIn("1 of 1 runs have no cost record.", output)
 
     def test_trend_updates_missing_cost_on_an_open_day_and_caches_it_after_settling(self) -> None:
         from scripts.build_targets import target_config

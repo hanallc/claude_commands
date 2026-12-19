@@ -13,6 +13,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+import gzip
 from hashlib import sha256
 import json
 import math
@@ -23,6 +24,7 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import zlib
 from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
@@ -621,6 +623,8 @@ TREND_HEADERS = ["day", "runs", "CPU mean", "CPU p95", "wall mean", "wall p95",
 class CostNotRecorded:
     """The run has no confirmed lifetime and rate in the cost ledger."""
 
+    absent: bool = False
+
 
 @dataclass(frozen=True)
 class TrendRun:
@@ -692,8 +696,42 @@ def gate_costs() -> dict[str, Decimal | CostNotRecorded]:
         return {}
     return {"gate-" + row.attempt:
             row.rate.usd_per_hour * Decimal(row.state.at - row.at) / Decimal(3600) + ledger.gate_allowance(row).usd
-            if isinstance(row.state, ledger.GateTerminated) and row.rate.source != "not priced" else CostNotRecorded()
+            if isinstance(row.state, ledger.GateTerminated) and row.rate.source != "not priced" else
+            CostNotRecorded(absent=isinstance(row.state, ledger.GateAbsent))
             for row in evidence.gate_reservations}
+
+
+def gate_run_cost(connection: sqlite3.Connection, run_id: str,
+                  costs: dict[str, Decimal | CostNotRecorded]) -> Decimal | CostNotRecorded:
+    cost = costs.get(run_id)
+    if isinstance(cost, Decimal) or (cost is not None and not cost.absent):
+        return cost
+    if not costs or Path(run_id).name != run_id:
+        return CostNotRecorded()
+
+    # The first booking of a split gate starts no box. The result uses the UTC start month.
+    from scripts.aws_target import ledger
+
+    row = next(query_rows(connection, "SELECT started_at FROM gate_runs WHERE id = ?", (run_id,)), None)
+    if row is None:
+        return CostNotRecorded()
+    month = store.month(datetime.fromisoformat(str(row["started_at"])).timestamp())
+    path = store.root() / store.CLOUD_GATE_PLACE / store.RESULTS_DIR / month / f"{run_id}.json.gz"
+    try:
+        with gzip.open(path, "rb") as source:
+            boxes = ledger.rows(ledger.mapping(cast(object, json.load(source))), "boxes")
+        attempts = [ledger.text(box, "attempt") for box in boxes]
+    except (OSError, EOFError, ValueError, zlib.error, ledger.LedgerUnavailable):
+        return CostNotRecorded()
+    if len(attempts) < 2 or len(set(attempts)) != len(attempts):
+        return CostNotRecorded()
+    total = Decimal(0)
+    for attempt in attempts:
+        part = costs.get("gate-" + attempt)
+        if not isinstance(part, Decimal):
+            return CostNotRecorded()
+        total += part
+    return total
 
 
 def nearest_rank(values: Sequence[float] | Sequence[Decimal]) -> float | Decimal:
@@ -770,7 +808,7 @@ def trend(connection: sqlite3.Connection, days: int) -> None:
         uncosted = 0
         for row in daily_rows:
             charged = [cost for run_id in row.run_ids
-                       if place == "aws" and isinstance(cost := costs.get(run_id), Decimal)]
+                       if place == "aws" and isinstance(cost := gate_run_cost(connection, run_id, costs), Decimal)]
             costs_text = ("—", "—", "—")
             if charged:
                 total = sum(charged, Decimal(0))

@@ -649,6 +649,12 @@ Its partial index requires a positive module count and a positive wall time.
 The limit excludes runs that contain only the `types` suite.
 The trend report lists these runs under `type check alone runs` for each place.
 It counts runs with both tests and type checks under `full suite runs`.
+
+The trend report calculates AWS costs from run IDs when it prints each table.
+If the first booking is absent or missing, the report reads the part bookings from `boxes` in the saved result.
+For a split run, it adds each box’s applied hourly rate times its lifetime in hours and its gate allowance.
+If any part lacks a price or confirmed termination, the report counts the entire run as missing a cost record.
+
 Both limits multiply the calculation by `gate_time_limit_factor`.
 The gate writes one line to the shared limit record when this deadline stops work.
 A CPU-slot wait that reaches the deadline uses the same stop.
