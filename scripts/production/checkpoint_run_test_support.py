@@ -7,7 +7,7 @@ from contextvars import Context
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, NamedTuple, Never, TextIO, cast, final, override
+from typing import ClassVar, NamedTuple, TextIO, cast, final, override
 from unittest import mock
 from unittest.mock import Mock, patch
 import argparse
@@ -28,7 +28,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 import unittest
 import zoneinfo
 
@@ -43,6 +42,7 @@ from scripts.lib import (
     process_group, step_report, unit_runs,
 )
 from scripts.lib.checkout_test_support import copy_test_runner, write_stdlib_tool
+from scripts.lib.fork_test_support import GroupStreams, forked_main
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_supervisor import run as managed_run
@@ -152,58 +152,15 @@ def _reset_publisher() -> None:
     showrunners.SCRATCH_ROOT = Path(os.environ.get("SHOWRUNNER_SCRATCH_ROOT") or "/tmp")
 
 
-@dataclass
-class _Publisher:
-    """The parent watches the leader before it stops the group and reaps the child."""
-
-    pid: int
-    args: list[str]
-    returncode: int | None = None
-    stdin: None = None
-    stdout: None = None
-    stderr: None = None
-
-    def wait(self, timeout: float) -> int:
-        if self.returncode is None:
-            with process_group.watch_process_exit(self.pid, self.args) as await_exit:
-                await_exit(timeout)
-            _, status = os.waitpid(self.pid, 0)
-            self.returncode = os.waitstatus_to_exitcode(status)
-        return self.returncode
-
-
-def _publisher_child(command: list[str], stdin: TextIO, stdout: TextIO, stderr: TextIO,
-                     pass_fds: tuple[int, ...]) -> Never:
-    status = 1
-    try:
-        os.setsid()
-        for target, stream in enumerate((stdin, stdout, stderr)):
-            _ = os.dup2(stream.fileno(), target)
-        first = 3
-        for fd in sorted(set(pass_fds)):
-            os.closerange(first, fd)
-            os.set_inheritable(fd, True)
-            first = fd + 1
-        os.closerange(first, os.sysconf("SC_OPEN_MAX"))
-        sys.stdin = open(0, encoding="utf-8", closefd=False)
-        sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
-        sys.stderr = open(2, "w", encoding="utf-8", buffering=1, closefd=False)
-        sys.argv = command[3:]
-        sys.dont_write_bytecode = True
-        _ = signal.signal(signal.SIGINT, signal.default_int_handler)
-        for sig in (signal.SIGHUP, signal.SIGALRM, signal.SIGQUIT):
-            _ = signal.signal(sig, signal.SIG_DFL)
-        _reset_publisher()
-        with production_paths(os.environ):
-            status = Context().run(merge_checkpoint._publish_review_command, sys.argv[2:])  # pyright: ignore[reportPrivateUsage]
-    except BaseException:
-        traceback.print_exc()
-    finally:
-        try:
-            _ = sys.stdout.flush()
-            _ = sys.stderr.flush()
-        finally:
-            os._exit(status)
+def _publisher_child() -> int:
+    sys.argv = sys.argv[3:]
+    sys.dont_write_bytecode = True
+    _ = signal.signal(signal.SIGINT, signal.default_int_handler)
+    for sig in (signal.SIGHUP, signal.SIGALRM, signal.SIGQUIT):
+        _ = signal.signal(sig, signal.SIG_DFL)
+    _reset_publisher()
+    with production_paths(os.environ):
+        return Context().run(merge_checkpoint._publish_review_command, sys.argv[2:])  # pyright: ignore[reportPrivateUsage]
 
 
 class _CheckpointProcesses:
@@ -217,13 +174,9 @@ class _CheckpointProcesses:
         if command[:len(_PUBLISHER)] != _PUBLISHER:
             return cast(Callable[..., object], subprocess.Popen)(command, **options)
         assert options["start_new_session"] is True and options["text"] is True
-        _ = sys.stdout.flush()
-        _ = sys.stderr.flush()
-        pid = os.fork()
-        if pid == 0:
-            _publisher_child(command, cast(TextIO, options["stdin"]), cast(TextIO, options["stdout"]),
-                             cast(TextIO, options["stderr"]), cast(tuple[int, ...], options["pass_fds"]))
-        return _Publisher(pid, command)
+        streams = GroupStreams(cast(TextIO, options["stdin"]), cast(TextIO, options["stdout"]),
+                               cast(TextIO, options["stderr"]), cast(tuple[int, ...], options["pass_fds"]))
+        return forked_main(_publisher_child, command, dict(os.environ), Path.cwd(), group=streams)
 
 
 def use_forked_publisher() -> None:
