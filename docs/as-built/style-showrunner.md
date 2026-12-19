@@ -512,7 +512,8 @@ It then replaces the phase or appends it under `## Phases`.
   If the source remains, the worker must still rename it.
   If both paths and both child module folders are absent, the gate checks the library import in the approved replacement.
   The library must add all original definitions in its root or the module that directly exports the item.
-  The gate compares Rust tokens, including method bodies and inline tests.
+  The gate follows a literal `#[path]` and refuses an uncertain module path.
+  The gate compares Rust tokens, including imports, method bodies and inline tests.
   It allows changes to comments, formatting, `pub(crate)` versus `pub`, and a leading `#[must_use]`.
   The worker keeps both findings on the ticket.
   Failure reports `<new> (renamed from <old>: change is not only the rename)`.

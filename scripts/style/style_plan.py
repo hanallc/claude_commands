@@ -1568,8 +1568,6 @@ def extraction_items(text: str) -> Counter[tuple[str, ...]]:
     items = style_footprint.source_items(words)
     result = Counter[tuple[str, ...]]()
     for item in items or ():
-        if item.kind == "use":
-            continue
         prefix = words[item.start:item.keyword]
         if prefix[:4] == ("#", "[", "must_use", "]"):
             prefix = prefix[4:]
@@ -1587,14 +1585,28 @@ def extraction_target(repo: Path, path: str, library: str, name: str) -> bool:
     if not isinstance(root, PurePosixPath) or crate_library(repo, root) != Library(library):
         return False
     entry = root / "lib.rs"
-    words = tuple(token.value for token in style_footprint.tokens((repo / entry).read_text()))
+    text = (repo / entry).read_text()
+    words = tuple(token.value for token in style_footprint.tokens(text))
     items = style_footprint.source_items(words) or ()
     if path == str(entry):
         return any(item.name == name for item in items)
-    module = PurePosixPath(path).stem
-    return (PurePosixPath(path) == root / (module + ".rs")
-            and any(words[item.keyword:item.end] == ("mod", module, ";") for item in items)
-            and any(words[item.start:item.end] == ("pub", "use", module, "::", name, ";") for item in items))
+    exports = [words[item.keyword + 1] for item in items if item.kind == "use"
+               and words[item.start:item.keyword] == ("pub",)
+               and words[item.keyword + 2:item.end] == ("::", name, ";")]
+    if len(exports) != 1:
+        return False
+    module = exports[0]
+    scan = module_declaration_text(text)
+    if isinstance(scan, UnreadableDeclarationText):
+        return False
+    paths = [item.path for item in scan.declarations if not item.scope and item.name == module]
+    if len(paths) != 1 or isinstance(paths[0], UncertainDeclarationPath):
+        return False
+    if isinstance(paths[0], LiteralModulePath):
+        return root / paths[0].value == PurePosixPath(path)
+    candidates = [file for file in (root / (module + ".rs"), root / module / "mod.rs")
+                  if (repo / file).is_file()]
+    return candidates == [PurePosixPath(path)]
 
 
 def extracted_sources(repo: Path, approved: ApprovedTicket, edits: frozenset[str]) -> frozenset[str]:

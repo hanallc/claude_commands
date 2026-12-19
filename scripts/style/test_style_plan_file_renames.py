@@ -457,6 +457,31 @@ class StylePlanTests(StylePlanFixture):
         self.write("crates/beta/src/other.rs", "pub fn sample() {}\nfn run() {}\n")
         self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
 
+    def test_extraction_checks_the_file_named_by_the_path_attribute(self) -> None:
+        ticket = self.extraction_ticket()
+        entry = "crates/beta/src/lib.rs"
+        other = "crates/beta/src/other.rs"
+        self.widen_for_pipeline(ticket, entry)
+        self.widen_for_pipeline(ticket, other)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write(entry, '#[path = "other.rs"]\nmod shared;\npub use shared::sample;\n')
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.write(other, "pub fn sample() { run(); }\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write(other, "pub fn sample() {}\n")
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+        self.write(entry, '#[cfg_attr(test, path = "other.rs")]\nmod shared;\npub use shared::sample;\n')
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_extraction_refuses_a_change_to_the_imported_function(self) -> None:
+        source = "use first::run;\npub fn sample() { run(); }\n"
+        ticket = self.extraction_ticket(source=source)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", source.replace("first::run", "other::run"))
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write("crates/beta/src/shared.rs", source)
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+
     def test_extraction_requires_the_methods_of_each_impl(self) -> None:
         source = "pub fn sample() {}\npub struct Sample;\nimpl Sample { fn read() {} fn save() {} }\n"
         ticket = self.extraction_ticket(source=source)
