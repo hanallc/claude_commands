@@ -401,6 +401,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/showrunner-compaction.py` | read | showrunners.production_of selects the current production. Private hooks read the director hold through conversation_pause.director_turn. |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
+| `scripts/hooks/transcript_guard.py` | read | local_by_current_session, StaffUnreadable. memory_refusal reads the row kind only when a call names a memory folder (List 3192). |
 | `scripts/hooks/staff_start.py` | write | local_snapshot, runtime_id, native_id, record_start |
 | `scripts/hooks/stop-direct-continue.py` | read | local_by_current_session, unit_command, local_snapshot; active_dispatch reads the worker's fixed staff ID |
 | `scripts/hooks/user-prompt-submit-conversation-pause.py` | read | StaffSnapshot (type); conversation_pause.session_staff reads the row |
