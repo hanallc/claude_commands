@@ -1801,7 +1801,8 @@ class SendTests(SendFixture):
         self.assertEqual(replay.count("Shown sender: sdlc · roles · worker test"), 2)
         self.assertRegex(replay, r"(?:\A|\n\n)Queued message \d+ of 3, from sender-address at "
                          + r"[^\n]+:\nSender native id: session:sender" + SENT_HEADER + r"\nlegacy body(?:\n\n|\Z)")
-        self.assertEqual([entry["from"] for entry in self.log()], ["sender-address", "sender-address"])
+        self.assertEqual([entry["from"] for entry in self.log()], ["sender-address"] * 5)
+        self.assertEqual([entry["kept_event"] for entry in self.log()[2:]], ["delivered"] * 3)
 
     def test_daemon_payload_shows_sender_without_changing_address_thread_or_log(self) -> None:
         for sender_rows, shown, zone, sent_header in (
@@ -3406,6 +3407,8 @@ class SendTests(SendFixture):
         self.assertTrue(row.get("kept_after_busy"))
         self.assertEqual(send.pending(member.name), "")
 
+        self.assertEqual(sum(row.get("kept_event") == "delivered-unconfirmed" for row in self.log()), 1)
+
     def test_scan_delivers_to_a_recovered_recipient_before_the_saved_deadline(self) -> None:
         member = self.staff_rows["recipient"]
         owner = send.staff_queue_key(member.id)
@@ -3626,6 +3629,8 @@ class SendTests(SendFixture):
             self.assertTrue(forwarded.to.endswith("director.sock"))
             self.assertIn(status, forwarded.text)
 
+        self.assertEqual(sum(row.get("kept_event") == "handoff" for row in self.log()), 2)
+
     def test_removed_worker_and_unit_send_one_copy_to_the_saved_director(self) -> None:
         self.session("director", "Director")
         expected: list[str] = []
@@ -3703,7 +3708,8 @@ class SendTests(SendFixture):
             send.release_kept(staff.StaffId("session:origin"), {})
             notice, = self.relayed
             self.relayed.clear()
-            self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket")
+            self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket"
+                             + "\nMessage: " + reason)
             self.assertIn(reason, send.pending(identity))
 
     def test_staff_returns_with_a_new_session_after_the_absence_window(self) -> None:
@@ -3800,11 +3806,11 @@ class SendTests(SendFixture):
         self.assertEqual(retries, {})
         self.assertEqual([item.text for item in self.relayed], ["Original."])
 
-    def peer_after_ssh_failure(self, target: str) -> staff.StaffId:
+    def peer_after_ssh_failure(self, target: str, summary: str = "Report") -> staff.StaffId:
         options = send.parse(["--machine", "mac", "--to", target, "--from", "session:origin", "--text", "Report."])
         with (mock.patch.object(send, "run", return_value=(255, "", "connection refused")),
               mock.patch.object(review_hold, "start_kept_delivery") as start):
-            result = send.remote(send.Message(target, "session:origin", "Report", "Report.", None), "mac", options)
+            result = send.remote(send.Message(target, "session:origin", summary, "Report.", None), "mac", options)
             self.assertEqual(result.outcome, "kept", result.detail)
             start.assert_called_once()
             identity = cast(staff.StaffId, start.call_args.args[0])
@@ -3828,8 +3834,9 @@ class SendTests(SendFixture):
     def test_peer_socket_errors_stop_after_three_replies(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("origin", "Origin")
-        for reason in ("the owner has no messaging socket", "cannot check the messaging socket: [Errno 13] denied"):
-            identity = self.peer_after_ssh_failure("session:recipient")
+        for reason, summary in (("the owner has no messaging socket", "Report"),
+                                ("cannot check the messaging socket: [Errno 13] denied", "")):
+            identity = self.peer_after_ssh_failure("session:recipient", summary)
             retries: dict[staff.StaffId, float] = {}
             with (mock.patch.object(send, "run", side_effect=self.peer_command) as ssh,
                   mock.patch.object(unit_lookup, "checked_conversation", return_value=unit_lookup.UnknownUnit(reason)),
@@ -3845,7 +3852,9 @@ class SendTests(SendFixture):
             send.release_kept(staff.StaffId("session:origin"), {})
             notice, = self.relayed
             self.relayed.clear()
-            self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket")
+            self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket"
+                             + "\nMessage: " + (summary or "Report.")
+                             + f"\nIf the peer refuses the transfer, recover the message from {send.queue_path(identity)}")
 
     def test_retired_peer_session_sends_one_notice_after_ssh_recovers(self) -> None:
         self.session("origin", "Origin")
@@ -3860,7 +3869,8 @@ class SendTests(SendFixture):
         self.assertEqual(send.read_queue(send.queue_path(identity)), [])
         send.release_kept(staff.StaffId("session:origin"), {})
         notice, = self.relayed
-        self.assertEqual(notice.text, "not delivered: session:retired no longer exists\nMessage: Report")
+        self.assertEqual(notice.text, "not delivered: session:retired no longer exists\nMessage: Report"
+                         + f"\nIf the peer refuses the transfer, recover the message from {send.queue_path(identity)}")
         self.session("retired", "Resumed")
         self.assertEqual(send.pending("session:retired"), "")
         with mock.patch.object(send, "STATE", self.root / "peer-state"):
@@ -3941,6 +3951,61 @@ class SendTests(SendFixture):
                     target = send.CodexQueueOwner("later")
                 self.assertIn("Second line.", send.pending(target))
                 self.assertEqual(send.pending(target), "")
+
+            records = [row for row in self.log() if row.get("kept_event") and row["to"] == owner]
+            self.assertEqual([row["kept_event"] for row in records], ["absence"] * 5 + ["parked"])
+            self.assertEqual([row["detail"] for row in records[:-1]], [f"ABSENT checks={i}" for i in range(1, 6)])
+
+    def test_refused_parked_transfer_stops_and_preserves_the_body(self) -> None:
+        self.check_refused_transfer(director=False)
+
+    def test_refused_peer_transfer_notifies_the_saved_director_and_the_sender(self) -> None:
+        self.check_refused_transfer(director=True)
+
+    def check_refused_transfer(self, *, director: bool) -> None:
+        self.session("origin", "Origin")
+        if director:
+            self.session("director", "Director")
+            self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], kind="worker",
+                                                   parent=staff.ReportsTo(staff.StaffId("director")))
+        identity = self.peer_after_ssh_failure("session:recipient" if director else "session:retired")
+        path = send.queue_path(identity)
+        if director:
+            del self.staff_rows["recipient"]
+        with (mock.patch.object(send, "run", side_effect=self.peer_command),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
+            self.check_absence_window(identity)
+        if director:
+            send.release_kept(staff.StaffId("director"), {})
+            forwarded, = self.relayed
+            self.assertTrue(forwarded.to.endswith("director.sock"))
+            self.assertIn("Report.", forwarded.text)
+        else:
+            send.release_kept(staff.StaffId("session:origin"), {})
+            notice, = self.relayed
+            self.assertIn(str(path), notice.text)
+
+        def refuse(command: list[str], body: str, _timeout: float) -> tuple[int, str, str]:
+            self.assertTrue(command[-1].endswith(" receive-parked"))
+            with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()) as reply:
+                _ = os.environ.pop("SSH_CONNECTION", None)
+                code = send.receive_parked_message(body)
+            return code, reply.getvalue(), ""
+
+        with (mock.patch.object(send, "run", side_effect=refuse) as ssh,
+              mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=17))):
+            send.release_kept(identity, {})
+            send.release_kept(identity, {})
+            ssh.assert_called_once()
+        saved, = send.read_queue(path)
+        self.assertFalse(send.parked_peer(saved))
+        self.assertEqual(saved["text"], "Report.")
+        send.release_kept(staff.StaffId("session:origin"), {})
+        self.assertEqual(len(self.relayed), 2 if director else 1)
+        notice = self.relayed[-1]
+        self.assertTrue(notice.to.endswith("origin.sock"))
+        self.assertIn("Message: Report", notice.text)
+        self.assertIn(str(path), notice.text)
 
     def test_removed_peer_staff_parks_once_during_an_ssh_outage(self) -> None:
         self.session("origin", "Origin")
@@ -4487,6 +4552,32 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertLess(delivered.text.index("Saved report."), delivered.text.index("Newer report."))
         self.assertEqual(self.kept_entries(member), [])
         self.assertIn(failed, send.read_key_states())
+        delivered_rows = [row for row in self.log() if row.get("kept_event") == "delivered"]
+        self.assertEqual(len({row["kept_id"] for row in delivered_rows}), 2)
+        self.assertEqual([row["text"] for row in delivered_rows], ["Saved report.", "Newer report."])
+
+    def test_enqueue_logs_each_replaced_kept_copy_in_both_queues(self) -> None:
+        stable = send.StableRecipient("staff:recipient")
+        at = send.now()
+        for index, target in enumerate(("session:first", "session:first", "session:second")):
+            send.enqueue(send.Message(target, "fixture", "", f"Report {index}", "report"), "busy",
+                         at + timedelta(seconds=index), recipient=stable, kept_after_busy=True)
+        rows = self.log()
+        self.assertEqual([(row["text"], row["kept_event"]) for row in rows],
+                         [("Report 0", "removed"), ("Report 1", "removed")])
+        self.assertEqual(len({row["kept_id"] for row in rows}), 2)
+        self.assertEqual(send.read_queue(send.queue_path("session-first")), [])
+        current, = send.read_queue(send.queue_path("session-second"))
+        self.assertEqual(current["text"], "Report 2")
+
+    def test_removed_kept_copies_log_the_original_keys_once(self) -> None:
+        owner = "session:recipient"
+        for key in ("first", "second"):
+            send.enqueue(send.Message(owner, "fixture", "", "Report.", key), "busy", send.now(),
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+        self.assertEqual(send.remove_queued_key(owner, "first", recipient=send.StableRecipient(owner)), 1)
+        self.assertEqual(send.retire(owner, "fixture", "second"), 1)
+        self.assertEqual([row["key"] for row in self.log() if row.get("kept_event") == "removed"], ["first", "second"])
 
     def test_accepted_kept_receipt_overrides_a_failed_attempt(self) -> None:
         member = self.staff_rows["recipient"]
@@ -4502,6 +4593,8 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 self.assertEqual(send.deliver_kept(member.id), 0)
                 self.assertEqual(self.kept_entries(member), [])
                 self.assertEqual(self.relayed, [])
+
+        self.assertEqual([row.get("kept_event") for row in self.log()], ["delivered", "delivered"])
 
     def test_pending_releases_a_failed_receipt_but_preserves_an_uncertain_attempt(self) -> None:
         member = self.staff_rows["recipient"]
@@ -4522,6 +4615,8 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             self.assertIn("Saved report.", send.pending(None))
             self.assertEqual(send.pending(None), "")
         self.assertIn(receipt, send.read_key_states())
+
+        self.assertEqual([row.get("kept_event") for row in self.log()], ["delivered"])
 
     def test_failed_kept_group_remains_in_pending_without_a_second_copy(self) -> None:
         member = self.staff_rows["recipient"]

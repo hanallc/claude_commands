@@ -1669,7 +1669,10 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(command, send.pending(f"staff:{target.owner}"))
 
         entries = [cast(dict[str, object], json.loads(line)) for line in (state / "log.jsonl").read_text().splitlines()]
-        entry, = [entry for entry in entries if entry.get("key") == transport_key]
+        entry, *events_for_send = [entry for entry in entries if entry.get("key") == transport_key]
+        self.assertNotIn("kept_event", entry)
+        self.assertEqual([event.get("kept_event") for event in events_for_send],
+                         [] if scenario == "kept" else ["delivered"])
         self.assertEqual(entry.get("outcome"), "kept" if scenario == "kept" else "queued")
         if delayed:
             self.assertNotEqual(earlier.question_id, first_id)

@@ -635,7 +635,7 @@ class SendTests(SendFixture):
         started = send.now()
         stable = send.StableRecipient("staff:fixed")
         send.enqueue(send.Message("session:before", "Sender", "", "Older body", "notice"),
-                     "unavailable", started, recipient=stable)
+                     "unavailable", started, recipient=stable, kept_after_busy=True)
         self.session("after", "resources")
         self.staff_rows = {"fixed": replace(member, current_session=staff.StaffId("after"))}
         (self.root / "sessions/before.json").unlink()
@@ -643,7 +643,7 @@ class SendTests(SendFixture):
         with mock.patch.object(send, "_rewrite_queue", side_effect=OSError("Interrupted removal")):
             with self.assertRaisesRegex(OSError, "Interrupted removal"):
                 send.enqueue(send.Message("session:after", "Sender", "", "Newer body", "notice"),
-                             "unavailable", started + timedelta(minutes=31), recipient=stable)
+                             "unavailable", started + timedelta(minutes=31), recipient=stable, kept_after_busy=True)
         self.assertEqual([entry["text"] for entry in send.read_queue(send.queue_path("session-before"))], ["Older body"])
         self.assertEqual([entry["text"] for entry in send.read_queue(send.queue_path("session-after"))], ["Newer body"])
         delivered = send.pending("session:after")
@@ -652,6 +652,8 @@ class SendTests(SendFixture):
         self.assertNotIn("Older body", delivered)
         self.assertEqual(send.pending("session:after"), "")
         self.assertEqual(send.read_queue(send.queue_path("session-before")), [])
+        self.assertCountEqual([(row["text"], row["kept_event"]) for row in self.log()],
+                              [("Older body", "removed"), ("Newer body", "delivered")])
 
     def test_pending_keeps_every_queue_when_the_staff_queue_has_invalid_utf8(self) -> None:
         self.session("recipient", "Recipient")
