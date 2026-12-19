@@ -19,6 +19,15 @@ def shell_own_memory(pid: str) -> str:
     return f"awk '/^(Pss|Swap):/ {{kb += $2}} END {{print kb}}' \"/proc/{pid}/smaps_rollup\""
 
 
+
+def child_named(pid: int, program: str) -> int:
+    """Return the pid of the first child of the fixture process `pid` that runs as `program`."""
+    for child in Path(f"/proc/{pid}/task/{pid}/children").read_text().split():
+        if Path(f"/proc/{child}/comm").read_text().strip() == program:
+            return int(child)
+    raise LookupError(f"process {pid} has no child {program}")
+
+
 @dataclass
 class WaiterPeak:
     """The largest Pss plus swap seen and each program name the waiter ran as."""

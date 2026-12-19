@@ -711,6 +711,9 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
 
     with build_folders.folder_removal_lease(path, children=children, wait=False,
                                           parent=parent, transient_lock=reserve_name) as lease:
+        if isinstance(lease, build_folders.FixedFolderRemovalLeaseRefused):
+            yield lease.reason
+            return
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
             return

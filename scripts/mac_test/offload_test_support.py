@@ -1376,7 +1376,7 @@ raise SystemExit(offload.main())
         assert isinstance(key, str)
         return key
 
-    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> None:
+    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> str:
         self.fixture["hold_copy"] = True
         self.sync_fixture()
         process = self.start_command()
@@ -1391,6 +1391,7 @@ raise SystemExit(offload.main())
                 self.assertFalse(any("mirror-use" in event["args"][-1] for event in self.events_for("ssh")))
         finally:
             self.stop_command(process, self.stub_directory / "continue-copy")
+        return output
 
     def sent_command_words(self) -> list[str]:
         self.assertEqual(len(self.events_for("rsync")), 1)

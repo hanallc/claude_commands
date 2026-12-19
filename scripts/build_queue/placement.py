@@ -11,7 +11,7 @@ from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, Pinned, Unpin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
-from scripts.mac_test.claim_state import ClaimScope, RepositoryScope
+from scripts.mac_test.claim_scope import ClaimScope, RepositoryScope
 from scripts.build_targets.target_config import AnyEligibleTarget, LocalRequired, StepRoute
 
 SubmittingSession = OwningSession | NoOwningSession

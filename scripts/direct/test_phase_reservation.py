@@ -948,6 +948,39 @@ class WorktreeAttributionTests(unittest.TestCase):
     def test_clear_confirms_a_released_phase_after_its_checkout_disappears(self) -> None:
         self.check_closed_phase_release(self.second / "gone")
 
+    def test_clear_confirms_a_released_ad_hoc_reservation_without_phase_history(self) -> None:
+        phase = phase_reservation.EDIT_WORK_PREFIX + "d87d4f7a"
+        reservation = "01a28542-bef7-7eb1-89e6-f1edf1b7c62d"
+        directory = phase_reservation.phase_directory(self.session, phase)
+        _ = phase_reservation.enroll(directory, phase, "board_ready")
+        head = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(reservation, "run-1", head)))
+        commits: list[str] = []
+        for message in ("checkpoint", "later"):
+            _ = subprocess.run(["git", "-C", str(self.first), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "commit", "-q", "--allow-empty", "-m", message], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+            commits.append(phase_reservation.commit_id(self.first, "HEAD"))
+        checkpoint, later = commits
+        state_file = directory / phase_reservation.STATE_FILE
+        marker = directory / phase_reservation.RELEASED_FILE
+        active = {"reservation_id": reservation, "lifecycle": {"status": "active"}}
+        released = {"reservation_id": reservation, "lifecycle": {"status": "released_after_checkpoint",
+                    "protected_tip": checkpoint, "disposition": "integrated"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=active):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "Release proof is missing"):
+                _ = phase_reservation.clear(directory, checkpoint, self.first)
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=released):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, f"pass --released {checkpoint}"):
+                _ = phase_reservation.clear(directory, repo=self.first)
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "does not contain"):
+                _ = phase_reservation.clear(directory, later, self.first)
+            self.assertTrue(state_file.exists())
+            self.assertFalse(marker.exists())
+            self.assertTrue(phase_reservation.clear(directory, checkpoint[:11], self.first))
+        self.assertFalse(state_file.exists())
+        self.assertEqual(marker.read_text().strip(), checkpoint)
+
     def closed_phase_history(self, phase: str, checkpoint: str) -> Path:
         history = self.session / "history"
         _ = self.enterContext(cast(contextlib.AbstractContextManager[object],

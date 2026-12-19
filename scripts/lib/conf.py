@@ -18,7 +18,6 @@ import math
 import os
 from pathlib import Path
 import re
-import socket
 import sys
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
@@ -681,6 +680,8 @@ def host_key_name(host_name: str) -> str:
 
 def local_host_key_name() -> str:
     """Return the local host name for configuration keys."""
+    import socket  # Loaded here: most config reads need no host name (L643).
+
     return host_key_name(socket.gethostname())
 
 
