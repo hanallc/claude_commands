@@ -25,7 +25,7 @@ from scripts.review_links import (
     for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
     question_record, review_items,
 )
-from scripts.review_links.browser_test_support import assert_status_states
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import load_tests as load_tests
@@ -84,6 +84,55 @@ HOLD_REVIEW_REFRESH = r"""
 
 
 class ListPageTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_unpark_stays_visible_until_undo_or_refusal(self) -> None:
+        item = self.add("Keep the parking time", number=1, item_type=list_records.ItemType.QUESTION)
+        _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,posts,undo,until}=fixtureUndo(),failures=[];
+ try{
+  document.querySelector('#filter-show-parked').click();
+  const row=document.querySelector('[data-list-item][data-number="1"]');
+  row.querySelector('.list-toggle').click();
+  const card=recordDetails(row),button=card.querySelector('[value=unpark]');
+  const pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+  const parked=pill();
+  const checkVisible=stage=>{
+   if(!row.getClientRects().length || !recordIsOpen(row) || row.dataset.parked!=='false' ||
+      row.dataset.replyChip!=='answering' || pill()===parked || !button.hidden)
+    failures.push('Unpark must show the unparked row '+stage+'.');
+  };
+  const held=window.fetch;
+  let release;
+  const answer=new Promise(resolve=>release=resolve);
+  window.fetch=async(path,options)=>{
+   if(options?.body?.get?.('action')==='unpark') await answer;
+   return held(path,options);
+  };
+  button.click();
+  checkVisible('before the server answers');
+  release();
+  await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Missing Undo.');
+  if(posts.length!==1) failures.push('Unpark must create one hold.');
+  checkVisible('during Undo');
+  await undo();
+  await until(()=>!button.disabled && !button.hidden,'Undo did not restore Unpark.');
+  if(pill()!==parked) failures.push('Undo must restore the parked row.');
+  window.fetch=(path,options)=>options?.method==='POST'
+   ? Promise.resolve(Response.json({reason:'Disk full.'},{status:400})) : realFetch(path,options);
+  button.click();
+  await until(()=>!button.disabled && card.textContent.includes('Disk full.'),'Missing failure on the item.');
+  if(!row.getClientRects().length || button.hidden || pill()!==parked || row.dataset.replyChip!=='parked')
+   failures.push('A failed save must restore the parked row.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(self.firefox_probe(markup.replace('</body>', probe+'</body>').encode()), [[]])
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_verdict_stays_hidden_until_the_new_card_arrives(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")

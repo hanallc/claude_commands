@@ -8504,6 +8504,7 @@ const tableView=createRecordTable({content:()=>content,
   }
   if(closedHidden(data)) return;
   const chips=listFilterChips(data);
+  if(chips.length && data.unparkShow===show) return data.unparkMatch;
   return chips.includes(show) ? show : chips[0];
  },
  filterFacets,
@@ -9107,6 +9108,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(result.parked_until){
      if(!note){note=document.createElement('small');note.dataset.parkedNote='';stateCell.append(note);}
+     note.hidden=false;
      note.textContent=text;
     }else note?.remove();
    }
@@ -9470,8 +9472,9 @@ function bindFeedbackForm(form,view=tableView){
    let repairDelivered=false,pendingRepairDelivery;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
-   const releasesLink=action==='read' || parks || scheduleWrite || rejectsRepair ||
-    action==='remove' || (action==='unpark' && heldSave);
+   const unparking=action==='unpark';
+   const releasesLink=action==='read' || parks || scheduleWrite || rejectsRepair || action==='remove';
+   const parkedNote=item.querySelector('[data-parked-note]');
    const removing=action==='remove' && schedule?.scope!=='this';
    const parking=parks && action!=='schedule';
    let restoreLink;
@@ -9500,14 +9503,24 @@ function bindFeedbackForm(form,view=tableView){
       showListState(item,item.dataset.state);
      }
     }
-    if(action==='unpark'){
+    if(unparking){
+     // Keep the row in the selected Show filter until fresh rows arrive.
+     const selected=content.querySelector('[data-filter-row="show"] [aria-pressed="true"]');
+     if(selected && view===tableView && filterControl.value(selected)!=='all'){
+      const show=filterControl.value(selected);
+      item.dataset.unparkShow=show;
+      item.dataset.unparkMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
+     }
+     unpark.hidden=true;
+     if(parkedDetail) parkedDetail.hidden=true;
+     if(parkedNote) parkedNote.hidden=true;
      item.dataset.parked='false';
      item.dataset.replyChip=item.dataset.unparkReplyChip;
      item.dataset.replyPill=item.dataset.unparkReplyPill;
      showListState(item,item.dataset.state);
     }
     if(clearsUnread) item.dataset.unread='false';
-    if(heldSave) item.dataset.undoPending='true';
+    if(heldSave && !unparking) item.dataset.undoPending='true';
     if(releasesLink) restoreLink=view.releaseLink(key);
     return view.startAction(item,{redraw:!changesPriority});
    };
@@ -9519,10 +9532,10 @@ function bindFeedbackForm(form,view=tableView){
      stateBeforeRepair=item.dataset.state;showListState(item,'Working');
     }
     if(hidden || rejectsRepair) view.applyAction();
-   },{releaseAtUndoEnd:rejectsRepair});
+   },{hideDuringUndo:!unparking,releaseAtUndoEnd:rejectsRepair});
    // Hide the submitted words but keep the priority action available.
    if(action==='tell' && view===tableView) hold.preview(words);
-   else if(!changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
+   else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
       action==='unpause' || action==='works')) hold.preview();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
@@ -9847,7 +9860,11 @@ function bindFeedbackForm(form,view=tableView){
        if(!heldSave && (removing || parking)) showListState(item,confirmed.state,confirmed.marks);
        restore=confirmed.state!=='Closed';
       }
-     }else if(action==='unpark'){
+     }else if(unparking){
+      delete item.dataset.unparkShow;
+      delete item.dataset.unparkMatch;
+      if(parkedNote) parkedNote.hidden=false;
+      if(parkedDetail) parkedDetail.hidden=!parkedDetail.textContent;
       syncConfirmed(stale);
       showListState(item,confirmed.state,confirmed.marks);
      }else if(clearsUnread) item.dataset.unread=unreadBefore;
