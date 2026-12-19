@@ -135,8 +135,12 @@ class ScreenRecordTests(unittest.TestCase):
 
     def run_script(self, *arguments: str, deadline: float = 20) -> subprocess.CompletedProcess[str]:
         _ = (self.root / "settings.json").write_text(json.dumps(self.settings))
+        command = [sys.executable, str(SCRIPT), *arguments]
+        # Keep the guardian for tests that can leave a tool running after a timeout.
+        if not (self.settings.get("hang") or self.settings.get("xprop_hang_on") or self.settings.get("ffmpeg_exit") == 137):
+            return subprocess.run(command, env=self.environment, capture_output=True, text=True, timeout=deadline, check=False)
         with launch_process(
-            [sys.executable, str(SCRIPT), *arguments],
+            command,
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -764,6 +764,12 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             if not line.startswith("linux_only.") or line.partition("=")[0] in self.config) + "\n")
         _ = ready.replace(self.config_path)
 
+    def use_fixture_probe(self) -> None:
+        """Supply a successful Mac probe for tests of the later copy or run."""
+        result = offload.parse_probe("\n".join(self.fixture["probe_lines"]))
+        self.assertIsInstance(result, offload.ProbeSnapshot)
+        _ = self.enterContext(patch.object(offload, "probe_mac", return_value=result))
+
     def sync_fixture(self) -> None:
         assignments = [f"TEST_HANG_GUARD_SECS={test_hang_guard.TEST_HANG_GUARD_SECS}"]
         for name, value in self.fixture.items():

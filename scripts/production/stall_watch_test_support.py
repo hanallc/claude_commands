@@ -18,7 +18,7 @@ from types import ModuleType
 from unittest import mock
 from datetime import datetime
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from zoneinfo import ZoneInfo
 from scripts.lib import unit_runs
 from scripts.lib.process_supervisor import ManagedProcess, launch
@@ -222,6 +222,16 @@ def setUpModule() -> None:
 
 
 class StallWatchFixture(unittest.TestCase):
+    listener_root: ClassVar[Path]
+    listeners: ClassVar[list[ManagedProcess[bytes]]]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.listener_root = Path(cls.enterClassContext(short_socket_directory("sw-peer-")))
+        cls.listeners = []
+
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.root: Path = Path()
@@ -409,6 +419,9 @@ always=quota-notices
         _ = (directory / "conf").write_text(f"TARGET=session:{owner.id}\nPROMPT_FILE={prompt}\n{check}")
 
     def unit_listener(self, peer_path: Path) -> ManagedProcess[bytes]:
+        # Each unit needs a distinct PID. The listener closes each connection and keeps no session state.
+        if self.unit_count < len(self.listeners):
+            return self.listeners[self.unit_count]
         source = """import os, select, socket, sys, time
 path = sys.argv[1]
 deadline = float(sys.argv[2])
@@ -427,17 +440,18 @@ with socket.socket(socket.AF_UNIX) as sock:
         os.unlink(path)
 """
         deadline = wall_monotonic() + TEST_HANG_GUARD_SECS
-        child = self.enterContext(launch([sys.executable, "-c", source, str(peer_path), str(deadline)],
+        child = self.enterClassContext(launch([sys.executable, "-c", source, str(peer_path), str(deadline)],
                                         env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL))
         assert child.stdout is not None
         with child.stdout:
             self.assertEqual(child.stdout.readline(), b"listening\n")
+        self.listeners.append(child)
         return child
 
     def unit(self, name: str) -> tuple[int, Path]:
         socket_path = self.root / f"{unit_session(name)}.sock"
-        peer_path = self.root / f"peer-{self.unit_count}"
+        peer_path = self.listener_root / f"peer-{self.unit_count}"
         pid = self.unit_listener(peer_path).pid
         self.unit_count += 1
         socket_path.symlink_to(peer_path)

@@ -37,7 +37,7 @@ from scripts.production.rename_rerun_test_support import file_versions, saved_fi
 # RenameDisplays keeps the real Herdr.panes. Import it before setUpModule patches that method.
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import (
-    create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_unit_saved_name, fixture_worker,
+    use_direct_git_locks, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_unit_saved_name, fixture_worker,
 )
 from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
@@ -52,6 +52,7 @@ from scripts.worktree import worktree_links, worktrees
 
 
 def setUpModule() -> None:
+    use_direct_git_locks()
     # Session fixtures have no panes unless a test supplies pane evidence.
     _ = unittest.enterModuleContext(mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[]))
 

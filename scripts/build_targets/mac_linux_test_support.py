@@ -775,6 +775,12 @@ fi
     def git_at(folder: Path, *args: str) -> str:
         return subprocess.check_output(['git', *args], cwd=folder, text=True, timeout=10).strip()
 
+    def use_fixture_checkout(self) -> None:
+        """Supply the local guest identity. The guest still checks it when it accepts the work."""
+        identity = mac_linux.GuestCheckoutIdentity(Path('/etc/machine-id').read_text(encoding='ascii').strip(),
+                                                   str(self.guest_home.resolve() / '.claude'))
+        _ = self.enterContext(patch.object(mac_linux, 'read_guest_checkout', return_value=identity))
+
     def route(self, scenario: str = 'pass', selected: AllModules | TreeSelection = ALL_MODULES,
               gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED, *,
               type_dirs: tuple[str, ...] = (),

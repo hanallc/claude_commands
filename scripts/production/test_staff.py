@@ -14,6 +14,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -24,8 +25,9 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Barrier
+from functools import cached_property
 from pathlib import Path
-from typing import IO, cast, override
+from typing import ClassVar, IO, cast, override
 from unittest import mock
 from uuid import UUID, uuid4
 
@@ -44,7 +46,7 @@ from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import review_hold, sessions, session_records
 from scripts.production.staff_test_support import (
-    CHECKOUT, STAFF_SCRIPT, StaffTestCase, foreign_hostname, isolated_staff_file, previous_main_show,
+    CHECKOUT, STAFF_SCRIPT, SharedStaffOwner, StaffTestCase, foreign_hostname, isolated_staff_file, previous_main_show,
     previous_main_staff_store,
 )
 from scripts.lib.git_test_support import fixture_git_environment
@@ -57,6 +59,22 @@ MISSING_ID = staff.StaffId("s00000000000")
 
 class StaffCommandTestCase(StaffTestCase):
     """Run local CLI logic with the real parser, handlers, and private state."""
+
+    owner_server: ClassVar[SharedStaffOwner]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # The server forks each request with the current test's environment and private files.
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.owner_server = SharedStaffOwner(root)
+        cls.addClassCleanup(cls.owner_server.close)
+
+    @cached_property
+    @override
+    def shared_owner(self) -> SharedStaffOwner:
+        return self.owner_server
 
     @override
     def setUp(self) -> None:
