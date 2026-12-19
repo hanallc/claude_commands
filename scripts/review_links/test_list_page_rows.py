@@ -56,6 +56,46 @@ REFUSE_REVIEW = r"""
 
 class ListPageTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_refused_schedule_actions_keep_the_instruction(self) -> None:
+        start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Check the time.")
+        _ = the_list.add(MORTY.id, "Check the time", owner=OWNER.id, source="nate",
+                         changes={"state": list_records.ItemState.SCHEDULED, "schedule": start})
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ const toggle=form.querySelector('[data-later-toggle]');
+ toggle.click();
+ const words=form.querySelector('[data-schedule-words]');
+ words.value='Keep the start time.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ for(const [button,action] of [['park','schedule'],['unpark','unschedule'],['start-now','start-now']]){
+  submit(button);
+  check(requests.at(-1).get('action')===action && !row.getClientRects().length,action+' hides the item before the reply.');
+  finishPost({reason:action+' failed.'});
+  await changed(()=>row.getClientRects().length && !form.dataset.sending);
+  check(row.dataset.state==='Scheduled' && row.textContent.includes(action+' failed.'),action+' restores the schedule.');
+  toggle.click();
+  check(form.querySelector('[data-schedule-words]').value==='Keep the start time.',action+' keeps the instruction.');
+  toggle.click();
+ }
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_refused_repair_verdict_restores_the_delivery_and_words(self) -> None:
+        _ = self.file_repaired_report("Check the menu")
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ const words=form.elements.words;
+ words.value='Keep the menu open.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ for(const action of ['not works','works']){
+  submit(action);
+  check(!row.getClientRects().length,action+' hides the delivery before the reply.');
+  finishPost({reason:action+' failed.'});
+  await changed(()=>row.getClientRects().length && !form.dataset.sending);
+  check(row.dataset.state==='Delivered' && row.textContent.includes(action+' failed.'),action+' restores the delivery.');
+  check(words.value==='Keep the menu open.',action+' keeps the draft.');
+ }
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_failed_reads_hide_the_notice_until_the_retry_fails(self) -> None:
         _ = self.add("Check the sources", number=1)
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()

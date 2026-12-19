@@ -9230,6 +9230,7 @@ function bindFeedbackForm(form,view=tableView){
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
   const edit=()=>{
+   words.removeAttribute('data-send-pending');
    draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;
    retain();persistDraft();
   };
@@ -9307,8 +9308,7 @@ function bindFeedbackForm(form,view=tableView){
    const stamp=draftStamp,sent=words.value;
    return {words:sent,clear:()=>clearSavedDraft(stamp,sent)};
   };
-  words.addEventListener('input',()=>{words.removeAttribute('data-send-pending');edit();});
-  until.addEventListener('input',edit);
+  words.addEventListener('input',edit);until.addEventListener('input',edit);
   const parkToggle=form.querySelector('[data-later-toggle]');
   const formatParkingTime=listPickerSummary(zone);
   if(scheduleEditor) bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'',
