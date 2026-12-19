@@ -33,6 +33,23 @@ If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
 
+## Rename a branch
+
+The unit home in the staff record uses `<unit>`.
+Each extra checkout uses `<unit>-<short>`.
+Use `worktrees.py rename-branch --check` to review the unit checkouts in the current repository.
+Use `worktrees.py rename-branch <path> --check` to review one checkout.
+Omit `--check` only when you want to rename that branch.
+
+The command requires a matching repository record and a clean checkout on a branch.
+It refuses a held publication name or move lock.
+It also refuses a pending land queue commit on the branch outside main.
+Each existing target tip must be an ancestor of the current tip.
+The command keeps local-only branches local.
+For a published branch, it pushes with a lease and sets the upstream.
+It deletes the old origin name only if the new origin tip equals the previous origin tip.
+`renamed.log` beside `discarded.log` records the time, names and tips.
+
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.

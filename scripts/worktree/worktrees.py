@@ -1155,6 +1155,10 @@ def record_discard(branch: str, local: str, origin: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     line = f"{stamp} branch={branch} local={local or '-'} origin={origin or '-'}\n"
+    _append_branch_log(path, line)
+
+
+def _append_branch_log(path: Path, line: str) -> None:
     with path.open("a", encoding="utf-8") as log:
         _ = log.write(line)
         log.flush()
@@ -2027,6 +2031,124 @@ def _worktree_path_names(path: Path, root: Path) -> WorktreePathNames | OutsideW
             case _:
                 pass
     return OutsideWorktreeLayout.PATH
+
+
+def _expected_branch(path: Path, snapshot: staff.StaffSnapshot) -> str:
+    from scripts.agents import remote
+    from scripts.production import staff
+
+    owner = snapshot.unit_by_worktree(remote.local_machine(), path)
+    if owner and isinstance(owner.worktree, staff.PresentWorktree):
+        return main_unit_branch(owner.name)
+    layout = _worktree_path_names(path, copy_record.worktree_root())
+    if not isinstance(layout, WorktreePathNames):
+        raise ValueError(f"{path}: outside the unit worktree layout")
+    return extra_unit_branch(layout.unit, layout.short_name)
+
+
+def _check_land_queue(path: Path, tip: str, main: str) -> None:
+    from scripts.production import land_queue
+
+    items = land_queue.read_items()
+    if isinstance(items, land_queue.NoLine) or not items:
+        return
+    pending = git(path, "rev-list", tip, "--not", main).stdout.splitlines()
+    for row in items:
+        batch = land_queue.batch_commits(row.get("batch", ""))
+        commits = (*row["commits"], *(entry.commit for entry in batch))
+        for commit in commits:
+            if any(sha.startswith(commit) for sha in pending):
+                raise ValueError(f"{path}: land queue row {row['label']} holds {commit}")
+
+
+def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
+    from scripts.lib import origin_deletion
+
+    names = checkout_publication_names(path, UnassignedOutput())
+    with build_folders.hold_publication_names(names, check_only=check), move_lock(create=not check):
+        record = checkout_record(path)
+        if record is None:
+            raise ValueError(f"{path}: no worktree record for this checkout")
+        entry = git_files.at(path)
+        old = _required_branch(entry)
+        if not registered_checkout(path, Path(record.repo), old):
+            raise ValueError(f"{path}: checkout does not belong to the recorded repository {record.repo}")
+        if old == expected:
+            print(f"unchanged {path}: {old}")
+            return
+        if isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
+            raise ValueError(f"{path}: {dirty.reason}")
+        old_ref, new_ref = f"refs/heads/{old}", f"refs/heads/{expected}"
+        for ref in (old_ref, new_ref):
+            if git(path, "symbolic-ref", "-q", ref, check=False).returncode == 0:
+                raise ValueError(f"{ref} is a symbolic ref")
+            if reason := origin_retention(ref):
+                raise ValueError(f"{ref}: {reason}")
+        _ = git(path, "check-ref-format", "--branch", expected)
+        tip = git(path, "rev-parse", "--verify", old_ref).stdout.strip()
+        urls = origin_push_urls(path)
+        url = single_push_url(urls) if urls else ""
+        heads = push_destination_heads(path, url, old_ref, new_ref, "refs/heads/main") if url else {}
+        _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"))
+        local = local_branch_tip(path, expected)
+        replaced = local.sha if isinstance(local, CheckedLocalTip) else ""
+        remote_old, remote_new = heads.get(old_ref, ""), heads.get(new_ref, "")
+        action = "replace" if check else "replaced"
+        details = ""
+        for name, sha in ((expected, replaced), (f"origin/{expected}", remote_new)):
+            if not sha:
+                continue
+            if git(path, "merge-base", "--is-ancestor", sha, tip, check=False).returncode:
+                raise ValueError(f"{name} ({sha}) is not a known ancestor of {old} ({tip})")
+            if name == expected or remote_old:
+                details += f"; {action} {name} ({sha})"
+        if expected in worktree_branches(path).values():
+            raise ValueError(f"{expected} is in use by another worktree")
+        if check:
+            print(f"rename {path}: {old} -> {expected}{details}")
+            return
+
+        if (_required_branch(entry) != old or git(path, "rev-parse", "HEAD").stdout.strip() != tip
+                or local_branch_tip(path, expected) != local):
+            raise ValueError(f"{path}: branch changed during the check")
+        _ = git(path, "branch", "-M" if replaced else "-m", "--", old, expected)
+        _refresh_branch(record, entry, expected)
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        line = (f"{stamp} old={old} new={expected} local={tip} origin={remote_old or '-'}"
+                + f" replaced={expected if replaced else '-'} tip={replaced or '-'}"
+                + f" origin_target={remote_new or '-'}\n")
+        _append_branch_log(discard_log().with_name("renamed.log"), line)
+        if remote_old:
+            _ = git(path, "push", "--no-follow-tags", "--set-upstream", f"--force-with-lease={new_ref}:{remote_new}",
+                    "origin", f"{new_ref}:{new_ref}")
+            if push_destination_heads(path, url, new_ref).get(new_ref) == remote_old:
+                result = origin_deletion.delete(path, "origin", old_ref, remote_old, expected_push_url=url)
+                if isinstance(result, origin_deletion.Kept):
+                    raise ValueError(f"kept origin/{old}: {result.reason}")
+            else:
+                details += f"; kept origin/{old} ({remote_old})"
+        print(f"renamed {path}: {old} -> {expected}{details}")
+
+
+def rename_branch(path: Path | None, *, check: bool) -> int:
+    from scripts.production import staff
+
+    if path is None and not check:
+        raise ValueError("rename-branch needs a path or --check")
+    snapshot = staff.snapshot()
+    paths = worktree_branches(Path.cwd()) if path is None else {path.expanduser().resolve(): ""}
+    status = 0
+    for checkout, branch in paths.items():
+        try:
+            if path is None and not checkout.is_relative_to(copy_record.worktree_root()):
+                continue
+            expected = _expected_branch(checkout, snapshot)
+            if expected != branch:
+                _rename_branch(checkout, expected, check=check)
+        except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(" ".join(str(error).splitlines()), file=sys.stderr)
+            status = 1
+    return status
 
 
 def unit_folder_rename(old: Path, new: Path) -> UnitFolderRename | None:
@@ -5246,6 +5368,9 @@ def main() -> int:
     _ = move.add_argument("short_name", metavar="short-name")
     flat = commands.add_parser("next-flat", help="show one old worktree path and its fix")
     _ = flat.add_argument("--json", action="store_true")
+    rename = commands.add_parser("rename-branch")
+    _ = rename.add_argument("path", nargs="?", type=Path)
+    _ = rename.add_argument("--check", action="store_true")
     repair_branch = commands.add_parser("record-branch")
     _ = repair_branch.add_argument("path", type=Path)
     finish = commands.add_parser("finish", help="remove a finished worktree, its build output and its branches")
@@ -5447,6 +5572,8 @@ def main() -> int:
                     path = move_worktree(cast(Path, arguments.path), MoveRepository.FROM_ORIGIN,
                                          cast(str, arguments.unit), cast(str, arguments.short_name))
                 print(path)
+            case "rename-branch":
+                return rename_branch(cast(Path | None, arguments.path), check=cast(bool, arguments.check))
             case "record-branch":
                 old, new = record_branch(cast(Path, arguments.path))
                 print(f"branch {old!r} -> {new!r}")
