@@ -285,6 +285,42 @@ class TimeZoneMenuTests(TestCase):
 })();
 </script>""")
 
+    def test_undo_does_not_replace_a_queued_slider_change(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[],input=document.querySelector('#undo-time input[type=range]');
+ const realFetch=window.fetch,posts=[];
+ let release;
+ window.fetch=async(url,options)=>{
+  if(String(url).endsWith('/undo')) return {ok:true,json:async()=>({outcome:'undone'})};
+  if(!String(url).endsWith('/console/settings.html')) return realFetch(url,options);
+  const seconds=Number(options.body.get('seconds'));
+  posts.push(seconds);
+  if(posts.length===2) await new Promise(resolve=>{release=resolve;});
+  return {ok:true,json:async()=>({seconds,previous:10,hold:'9'.repeat(24),remaining_seconds:8,processing_seconds:0})};
+ };
+ const move=value=>{
+  input.value=value;
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  input.dispatchEvent(new Event('change',{bubbles:true}));
+ };
+ try{
+  move(4);
+  await new Promise(requestAnimationFrame);
+  const undo=window.top.document.querySelector('[data-send-undo] button');
+  move(6);
+  move(8);
+  undo.click();
+  if(input.value!=='8') failures.push('Undo replaced the queued time.');
+  await new Promise(requestAnimationFrame);
+  release();
+  await new Promise(requestAnimationFrame);
+  if(posts.join()!=='4,6,8' || input.value!=='8') failures.push('The last save lost the queued time.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
     def test_ordered_city_letters_filter_the_menu_and_enter_chooses_the_first_match(self) -> None:
         self.check_menu(br"""<script>
 (async()=>{
@@ -343,6 +379,20 @@ class TimeZoneMenuTests(TestCase):
   await new Promise(requestAnimationFrame);
   if(picker.dataset.zone!=='America/New_York' || error.hidden || !error.textContent.includes('City refused.'))
    failures.push('A failed save did not restore the city and show the reason.');
+  refuse=false;
+  picker.click();filter('Ls ngls');visible()[0].click();
+  release();
+  await new Promise(requestAnimationFrame);
+  picker.click();filter('nw yrk');visible()[0].click();
+  release();
+  await new Promise(requestAnimationFrame);
+  undo().click();
+  const finishUndo=release;
+  refuse=true;
+  picker.click();filter('Tokyo');visible()[0].click();
+  finishUndo(Response.json({reason:'Undo refused.'},{status:409}));
+  await new Promise(requestAnimationFrame);
+  if(picker.dataset.zone!=='America/New_York') failures.push('Two refusals must keep the saved city.');
   refuse=false;
   picker.click();filter('Ls ngls');visible()[0].click();
   release();

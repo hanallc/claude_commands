@@ -5443,7 +5443,10 @@ function bindForm(row){
    const hold=holdCard(row,hidden=>{
     pending.toast=hidden;
     if(hidden){pending.held=true;view.applyAction();}
-   });
+   },{undoPressed(){
+    pending.departing=false;
+    view.applyAction();
+   }});
    const reopened=()=>view.openItem?.dataset.key===key && view.opened.has(key) &&
     !view.currentItemRequest(request);
    const showResult=result=>{

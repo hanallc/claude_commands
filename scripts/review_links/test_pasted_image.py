@@ -101,9 +101,18 @@ Image: __PATH__
   await request;
  };
  await upload();
+ const sends=[];
+ words.form.addEventListener('submit',event=>{
+  event.preventDefault();
+  sends.push(new FormData(words.form).get('words'));
+ });
+ words.form.requestSubmit();
+ check(!sends.length && !words.form.getClientRects().length,'the form leaves before the upload completes');
  const saved = new Promise(resolve => words.addEventListener('input', resolve, {once:true}));
  reply(Response.json({path:'__PATH__'}));
  await saved;
+ await new Promise(requestAnimationFrame);
+ check(sends.length===1 && sends[0]===words.value,'the queued send includes the image once');
  check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box value gets one image line: ' + JSON.stringify(words.value));
  check(words.textLength === 'Look at this.'.length, 'the box shows only the words (List 2553)');
  check(new FormData(document.getElementById('form')).get('words') === words.value, 'a form send takes the image line');
@@ -152,7 +161,16 @@ Image: __PATH__
  await failed;
  check(previews.querySelector('[data-upload="failed"]')?.textContent.includes('Upload refused.') &&
        words.value === 'Look at this.', 'a failed preview keeps the words and shows the reason');
- previews.querySelector('button').click();
+ words.form.requestSubmit();
+ check(sends.length===1,'the failed image prevents a text-only send');
+ const revoked=[],revoke=URL.revokeObjectURL;
+ URL.revokeObjectURL=url=>{revoked.push(url);revoke(url);};
+ const blob=previews.querySelector('img').src;
+ const failedTile=previews.querySelector('[data-upload]');
+ failedTile.remove();
+ await new Promise(requestAnimationFrame);
+ check(revoked.includes(blob),'removing the failed preview releases the object URL');
+ URL.revokeObjectURL=revoke;
  words.value = 'Again\nImage: __PATH__\n';
  words.dispatchEvent(new Event('input', {bubbles: true}));
  check(!previews.hidden && words.textLength === 'Again'.length, 'a set image line shows its preview, not its path');

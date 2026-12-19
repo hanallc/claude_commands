@@ -14,6 +14,7 @@ ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
 STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
+[data-paste-sending]{display:none!important}
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
 .paste-image-preview[data-upload=failed]{outline:2px solid var(--error,#ef7372)}
@@ -67,6 +68,22 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
   preview(this);
  },
 });
+// Keep the submitter so the normal form handler sends the same action after the upload.
+const uploads = new WeakMap();
+document.addEventListener('submit', async event => {
+ const form = event.target;
+ const tiles = [...form.querySelectorAll('[data-upload]')].filter(tile => uploads.has(tile));
+ if (!tiles.length) return;
+ event.preventDefault();
+ event.stopImmediatePropagation();
+ const card = form.closest('[data-list-item]') || form;
+ if (card.hasAttribute('data-paste-sending') || tiles.some(tile => tile.dataset.upload === 'failed')) return;
+ card.setAttribute('data-paste-sending', '');
+ await Promise.all(tiles.map(tile => uploads.get(tile)));
+ card.removeAttribute('data-paste-sending');
+ if (form.isConnected && (!event.submitter || event.submitter.form === form))
+  form.requestSubmit(event.submitter);
+}, true);
 // A form read takes the box value with its image lines.
 document.addEventListener('formdata', event => {
  for (const box of event.target.querySelectorAll('textarea[__ATTRIBUTE__][name]'))
@@ -78,8 +95,17 @@ function adopt(root) {
   if (!images.has(box)) { storeValue(box, nativeValue.get.call(box)); preview(box); }
 }
 new MutationObserver(records => {
- for (const record of records) for (const node of record.addedNodes) {
-  if (marked(node)) adopt(node.parentNode); else if (node.nodeType === 1) adopt(node);
+ for (const record of records) {
+  for (const node of record.removedNodes) {
+   if (node.nodeType !== 1 || node.isConnected) continue;
+   const tiles = node.matches('[data-upload]') ? [node] : node.querySelectorAll('[data-upload]');
+   for (const tile of tiles) {
+    if (uploads.delete(tile)) URL.revokeObjectURL(tile.querySelector('img').src);
+   }
+  }
+  for (const node of record.addedNodes) {
+   if (marked(node) && node.parentNode) adopt(node.parentNode); else if (node.nodeType === 1) adopt(node);
+  }
  }
 }).observe(document, {childList: true, subtree: true});
 adopt(document);
@@ -179,10 +205,11 @@ document.addEventListener('paste', async event => {
  }
  const {previews} = partsOf(box);
  status.textContent = '';
- const uploads = files.map(file => {
+ let previous;
+ for (const file of files) {
   const url = URL.createObjectURL(file);
   const discard = () => {
-   URL.revokeObjectURL(url);
+   if (uploads.delete(tile)) URL.revokeObjectURL(url);
    tile.remove();
    previews.hidden = !previews.childElementCount;
   };
@@ -194,21 +221,23 @@ document.addEventListener('paste', async event => {
   tile.append(note);
   previews.append(tile);
   previews.hidden = false;
-  return {file, tile, note, discard};
- });
- for (const {file, tile, note, discard} of uploads) {
-  if (!tile.parentNode) continue;
-  try {
-   const response = await fetch(PATH, {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                        body: JSON.stringify({media_type: file.type, base64_data: await readImage(file)})});
-   const reply = await response.json().catch(() => null);
-   if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
-   if (!tile.parentNode) continue;
-   discard();
-   insert(box, reply.path);
-  } catch (error) {
-   tile.dataset.upload = 'failed';
-   note.textContent = error.message || 'The image was not saved.';
+  previous = save(previous);
+  uploads.set(tile, previous);
+  async function save(before) {
+   await before;
+   if (!uploads.has(tile)) return;
+   try {
+    const response = await fetch(PATH, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                         body: JSON.stringify({media_type: file.type, base64_data: await readImage(file)})});
+    const reply = await response.json().catch(() => null);
+    if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
+    if (!uploads.has(tile)) return;
+    discard();
+    insert(box, reply.path);
+   } catch (error) {
+    tile.dataset.upload = 'failed';
+    note.textContent = error.message || 'The image was not saved.';
+   }
   }
  }
 });

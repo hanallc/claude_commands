@@ -893,10 +893,11 @@ window.fetch=async(url,options)=>{
         self.assertNotEqual(linked.producer, keeper.id)
         setup = r"""<script>
 const realFetch=fetch,posts=[];
+let confirmUndo;
 window.setInterval=()=>0;
 window.fetch=async(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
- if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
+ if(String(url).endsWith('/undo')) return new Promise(resolve=>{confirmUndo=resolve;});
  posts.push(new URLSearchParams(options.body));
  if(posts.length===1)
   return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -935,6 +936,8 @@ window.fetch=async(url,options)=>{
         'The Works button and toast name the same receivers.');
   check(!row()?.getClientRects().length,'The verdict card is gone when the Undo toast shows.');
   host.querySelector('[data-send-undo] button').click();
+  check(row()?.getClientRects().length,'Undo must show the Review row before the reply.');
+  confirmUndo(Response.json({outcome:'undone'}));
   const cardForm=()=>row()?.isConnected && !row().hidden ? recordDetails(row())?.querySelector('[data-review-form]') : null;
   const undone=()=>cardForm()?.querySelector('[data-send-status]').textContent==='Undone. Edit and send again.';
   await until(()=>undone() || (row()?.isConnected && !row().hidden && !cardForm()),'Undo did not return the item.');
