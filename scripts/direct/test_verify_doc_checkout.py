@@ -10,7 +10,9 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import tempfile
 from threading import Event
 from typing import cast
 import unittest
@@ -26,6 +28,7 @@ from scripts.direct.verify_doc_test_support import CARGO_STUB, VERIFY, VerifyDoc
 from scripts.direct.verify_mac_offload_test_support import processes_carrying, reap
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies
+from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 from scripts.production import staff
@@ -451,6 +454,41 @@ else:
         records = list((self.root / "build").glob("*/*/[0-9]*.lease.json"))
         self.assertEqual(records, [build_folders.lease_path(Path(first["cwd"]))])
         self.assertTrue((Path(first["cwd"]) / "target").is_dir())
+
+
+class DocSourceChangedRouteTests(unittest.TestCase):
+    """A Mac source_changed decline of a doc step (L3159)."""
+
+    def route_doc(self, *, declines: int) -> tuple[int, str, list[str]]:
+        source = VERIFY.read_text()
+        with tempfile.TemporaryDirectory() as temporary:
+            calls = Path(temporary) / "calls"
+            script = "\n".join((
+                "CMD=doc DOC_TREE=tree-1 TREE_CHANGED_STATUS=77 STEP_TARGET_TABLE='' LOCAL_ONLY=0 MAC_ONLY=0",
+                "PINNED_TARGET='' TOKEN_USED=0 HOLD_WAIT_DIR='' MAC_PASSED=0 PLACEMENT_EPISODE='' DOC_REPO_TOP=/repo",
+                f"CALLS={shlex.quote(str(calls))} DECLINES={declines} tries=0",
+                "release_token() { :; }",
+                "check_routing_hold() { return 0; }",
+                'placement_once() { printf "place %s\\n" "$1" >> "$CALLS"; PLACEMENT_EPISODE=episode PLACEMENT_PROVIDER=ssh',
+                "STEP_ASSIGNED_TARGET=mac STEP_ASSIGNED_PLATFORM=macos; }",
+                "collect_routing_wait() { :; }",
+                'verify_helper() { printf "helper %s\\n" "$2" >> "$CALLS"; }',
+                "remote_step_kind() { printf 'doc\\n'; }",
+                "try_reserved_target() { (( ++tries > DECLINES )) && { MAC_PASSED=1; return 0; }",
+                "LAST_TARGET_REASON=source_changed; }",
+                shell_function(source, "route_test"),
+                'status=0; route_test || status=$?; exit "$status"',
+            ))
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    timeout=TEST_HANG_GUARD_SECS, check=False)
+            return result.returncode, result.stderr, calls.read_text().splitlines()
+
+    def test_a_doc_step_refreshes_and_continues_after_a_decline(self) -> None:
+        status, errors, calls = self.route_doc(declines=2)
+        self.assertEqual(status, 0, errors)
+        self.assertNotIn("the doc checkout changed before dispatch", errors)
+        self.assertEqual([call for call in calls if call.startswith("place ")], ["place 0", "place 1", "place 1"])
+        self.assertEqual(calls.count("helper cancel-placement"), 2)
 
 
 if __name__ == "__main__":

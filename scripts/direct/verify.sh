@@ -5440,10 +5440,8 @@ route_test() {
         if [[ "${LAST_TARGET_REASON:-}" == source_changed ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "source changed before dispatch" >/dev/null || return $?
-            if [[ "$CMD" == doc ]]; then
-                echo 'verify.sh: the doc checkout changed before dispatch.' >&2
-                return "$TREE_CHANGED_STATUS"
-            fi
+            # A doc step refreshes and continues like every other step (L3159).
+            # try_reserved_target stops it with 77 when its staged tree changed.
             PLACEMENT_EPISODE="" BUILDLOG_PLACEMENT_EPISODE=""
             refresh_source=1
         fi

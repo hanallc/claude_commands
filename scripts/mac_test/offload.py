@@ -124,7 +124,8 @@ class KnownTreeKey:
 
 @dataclass(frozen=True)
 class UnavailableTreeKey:
-    """The source tree key is unavailable."""
+    """The source tree key is unavailable; the reason says why."""
+    reason: str = "the key was not read"
 
 
 TreeKey = KnownTreeKey | UnavailableTreeKey
@@ -145,9 +146,8 @@ class TreeCopyFailed:
 
 
 def read_tree_key(directory: Path) -> TreeKey:
-    if key := treekey.tree_key(str(directory)):
-        return KnownTreeKey(key)
-    return UNAVAILABLE_TREE_KEY
+    key = treekey.read_tree_key(str(directory))
+    return UnavailableTreeKey(key.reason) if isinstance(key, treekey.KeyUnread) else KnownTreeKey(key)
 
 
 @dataclass(frozen=True)
@@ -3396,9 +3396,13 @@ def copy_tree_with_key(
     if not copy_tree(controller, config, request, repository):
         return TreeCopyFailed(controller.copy_failure_detail, controller.copy_refusal)
     after = read_tree_key(request.source_root)
-    if isinstance(before, KnownTreeKey) and isinstance(after, KnownTreeKey) and before == after:
-        return CopiedTree(before)
-    return CopiedTree(UNAVAILABLE_TREE_KEY)
+    if not isinstance(before, KnownTreeKey):
+        return CopiedTree(UnavailableTreeKey(f"before the copy: {before.reason}"))
+    if not isinstance(after, KnownTreeKey):
+        return CopiedTree(UnavailableTreeKey(f"after the copy: {after.reason}"))
+    if before != after:
+        return CopiedTree(UnavailableTreeKey(f"the key changed during the copy from {before.value} to {after.value}"))
+    return CopiedTree(before)
 
 
 def nextest_words_with_skip(
@@ -4921,7 +4925,10 @@ def claimed_run(
             if isinstance(source, execution_identity.SourceKeyKnown) and (
                     not isinstance(copied.tree_key, KnownTreeKey) or copied.tree_key.value != source.key):
                 release_allowed = True
-                return DeclinedMacRun("source_changed", elapsed_seconds(started), "the copied source differs from the assignment")
+                copy_key = (f"copy key {copied.tree_key.value}" if isinstance(copied.tree_key, KnownTreeKey)
+                            else f"copy key unavailable, {copied.tree_key.reason}")
+                return DeclinedMacRun("source_changed", elapsed_seconds(started),
+                                      f"the copied source differs from the assignment: assignment key {source.key}, {copy_key}")
             identity = controller.claim_identity
             start = process_identity.process_start(os.getpid())
             if not isinstance(identity, claim_state.ClaimIdentity) or not isinstance(start, process_identity.Started):
