@@ -925,9 +925,6 @@ It runs `gate.py --types-only --nightly-report --merge-branch B --production <sh
 The copy's gate script requests placement under the default placement rule.
 The copy owner is the configured `owner.nightly`.
 `gate.py --types-only` checks `NIGHTLY_TYPE_DIRS` in folder groups and starts no test module.
-For a worker check, commit locally and run
-`~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
-The queue reads the local commit. No push is needed.
 Only `--nightly-report` enables nightly reporting for a types-only run.
 The job name is the test nightly job.
 The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.

@@ -259,7 +259,7 @@ class MergeGateTypesTests(GateSuitesFixture):
                         files_shown = first_text.splitlines()[-2]
                         self.assertLessEqual(len(files_shown.encode()), byte_limit + 80)
                         self.assertTrue(files_shown.startswith("Files include scripts/long"))
-                        self.assertIn("--repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only", recheck)
+                        self.assertEqual(recheck, "Run `basedpyright` on these files to see every diagnostic.")
                     else:
                         self.assertEqual(recheck, f"Run `basedpyright {source}` to see every diagnostic in these files.")
                     self.assertEqual(shown, expected)
