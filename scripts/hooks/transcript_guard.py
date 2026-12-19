@@ -3,6 +3,7 @@
 A conversation file is a .jsonl file under a ~/.claude*/projects folder. Every account
 folder links its projects folder to one real folder; the check knows each path form.
 Memory files and other files in the projects folders stay writable, and reads stay allowed.
+List 3192: memory_refusal also refuses a memory file write by a unit director or a worker.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import json
 import os
 import re
 from collections.abc import Sequence
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
@@ -65,6 +67,13 @@ OPEN_WRITE_MODE = re.compile(r"[wax+]")
 WRITE_CODE = re.compile("|".join((
     r"\.write\w*\(", r"\.rename\(", r"\.unlink\(", r"\.touch\(", r"os\.(?:remove|rename|replace|truncate)\b",
     r"shutil\.\w+", r"open\((?:[^)]*,)?\s*(?:mode\s*=\s*)?['\"][rbtU]*[wax][rbt+]*['\"]", r"\bprint\b[^;\n]*>\s*\"", r"\bunlink\b")))
+
+
+# A memory folder: projects/<project>/memory. While MEMORY_CLOSED is set, a memory path counts as a conversation file.
+MEMORY_TEXT = re.compile(r"/projects/[^/]+/memory(?:/|$)")
+MEMORY_CLOSED: ContextVar[bool] = ContextVar("memory_closed", default=False)
+# Staff kinds that do not write memory files (List 3192).
+NO_MEMORY_KINDS = frozenset({"unit", "worker"})
 
 
 # The switch: config/transcript_guard.conf enabled=on|off. The record: one line for each refusal.
@@ -146,6 +155,8 @@ def target(path: Path, roots: Sequence[Path]) -> Target:
     """What a change to the path reaches: a conversation file, a folder that holds one, or neither."""
     name = path.name.lower()
     if in_projects(path, roots):
+        if MEMORY_CLOSED.get() and MEMORY_TEXT.search(str(path)):
+            return Target.CONVERSATION
         if name.endswith(CONVERSATION_SUFFIX) or (GLOB.search(name) and (name.endswith("*") or ".jsonl" in name)):
             return Target.CONVERSATION
         if any(under(root, path) for root in roots) or holds_conversation(path):
@@ -163,7 +174,7 @@ def file_tool_refusal(tool: str, tool_input: ToolInput, cwd: Path, roots: Sequen
         return ""
     path = expanded(raw, cwd)
     if target(path, roots) is Target.CONVERSATION:
-        return f"{tool} on conversation file {raw}"
+        return f"{tool} on {closed_file()} {raw}"
     return ""
 
 
@@ -302,7 +313,8 @@ def other_file(named: str, cwd: Path, roots: Sequence[Path]) -> bool:
 
     Inside a projects folder, a relative target is another file only when it is a memory file.
     """
-    memory_only = "/memory/" in f"/{named}" and ".." not in named and CONVERSATION_SUFFIX not in named
+    memory_only = (not MEMORY_CLOSED.get() and "/memory/" in f"/{named}" and ".." not in named
+                   and CONVERSATION_SUFFIX not in named)
     if not named.startswith(("/", "~", "$")) and any(under(cwd, root) for root in roots):
         return memory_only
     return "projects" not in named or memory_only
@@ -524,6 +536,39 @@ def refusal(raw: str) -> str:
     return ""
 
 
+def memory_refusal(raw: str) -> str:
+    """The refusal for a call by a unit director or a worker that writes a memory file, or "" to allow it.
+
+    The staff file is read only when the payload text names a memory folder.
+    """
+    if "/memory" not in raw:
+        return ""
+    try:
+        session = cast(object, cast(HookInput, json.loads(raw)).get("session_id"))
+    except (ValueError, AttributeError, TypeError):
+        return ""
+    if not isinstance(session, str) or not session:
+        return ""
+    from scripts.production import staff
+    from scripts.production.development_roles import base_kind
+
+    try:
+        row = staff.local_by_current_session(session)
+    except (OSError, ValueError, staff.StaffUnreadable):
+        return ""
+    if row is None or base_kind(row.kind) not in NO_MEMORY_KINDS:
+        return ""
+    token = MEMORY_CLOSED.set(True)
+    try:
+        return refusal(raw)
+    finally:
+        MEMORY_CLOSED.reset(token)
+
+
+def closed_file() -> str:
+    return "memory file" if MEMORY_CLOSED.get() else "conversation file"
+
+
 def shell_command(value: object) -> str:
     """The command text. Codex can send a shell command as a list of words."""
     import shlex
@@ -545,7 +590,7 @@ def patch_refusal(patch: str, cwd: Path, roots: Sequence[Path]) -> str:
 
     for path in patch_paths(patch):
         if target(expanded(path, cwd), roots) is Target.CONVERSATION:
-            return f"apply_patch on conversation file {path}"
+            return f"apply_patch on {closed_file()} {path}"
     return ""
 
 

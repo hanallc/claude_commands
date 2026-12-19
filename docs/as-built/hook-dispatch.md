@@ -47,6 +47,11 @@ follow a `cd` or `pushd` that the text fixes; for the Python proof, a folder cha
 does not fix counts as a move into a projects folder. It also denies a move or removal of a folder that
 holds a conversation file. Reads and memory files stay allowed. The check reads command
 text, so a script that builds the path at run time gets past it.
+The same hook also denies a write to a memory file (`~/.claude*/projects/*/memory`) by a unit director
+or a worker (List 3192). It reads the staff row of the session only when the payload names a memory folder.
+The memory check runs the same Write, Edit, Bash and `apply_patch` checks with a memory path counted as a
+conversation file. The refusal tells the agent to put the note in its List item or send it to its showrunner.
+Producers, showrunners and sessions with no staff row still write memory files.
 Codex runs the same guard in every account home through its own `transcript-guard` handlers on `Bash` and `apply_patch` (`codex_hooks.py`). It reads a Codex command word list, its `workdir`, and each path an `apply_patch` text adds, changes, deletes or moves to. A shell flag group such as `bash -lc` counts as `-c`.
 Each refusal appends one line to `~/.local/state/transcript-guard/refusals.log`: UTC time, session name,
 tool and the refused form, with no file content. `config/transcript_guard.conf` `enabled=off`
