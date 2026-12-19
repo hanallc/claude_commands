@@ -1225,7 +1225,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         from scripts.agents.stop_results import ClaudeStartState
         from scripts.herdr import herdr
 
-        _ = write_config_fixture(self.root.parent / "config" / "shutdown.conf", "move.stuck_seconds=75\n")
+        _ = write_config_fixture(self.root.parent / "config" / "accounts.conf", "move.stuck_seconds=75\n")
         parent = fixture_member("showrunner", name="fixture-production")
         row = fixture_member("unit", name="fixture", parent=parent.id)
         now = datetime.now(timezone.utc)

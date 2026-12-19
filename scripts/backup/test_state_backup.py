@@ -1855,8 +1855,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
     def test_managed_export_and_import_allow_a_move_of_the_same_staff_row(self) -> None:
         self.use_private_recovery_config()
-        _ = (self.root / "config/shutdown.conf").write_text(
-            "# whole: 1..300\nmove_stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
+        _ = (self.root / "config/accounts.conf").write_text(
+            "# whole: 1..300\nmove.stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
         source, target = self.root / "source", self.root / "target"
         unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)

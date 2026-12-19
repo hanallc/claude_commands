@@ -946,7 +946,7 @@ class UnitWatchdogTests(unittest.TestCase):
         notice = unit_watchdog.RestartFailureNotice(account="claude4", generation="first",
                                                     session="alpha", reference="alpha")
         outcomes: list[str] = []
-        window = conf.read("shutdown").whole("move_alert_repeat_minutes")
+        window = conf.read("accounts").whole("move.alert_repeat_minutes")
 
         def push(text: RenderedPush, key: str) -> bool:
             argv = user_send_argv(text, key=key)
