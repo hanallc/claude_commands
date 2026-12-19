@@ -59,6 +59,7 @@ except FileNotFoundError:
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
@@ -80,7 +81,7 @@ from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 ITEM_ENV = "BUILDLOG_ITEM"
 ITEM_SOURCE_ENV = "BUILDLOG_ITEM_SOURCE"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
-LOADED_ADMISSION_CODE_VERSION = os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code.admission_code_version()
+LOADED_ADMISSION_CODE_VERSION = admission_code.caller_code_version()
 
 class ClientClock(Protocol):
     def now(self) -> float: ...
@@ -1898,18 +1899,6 @@ def allow_machine(member: str, machine: str, until: float, words: str) -> wire.M
     return cast(wire.MachinePermissionGranted | wire.Refused,
                 _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machine, until, words),
                       lambda waiting: None, report_refusal=False))
-
-
-def machine_pin() -> wire.MachinePin:
-    """Ask once which machine a producer pinned this caller's next run to (List 2602).
-
-    A queue that does not answer at once has no permission to give; the queue pins a permitted run's steps anyway.
-    """
-    try:
-        reply = _query(wire.MachinePinRequest(uuid.uuid4().hex), wait_for_service=False)
-    except (OSError, wire.AdmissionUnavailable):
-        return wire.MachinePin("")
-    return reply if isinstance(reply, wire.MachinePin) else wire.MachinePin("")
 
 
 def permission_end(clock_time: str, now: datetime) -> datetime | None:

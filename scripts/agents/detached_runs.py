@@ -26,10 +26,12 @@ import os
 import secrets
 import select
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -46,6 +48,7 @@ from scripts.agents.detached_run_record import (
     is_detached_run_record, read_detached_record_if_present,
     read_detached_stop_fields as _read_stop_fields, with_confirmed_detached_stop,
 )
+from scripts.buildlog import store
 from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, unit_runs,
                          verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
@@ -335,9 +338,7 @@ def _private_run_root() -> PrivateRunRoot | None:
     if active := testing_marker.active_test_run_folder():
         return PrivateRunRoot(active, "the active test marker")
     source = Path(__file__).resolve().parents[2]
-    for variable in ("COPIES_COMMAND_LEASE_FDS", "NUMBERED_COPY_LOCK_FD"):
-        if os.environ.get(variable):
-            return PrivateRunRoot(source, variable)
+    # Verify can inherit a lease while it runs scripts outside the leased checkout.
     if _copy_source(source):
         return PrivateRunRoot(source, "a numbered copy source")
     return None
@@ -1534,14 +1535,33 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> None:
         print(f"detached_runs: {record['run_id']}: kept the pane pass: {result.blocker}", file=sys.stderr)
 
 
-_RUN_FILES = ("{}.log", "{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
+_RUN_FILES = ("{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = (".{}.delivery.lock", ".{}.transport.lock", "{}.scope-stop.lock", "{}.finish-record.lock")
 
 
+def _kept_log(run_id: str) -> Path:
+    return store.root() / DETACHED_RUNS_DIR / f"{run_id}.log"
+
+
+def _keep_log(log: Path, run_id: str) -> None:
+    """Publish a complete copy without replacing another run's log."""
+    kept = _kept_log(run_id)
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=kept.parent) as temporary:
+        _ = shutil.copyfile(log, temporary.name)
+        while True:
+            try:
+                os.link(temporary.name, kept)
+                break
+            except FileExistsError:
+                kept = kept.with_name(f"{run_id}-{secrets.token_hex()}.log")
+    log.unlink()
+
+
 def prune_finished(runs: Path) -> list[str]:
-    """Delete the folder's finished runs that no reader needs; the user keeps no old run files."""
+    """Keep finished logs in buildlog before removing the temporary run files."""
     if not _local_run_path(runs) or not runs.is_dir():
         return []
     with (runs / ".start.lock").open("a") as admission:
@@ -1591,6 +1611,13 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                         print(f"detached_runs: kept {path}: could not copy hold stop confirmations: {error}",
                               file=sys.stderr)
                         continue
+            log = path.with_suffix(".log")
+            try:
+                if log.exists():
+                    _keep_log(log, run_id)
+            except OSError as error:
+                print(f"detached_runs: kept {path}: could not move {log} to buildlog: {error}", file=sys.stderr)
+                continue
             # Remove the record first so each holder can detect pruning and remove its lock.
             for name in _RUN_FILES:
                 (runs / name.format(run_id)).unlink(missing_ok=True)
@@ -2570,7 +2597,8 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
     else:
         verdict = f"FAIL (exit {exit_code})"
     heading = "Run ended with no result" if isinstance(exit_code, SupervisorLost) else "Run finished"
-    lines = [f"{heading}: ", f"Result: {verdict}", f"Log: {record['log']}"]
+    lines = [f"{heading}: ", f"Result: {verdict}", f"Log: {record['log']}",
+             f"After cleanup: {_kept_log(record['run_id'])}"]
     if stop_reason:
         lines.append(f"Stop reason: {stop_reason}")
     if record.get("ended") == "supervisor gone":

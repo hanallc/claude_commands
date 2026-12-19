@@ -64,6 +64,7 @@ Use `agents add-producer NAME [--job TEXT]` to create a producer.
 Each producer starts with its profile from `[roles]` in `config/models.conf`. `agents set-model producers` writes the default.
 
 The creation command creates the README if needed and prints the staff ID, account and tab.
+It tells the List producer the name, staff ID and job. A repeat in 24 hours sends no second notice.
 Repeat the command with the same options after an interruption.
 
 First admission adopts one proved live Claude session or Codex thread with the producer name.

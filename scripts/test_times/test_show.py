@@ -148,7 +148,7 @@ def trend_tables(output: str) -> dict[str, list[list[str]]]:
     tables: dict[str, list[list[str]]] = {}
     heading = ""
     for line in output.splitlines():
-        if line.endswith((" full suite runs", " targeted tests")):
+        if line.endswith((" full suite runs", " type check alone runs", " targeted tests")):
             heading = line
             tables[heading] = []
         elif not re.fullmatch(r"\d+ of \d+ runs have no cost record\.", line):
@@ -1345,6 +1345,19 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
             ["2026-11-03", "1", "10", "10", "40", "40", "—", "—", "—", "2"]])
         self.assertEqual(tables["natedev full suite runs"][0], tables["builder full suite runs"][0])
 
+    def test_trend_separates_type_checks_from_full_runs_at_the_same_place(self) -> None:
+        self.write_run([module_run("test_alpha.py", 40), type_job(10)], host="builder")
+        folder = type_job(8)
+        folder["module"] = "lib"
+        self.write_run([folder], host="builder")
+        self.write_run([type_job(4)], host="builder")
+        tables = trend_tables(self.report("trend", "--days", "1"))
+        full = tables["builder full suite runs"]
+        types = tables["builder type check alone runs"]
+        self.assertEqual(full[0], types[0])
+        self.assertEqual(full[1:], [["2026-11-03", "1", "25", "25", "30", "30", "—", "—", "—"]])
+        self.assertEqual(types[1:], [["2026-11-03", "2", "3", "4", "30", "30", "—", "—", "—"]])
+
     def test_trend_joins_cloud_cost_to_the_attempt_and_uses_the_applied_rate(self) -> None:
         from scripts.build_targets import target_config
 
@@ -1518,7 +1531,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertNotEqual(output.getvalue(), first)
         path = self.log / show.TREND_CACHE_NAME
         document = cast(dict[str, object], json.loads(path.read_text()))
-        for damaged in ("not JSON", json.dumps({**document, "version": 3})):
+        for damaged in ("not JSON", json.dumps({**document, "version": 4})):
             with self.subTest(cache=damaged):
                 _ = path.write_text(damaged)
                 status, output, errors = report_without_update("trend", "--days", "2")

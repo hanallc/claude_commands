@@ -833,6 +833,28 @@ function fixtureUndo(){
 }
 """
 
+def source_retry_results(markup: str) -> list[list[str]]:
+    probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ try{
+  const button=document.querySelector('[data-retry-review-read]');
+  const notice=document.querySelector('[data-review-source-notices]') || button.parentElement;
+  let rejectRead;
+  window.fetch=()=>new Promise((resolve,reject)=>{rejectRead=reject;});
+  button.click();
+  if(!notice.hidden) failures.push('Retry must hide the old failure at the press.');
+  await until(()=>rejectRead,'Retry did not request the source.');
+  rejectRead(new Error('Offline.'));
+  await until(()=>!button.disabled,'Retry stayed disabled.');
+  if(notice.hidden || !notice.textContent.includes('Source unavailable.') || button.hidden)
+   failures.push('A failed read must restore the reason and Retry.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+    return firefox_probe_results(markup.replace('</body>', probe+'</body>').encode())
+
+
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),

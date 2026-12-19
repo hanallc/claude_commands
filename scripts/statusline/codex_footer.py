@@ -11,11 +11,25 @@ import re
 import subprocess
 import sys
 import time
-from pathlib import Path
-from typing import TypedDict, cast
 
 from scripts.statusline import render_cache
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import TypedDict, cast
+
+    class FooterPayload(TypedDict):
+        session_id: str
+        cwd: str
+        model: dict[str, str]
+        effort: dict[str, str]
+        context_window: dict[str, int]
+        rate_limits: dict[str, dict[str, object]]
+else:
+    FooterPayload = dict
+    cast = render_cache.cast
+
+STATUSLINE = os.path.dirname(os.path.abspath(__file__))
 SERVER = "local-statusline"
 URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
@@ -48,15 +62,6 @@ def fields(value: object) -> dict[str, object]:
 
 def text(value: object) -> str:
     return CONTROL.sub(" ", value) if isinstance(value, str) else ""
-
-
-class FooterPayload(TypedDict):
-    session_id: str
-    cwd: str
-    model: dict[str, str]
-    effort: dict[str, str]
-    context_window: dict[str, int]
-    rate_limits: dict[str, dict[str, object]]
 
 
 def quota_windows(account: dict[str, object]) -> dict[str, dict[str, object]]:
@@ -150,8 +155,8 @@ def styled_row(row: str) -> dict[str, object]:
 
 def render_timeout() -> int:
     """Read the render time limit from the config folder of statusline.sh."""
-    folder = Path(os.environ.get("CONF_DIR") or Path(__file__).parents[2] / "config")
-    with (folder / "statusline.conf").open(encoding="utf-8") as config:
+    folder = os.environ.get("CONF_DIR") or os.path.join(STATUSLINE, "../../config")
+    with open(os.path.join(folder, "statusline.conf"), encoding="utf-8") as config:
         for line in config:
             name, separator, value = line.rstrip("\n").partition("=")
             if separator and name == RENDER_TIMEOUT_KEY and value.isdecimal() and int(value) > 0:
@@ -159,9 +164,9 @@ def render_timeout() -> int:
     raise ValueError(f"statusline.conf has no valid {RENDER_TIMEOUT_KEY}")
 
 
-def run_status_line(folder: Path, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
+def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", str(Path(__file__).parent)],
+        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", STATUSLINE],
         input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
         timeout=render_timeout(), check=False,
     )
@@ -170,15 +175,20 @@ def run_status_line(folder: Path, env: dict[str, str], payload: str, key_write: 
 def render(state: dict[str, object]) -> dict[str, object]:
     """Reuse the saved rows when they hold; else statusline.sh reads and saves them, as for the Claude footer."""
     payload = footer_payload(state)
-    account_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-    folder = Path(payload["cwd"])
-    if not folder.is_dir():
-        folder = Path.cwd()
+    account_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    folder = payload["cwd"]
+    if not os.path.isdir(folder):
+        folder = os.getcwd()
     env = {name: value for name, value in os.environ.items()
            if name not in ("CONF_READ_LOG", "STATUSLINE_FIELDS", "STATUSLINE_KEY_FD")}
-    env.update(STATUSLINE_CODEX_HOME=str(account_home), PWD=str(folder))
-    reader = (payload["session_id"], str(folder))
-    rows_file = render_cache.cache_file(payload["session_id"]) if payload["session_id"] else None
+    env.update(STATUSLINE_CODEX_HOME=account_home, PWD=folder)
+    reader = (payload["session_id"], folder)
+    # The displayed thread and folder identify the live reader of this MCP connection.
+    if reader not in SAVED_KEYS:
+        SAVED_KEYS.clear()
+        LAST_FOOTERS.clear()
+        render_cache.clear_rows()
+    rows_file = render_cache.cache_path(payload["session_id"]) if payload["session_id"] else None
     saved = render_cache.fresh_rows(rows_file) if rows_file is not None and reader in SAVED_KEYS else None
     inputs = ""
     if saved is not None and saved.key == SAVED_KEYS[reader]:
@@ -238,26 +248,31 @@ def respond(method: str, params: dict[str, object]) -> dict[str, object]:
             raise KeyError(method)
 
 
+def answer(line: bytes) -> None:
+    reply: dict[str, object] = {"jsonrpc": "2.0", "id": None}
+    try:
+        request = fields(cast(object, json.loads(line)))
+        method = request.get("method")
+        if not isinstance(method, str):
+            reply["error"] = {"code": -32600, "message": "Invalid request"}
+        elif "id" not in request:
+            return
+        else:
+            reply["id"] = request["id"]
+            reply["result"] = respond(method, fields(request.get("params")))
+    except json.JSONDecodeError:
+        reply["error"] = {"code": -32700, "message": "Parse error"}
+    except KeyError:
+        reply["error"] = {"code": -32601, "message": "Method not found"}
+    except ValueError:
+        reply["error"] = {"code": -32602, "message": "Invalid parameters"}
+    print(json.dumps(reply), flush=True)
+
+
 def main() -> None:
     for line in sys.stdin.buffer:
-        reply: dict[str, object] = {"jsonrpc": "2.0", "id": None}
-        try:
-            request = fields(cast(object, json.loads(line)))
-            method = request.get("method")
-            if not isinstance(method, str):
-                reply["error"] = {"code": -32600, "message": "Invalid request"}
-            elif "id" not in request:
-                continue
-            else:
-                reply["id"] = request["id"]
-                reply["result"] = respond(method, fields(request.get("params")))
-        except json.JSONDecodeError:
-            reply["error"] = {"code": -32700, "message": "Parse error"}
-        except KeyError:
-            reply["error"] = {"code": -32601, "message": "Method not found"}
-        except ValueError:
-            reply["error"] = {"code": -32602, "message": "Invalid parameters"}
-        print(json.dumps(reply), flush=True)
+        answer(line)
+        del line
 
 
 if __name__ == "__main__":

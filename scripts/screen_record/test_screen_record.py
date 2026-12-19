@@ -18,6 +18,7 @@ from typing import cast, override
 
 from scripts.lint.memory_test_support import write_config_fixture
 SCRIPT = Path(__file__).with_name("screen_record.py")
+HUNG_QUERY_ELAPSED_S = 9
 REAL_TIMEOUT = shutil.which("timeout")
 STUB_BODY = r'''
 import json
@@ -140,6 +141,18 @@ class ScreenRecordTests(unittest.TestCase):
         # Only refusals that precede all tools can run without a guardian.
         if no_tools:
             return subprocess.run(command, env=self.environment, capture_output=True, text=True, timeout=deadline, check=False)
+        if "xprop_hang_on" in self.settings:
+            # Start the hung query with one second left. Keep the real subprocess timeout and cleanup.
+            command = [sys.executable, "-c", f"""
+import sys, time
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv.pop(1))
+from scripts.screen_record import screen_record
+start = [time.monotonic() - {HUNG_QUERY_ELAPSED_S}]
+screen_record.time = SimpleNamespace(time=time.time, sleep=time.sleep,
+    monotonic=lambda: start.pop() if start else time.monotonic())
+sys.exit(screen_record.main())
+""", str(SCRIPT.parents[2]), *arguments]
         with launch_process(
             command,
             env=self.environment,
@@ -426,7 +439,7 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
                 start = time.monotonic()
                 result = self.run_script("--window", "debug", "--seconds", "2", deadline=14)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertLess(time.monotonic() - start, 12)
+                self.assertLess(time.monotonic() - start + HUNG_QUERY_ELAPSED_S, 12)
                 self.assertEqual(self.calls_for("ffmpeg"), [])
 
     def test_refusal_values_with_newlines_produce_one_stderr_line(self) -> None:

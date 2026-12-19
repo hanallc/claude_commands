@@ -25,9 +25,10 @@ It verifies that the checkout belongs to the recorded repository.
 It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
-It keeps the worktree record until the checkout and its Git registration are absent.
+It keeps the record until the checkout, its Git registration and its assigned build output are gone.
+If the output remains, `end_landed` keeps both branches and prints the command to retry `finish` with the checkout path.
 A present tree with no work of its own stays, because a unit can use it before its first commit.
-An absent tree has no user, so `end_landed` ends its record even with no work of its own.
+After removal, `end_landed` can end the record even if the tree had no work of its own.
 If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
@@ -35,7 +36,7 @@ Worktree creation releases its source lease before it prepares the target link a
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
-It runs every check before the first removal, so a refusal changes nothing:
+Before it removes the checkout, it checks these conditions.
 
 - the checkout has no uncommitted or untracked file;
 - the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again;
@@ -49,11 +50,16 @@ Then it runs `git worktree remove` under the checkout publication names and the 
 `finished_output.remove_finished_output` removes the build output.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.
+If output removal fails, retry `worktrees.py finish <checkout-path>` after you correct the cause.
+
+If the record is gone, run `worktrees.py finish <output-path>` to remove only the remaining build output.
+The command checks the output form, checkout absence, removal guard, locks and current use.
+It refuses other paths without a record.
 
 | Exit | Meaning | Next step |
 | --- | --- | --- |
-| 0 | The checkout, the output and both branches are gone. | None. |
-| 1 | The printed reason keeps the worktree. | Fix the cause, then run finish again. |
+| 0 | The command finished the worktree or removed only the requested output. | None. |
+| 1 | The command stopped for the printed reason. | Fix the cause, then run finish again. |
 | 3 | A pushed branch is not on main. | The line names the holder of the `kept-branches` staff duty. Send the line to that holder through the showrunner. With no holder, the line says so and gives the `agents duty move` command. |
 | 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
 

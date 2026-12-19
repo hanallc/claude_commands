@@ -1837,7 +1837,7 @@ const waiting = document.querySelector('[data-image-waiting]');
 let list = document.querySelector('[data-images]');
 const questionFolds = createCountedFolds(button => button.closest('[data-image]')?.dataset.image);
 const motion = createCardMotion(() => list);
-let refreshRequest = 0;
+let refreshRequest = 0, readError = null;
 const pendingAnswers = () => [...pictureStates.values()].filter(state => state.answer);
 const refreshSeconds = () => list.dataset.refreshSeconds;
 const imageLink = () => new URLSearchParams(location.hash.slice(1));
@@ -2230,6 +2230,17 @@ async function submit(event) {
   saveDrafts();
   const card = form.closest('article');
   const hold = holdCard(card, apply);
+  const submitted = form.closest('[data-image-draft]');
+  // A saved answer or a linked picture stays; only the sent draft leaves it.
+  const staying = !question && submitted && (card.hasAttribute('data-linked-picture') ||
+    card.querySelectorAll('[data-saved-image-answer], [data-image-draft]').length > 1);
+  const draftOnly = staying && submitted !== card;
+  // The item leaves at the press and the save runs after it (docs/console_pages.md).
+  const showSent = () => submitted?.removeAttribute('data-send-held');
+  if (draftOnly) {
+    submitted.setAttribute('data-send-held', '');
+    apply();
+  } else hold.hide();
   let postFailed = false, retryable = true, checkingSend = true;
   let answerId;
   try {
@@ -2267,12 +2278,12 @@ async function submit(event) {
       list.dataset.waitingImages += ' ' + card.dataset.image;
       apply();
     } else {
-      const submitted = form.closest('[data-image-draft]');
       if (result.keep_picture) {
+        showSent();
         hold.restore();
-      } else if (submitted && (card.hasAttribute('data-linked-picture') ||
-          card.querySelectorAll('[data-saved-image-answer], [data-image-draft]').length > 1)) {
+      } else if (staying) {
         if (draftConfirmed) submitted.remove();
+        else showSent();
         hold.restore();
         apply();
       } else if (card.hasAttribute('data-send-held')) {
@@ -2288,7 +2299,10 @@ async function submit(event) {
       state.answer = answerId;
       state.answerGeneration = serverGeneration;
       hold.hide();
-    } else hold.restore();
+    } else {
+      showSent();
+      hold.restore();
+    }
     const message = undone ? error.message
       : checkingSend ? saveTimeoutWords(error) || error.message : pageSaveLine(error);
     state.draftError = message;
@@ -2381,7 +2395,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     if (previousTarget !== linkedScrollTarget()?.id || (wasWaiting && waiting.hidden)) scrollToLinkedImage();
     return facts;
   } catch (error) {
-    if (isCurrent() && !sending()) throw error;
+    if (isCurrent() && !sending()) {
+      readError = error;
+      throw error;
+    }
   }
 }
 function selectImage(target) {
@@ -2412,7 +2429,16 @@ addEventListener('hashchange', () => {
 const pageRefresh = createPageRefresh(refresh, refreshSeconds);
 document.addEventListener('click', event => {
   if (questionFolds.handleClick(event)) return;
-  if (event.target.matches('[data-retry-image-read]')) void pageRefresh.refresh(true);
+  if (!event.target.matches('[data-retry-image-read]')) return;
+  // Retry changes at the press. A failed read enables it again and shows the failure.
+  const retry = event.target;
+  retry.disabled = true;
+  readError = null;
+  void pageRefresh.refresh(true).then(() => {
+    if (!retry.isConnected) return;
+    retry.disabled = false;
+    if (readError) showImageResult('Update failed: ' + readError.message, true);
+  });
 });
 showSavedWaits(list);
 restoreForms(list);
