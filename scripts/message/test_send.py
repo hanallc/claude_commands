@@ -4175,7 +4175,7 @@ class SendTests(SendFixture):
 
         with (mock.patch.object(send, "now", return_value=at) as clock,
               mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
-              mock.patch.object(review_hold, "arm_kept_timer", side_effect=[False, False, True, True]) as arm,
+              mock.patch.object(review_hold, "arm_kept_timer", side_effect=[False, False, True, True, True, True]) as arm,
               mock.patch.object(send, "deliver_kept", side_effect=pending) as deliver,
               mock.patch.object(selectors.DefaultSelector, "select", side_effect=reach_retry)):
             with (folder / "owner").open("a") as lock:
@@ -4190,7 +4190,7 @@ class SendTests(SendFixture):
                 self.assertEqual(send.run_release_worker(folder, fresh.fileno()), 0)
             self.assertEqual(deliver.call_count, 3)
             self.assertEqual(arm.call_args_list, [mock.call(identity, at.timestamp() + seconds)
-                                                  for seconds in (60, 180, 420, 420)])
+                                                  for seconds in (60, 180, 420, 900, 420, 900)])
 
     def test_release_worker_arms_the_notice_before_a_later_delivery_retry(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf",
