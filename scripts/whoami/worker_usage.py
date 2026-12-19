@@ -108,17 +108,12 @@ class AccountReading:
     credits: CreditBalance
 
 
-@dataclass(frozen=True)
-class DefaultStore:
-    pass
-
-
 class CommandLine(argparse.Namespace):
     before: list[str] | None
     after: list[str] | None
     daily: bool
     t_live: str | None
-    db: Path | DefaultStore
+    db: Path | collect.DefaultStore
 
     def __init__(self) -> None:
         super().__init__()
@@ -126,7 +121,7 @@ class CommandLine(argparse.Namespace):
         self.after = None
         self.daily = False
         self.t_live = None
-        self.db = DefaultStore()
+        self.db = collect.DefaultStore()
 
 
 def parse_boundary(value: str) -> datetime:
@@ -555,7 +550,7 @@ def run(argv: Sequence[str]) -> int:
     args = parse_arguments(argv)
     try:
         windows = requested_windows(args, datetime.now(timezone.utc))
-        path = collect.store_path() if isinstance(args.db, DefaultStore) else args.db
+        path = args.db.for_report() if isinstance(args.db, collect.DefaultStore) else args.db
         with closing(usage_report.open_read_store(path)) as db:
             print(build_report(windows, db))
     except ValueError as error:

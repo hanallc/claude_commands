@@ -549,18 +549,27 @@ class OutcomeTests(OutcomeFixture):
             "event_id": "phase-restart", "event_type": "phase_started", "timestamp": "2026-10-10T21:30:00Z",
             "phase_instance_id": "latest-phase", "phase_id": "6", "phase_title": "Repeated phase",
         }).encode("utf-8") + b"\n")
+        self.append_bytes(self.history_path(), json.dumps({
+            "event_id": "repeat-end", "event_type": "phase_finished", "timestamp": "2026-10-10T21:45:00Z",
+            "phase_instance_id": "latest-phase", "status": "complete",
+        }).encode("utf-8") + b"\n")
+        first = self.commit("checkpoint(fixture-plan): phase 6 — First start", "2026-10-10T21:01:00Z")
         mapped = self.commit("checkpoint(fixture-plan): phase 6 — Outcomes", "2026-10-10T21:40:00Z")
+        resumed = self.commit("checkpoint(fixture-plan): phase 6 — Still open", "2026-10-10T21:45:01Z")
         before = self.commit("checkpoint(fixture-plan): phase 6 — Before start", "2026-10-10T20:59:00Z")
         unknown = self.commit("checkpoint(other-plan): phase 6 — Unknown plan")
         malformed = self.commit("checkpoint(fixture-plan): saved work")
         _ = self.commit("Ordinary commit")
         _ = self.collect()
         rows = self.rows("SELECT * FROM checkpoints")
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 6)
         by_id = {cast(str, row["commit_id"]): row for row in rows}
-        self.assertEqual(self.values([by_id[mapped]], "at", "plan_slug", "phase_id", "mapping", "machine", "run_id",
+        self.assertEqual(self.values([by_id[first], by_id[mapped], by_id[resumed]],
+                                     "at", "plan_slug", "phase_id", "mapping", "machine", "run_id",
                                      "phase_instance_id"), [
+            ("2026-10-10T21:01:00+00:00", "fixture-plan", "6", "mapped", "natedev", "fixture-run", "fixture-phase"),
             ("2026-10-10T21:40:00+00:00", "fixture-plan", "6", "mapped", "natedev", "fixture-run", "latest-phase"),
+            ("2026-10-10T21:45:01+00:00", "fixture-plan", "6", "mapped", "natedev", "fixture-run", "fixture-phase"),
         ])
         for commit_id in (before, unknown):
             self.assertEqual(self.values([by_id[commit_id]], "mapping", "machine", "run_id", "phase_instance_id"),
