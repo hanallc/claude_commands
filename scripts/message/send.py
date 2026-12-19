@@ -101,10 +101,11 @@ message text as one JSON line in STATE/log.jsonl:
                  recipient's Claude session id, so a rename loses
                  nothing. A known staff member without live transport
                  keeps messages under its current session id.
-  FAILED: why    not delivered and not kept: a Codex recipient,   exit 3
-                 the user, or ssh to HOST
+  FAILED: why    delivery failed or remains unconfirmed           exit 3
+                 A reader can still receive a copy.
   REPLACED: why  a newer version replaced this push; not sent     exit 0
-  KEPT: why      saved for later delivery                         exit 0
+  KEPT: why      saved for a batch, pause, retry or reader notice exit 0
+                 This does not confirm delivery to the original recipient.
   REFUSED: why   rejected before delivery; not kept              exit 2
   HELD: not sent, failed review; revise and resend, no fallback     exit 4
         The detail gives the record command and the Go steps for an auto-mode
@@ -9516,13 +9517,83 @@ PENDING_READER = staff.StaffId("pending-message-reader")
 BROADCAST_RECOVERY = "missing-recipient:recover:"
 
 
-def defer_broadcast_notice(targets: str, sender: str, body: str, receipt: str) -> None:
-    """Let the release worker recover a lost peer report without another broadcast."""
+LOCAL_BROADCAST = "Wait for the local broadcast report."
+REMOTE_BROADCAST = "Wait for both broadcast reports."
+
+
+def broadcast_targets(*groups: str) -> str:
+    return ", ".join(dict.fromkeys(target for group in groups for target in group.split(", ") if target))
+
+
+def broadcast_reported_locked(receipt: str) -> bool:
+    states = read_key_states(require_readable=True)
+    return any(states.get(f"missing-recipient:{role}:{receipt}", {"last": {}}).get("once_accepted")
+               for role in ("owner", "alternate", "pending"))
+
+
+def save_broadcast_failure(targets: str, sender: str, body: str, receipt: str, *,
+                           reason: str = LOCAL_BROADCAST) -> None:
+    """Keep the first deadline when concurrent sends add recipients."""
+    if receipt.startswith("peer-report:broadcast:"):
+        from scripts.production import broadcast
+        _, identifier, digest = receipt.removeprefix("peer-report:").split(":")
+        _ = broadcast.save_peer_notices(identifier, [f"{broadcast.PEER_NOTICE}{digest} {targets}"])
+        return
     address = staff_queue_key(PENDING_READER)
-    pending = Message(address, sender, targets, body, BROADCAST_RECOVERY + receipt, once_per_key=True)
-    enqueue(pending, "The broadcast lost the peer reply.", now(), recipient=StableRecipient(address),
-            kept_after_busy=True, membership=staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE))
+    path = queue_path(address)
+    key = BROADCAST_RECOVERY + receipt
+    with review_hold.lock_message_state(STATE / "broadcast-notices"), locked():
+        if broadcast_reported_locked(receipt):
+            return
+        rows = _read_queue_rows(path)
+        for index, row in enumerate(rows):
+            if isinstance(row, ReadableQueueRow) and row.message["key"] == key:
+                entry = row.message
+                _ = entry.pop("kept_receipt", None)
+                entry["summary"] = broadcast_targets(entry["summary"], targets)
+                if reason != LOCAL_BROADCAST:
+                    entry["reason"] = reason
+                rows[index] = _new_queue_row(entry)
+                break
+        else:
+            at = now()
+            entry = _queue_entry(Message(address, sender, targets, body, key), reason, at)
+            entry["stable_recipient"] = address
+            entry["kept_after_busy"] = True
+            entry["kept_id"] = uuid.uuid4().hex
+            entry["kept_notice_at"] = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
+            path.parent.mkdir(parents=True, exist_ok=True)
+            rows.append(_new_queue_row(entry))
+        _write_queue(path, rows)
     review_hold.request_kept_delivery(PENDING_READER)
+
+
+def defer_broadcast_notice(targets: str, sender: str, body: str, receipt: str) -> None:
+    save_broadcast_failure(targets, sender, body, receipt, reason="The broadcast lost the peer reply.")
+
+
+def finish_broadcast_notice(targets: str, sender: str, body: str, receipt: str, membership: staff.StaffSnapshot,
+                            *, recovery: bool = False, reason: str = "The broadcast failed for these recipients.") -> Result:
+    """Serialize the final report and the worker. Keep the pending row until the reader has a copy."""
+    path = queue_path(staff_queue_key(PENDING_READER))
+    key = BROADCAST_RECOVERY + receipt
+    result = Result("skipped", ONCE_ACCEPTED)
+    with review_hold.lock_message_state(STATE / "broadcast-notices"):
+        with locked():
+            pending = next((item for item in read_queue(path) if item["key"] == key), None)
+            if recovery and pending is None:
+                return result
+            if pending is not None:
+                targets = broadcast_targets(targets, pending["summary"])
+            reported = broadcast_reported_locked(receipt)
+        if targets and not reported:
+            result = keep_for_reader(targets, sender, body, reason, receipt, membership)
+        if pending is not None:
+            with locked():
+                rows = [row for row in _read_queue_rows(path)
+                        if not isinstance(row, ReadableQueueRow) or row.message["key"] != key]
+                _rewrite_queue(path, rows)
+    return result
 
 
 def recover_broadcast_notice(entry: QueuedMessage) -> Result:
@@ -9530,6 +9601,12 @@ def recover_broadcast_notice(entry: QueuedMessage) -> Result:
     from scripts.production import broadcast
 
     receipt = (entry["key"] or "").removeprefix(BROADCAST_RECOVERY)
+    if entry["reason"] in (LOCAL_BROADCAST, REMOTE_BROADCAST):
+        if now().timestamp() < entry.get("kept_notice_at", 0):
+            return Result("retry", entry["reason"])
+        if entry["reason"] == LOCAL_BROADCAST:
+            return finish_broadcast_notice("", entry["from"], entry["text"], receipt, staff.authority_snapshot(),
+                                           recovery=True)
     _, identifier, digest = receipt.split(":")
     host = roster.remote.other_machine()
     command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/broadcast.py" --read-notices '
@@ -9550,9 +9627,8 @@ def recover_broadcast_notice(entry: QueuedMessage) -> Result:
             return Result("retry", "The peer report is unavailable.")
         targets.append(host)
         reason = f"The report from {host} is unavailable. Do not repeat the broadcast."
-    if not targets:
-        return Result("skipped", ONCE_ACCEPTED)
-    return keep_for_reader(", ".join(targets), entry["from"], entry["text"], reason, receipt, staff.authority_snapshot())
+    return finish_broadcast_notice(", ".join(targets), entry["from"], entry["text"], receipt,
+                                   staff.authority_snapshot(), recovery=True, reason=reason)
 
 
 def archive_failed_message(target: str, sender: str, body: str, reason: str, receipt: str) -> Result:
@@ -9658,6 +9734,11 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
             director = None
     receipt = failure_receipt(options, message.sender, text)
     reason = result.detail
+    broadcast = options.broadcast_notice
+    if broadcast and not uncertain:
+        if (identifier := os.environ.get("BROADCAST_NOTICE_ID")) and broadcast.startswith(f"broadcast:{identifier}:"):
+            broadcast = "peer-report:" + broadcast
+        save_broadcast_failure(options.to, message.sender, text, broadcast)
     address = ""
     if (result.outcome == "failed" and _pause_delivery(message) is PauseDelivery.ORDINARY
             and not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed, ArchivedReply,
@@ -9674,7 +9755,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
             original = replace(message, to=address, text=text, key=options.key, once_per_key=options.once_per_key)
             enqueue(original, reason, started, recipient=StableRecipient(owner), order=new_queue_order(),
                     membership=membership, kept_after_busy=True, retry_after_failure=True, peer_host=host,
-                    broadcast_notice=options.broadcast_notice)
+                    broadcast_notice=broadcast)
             review_hold.request_kept_delivery(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
     if uncertain:
         reason = f"Delivery remains unconfirmed. Do not resend the message. {reason}"
@@ -11358,6 +11439,7 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
 def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot, reason: str) -> None:
     """Give each notice its own receipt and retry budget before the original leaves the timer."""
     if "broadcast_notice" in entry:
+        save_broadcast_failure(entry["to"], entry["from"], entry["text"], entry["broadcast_notice"])
         return
     target = entry["to"]
     director = membership.by_id(entry["director_id"]) if "director_id" in entry else None
@@ -11618,6 +11700,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             membership = staff.authority_snapshot()
             for item in entries:
                 if "broadcast_notice" in item:
+                    queue_delivery_notice(item, membership, result.detail)
                     park = True
                     continue
                 saved = keep_for_reader(item["to"], item["from"], item["text"], result.detail,
@@ -11686,8 +11769,7 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
             if socket_mailboxes is not None and row.message.get("socket_reply"):
                 socket_mailboxes.add(identity)
             deadline = row.message.get("kept_notice_at")
-            if (deadline is None or "broadcast_notice" in row.message
-                    or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:"))):
+            if deadline is None or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
                 continue
             notices[identity] = min(notices.get(identity, deadline), deadline)
     return notices
@@ -11710,7 +11792,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
     states = read_key_states(require_readable=True)
     for entry in entries:
         deadline = entry.get("kept_notice_at")
-        if deadline is None or "broadcast_notice" in entry or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
+        if deadline is None or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
             continue
         if time.monotonic() >= worker_lifecycle.effective_deadline():
             # The next worker reads the remaining deadlines from the queue.
@@ -11727,6 +11809,10 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
                 due.append(deadline)
                 continue
             membership = staff.authority_snapshot()
+            if "broadcast_notice" in entry:
+                queue_delivery_notice(entry, membership, "The retry deadline passed.")
+                record_once(notice_key)
+                continue
             address = queued_reader(entry, membership)
             if not address:
                 _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
@@ -13370,7 +13456,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             finished = not deliver_kept(identity) and not review_hold.kept_marker(identity).exists()
             if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
                 for entry in read_queue(queue_path(staff_queue_key(identity))):
-                    if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT):
+                    if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
                         deadline = entry.get("kept_notice_at", 0)
                         if deadline > at:
                             expiry = min(expiry, deadline)

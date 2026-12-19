@@ -220,6 +220,8 @@ class BroadcastTests(unittest.TestCase):
             AbstractContextManager[object], patch.dict(os.environ, self.environment, clear=True),
         ))
         _ = self.enterContext(patch.object(broadcast, "SEND", self.root / "send.py"))
+        _ = self.enterContext(patch.object(send, "STATE", self.root / "send-state"))
+        _ = self.enterContext(patch.object(send.review_hold, "request_kept_delivery"))
         _ = self.enterContext(patch.object(roster, "machine_name", return_value="fixture"))
         _ = self.enterContext(patch.object(roster.remote, "other_machine", return_value="mac"))
         _ = self.enterContext(patch.object(process_table, "PS", ["cat", str(self.root / "ps")]))
@@ -515,6 +517,18 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(len(self.sends()), 5)
         self.assertEqual(errors.splitlines(), ["broadcast: roster: sessions/broken.json: invalid JSON"])
 
+    def test_peer_saves_failures_before_the_final_report(self) -> None:
+        identifier = uuid4().hex
+        digest = "b" * 64
+        receipt = f"peer-report:broadcast:{identifier}:{digest}"
+        for target in ("session:first", "session:second", "session:first"):
+            send.save_broadcast_failure(target, "job", "Report.", receipt)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(broadcast.main(["--read-notices", identifier]), 0)
+        self.assertEqual(json.loads(output.getvalue()), [f"BROADCAST_NOTICE={digest} session:first",
+                                                        f"BROADCAST_NOTICE={digest} session:second"])
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER))))
+
     def test_one_reader_notice_per_body_lists_failures_on_both_machines(self) -> None:
         self.peer_rows = [replace(entry("peer", "session:peer"), machine="mac")]
         with patch.object(send, "keep_for_reader") as notice:
@@ -525,6 +539,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((result, errors), (0, ""), output)
         self.assertNotIn("BROADCAST_NOTICE", output)
         self.assertEqual(notice.call_count, 2)
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER))))
         targets = {call.args[2]: set(call.args[0].split(", ")) for call in notice.call_args_list}
         self.assertEqual(targets, {"Update.": {"session:id-hana", "session:id-ups", "mac session:peer"},
                                    "Units.": {"session:id-trunk"}})

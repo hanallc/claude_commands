@@ -38,7 +38,7 @@ from uuid import uuid4
 MESSAGE = Path(__file__).resolve().parent.parent / "message"
 from scripts.message import roster  # noqa: E402
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa: E402
+from scripts.lib import atomic_file, file_lock, names as display_names, peer_reach  # noqa: E402
 from scripts.message import send_result, session_send, sessions, unit_labels
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import investigation, staff
@@ -470,6 +470,23 @@ def _peer_proof_path(delivery_id: str, *, origin: bool = False) -> Path:
         raise ValueError("invalid broadcast delivery ID")
     folder = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "broadcast-deliveries"
     return folder / (f"{delivery_id}.origin.json" if origin else f"{delivery_id}.json")
+
+
+def save_peer_notices(identifier: str, lines: list[str]) -> list[str]:
+    """Keep each failed send available to the origin even if the peer stops."""
+    path = _peer_proof_path(identifier).with_suffix(".notices.json")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        try:
+            saved = cast(list[str], json.loads(path.read_text()))
+        except FileNotFoundError:
+            saved = []
+        if not isinstance(saved, list) or not all(isinstance(line, str) for line in saved):
+            raise ValueError("Invalid peer report.")
+        combined = list(dict.fromkeys([*saved, *lines]))
+        if combined != saved or not path.exists():
+            atomic_file.write_text_atomic(path, json.dumps(combined))
+        return combined
 
 
 def _peer_request(sender: str, texts: Mapping[BroadcastGroup, str], kind: SessionMessageKind) -> str:
@@ -1195,6 +1212,7 @@ def _orchestrate(
         return []
     failures: dict[str, list[str]] = {}
     recover_notices = False
+    pending_reports: dict[str, str] = {}
     here_texts = _machine_texts(texts, here=True)
     peer_texts = _machine_texts(texts, here=False)
     deliveries: list[Delivery] = []
@@ -1220,6 +1238,13 @@ def _orchestrate(
                 and any(selects(group, entry, producer_names, membership=record) for group in here_texts)
                 for entry in entries
             )
+            if message_kind is SessionMessageKind.ORDINARY and not retry_only:
+                from scripts.message import send as message_send
+                for body in dict.fromkeys(peer_texts.values()):
+                    digest = hashlib.sha256(body.encode()).hexdigest()
+                    pending_reports[body] = f"broadcast:{delivery_id}:{digest}"
+                    message_send.save_broadcast_failure("", sender, body, pending_reports[body],
+                                                        reason=message_send.REMOTE_BROADCAST)
             peer = pool.submit(_remote_broadcast, sender, peer_texts, message_kind,
                                delivery_id if share_id else "", retry_only=retry_only,
                                notice_id=delivery_id if message_kind is SessionMessageKind.ORDINARY and not retry_only else "",
@@ -1258,17 +1283,16 @@ def _orchestrate(
                 deliveries.append(delivery)
     if recover_notices:
         from scripts.message import send as message_send
-        for body in dict.fromkeys(peer_texts.values()):
-            digest = hashlib.sha256(body.encode()).hexdigest()
-            message_send.defer_broadcast_notice(", ".join(failures.pop(body, [])), sender, body,
-                                                f"broadcast:{delivery_id}:{digest}")
+        for body, receipt in pending_reports.items():
+            message_send.defer_broadcast_notice(", ".join(failures.pop(body, [])), sender, body, receipt)
+    else:
+        for body in pending_reports:
+            _ = failures.setdefault(body, [])
     if notice_id := os.environ.get("BROADCAST_NOTICE_ID"):
         lines = [f"{PEER_NOTICE}{hashlib.sha256(body.encode()).hexdigest()} {address}"
                  for body, addresses in failures.items() for address in addresses]
         try:
-            path = _peer_proof_path(notice_id).with_suffix(".notices.json")
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            atomic_file.write_text_atomic(path, json.dumps(lines))
+            lines = save_peer_notices(notice_id, lines)
         except (OSError, ValueError) as error:
             if failures:
                 print(f"Cannot save the peer notice. A local reader gets the notice. {error}", file=sys.stderr)
@@ -1279,8 +1303,8 @@ def _orchestrate(
     for body, addresses in failures.items():
         from scripts.message import send as message_send
         digest = hashlib.sha256(body.encode()).hexdigest()
-        _ = message_send.keep_for_reader(", ".join(addresses), sender, body, "The broadcast failed for these recipients.",
-                                         f"broadcast:{delivery_id}:{digest}", record or staff.StaffSnapshot(()))
+        _ = message_send.finish_broadcast_notice(", ".join(addresses), sender, body, f"broadcast:{delivery_id}:{digest}",
+                                                 record or staff.StaffSnapshot(()))
     for machine, reason in machine_failures.items():
         if machine != here or not reported_here:
             deliveries.extend(_machine_failure_deliveries(

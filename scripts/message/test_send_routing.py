@@ -1757,6 +1757,49 @@ class SendTests(SendFixture):
             delay.assert_not_called()
         self.assertEqual(errors.getvalue().splitlines().count("BROADCAST_NOTICE"), 2)
 
+    def test_stopped_broadcast_reports_both_failures_once_after_the_deadline(self) -> None:
+        self.outcome = send.RecipientNotReached("failed", "Cannot prepare the relay.")
+        reader = self.staff_rows["id-1"]
+        receipt = "broadcast:one:report"
+        path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        later = send.now() + timedelta(days=1)
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              redirect_stderr(io.StringIO())):
+            for name in ("first", "second"):
+                self.session(name, name)
+                options = local_options(["--to", f"session:{name}", "--from", "job", "--text", "Report.",
+                                         "--broadcast-notice", receipt])
+                self.assertEqual(send.send(options).outcome, "kept")
+            pending, = send.read_queue(path)
+            self.assertEqual(send.deliver_kept(send.PENDING_READER), send.EXIT["failed"])
+            self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(reader.id))))
+            with mock.patch.object(send, "now", return_value=later):
+                self.assertEqual(send.deliver_kept(send.PENDING_READER), 0)
+                self.assertFalse(send.read_queue(path))
+                _ = send.finish_broadcast_notice("session:first", "job", "Report.", receipt, staff.snapshot())
+                _ = send.recover_broadcast_notice(pending)
+                send.save_broadcast_failure("session:first", "job", "Report.", receipt)
+                self.assertFalse(send.read_queue(path))
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("session:first, session:second", notice["text"])
+        self.assertIn("Report.", notice["text"])
+
+    def test_broadcast_final_report_settles_a_claimed_notice_before_recovery(self) -> None:
+        reader = self.staff_rows["id-1"]
+        receipt = "broadcast:one:report"
+        path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(staff, "require_duty_holder", return_value=reader)):
+            send.save_broadcast_failure("session:first", "job", "Report.", receipt)
+            pending, = send.read_queue(path)
+            _ = send.finish_broadcast_notice("session:first, mac session:second", "job", "Report.", receipt, staff.snapshot())
+            self.assertFalse(send.read_queue(path))
+            with mock.patch.object(send, "now", return_value=send.now() + timedelta(days=1)):
+                _ = send.recover_broadcast_notice(pending)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("session:first, mac session:second", notice["text"])
+
     def test_known_native_session_without_staff_receives_the_retry_after_relay_preparation_fails(self) -> None:
         self.session("recipient", "Recipient")
         del self.staff_rows["recipient"]
