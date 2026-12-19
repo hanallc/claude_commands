@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import NamedTuple
 import unittest
 
-from scripts.lib.source_scan_test_support import module_nodes, parse_module, repository_scan
+from scripts.lib.source_scan_test_support import parse_module, repository_scan, selected_nodes
 
 
 class LaunchSite(NamedTuple):
@@ -78,11 +78,10 @@ ALLOWED_LAUNCHES = (
 
 
 def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
-    nodes = module_nodes(tree)
     calls: list[ast.Call] = []
     os_modules = {"os"}
     os_calls: dict[str, str] = {}
-    for node in nodes:
+    for node in selected_nodes(tree, {ast.Call, ast.Import, ast.ImportFrom}):
         if isinstance(node, ast.Call):
             calls.append(node)
         elif isinstance(node, ast.Import):
@@ -118,7 +117,7 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
             continue
 
         if parents is None:
-            parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
         scope: ast.AST = call
         while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scope = parents[scope]
