@@ -2614,7 +2614,7 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
             sys.executable, "-c",
             "import sys; sys.path.insert(0, sys.argv[3]); from scripts.test_times.module_cost import box_cost; box_cost()",
             str(suite_location.path), "--tree", str(repo), "--tests", "20", "--commands", "30",
-            "direct/test_verify_doc_checkout.py",
+            "direct/test_verify_doc_checkout.py", "direct/test_verify_step_routes.py", "direct/test_verify_step_list.py",
         ], cwd=repo, stdout=sys.stdout, stderr=sys.stderr, check=False)
         print("L643 AWS module_cost exit", result.returncode, flush=True)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():

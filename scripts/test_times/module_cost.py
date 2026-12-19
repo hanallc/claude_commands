@@ -36,7 +36,6 @@ from scripts.lib import build_folders, conf
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.terminal_cells import print_table, seconds
 from scripts.production.gate import CHECKOUT_TEST_RUNS, GateBoxParent, compile_bytecode, gate_suite_parent, test_module_environment
-from scripts.lib.python_startup.sitecustomize import L643_TIMER
 from scripts.test_times import task_cpu
 from scripts.test_times.measurement_gate import MeasurementBlocked, measurement_child, measurement_place
 
@@ -167,7 +166,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
             tests = [row for row in data["tests"] if row["kind"] == "test"] + data["fixtures"]
         _ = environment.pop("TEST_TIMES_OUT")
         with ((root / "trace.log").open("w+") as output,
-              trace_details(install_clock(root, environment)) if box else nullcontext()):
+              trace_details(module) if box else nullcontext()):
             _ = os.write(stage_updates, STAGE_START.pack(time.monotonic()))
             print(f"{module}: starting trace run", file=sys.stderr, flush=True)
             try:
@@ -500,40 +499,6 @@ def box_cost() -> None:
         raise SystemExit(main())
 
 
-# The fixture selects its environment before it launches verify.sh.
-RUNNER_TIMER = r"""
-def _l643_fixture():
-    import os, sys
-    if not sys.argv[0].endswith("module_run.py"):
-        return
-    from scripts.lib import helper_tree_test_support as helpers
-    original = helpers.verify_test_environment
-    def measured():
-        env = original()
-        env["L643_IMPORT_LOG"] = LOG_PATH
-        env["PYTHONPATH"] = CLOCK_DIR
-        runner = sys.modules["__main__"]
-        if hasattr(runner, "guardian_code") and "_install_clock" not in runner.guardian_code:
-            runner.guardian_code = CLOCK_CODE + runner.guardian_code
-        return env
-    helpers.verify_test_environment = measured
-_l643_fixture()
-"""
-
-
-def install_clock(root: Path, environment: dict[str, str]) -> Path:
-    log = root / "imports.log"
-    log.touch()
-    hook = root / "clock"
-    hook.mkdir()
-    environment["L643_IMPORT_LOG"] = str(log)
-    code = RUNNER_TIMER.replace("LOG_PATH", repr(str(log))).replace(
-        "CLOCK_DIR", repr(str(hook))).replace("CLOCK_CODE", repr(L643_TIMER))
-    _ = (hook / "sitecustomize.py").write_text(L643_TIMER + code)
-    environment["PYTHONPATH"] += os.pathsep + str(hook)
-    return log
-
-
 original_command_name = task_cpu.command_name
 
 def short_command(arguments: Sequence[str]) -> str:
@@ -551,10 +516,21 @@ def short_command(arguments: Sequence[str]) -> str:
 
 
 @contextmanager
-def trace_details(log: Path) -> Generator[None]:
-    """Use the same task stops as task_cpu. Keep each stage before the tracer combines its samples."""
+def trace_details(module: str) -> Generator[None]:
+    """Charge each task interval to the first verify command in its ancestry."""
     read_clock = task_cpu.schedstat_cpu_s
-    stages: list[tuple[int, str, float, int, bool]] = []
+    read_ids = task_cpu.task_ids
+    owners: dict[int, int] = {}
+    labels: dict[int, str] = {}
+    costs: dict[int, dict[str, float]] = {}
+    order: dict[int, list[str]] = {}
+
+    def ids(pid: int) -> tuple[int, int]:
+        group, parent = read_ids(pid)
+        source = parent if group == pid else group
+        owners[pid] = owners.get(source, 0)
+        labels[pid] = labels.get(source, "")
+        return group, parent
 
     def clock(pid: int) -> float:
         cpu = read_clock(pid)
@@ -565,51 +541,41 @@ def trace_details(log: Path) -> Generator[None]:
         del frame
         names = cast(dict[int, str], state["commands"])
         starts = cast(dict[int, float], state["stage_starts"])
-        if pid not in cast(set[int], state["left_out"]):
-            launched = pid in cast(set[int], state["exec_stages"]) and pid in cast(set[int], state["leaders"])
-            stages.append((pid, names[pid], cpu - starts.get(pid, 0.0), time.monotonic_ns(), launched))
+        owner = owners.get(pid, 0)
+        if owner and pid not in cast(set[int], state["left_out"]):
+            name = names[pid]
+            row = costs[owner]
+            row[name] = row.get(name, 0.0) + cpu - starts.get(pid, 0.0)
+        if state["event"] == 4:
+            args = cast(list[str], state["arguments"])
+            if args:
+                command = short_command(args)
+                if not owner and (command.endswith("verify.sh") or command.endswith("process_supervisor.py")):
+                    with suppress(OSError):
+                        for part in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                            if part.startswith(b"L643_TEST="):
+                                labels[pid] = part.decode(errors="replace").split(".")[-1]
+                    if command in ("bash verify.sh", "sh verify.sh", "verify.sh"):
+                        owners[pid] = owner = pid
+                        costs[pid] = {}
+                        order[pid] = []
+                if owner and command not in order[owner]:
+                    order[owner].append(command)
         return cpu
 
     name = task_cpu.command_name
+    task_cpu.task_ids = ids
     task_cpu.schedstat_cpu_s = clock
     task_cpu.command_name = short_command
     try:
         yield
     finally:
+        task_cpu.task_ids = read_ids
         task_cpu.schedstat_cpu_s = read_clock
         task_cpu.command_name = name
-    # Match the clock to the exec interval. A PID can run several Python programs.
-    events: dict[int, list[tuple[int, str, int]]] = {}
-    for line in log.read_text().splitlines():
-        key, stamp, ns, module = line.split(" ", 3)
-        events.setdefault(int(key), []).append((int(stamp), module, int(ns)))
-    totals: dict[str, float] = {}
-    counts: dict[str, int] = {}
-    covered: dict[str, int] = {}
-    imports: dict[str, dict[str, int]] = {}
-    for pid, program, cpu, end, launched in stages:
-        totals[program] = totals.get(program, 0.0) + cpu
-        if launched:
-            counts[program] = counts.get(program, 0) + 1
-        if pid not in events:
-            continue
-        remaining: list[tuple[int, str, int]] = []
-        for stamp, module, ns in events[pid]:
-            if stamp > end:
-                remaining.append((stamp, module, ns))
-            elif module == "[start]":
-                covered[program] = covered.get(program, 0) + 1
-            else:
-                own = imports.setdefault(program, {})
-                own[module] = own.get(module, 0) + ns
-        events[pid] = remaining
-    for program in sorted(totals, key=lambda name: -totals[name]):
-        if program.startswith("python") or program in imports or program in covered:
-            own = imports.get(program, {})
-            largest = sorted(own.items(), key=lambda pair: -pair[1])[:10]
-            print("L643split", json.dumps([program, counts.get(program, 0), covered.get(program, 0),
-                                          totals[program], sum(own.values()) / 1e9, largest]))
-    print("L643 unmatched", sum(map(len, events.values())))
+    for owner, row in costs.items():
+        print("L643run", json.dumps([module, labels.get(owner, ""), owner,
+                                    {key: round(value, 6) for key, value in row.items()}, order[owner]]))
 
 
 if __name__ == "__main__":
