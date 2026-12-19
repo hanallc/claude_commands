@@ -464,9 +464,10 @@ def git(repo: Path, *arguments: str, data: bytes | None = None) -> bytes:
                      if repo.is_relative_to(tree)), None)
     try:
         # Git children inherit the busy lock. Keep automatic maintenance synchronous.
+        # Wait for a short hold of another run on the same checkout (L2887).
         with build_folders.checked_git_child(
             repo, changed, COMMAND_LOCKS.get(), retained=retained,
-            git_changes=() if cloning or not changed else None,
+            git_changes=() if cloning or not changed else None, wait=True,
         ) as (child, descriptors):
             can_pin = child is not None and bool(changed) and arguments[0] not in {"clone", "init", "worktree", "--git-dir"}
             environment = ({**os.environ, **child.environment(), "GIT_WORK_TREE": str(child.work_tree)}

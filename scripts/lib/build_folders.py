@@ -883,15 +883,27 @@ def held_publication_descriptors() -> tuple[int, ...]:
     return () if hold is None else hold.descriptors
 
 
+_GIT_READ_COMMANDS = frozenset({
+    "cat-file", "check-ref-format", "for-each-ref", "log", "ls-files", "ls-remote", "ls-tree", "merge-base", "rev-parse",
+    "show",
+})
+_GIT_CONFIG_READS = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l"})
+
+
 def git_read_only(arguments: tuple[str, ...]) -> bool:
     """Recognize commands that only read Git state."""
-    if arguments[:2] == ("worktree", "list"):
+    if arguments[:2] in {("worktree", "list"), ("remote", "get-url")}:
         return True
     if arguments[:1] == ("--git-dir",):
         arguments = arguments[2:]
-    return bool(arguments) and (arguments[0] in {
-        "check-ref-format", "for-each-ref", "log", "ls-files", "ls-tree", "merge-base", "rev-parse",
-    } or arguments[0] == "config" and "--get" in arguments)
+    if not arguments:
+        return False
+    command, options = arguments[0], arguments[1:]
+    if command == "config":
+        return not _GIT_CONFIG_READS.isdisjoint(options)
+    if command == "hash-object":
+        return "-w" not in options
+    return command in _GIT_READ_COMMANDS
 
 
 def _joined_publication_hold(outer: PublicationHold, inner: PublicationHold) -> PublicationHold:
@@ -922,8 +934,8 @@ def child_publication_descriptors(paths: Iterable[Path], descriptors: Iterable[i
                                   repository: Path | None = None,
                                   retained: PublicationHold | None = None,
                                   git_changes: Iterable[Path] | None = None,
-                                  read_git: bool = False) -> Generator[tuple[int, ...]]:
-    """Hold the names until the child exits. Pass the holds to the child."""
+                                  read_git: bool = False, wait: bool = False) -> Generator[tuple[int, ...]]:
+    """Hold the names until the child exits. Pass the holds to the child; wait lets a short hold end first."""
     def git_checkout() -> git_files.Checkout | None:
         if repository is not None:
             with suppress(git_files.NotACheckout):
@@ -936,7 +948,7 @@ def child_publication_descriptors(paths: Iterable[Path], descriptors: Iterable[i
     reads = path_change_names(stores) if read_git else ()
     names = path_change_names(changes) if changes else ()
     with (borrow_publication_hold(retained),
-          hold_publication_names(names, shared=reads, extend=True) if names or reads else nullcontext()):
+          hold_publication_names(names, shared=reads, extend=True, wait=wait) if names or reads else nullcontext()):
         current = git_checkout()
         if (checkout != current or checkout is not None and current is not None
                 and (not os.path.samestat(checkout.git_dir_status, current.git_dir_status)
@@ -949,16 +961,17 @@ def child_publication_descriptors(paths: Iterable[Path], descriptors: Iterable[i
 def checked_git_child(repository: Path, paths: Iterable[Path], descriptors: Iterable[int] = (), *,
                       retained: PublicationHold | None = None,
                       git_changes: Iterable[Path] | None = None,
-                      read_git: bool = False) -> Generator[tuple[git_files.GitChildPaths | None, tuple[int, ...]]]:
+                      read_git: bool = False, wait: bool = False
+                      ) -> Generator[tuple[git_files.GitChildPaths | None, tuple[int, ...]]]:
     """Open the Git directories that the child will use."""
     try:
         checkout = git_files.locate(repository)
     except git_files.NotACheckout:
-        with child_publication_descriptors(paths, descriptors, retained=retained) as held:
+        with child_publication_descriptors(paths, descriptors, retained=retained, wait=wait) as held:
             yield None, held
         return
     with (child_publication_descriptors(paths, descriptors, repository=repository, retained=retained,
-                                        git_changes=git_changes, read_git=read_git) as held,
+                                        git_changes=git_changes, read_git=read_git, wait=wait) as held,
           git_files.hold_checkout(checkout.toplevel) as opened):
         if (not os.path.samestat(checkout.git_dir_status, os.fstat(opened.registration))
                 or not os.path.samestat(checkout.common_dir_status, os.fstat(opened.common))):
