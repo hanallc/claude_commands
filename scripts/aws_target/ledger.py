@@ -4632,9 +4632,6 @@ class _LaunchIndex:
     rows: _FirstLaunches
     counts: Mapping[str, int]
 
-    def booking_terms(self, booking: GateReservation) -> _GateLaunch:
-        return self.terms(booking, self.rows.get(booking.attempt))
-
     @staticmethod
     def terms(booking: GateReservation, launch: _GateLaunch | None) -> _GateLaunch:
         if launch is None:
@@ -6347,7 +6344,7 @@ class CostLedger:
                              ) -> GateReserved | GateCapReached | GateAttemptEnded:
         if _GateBookingHistory(self.directory).path.is_file():
             with self._gate_start_publication_locks('until available'):
-                reader = GateSpendingReader(self.directory)
+                reader = _gate_spending_cache.booking_reader(self.directory)
                 snapshot = reader.read_snapshot()
                 if (record := snapshot.start_record) is not None:
                     return self._reserve_start_record(reader, snapshot, record, settings_path, request)
@@ -6414,7 +6411,7 @@ class CostLedger:
             with ExitStack() as locks:
                 locks.enter_context(ledger_writer(self.directory))
                 locks.enter_context(self._gate_start_publication_locks('until available'))
-                reader = GateSpendingReader(self.directory)
+                reader = _gate_spending_cache.booking_reader(self.directory)
                 snapshot = reader.read_snapshot()
                 if (record := snapshot.start_record) is not None:
                     booking = self._launchable_gate(snapshot.evidence, attempt)
@@ -7632,7 +7629,11 @@ class _GateLaunchPricing:
             return
         launches = GateSpendingReader(path.parent)._read_launch_history()  # pyright: ignore[reportPrivateUsage]
         current = _spending_launch_index(launches)
-        if (any(current.booking_terms(booking) != self.index.booking_terms(booking) for booking in self.bookings)
+        attempts = [booking.attempt for booking in self.bookings]
+        before = self.index.rows.select(attempts)
+        after = current.rows.select(attempts)
+        if (any(current.terms(booking, after.get(booking.attempt)) != self.index.terms(booking, before.get(booking.attempt))
+                for booking in self.bookings)
                 or any(current.counts.get(day, 0) != self.index.counts.get(day, 0) for day in self.count_days)):
             raise SpendingInputsChanged('Cost files changed during the spending check')
 
@@ -7657,9 +7658,11 @@ class _GateStartInputs:
         bills = {reading.day: reading for reading in _billed_readings(readings, now)}
         days = sorted(bills)
         # Closed bookings use the launch day's S3 share. The bill rate can carry from another day.
+        closed = [booking for booking in bookings if days and isinstance(booking.state, GateTerminated)]
+        first = index.rows.select(booking.attempt for booking in closed)
         priced_days = {days[max(0, bisect_right(days, datetime.fromtimestamp(
-            index.booking_terms(booking).at, UTC).date().isoformat()) - 1)]
-            for booking in bookings if days and isinstance(booking.state, GateTerminated)}
+            index.terms(booking, first.get(booking.attempt)).at, UTC).date().isoformat()) - 1)]
+            for booking in closed}
         count_days = tuple(day for day in sorted(priced_days) if sum((row.usd for row in _gate_s3_usage(bills[day])), Decimal(0)))
         version = launches.version if isinstance(launches, _SpendingFileRead) else launches
         return replace(self, launch_pricing=_GateLaunchPricing(version, index, tuple(bookings), count_days))
@@ -8823,6 +8826,16 @@ class _GateSpendingCache(local):
         self.versions: dict[Path, _CachedGateJournal] = {}
         self.report_versions: dict[Path, _CachedGateJournal] = {}
 
+        self._booking_readers: dict[Path, GateSpendingReader] = {}
+
+    def booking_reader(self, directory: Path) -> GateSpendingReader:
+        """Reuse validated closed prices between reservation and launch on this thread."""
+        path = directory.absolute()
+        if path not in self._booking_readers:
+            self._booking_readers.clear()
+            self._booking_readers[path] = GateSpendingReader(path)
+        return self._booking_readers[path]
+
     def spending_rows(self, history: _GateBookingHistory, record: _GateStartRecord, ledger_version: _SpendingFileVersion,
                       shared: dict[str, object] | None, settings: SpendingSettings, now: int,
                       readings: Sequence[ChargeRead], active: set[str]) -> tuple[LedgerEvidence, tuple[_GateStartBooking, ...]]:
@@ -9059,7 +9072,12 @@ class GateSpendingReader:
                     yield at, row
             return
         if isinstance(saved, _SpendingFileRead):
-            yield from reversed(saved.value.window(since, through))
+            records = saved.value.records
+            found = records.store.rows(
+                "SELECT at, position FROM {rows} WHERE at >= :since AND at <= :through AND result = 'launched' "
+                + "ORDER BY position", {'since': since, 'through': through})
+            samples = records.rows_at(cast(int, row[1]) for row in found)
+            yield from reversed(list(zip((cast(float, row[0]) for row in found), samples, strict=True)))
 
     def _read_launch_history(
         self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False, publish_index: bool = False,

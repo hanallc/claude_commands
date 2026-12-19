@@ -182,7 +182,7 @@ class ListPageFirefoxTests(ListPageFixture):
             {studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_linked_response_stays_open_until_the_undo_toast_shows(self) -> None:
+    def test_linked_response_returns_at_undo_and_hides_again_if_too_late(self) -> None:
         from scripts.review_links.test_page_frame import window_probe_results
 
         page, card = self.linked_response_documents()
@@ -204,28 +204,46 @@ class ListPageFirefoxTests(ListPageFixture):
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,form=frame.contentDocument.querySelector('[data-review-form]');
   const words='Can I use it on a phone?';
-  let releaseHold;
-  view.fetch=url=>String(url).endsWith('/undo') ? Promise.resolve(view.Response.json({outcome:'undone'})) :
-   new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
+  let releaseHold,replyUndo,finishSend;
+  view.fetch=(url,options)=>{
+   if(String(url).endsWith('/undo')) return new Promise(resolve=>{replyUndo=resolve;});
+   if(options?.method!=='POST') return new Promise(resolve=>{finishSend=resolve;});
+   return new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}}));});
+  };
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
-  check(dialog.open && !frame.hidden && !toast(),'The List dialog stays open until the hold response.');
+  check(!dialog.open && frame.hidden && !toast(),'The List dialog closes before the hold response.');
   releaseHold();
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   check(!dialog.open && frame.hidden && toast().querySelector('span').textContent==='Sent to sdlc.',
    'The List dialog closes when the toast names the owner.');
   toast().querySelector('button').click();
+  check(replyUndo && dialog.open && !frame.hidden && frame.hasAttribute('data-saving') &&
+   form.getClientRects().length && form.elements.feedback.value===words,'Undo must show the dialog before the reply.');
+  if(LATE){
+   replyUndo(view.Response.json({outcome:'already sent'},{status:409}));
+   await until(()=>finishSend,'The card did not request the result.');
+   check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result\u2026',
+    'A late Undo must hide the dialog and show the reason.');
+   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true}));
+   await until(()=>!frame.hasAttribute('data-saving'),'The card stayed busy after the result.');
+   return;
+  }
+  replyUndo(view.Response.json({outcome:'undone'}));
   await until(()=>dialog.open && !frame.hasAttribute('data-saving'),'Undo did not reopen the Response.');
   check(!frame.hidden && form.elements.feedback.value===words,'Undo returns the same Response and words.');
  }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+ finally{await fetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 })();
 </script>'''
-        page = page.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+        for late in (False, True):
+            with self.subTest(late=late):
+                script = probe.replace(b"LATE", json.dumps(late).encode())
+                markup = page.replace(b"</body>", script + b"</body>", 1)
+                self.assertEqual(window_probe_results(
+                    {list_page.PAGE_PATH: markup, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_closes_after_got_it_with_whitespace(self) -> None:
@@ -725,12 +743,12 @@ async function inspect(){
    };
   }
   const fetchCard=cardWin.fetch.bind(cardWin);
-  let undoRequests=0,sendReads=0;
+  let undoRequests=0,sendReads=0,releaseUndo;
   const hold='/send-hold/'+'a'.repeat(24);
   cardWin.fetch=async(url,options)=>{
    if(url===hold+'/undo'){
     undoRequests++;
-    return cardWin.Response.json({outcome:'undone'});
+    return new Promise(resolve=>{releaseUndo=()=>resolve(cardWin.Response.json({outcome:'undone'}));});
    }
    if(url===hold){
     sendReads++;
@@ -752,13 +770,21 @@ async function inspect(){
   const other=await readCard(link('sdlc/C2'));
   check(dialog.open && other.querySelector('[data-state="Done"]') && sendingFrame.hidden,
    'A second card opens while the send waits.');
-  close.click();
   toast().querySelector('button').click();
+  const offer=dialog.querySelector('[data-list-card-undo] button');
+  check(releaseUndo && offer?.textContent==='Open it' && offer.getClientRects().length && sendingFrame.hidden,
+   'Undo offers the first card while the other card remains open.');
+  offer?.click();
+  check(!sendingFrame.hidden && close.disabled && formInCard().elements.feedback.value===words,
+   'Open it shows the draft before the Undo reply.');
+  releaseUndo();
   await changed(dialog,()=>dialog.open && !close.disabled,'Undo reopens the card');
   check(undoRequests===1 && sendReads===0 && status()==='Undone. Edit and send again.' &&
    formInCard().elements.feedback.value===words && card.activeElement===formInCard().elements.feedback,
    'Undo restores the card and focuses its draft.');
   submit('feedback');
+  check(dialog.open && !other.defaultView.frameElement.hidden,'The second card returns after Send.');
+  close.click();
   await changed(document.body,()=>toast()?.querySelector('button'),'the next Review Undo toast shows');
   toast().getAnimations()[0].finish();
   await changed(dialog,()=>dialog.open && !close.disabled,'the refusal reopens the card');

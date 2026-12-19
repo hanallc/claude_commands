@@ -76,7 +76,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
@@ -395,22 +395,96 @@ def type_check_groups(repo: Path, type_dirs: Sequence[str]) -> list[TypeCheckGro
     return [TypeCheckGroup(folder, tuple(directories)) for folder, directories in sorted(groups.items())]
 
 
+def whole_machine_type_budget_mib() -> float:
+    """Read available memory before the first job. With no reading, run one group alone."""
+    try:
+        with Path("/proc/meminfo").open(encoding="ascii") as source:
+            for line in source:
+                match line.split():
+                    case ["MemAvailable:", value, "kB"] if value.isdecimal():
+                        return int(value) / 1024
+                    case _:
+                        continue
+    except OSError:
+        pass
+    return 0.0
+
+
+def type_group_order(repo: Path, groups: Mapping[str, TypeCheckGroup], timings: Mapping[str, float]) -> list[str]:
+    """Start longer checks first. Order groups without times by Python source size."""
+    suite, _ = gate_record.TYPE_CHECK_JOB
+
+    def priority(module: str) -> tuple[bool, float]:
+        key = f"{suite}/{module}"
+        if key in timings:
+            return False, -timings[key]
+        size = 0
+        for name in groups[module].directories:
+            path = repo / name
+            try:
+                size += sum(file.stat().st_size for file in path.rglob("*.py")) if path.is_dir() else path.stat().st_size
+            except OSError:
+                continue
+        return True, -size
+
+    return sorted(groups, key=priority)
+
+
 @dataclass(frozen=True)
 class TypeCheckReservations:
     whole_mib: float
     groups_mib: Mapping[str, float]
 
     def admits(self, request: GateJobRequest, running: Sequence[RunningGateJob]) -> bool:
+        if not running or not self.groups_mib:
+            return True
+        if request.kind is not GateJobKind.TYPE_CHECK and not any(job.kind is GateJobKind.TYPE_CHECK for job in running):
+            return True
+
+        def reservation(job: RunningGateJob | GateJobRequest) -> float:
+            if job.kind is GateJobKind.TYPE_CHECK:
+                return self.groups_mib[job.module]
+            return UNRECORDED_MODULE_RESERVATION_MIB
+
+        reserved = sum(max(job.peak_memory_mib, reservation(job)) for job in running)
+        return reserved + reservation(request) <= self.whole_mib
+
+    def next_index(self, pending: deque[GateJobRequest], running: Sequence[RunningGateJob]) -> int | None:
+        """Start the longest group that fits, then consider the first test."""
+        for index, job in enumerate(pending):
+            if self.admits(job, running):
+                return index
+            if job.kind is not GateJobKind.TYPE_CHECK:
+                break
+        return None
+
+
+class TypeOnlyReservations(TypeCheckReservations):
+    """Limit type groups only. The shared memory governor controls test admission."""
+
+    @override
+    def admits(self, request: GateJobRequest, running: Sequence[RunningGateJob]) -> bool:
         if request.kind is not GateJobKind.TYPE_CHECK:
             return True
         active = [self.groups_mib[job.module] for job in running if job.kind is GateJobKind.TYPE_CHECK]
         return not active or sum(active) + self.groups_mib[request.module] <= self.whole_mib
 
+    @override
     def next_index(self, pending: deque[GateJobRequest], running: Sequence[RunningGateJob]) -> int | None:
         """Let tests start while the next type group waits for memory."""
         if self.admits(pending[0], running):
             return 0
         return next((index for index, job in enumerate(pending) if job.kind is not GateJobKind.TYPE_CHECK), None)
+
+
+def type_admission(machine: SharedMachine | HoldExemptNamedModuleMachine | ParentGateAssignment | WholeMachine,
+                   queue_mib: float, groups_mib: Mapping[str, float]) -> TypeCheckReservations:
+    if not isinstance(machine, WholeMachine):
+        return TypeOnlyReservations(queue_mib, groups_mib)
+    if not isinstance(machine.module_memory_stop, BoxModuleMemoryStop):
+        # Without module samples, only the first group can start.
+        return TypeOnlyReservations(0.0, groups_mib)
+    return TypeCheckReservations(whole_machine_type_budget_mib() if groups_mib else 0.0, groups_mib)
 
 
 @dataclass(frozen=True)
@@ -2661,8 +2735,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     types_key = " ".join(type_dirs)
     module_peaks_path = state_directory / "module_peak_mib.json"
     module_peaks = read_measures(module_peaks_path) if shared else {}
-    type_reservation_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if type_dirs else 0.0
-    type_reservations = TypeCheckReservations(type_reservation_mib, {
+    queue_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if shared and type_dirs else 0.0
+    type_reservations = type_admission(machine, queue_mib, {
         module: type_check_reservation_mib(type_heap_mib, types_peaks.get(group.types_key, 0.0))
         for module, group in type_groups.items()})
     recorded_peaks = RecordedJobPeaks(module_peaks.copy(), type_reservations)
@@ -2803,8 +2877,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         types_python = typecheck_python() if type_dirs else ""
         types_suite, types_module = gate_record.TYPE_CHECK_JOB
         if isinstance(types_python, Path):
+            # Shared gates keep folder order for groups without times.
+            ordered_groups = (sorted(type_groups, key=lambda name: -timings.get(f"{types_suite}/{name}", 0.0))
+                              if shared else type_group_order(repo, type_groups, timings))
             pending.extendleft(GateJobRequest(types_suite, repo / "scripts" / types_suite / module,
-                                             module, GateJobKind.TYPE_CHECK) for module in reversed(type_groups))
+                                             module, GateJobKind.TYPE_CHECK) for module in reversed(ordered_groups))
             if not type_groups:
                 result = GateJobResult(types_suite, types_module, 0, 0.0, "No Python files in the type directories",
                                        kind=GateJobKind.TYPE_CHECK, times=gate_record.TimingNotApplicable())
@@ -2876,6 +2953,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         whole = isinstance(requests[(job.kind, job.suite, job.module)].tests, WholeModule)
                         if not job.killed_for and whole:
                             cpu_measures[cpu_key] = result.cpu_seconds
+                            if job.kind is GateJobKind.TYPE_CHECK and not result.returncode:
+                                timings[cpu_key] = result.seconds
                         if not job.killed_for and whole and job.peak_memory_mib:
                             if job.kind is GateJobKind.TYPE_CHECK:
                                 types_peaks[type_groups[job.module].types_key] = job.peak_memory_mib
@@ -4531,8 +4610,6 @@ class NightlyUnitDiagnostic:
 
 
 AWS_GATE_REPO_ROOT = Path("/var/lib/gate-trial/repo")
-QUEUED_TYPE_RECHECK = ("Commit locally, then run `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run "
-                       "--repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.")
 
 
 def _nightly_diagnostic_line(line: str, limit: int) -> str:
@@ -4547,7 +4624,7 @@ def _nightly_type_recheck(diagnostics: Sequence[NightlyUnitDiagnostic], limit: i
     arguments = shlex.join("./" + path if path.startswith("-") else path for path in files)
     listed = _nightly_diagnostic_line(arguments, limit)
     if listed != arguments:
-        return f"Files include {listed}\n{QUEUED_TYPE_RECHECK}"
+        return f"Files include {listed}\nRun `basedpyright` on these files to see every diagnostic."
     return f"Run `basedpyright {listed}` to see every diagnostic in these files."
 
 
@@ -4599,7 +4676,7 @@ def _notify_nightly_type_authors(repo: Path, tip: str, notice_id: str, type_fail
         try:
             limit = conf.read("gate").whole("nightly.type_line_bytes")
         except conf.Unusable as error:
-            diagnostics_text = f"{error}\n{QUEUED_TYPE_RECHECK}"
+            diagnostics_text = str(error)
         else:
             diagnostics_text = _nightly_diagnostic_excerpt(lines, limit) + "\n" + _nightly_type_recheck(items, limit)
         try:
