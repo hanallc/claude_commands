@@ -1771,6 +1771,9 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                 _ = survivors.setdefault(pid, "exited before reap")
             commands = "\n".join(f"{pid}: {command}" for pid, command in sorted(survivors.items()))
             self.fail(f"processes outlived the test:\n{commands}")
+        # sweep_after_step writes this stamp folder before it starts the real floor sweep.
+        if runtime := self.environment.get("XDG_RUNTIME_DIR"):
+            self.assertFalse((Path(runtime) / "lint-sweep").exists(), "a lint step started the real floor sweep")
 
     def start_routing(self, reason: str = "busy", *, pause_retry: bool = False,
                       step_sleep: bool = False, once: Path | None = None,
