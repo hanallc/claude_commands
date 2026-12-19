@@ -5585,6 +5585,14 @@ class ShellTests(unittest.TestCase):
                    + r"12\.0 GiB free; reason: admission refresh; /build:page shows the detail\n$")
         self.assertRegex(text, pattern)
 
+    def test_wait_line_first_words_name_a_closed_lane_and_not_memory(self) -> None:
+        lane = admission_records.RunLimitWait(0, 0, "claude_commands", "natedev")
+        peak = admission_records.ExpectedPeak(4_200_000_000, "shape", 2, admission_records.ShapeLargest(
+            2, admission_records.NoFloor(), admission_records.NoHeadroom(), admission_records.UnderBudget()))
+        text = self.formatted(peak, available=21 * GIB, reason=lane, position=1)
+        self.assertRegex(text, r"^waiting for the claude_commands lane on natedev \(0\) since \d\d:\d\d \S+: this build is the queue head; ")
+        self.assertNotIn("memory", text)
+
     def test_shell_accepts_shape_source(self) -> None:
         def source(reply: wire.Reply) -> wire.Reply:
             return replace(reply, source="shape") if isinstance(reply, wire.LaunchAdmitted) else reply

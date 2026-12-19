@@ -2278,9 +2278,10 @@ class WaitOutput:
         self.last_reasons, self.last_position = reported_reasons, reply.position
         if first:
             arrival = CLOCK.now() if since is None else since
-            prefix = "waiting for memory since " + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z")
+            prefix = (f"waiting for {records.wait_subject(snapshot)} since "
+                      + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z"))
         else:
-            prefix = f"still waiting for memory ({int(CLOCK.monotonic() - self.started) // 60} min)"
+            prefix = f"still waiting for {records.wait_subject(snapshot)} ({int(CLOCK.monotonic() - self.started) // 60} min)"
         place = ("this build is the queue head" if reply.position == 1 else
                  f"place {reply.position} in line" if reply.position > 1 else "")
         subject = " ".join(name for value in (snapshot.repo, snapshot.step)
