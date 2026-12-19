@@ -783,6 +783,11 @@ For a public clone, the result records the start and end of each source step tha
 The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
 The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
 Each pair uses the suffixes `_started_at` and `_finished_at`.
+The guest uploads the final log first so it can report a log upload error in the result.
+Only the final log footer contains `Cloud gate: uploading` before the UTC timestamp.
+If the listing misses the result, the worker requests it as soon as it reads that footer.
+If the result is still absent, the normal poll continues.
+During a run, the worker can download a changed log and a listed result in parallel.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.

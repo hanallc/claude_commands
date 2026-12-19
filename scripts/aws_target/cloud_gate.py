@@ -2548,8 +2548,34 @@ class GateWorker:
                     except subprocess.TimeoutExpired:
                         pass
                 return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
-            if result_key in etags and self.download(bucket, result_key, folder / RESULT_FILE):
-                received_at = self.clock()
+            final_log = False
+            if (not expired and result_key not in etags and log_changed
+                    and self.download(bucket, log_key, folder / 'gate.log')):
+                poll.downloaded_log_etag = log_etag
+                log = (folder / 'gate.log').read_text()
+                final_log = not paired and '\nCloud gate: uploading\n\nUTC: ' in log
+                self.publish_log(folder)
+                if (not poll.interruption_code and not paired
+                        and (notice_code := spot_notice_code(log))):
+                    # AWS ends the box in two minutes, so the next box starts now.
+                    stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
+                if limit and poll.test_deadline is None and 'Runner: ' in log:
+                    poll.test_deadline = time.monotonic() + limit
+                    # The guest needs time to stop its tests and upload the final log and result.
+                    poll.result_deadline = poll.test_deadline + result_margin_s
+                    poll.next_instance_check = min(poll.next_instance_check, poll.test_deadline)
+            # The final log can arrive between the list and the result PUT.
+            # Read the result immediately in that case. A missing key leaves the normal poll active.
+            received_at = None
+            log_read = None
+            if result_key in etags or final_log:
+                with ExitStack() as reads:
+                    if log_changed and poll.downloaded_log_etag and not final_log and not stop_reason:
+                        pool = reads.enter_context(ThreadPoolExecutor(max_workers=1))
+                        log_read = pool.submit(self.download, bucket, log_key, folder / 'gate.log')
+                    if self.download(bucket, result_key, folder / RESULT_FILE):
+                        received_at = self.clock()
+            if received_at is not None:
                 try:
                     result = read(folder / RESULT_FILE)
                     validate_result(result, request, instance=instance)
@@ -2558,10 +2584,16 @@ class GateWorker:
                 except (ValueError, KeyError, TypeError) as error:
                     raise GateMachineLost(str(error)) from error
                 guest_error = not paired and result.get('verdict') == 'error'
+
+                def read_final_log() -> bool:
+                    if log_read is not None:
+                        return log_read.result()
+                    return final_log or self.download(bucket, log_key, folder / 'gate.log')
+
                 if guest_error:
                     with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
-                        _ = self.download(bucket, log_key, folder / 'gate.log')
-                elif not self.download(bucket, log_key, folder / 'gate.log'):
+                        _ = read_final_log()
+                elif not read_final_log():
                     raise GateMachineLost('The final log is absent')
                 if paired:
                     if any(sample['instance_type'] != arguments['InstanceType']
@@ -2582,25 +2614,13 @@ class GateWorker:
                 if not guest_error:
                     self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                        gate_s=float(str(result['gate_s'])))
-                    self.publish_log(folder)
+                    if not final_log:
+                        self.publish_log(folder)
                 if limit > 0 and result.get('history_limit_stopped') is True:
                     record_history_limit_stop(request, launch)
                 elif not paired and ledger.mapping(result['gate']).get('time_limit_report'):
                     record_lifetime_stop(request, 'box stopped with a final result')
                 return poll.completed()
-            if (not expired and result_key not in etags and log_changed
-                    and self.download(bucket, log_key, folder / 'gate.log')):
-                poll.downloaded_log_etag = log_etag
-                self.publish_log(folder)
-                if (not poll.interruption_code and not paired
-                        and (notice_code := spot_notice_code((folder / 'gate.log').read_text()))):
-                    # AWS ends the box in two minutes, so the next box starts now.
-                    stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
-                if limit and poll.test_deadline is None and 'Runner: ' in (folder / 'gate.log').read_text():
-                    poll.test_deadline = time.monotonic() + limit
-                    # The guest needs time to stop its tests and upload the final log and result.
-                    poll.result_deadline = poll.test_deadline + result_margin_s
-                    poll.next_instance_check = min(poll.next_instance_check, poll.test_deadline)
             poll.s3_outage.reset()
         except subprocess.TimeoutExpired as error:
             # Time when S3 cannot be read is not silence from the box.

@@ -1728,7 +1728,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             connection.execute("""INSERT INTO gate_runs
                 (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
                 VALUES ('normal', '2026-01-01', 'gate', 32, 32, 0, 0, 'full', 1, 1)""").close()
-        for arrival in ('before-poll', 'at-stop', 'at-stop-log-timeout', 'ec2-timeout', 'at-deadline',
+        for arrival in ('before-poll', 'during-final-log', 'both-changed', 'at-stop', 'at-stop-log-timeout', 'ec2-timeout', 'at-deadline',
                         'ec2-outage-limit', 'boot-and-result', 'box-lifetime', 'rounded-lifetime', 'box-time-limit'):
             with self.subTest(arrival=arrival):
                 _ = journal.write_bytes(startup_history)
@@ -1752,10 +1752,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 if arrival == 'ec2-outage-limit':
                     fake.describe_errors = [AwsUnavailable('Could not connect to the endpoint')]
                 pauses: list[float] = []
+                downloads = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
 
                 def result_arrives(seconds: float) -> None:
                     self.advance(seconds)
                     pauses.append(seconds)
+                    if arrival in ('during-final-log', 'both-changed'):
+                        fake.log += '\nCloud gate: uploading\n\nUTC: 2026-01-15T01:00:03Z\n'
+                        fake.has_result = arrival == 'both-changed'
                     if arrival in ('before-poll', 'ec2-timeout', 'ec2-outage-limit', 'boot-and-result'):
                         fake.has_result = True
                     if box_stopped:
@@ -1778,8 +1782,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                             and arguments[arguments.index('--key') + 1].endswith('/gate.log')
                             and not (folder / cloud_gate.RESULT_FILE).exists()):
                         raise subprocess.TimeoutExpired('aws s3api get-object', 1)
+                    if pauses and arrival == 'both-changed' and 'get-object' in arguments:
+                        _ = downloads.wait()
                     reply = fake(arguments, **options)
-                    if pauses and not fake.terminated and 'describe-instances' in arguments:
+                    if pauses and arrival == 'during-final-log' and 'get-object' in arguments:
+                        fake.has_result = True
+                    if pauses and arrival != 'during-final-log' and not fake.terminated and 'describe-instances' in arguments:
                         fake.has_result = True
                     if arrival == 'at-deadline' and fake.has_result and 'list-objects-v2' in arguments:
                         self.now = float(ledger.instant(request, 'expires'))
@@ -1801,6 +1809,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                       mock.patch.object(limit_stops, 'record') as stop):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(pauses, [poll_s])
+                if arrival in ('during-final-log', 'both-changed'):
+                    keys = [Path(command[command.index('--key') + 1]).name for command in fake.commands if 'get-object' in command]
+                    self.assertCountEqual(keys, ['gate.log', 'gate.log', 'result.json'])
+                    self.assertEqual((folder / 'gate.log').read_text(), fake.log)
                 self.assertFalse(fake.describe_errors)
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands), 2)
                 self.assertTrue(fake.terminated)

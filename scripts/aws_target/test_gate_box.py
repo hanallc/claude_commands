@@ -1307,6 +1307,7 @@ esac
                     self.assertIn('box_start cpu_work_load_before=', final_log)
                     self.assertIn('box_start cpu_work_load_after=', final_log)
                     self.assertIn('box_end cpu_ticks=', final_log)
+                    self.assertIn('\nCloud gate: uploading\n\nUTC: ', final_log)
                     self.assertIn('box_end swap_total_kib=', final_log)
                 if image_tools:
                     self.assertNotIn('nix', trace)
