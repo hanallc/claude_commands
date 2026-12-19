@@ -4522,6 +4522,29 @@ class SendTests(SendFixture):
             self.assertEqual([call.args[0] for call in release.call_args_list], ["next", "first"])
         self.assertFalse(first.exists())
 
+    def test_worker_takes_a_replacement_before_the_stat_retry_deadline(self) -> None:
+        folder = review_hold.release_inbox()
+        request = folder / "request.json"
+        write_text_atomic(request, '["deliver-kept", "old"]')
+        deferred: dict[Path, send.DeferredRelease] = {}
+        stat = Path.stat
+
+        def deny_request(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == request:
+                raise PermissionError("stat denied")
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(time, "monotonic", return_value=1.0), mock.patch.object(send, "release_kept") as release:
+            with mock.patch.object(Path, "stat", new=deny_request), redirect_stderr(io.StringIO()):
+                self.assertEqual(send.drain_release_requests(folder, deferred=deferred), set())
+            self.assertIsNone(deferred[request].version)
+            self.assertGreater(deferred[request].deadline, time.monotonic())
+            write_text_atomic(request, '["deliver-kept", "new"]')
+            self.assertEqual(send.drain_release_requests(folder, deferred=deferred), {"new"})
+            release.assert_called_once_with("new", None, ready=True)
+        self.assertNotIn(request, deferred)
+        self.assertFalse(request.exists())
+
     def test_worker_logs_a_queue_scan_error(self) -> None:
         path = send.queue_path("staff:recipient")
         path.parent.mkdir(parents=True, exist_ok=True)

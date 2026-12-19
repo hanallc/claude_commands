@@ -3905,8 +3905,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertTrue(send.once_accepted("detached-run:before-done"))
         self.assertNotIn("delivery", detached_run_record.read_detached_record(path))
         self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(row.id))), [])
-        results = [text for target, text in self.notices if target == options.to and "Detached run: before-done\n" in text]
-        self.assertEqual(results, [options.text])
+        results = [(target, text) for target, text in self.notices if "Detached run: before-done\n" in text]
+        self.assertEqual(results, [(options.to, options.text)])
         self.assertIn("Detached run: before-done\n", options.text or "")
         self.assertIn("Result: FAIL (exit 23)", options.text or "")
 

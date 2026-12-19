@@ -13526,14 +13526,14 @@ def release_requests(folder: Path, failed: dict[Path, tuple[int, int]] | None,
                      deferred: dict[Path, DeferredRelease] | None = None
                      ) -> Generator[tuple[Path, tuple[int, int] | OSError]]:
     for path in folder.glob("*.json"):
-        prior = deferred.get(path) if deferred else None
-        if prior is not None and prior.version is None and prior.deadline > time.monotonic():
-            continue
         try:
             info = path.stat()
         except FileNotFoundError:
             continue
         except OSError as error:
+            prior = deferred.get(path) if deferred else None
+            if prior is not None and prior.deadline > time.monotonic():
+                continue
             yield path, error
             continue
         version = info.st_mtime_ns, info.st_ino
