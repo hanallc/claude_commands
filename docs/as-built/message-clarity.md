@@ -415,6 +415,9 @@ The sender removes the identity file when the relay exits and retains the name.
 
 A native session or registered socket selects one conversation from the routing registry.
 A staff name or `staff:<id>` selects a staff member.
+For an ambiguous name, `send.py` exits with code 2. It sends and saves no message.
+For each matching staff row, it shows the path and `--to staff:<id>`.
+If the sender cannot read the staff file, it keeps the ordinary message for recovery.
 The sender uses the same owner check as the unit report.
 A reply goes first to the verified live relay.
 If the relay socket is unavailable, the sender checks the current staff session for the saved name.

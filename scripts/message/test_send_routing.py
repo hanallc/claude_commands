@@ -3337,10 +3337,10 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertIn("Run complete.", notice["text"])
         self.assertIn("director did not accept", notice["text"])
 
-    def test_ambiguous_program_target_saves_the_body_for_a_reader(self) -> None:
-        options = send.parse(["--here", "--to", "ambiguous", "--from", "job", "--text", "Read this."])
+    def test_program_lookup_failure_saves_the_body_for_a_reader(self) -> None:
+        options = send.parse(["--here", "--to", "report", "--from", "job", "--text", "Read this."])
         with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": ""}),
-              mock.patch.object(send, "resolve_staff_recipient", return_value=send.RecipientLookupFailed("ambiguous")),
+              mock.patch.object(send, "resolve_staff_recipient", return_value=send.RecipientLookupFailed("lookup unavailable", temporary=True)),
               mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent),
               mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
             self.assertEqual(send.send(options).outcome, "kept")
@@ -3917,7 +3917,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                       redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()),
                       mock.patch.object(review_hold, "start_kept_delivery")):
                     result = self.deliver("test2", "Keep this message in the sender's unit.")
-                self.assertEqual(result.outcome, "kept", result.detail)
+                self.assertEqual(result.outcome, "refused", result.detail)
                 self.assertIn("ambiguous staff row for 'test2'", errors.getvalue())
                 for candidate, candidate_unit in zip(foreign, ("panes", "report")):
                     self.assertIn(f"builds/{candidate_unit}/test2", errors.getvalue())

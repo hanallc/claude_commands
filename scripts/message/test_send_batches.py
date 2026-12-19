@@ -1337,30 +1337,62 @@ class SendTests(SendFixture):
                 enqueue.assert_not_called()
         self.assertEqual(self.relayed, [])
 
-    def test_refused_staff_targets_keep_only_reader_notices(self) -> None:
-        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
+    def test_ambiguous_staff_name_refuses_without_a_reader_notice(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.MESSAGE_OWNER_NOTICES)
+        self.staff_rows = {holder.id: holder}
+        for name in ("builds", "hana"):
+            parent = staff.StaffRow(staff.StaffId(name), "showrunner", name, staff.StaffRoot(),
+                                    current_session=staff.StaffId(name))
+            self.staff_rows[name] = parent
+            identity = staff.StaffId(f"{name}-fixed")
+            self.staff_rows[identity] = staff.StaffRow(
+                identity, "unit", "research", staff.ReportsTo(parent.id),
+                current_session=staff.StaffId(f"{name}-current"), unit_type=staff.UnitDetails("direct"))
+        with (redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+              mock.patch.object(review_hold, "request_kept_delivery") as wake):
+            code = send.main(["--to", "research", "--from", "brain", "--text", "Read the report."])
+        self.assertEqual(code, 2, output.getvalue())
+        self.assertTrue(output.getvalue().startswith("REFUSED:"), output.getvalue())
+        for name in ("builds", "hana"):
+            self.assertIn(f"{name}/research (--to staff:{name}-fixed", output.getvalue())
+        self.assertNotIn(str(holder.id), output.getvalue())
+        self.assertEqual(self.relayed, [])
+        wake.assert_not_called()
+        for folder in ("queue", "undelivered-messages"):
+            self.assertEqual(list((send.STATE / folder).glob("*.jsonl")), [])
+
+    def test_only_an_unreadable_snapshot_keeps_the_same_staff_request(self) -> None:
         parent = staff.StaffRow(staff.StaffId("runner"), "showrunner", "builds", staff.StaffRoot(),
                                 current_session=staff.StaffId("runner"))
-        rows = [parent, *(staff.StaffRow(staff.StaffId(identity), "unit", "resources", staff.ReportsTo(parent.id),
-                                        current_session=staff.StaffId(identity), unit_type=staff.UnitDetails("direct")) for identity in ("one", "two"))]
+        self.staff_rows[parent.id] = parent
+        for identity in ("one", "two"):
+            self.staff_rows[identity] = staff.StaffRow(
+                staff.StaffId(identity), "unit", "research", staff.ReportsTo(parent.id),
+                current_session=staff.StaffId(identity), unit_type=staff.UnitDetails("direct"))
+        options = local_options(["--to", "builds/research", "--from", "brain", "--text", "Read the report."])
+        with (mock.patch.object(review_hold, "request_kept_delivery") as wake, redirect_stderr(io.StringIO())):
+            with mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("cannot read staff")):
+                self.assertEqual(send.send(options).outcome, "kept")
+            pending = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+            entry, = send.read_queue(pending)
+            self.assertEqual((entry["summary"], entry["text"]), ("builds/research", "Read the report."))
+            self.assertEqual(send.send(options).outcome, "refused")
+            wake.assert_called_once_with(send.PENDING_READER)
+            self.assertEqual(send.read_queue(pending), [entry])
+
+    def test_retired_staff_targets_keep_only_reader_notices(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         retired = staff.StaffRow(staff.StaffId("producer-fixed"), "producer", "planner", staff.StaffRoot(),
                                  current_session=staff.StaffId("producer-current"),
                                  unknown_fields={staff.LEGACY_PRODUCER_MARK: "claude:sonnet:high"})
         self.session(retired.current_session, retired.name)
-        self.staff_rows = {row.id: row for row in (*rows, retired)}
-        cases = (
-            (("resources", "builds/resources"), "ambiguous staff row for {target!r}"),
-            ((retired.id, f"staff:{retired.id}", retired.name, f"session:{retired.current_session}"),
-             "{target}: planner is a retired producer"),
-        )
-        for targets, reason in cases:
-            for target in targets:
-                with self.subTest(target=target):
-                    errors = io.StringIO()
-                    with redirect_stderr(errors):
-                        result = send.send(local_options(["--to", target, "--text", "hello"]))
-                    self.assertEqual(result.outcome, "kept", result.detail)
-                    self.assertIn(reason.format(target=target), errors.getvalue())
+        self.staff_rows = {retired.id: retired}
+        targets = (retired.id, f"staff:{retired.id}", retired.name, f"session:{retired.current_session}")
+        for target in targets:
+            with self.subTest(target=target), redirect_stderr(io.StringIO()) as errors:
+                result = send.send(local_options(["--to", target, "--text", "hello"]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                self.assertIn(f"{target}: planner is a retired producer", errors.getvalue())
         errors = io.StringIO()
         with (mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture"}), redirect_stderr(errors),
               self.assertRaises(SystemExit) as stopped):
@@ -1374,7 +1406,7 @@ class SendTests(SendFixture):
         path, = (send.STATE / "queue").glob("*.jsonl")
         self.assertTrue(path.name.startswith("staff_"))
         notices = send.read_queue(path)
-        self.assertEqual(len(notices), sum(len(targets) for targets, _ in cases))
+        self.assertEqual(len(notices), len(targets))
         for notice in notices:
             self.assertIn("hello", notice["text"])
 
@@ -1398,6 +1430,11 @@ class SendTests(SendFixture):
         self.assertIn("resources matches 2 sessions:", errors.getvalue())
         for address in ("session:unregistered", "session:duplicate"):
             self.assertIn(address, errors.getvalue())
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry, duplicate], [])),
+              redirect_stderr(errors), mock.patch.object(review_hold, "request_kept_delivery") as wake):
+            result = send.send(local_options(["--to", "resources", "--text", "Choose one session."]))
+        self.assertEqual(result.outcome, "refused", result.detail)
+        wake.assert_not_called()
         self.staff_member("staff-current", "resources")
         preferred = replace(entry, session=roster.ClaudeSession("staff-current"),
                             reach=roster.Messageable("session:staff-current"), registry_name=roster.RegistryName("different"))

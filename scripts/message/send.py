@@ -1354,6 +1354,10 @@ class RecipientLookupFailed:
     temporary: bool = field(default=False, compare=False)
 
 
+class AmbiguousStaffName(RecipientLookupFailed):
+    """The sender must select a staff row."""
+
+
 class RecipientResolutionFailed(SystemExit):
     """Recipient resolution stopped before any transport."""
 
@@ -1364,6 +1368,10 @@ class RecipientResolutionFailed(SystemExit):
 
 class RecipientNameMissing(RecipientResolutionFailed):
     """The recipient name has no staff row or live session."""
+
+
+class RecipientNameAmbiguous(RecipientResolutionFailed):
+    """Only the sender can select the recipient."""
 
 
 class RecipientStaffLookupFailed(RecipientResolutionFailed):
@@ -5363,7 +5371,9 @@ def _ambiguous_name(name: str, entries: list[roster.RosterEntry]) -> NoReturn:
         account = f", {entry.account.label}" if isinstance(entry.account, roster.AccountLabel) else ""
         owner = (f", {entry.daemon.home}" if isinstance(entry.daemon, codex_daemon.CodexDaemon) else "")
         lines.append(f"  {recipient} ({entry.role}{account}{owner})")
-    usage_error("\n".join(lines))
+    reason = "\n".join(lines)
+    print(f"send.py: {reason}", file=sys.stderr)
+    raise RecipientNameAmbiguous(reason)
 
 
 def _sender_staff_row(membership: staff.StaffSnapshot) -> staff.StaffRow | NoStaffSender:
@@ -5534,8 +5544,8 @@ def _staff_recipient_match(
             addresses = ", ".join(dict.fromkeys(
                 entry.reach.address for entry in _staff_transport_matches(row, list(observed))
                 if isinstance(entry.reach, roster.Messageable))) or f"session:{row.current_session}"
-            details.append(f"{paths[row.id]} (staff:{row.id}, {addresses})")
-        return RecipientLookupFailed(f"ambiguous staff row for {target!r}: {', '.join(details)}")
+            details.append(f"{paths[row.id]} (--to staff:{row.id}, {addresses})")
+        return AmbiguousStaffName(f"ambiguous staff row for {target!r}: {', '.join(details)}")
     return NoStaffRecipient()
 
 
@@ -9179,7 +9189,7 @@ def _once_uses_staff_receipt(options: Options) -> bool:
 def _send_once_attempt(options: Options, key: str) -> Result:
     try:
         result = send_with_membership(options)
-    except RecipientNameMissing as error:
+    except (RecipientNameMissing, RecipientNameAmbiguous) as error:
         return Result("refused", error.reason)
     except SystemExit as error:
         if error.code != 2:
@@ -9711,7 +9721,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
     text = body_text(options)
     try:
         result = _attempt_send(options._replace(text=text, failure_log=failures), membership=membership)
-    except RecipientNameMissing as error:
+    except (RecipientNameMissing, RecipientNameAmbiguous) as error:
         return Result("refused", error.reason)
     except RecipientResolutionFailed as error:
         result = Result("failed", error.reason)
@@ -12424,6 +12434,8 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
         member = resolve_staff_recipient(target, membership, observed=observed.entries)
     if isinstance(member, RecipientLookupFailed):
         print(f"send.py: {member.reason}", file=sys.stderr)
+        if isinstance(member, AmbiguousStaffName):
+            raise RecipientNameAmbiguous(member.reason)
         raise RecipientResolutionFailed(member.reason)
     mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX
     if native:
