@@ -2128,6 +2128,15 @@ class GateWorker:
                                         del launch['uploads_pending']
                                         if self.clock() > latest_launch:
                                             break
+                                        # The account bill or cap can change during the uploads.
+                                        with self._cli_timing.step('check_booking_after_upload'):
+                                            reason = self.book.recheck_gate_booking(
+                                                self.settings_path, attempt, int(self.clock()))
+                                        if reason:
+                                            return CloudDeclined(reason)
+                                        _ = self.book.require_gate_launchable(attempt)
+                                        if self.clock() > latest_launch:
+                                            break
                                     # Save the send before calling AWS. The reply can be lost.
                                     save(path, launch)
                                 sent_at = self.clock()

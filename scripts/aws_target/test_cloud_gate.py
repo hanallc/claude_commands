@@ -467,8 +467,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             # The uploads run at the same time; one of them lowers the cap.
             if 'put-object' in arguments and lowered.acquire(blocking=False):
                 numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
-                # The upload consumes the first size's launch window. The next size must check the lower cap.
-                self.advance(900)
             return reply
 
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
@@ -481,9 +479,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 event, = self.book.read_snapshot().events
                 self.assertEqual(event.event_id, 'daily:2026-01-15')
 
-        limits = [gate_record.GateTimeLimit(800, 2.0), gate_record.GateTimeLimit(200, 2.0)]
-        with (mock.patch.object(gate_record, 'read_time_limit', side_effect=limits),
-              mock.patch.object(self.book, 'start_limit_notice_delivery', side_effect=dispatch_notice) as dispatch):
+        with mock.patch.object(self.book, 'start_limit_notice_delivery', side_effect=dispatch_notice) as dispatch:
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
                              {'status': 'fallback', 'reason': 'daily_limit'})
         dispatch.assert_called_once()
@@ -5683,7 +5679,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for row in self.book.launches()))
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for _, row in ledger.gate_launches_newest_first(self.state)))
         locks = tuple(ledger.gate_cost_ledger_locks(self.state, self.now - 60, self.now))
-        self.assertEqual([sample.step for sample in locks], ['prepare_gate_booking', 'prepare_gate_launch'])
+        self.assertEqual([sample.step for sample in locks],
+                         ['prepare_gate_booking', 'prepare_gate_launch', 'check_booking_after_upload'])
 
     def test_worker_takes_one_ledger_lock_for_each_local_launch_group(self) -> None:
         self.request['placement_claim'] = self.request['attempt']
@@ -8447,7 +8444,10 @@ print('200', end='')
                         for line in book.launch_history_path.read_text().splitlines()]
                 row, = (row for row in rows if row['attempt'] == folder.name and row['result'] in ('launched', 'refused'))
                 locks = ledger.rows(row, ledger.GATE_COST_LEDGER_LOCKS_FIELD)
-                self.assertEqual([lock['step'] for lock in locks], ['prepare_gate_booking', 'prepare_gate_launch'])
+                expected = ['prepare_gate_booking', 'prepare_gate_launch']
+                if request.get('placement_claim') is not None:
+                    expected.append('check_booking_after_upload')
+                self.assertEqual([lock['step'] for lock in locks], expected)
             if lose_launch_reply:
                 self.assertEqual(outcome['status'], 'fallback')
                 self.assertEqual(len(fake.launches), 1)
