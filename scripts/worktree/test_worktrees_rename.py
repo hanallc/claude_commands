@@ -319,3 +319,39 @@ class RenameBranchTests(WorktreeLayoutFixture):
         before = self.repository_state()
         self.assertIn(f"pending origin rename {self.tree}: demo-round -> demo-fix", self.rename("--check").stdout)
         self.assertEqual(self.repository_state(), before)
+
+    def test_local_record_failure_leaves_a_repairable_rename(self) -> None:
+        pending = self.record_path(self.tree).with_suffix(".rename")
+        before = self.repository_state().origin_branches
+        with patch.object(worktrees, "write_record", side_effect=OSError("fixture record failure")):
+            self.assertIn("fixture record failure", self.rename(str(self.tree), code=1).stderr)
+        self.assertTrue(pending.exists())
+        self.assertEqual(self.git(self.tree, "branch", "--show-current"), "demo-fix")
+        self.assertIn("completed local rename", self.rename(str(self.tree)).stdout)
+        self.assertEqual(worktree_records.read_record(self.record_path(self.tree)).branch, "demo-fix")
+        self.assertEqual(self.repository_state().origin_branches, before)
+        self.assertFalse(pending.exists())
+
+    def test_another_checkout_on_the_source_branch_refuses_the_rename(self) -> None:
+        peer = self.root / "shared"
+        _ = self.git(self.tree, "worktree", "add", "--force", str(peer), "demo-round")
+        self.refused("demo-round is in use by another worktree")
+        self.assertEqual(self.git(peer, "branch", "--show-current"), "demo-round")
+        self.assertFalse(self.record_path(self.tree).with_suffix(".rename").exists())
+
+    def test_retry_writes_a_missing_log_line_once(self) -> None:
+        self.publish(self.tree, "demo-round")
+        pending = self.record_path(self.tree).with_suffix(".rename")
+        log = self.state / "renamed.log"
+        with patch.object(worktrees, "_append_branch_log", side_effect=OSError("fixture log failure")):
+            self.assertIn("fixture log failure", self.rename(str(self.tree), code=1).stderr)
+        self.assertTrue(pending.exists())
+        self.assertFalse(log.exists())
+        with patch.object(origin_deletion, "create_branch", side_effect=OSError("fixture push failure")):
+            self.assertIn("fixture push failure", self.rename(str(self.tree), code=1).stderr)
+        line = log.read_text()
+        self.assertEqual(len(line.splitlines()), 1)
+        self.assertIn("old=demo-round new=demo-fix", line)
+        _ = self.rename(str(self.tree))
+        self.assertEqual(log.read_text(), line)
+        self.assertFalse(pending.exists())

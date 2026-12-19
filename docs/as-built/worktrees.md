@@ -50,11 +50,13 @@ It also refuses a pending commit on the branch outside main.
 
 Git ignores replacement objects when it checks tips and ancestry.
 Each existing target tip must be an ancestor of the current tip.
+The command refuses a rename if another worktree uses the source or target branch.
 A rebase or bisect in another worktree can reserve the target branch.
 Git deletes a local target only if its tip still matches the checked commit.
 The command keeps local-only branches local.
 
-For a published branch, the command saves a `.rename` file beside the worktree record before the local rename.
+Before each local rename, the command saves a `.rename` file beside the worktree record.
+This file includes the exact log line for the rename.
 The command uses `origin_deletion` for both origin operations.
 It creates the new name at the checked push URL only if that name is absent.
 It checks the exact new tip immediately before it requests deletion of the old name.
@@ -64,10 +66,11 @@ Another writer can delete the new name between the check and the deletion.
 The command sets the upstream when the new name holds the local commit.
 `renamed.log` beside `discarded.log` records the time, names and tips.
 
-Use `rename-branch --check` to see pending origin steps.
+Use `rename-branch --check` to see pending renames.
 Run the same rename command again after an interruption.
 The retry checks the checkout, land queue, destination and tips again.
-The command removes the pending file after the origin step completes.
+The retry repairs the record and adds the log line only if it is missing.
+The command removes the pending file after all required steps succeed.
 
 ## Finish
 

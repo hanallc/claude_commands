@@ -2084,8 +2084,23 @@ class _OriginRename:
     remote_new: str
     destination: str
     made_at: str
+    log_line: str = ""
 
-    def publish(self, path: Path, pending: Path, url: str, old_tip: str, new_tip: str) -> str:
+    def complete(self, path: Path, pending: Path, url: str, old_tip: str, new_tip: str) -> str:
+        log = discard_log().with_name("renamed.log")
+        if self.log_line:
+            try:
+                with log.open(encoding="utf-8") as rows:
+                    logged = self.log_line in rows
+            except FileNotFoundError:
+                logged = False
+            if not logged:
+                _append_branch_log(log, self.log_line)
+        kept = self.publish(path, url, old_tip, new_tip) if self.remote_old else ""
+        pending.unlink()
+        return kept
+
+    def publish(self, path: Path, url: str, old_tip: str, new_tip: str) -> str:
         from scripts.lib import origin_deletion
 
         run = partial(git, path, "--no-replace-objects", check=False)
@@ -2106,7 +2121,6 @@ class _OriginRename:
                 _ = git(path, "branch", "--set-upstream-to", f"origin/{self.new}", "--", self.new)
             else:
                 kept += f"; origin/{self.new} does not hold {self.tip}"
-            pending.unlink()
             return kept
         except (OSError, Refused, ValueError, subprocess.SubprocessError) as error:
             raise ValueError(f"{path}: local rename is done, origin step is pending{kept}: {error}") from error
@@ -2139,7 +2153,8 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
                 raise ValueError(f"{path}: another origin rename is pending")
             old = saved.old
             if check and current == expected:
-                print(f"pending origin rename {path}: {old} -> {expected}")
+                kind = "origin" if saved.remote_old else "local"
+                print(f"pending {kind} rename {path}: {old} -> {expected}")
                 return
         elif current == expected:
             print(f"unchanged {path}: {current}")
@@ -2172,8 +2187,9 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
             with land_queue.edited(skip_unchanged=True) as items:
                 _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
                 _refresh_branch(record, entry, expected)
-                kept = plan.publish(path, pending, url, remote_old, remote_new)
-            print(f"completed origin rename {path}: {old} -> {expected}{kept}")
+                kept = plan.complete(path, pending, url, remote_old, remote_new)
+            kind = "origin" if plan.remote_old else "local"
+            print(f"completed {kind} rename {path}: {old} -> {expected}{kept}")
             return
         replaced = merged_branch.local_tip(run, new_ref)
         action = "replace" if check else "replaced"
@@ -2188,7 +2204,10 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
             elif remote_old:
                 action_origin = "keep" if check else "kept"
                 details += f"; {action_origin} {name} ({sha})"
-        if expected in worktree_branches(path).values():
+        registered = worktree_branches(path)
+        if any(peer != path and branch == old for peer, branch in registered.items()):
+            raise ValueError(f"{old} is in use by another worktree")
+        if expected in registered.values():
             raise ValueError(f"{expected} is in use by another worktree")
         reject_branch_in_use(entry.common_dir, expected)
         with land_queue.edited(skip_unchanged=True) as items:
@@ -2199,19 +2218,18 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
             if (_required_branch(entry) != old or merged_branch.local_tip(run, old_ref) != tip
                     or merged_branch.local_tip(run, new_ref) != replaced):
                 raise ValueError(f"{path}: branch changed during the check")
-            if plan.remote_old and saved is None:
+            if saved is None:
+                stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+                line = (f"{stamp} old={old} new={expected} local={tip} origin={remote_old or '-'}"
+                        + f" replaced={expected if replaced else '-'} tip={replaced or '-'}"
+                        + f" origin_target={remote_new or '-'}\n")
+                plan = replace(plan, log_line=line)
                 write_text_atomic(pending, json.dumps(asdict(plan)))
             if replaced:
                 _ = git(path, "update-ref", "--no-deref", "-d", new_ref, replaced)
             _ = git(path, "branch", "-m", "--", old, expected)
-            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            line = (f"{stamp} old={old} new={expected} local={tip} origin={remote_old or '-'}"
-                    + f" replaced={expected if replaced else '-'} tip={replaced or '-'}"
-                    + f" origin_target={remote_new or '-'}\n")
-            _append_branch_log(discard_log().with_name("renamed.log"), line)
             _refresh_branch(record, entry, expected)
-            if plan.remote_old:
-                details += plan.publish(path, pending, url, remote_old, remote_new)
+            details += plan.complete(path, pending, url, remote_old, remote_new)
         print(f"renamed {path}: {old} -> {expected}{details}")
 
 
