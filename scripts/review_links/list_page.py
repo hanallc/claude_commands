@@ -2374,6 +2374,11 @@ def linked_numbers(item: list_records.ListItem) -> tuple[int, ...]:
     return tuple(sorted({*item.related_to, *the_list.after_numbers(item)}))
 
 
+# Keep the indexes from the latest published page. Each request adds its own holds and layout.
+_published_links: dict[Path, tuple[the_list.ListLinkVersion, the_list.ListProjectionLinks]] = {}
+_link_lock = threading.Lock()
+
+
 @dataclass(frozen=True)
 class ListLinks:
     """The links and new-item sources of one folder, and a reader for its items."""
@@ -2436,7 +2441,17 @@ class ListLinks:
     @staticmethod
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
         """Read the links and reference fields for a single item."""
-        index = the_list.projection_links(the_list.list_folder_projections(keeper).rows)
+        folder = list_records.list_folder_identity(keeper)
+        with _link_lock:
+            saved = _published_links.get(folder)
+        if saved is not None and saved[0] == the_list.list_link_version(folder):
+            index = saved[1]
+        else:
+            scan = the_list.list_folder_projections(keeper)
+            index = the_list.projection_links(scan.rows)
+            if version := dict(scan.link_versions).get(folder):
+                with _link_lock:
+                    _published_links[folder] = version, index
         return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags)
 
 
@@ -3511,8 +3526,15 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
     replies = unread_item_replies(item, changes)
-    reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, item)
-                              if review_detail_keys(item, change_keys=changes.keys) else {})
+    reviews: ReviewRecords = {}
+    if review_detail_keys(item, change_keys=changes.keys):
+        # Only matching records need handoff checks. Keep the published copies when available.
+        selected = review_page.resolve_list_reviews(
+            {} if review_records is LinkedReviewRead.FROM_DISK else review_records,
+            review_page.ListReviewKeys.for_items((item,)), members=names.members,
+            mode=review_page.ListReviewReadMode.FILL_MISSING,
+            read=lambda keys: read_linked_reviews(root, members=names.members, keys=keys))
+        reviews = {review_page.review_key(key): value for key, value in selected.items()}
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
                   else list_question_delivery.QuestionAttention())
@@ -5609,7 +5631,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     secret = form_secret(root)
     owner_display = owner_displays(names)
     folder_identity = cache(list_records.list_folder_identity)
-    folder_links = projected_folder_links(scan.rows, held_unlinks, folder_identity)
+    folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
     pictures = PictureLinkStore(root)
     keys = {key for row in closed for key in row.summary.reviews}
     changes = review_page.read_linked_changes(root, keys, members, zone=zone)
@@ -5624,17 +5646,24 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     return page_frame.complete_detail(body)
 
 
-def projected_folder_links(rows: Iterable[the_list.ListProjection],
+def projected_folder_links(scan: the_list.ListProjectionScan,
                            held_unlinks: HeldSequenceUnlinks | None,
                            folder_identity: Callable[[staff.StaffId], Path]) -> dict[Path, ListLinks]:
     by_folder: dict[Path, list[the_list.ListProjection]] = {}
-    for row in rows:
+    versions = dict(scan.link_versions)
+    published: dict[Path, tuple[the_list.ListLinkVersion, the_list.ListProjectionLinks]] = {}
+    for row in scan.rows:
         by_folder.setdefault(folder_identity(row.summary.keeper), []).append(row)
     links: dict[Path, ListLinks] = {}
     for folder, grouped in by_folder.items():
         index = the_list.projection_links(tuple(grouped))
+        if folder in versions:
+            published[folder] = versions[folder], index
         held = () if held_unlinks is None else held_unlinks.get(folder, ())
         links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
+    with _link_lock:
+        _published_links.clear()
+        _published_links.update(published)
     return links
 
 
@@ -5672,7 +5701,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
-        folder_links = projected_folder_links(scan.rows, held_unlinks, folder_identity)
+        folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
         search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
         unindexed = scan.unindexed

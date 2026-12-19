@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -1375,6 +1376,55 @@ window.fetch=(path,options)=>{
         hub_sequence = sequence_section(hub_markup)
         self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
         self.assertNotIn("data-linked-items", hub_sequence.attrib)
+
+    def test_detail_reads_only_the_linked_investigation(self) -> None:
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        _ = investigation.write_record(OWNER.id, "Other work", "Read another check.", waiting_why="Work continues.")
+        item = self.add("Check the investigation")
+        key = review_items.investigation_record_key(review)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        reviews = list_page.linked_reviews(root, staff.snapshot(), {}, entry.item)
+        self.assertIn(key, reviews)
+        with patch.object(secrets, "token_hex", return_value="a" * 32):
+            expected = list_page.render_item_detail(root, entry, status=status, review_records=reviews)
+            with patch.object(investigation, "read_review_record", wraps=investigation.read_review_record) as read:
+                actual = list_page.render_item_detail(root, entry, status=status, review_records={})
+        self.assertEqual(actual, expected)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [investigation.review_record_path(OWNER.id, review.id)])
+
+    def test_missing_detail_review_skips_unrelated_list_handoffs(self) -> None:
+        _ = investigation.write_record(OWNER.id, "Other work", "Read another check.", waiting_why="Work continues.")
+        item = self.add("Missing investigation")
+        _ = the_list.link(MORTY.id, item.id, (f"investigation/{OWNER.id}/I999",), source="morty")
+        the_list.handoff_index_path().unlink(missing_ok=True)
+        saved = list_records.load(MORTY.id, item.id)
+        with patch.object(the_list, "display_list_records", side_effect=AssertionError("detail read every List item")):
+            self.assertIn("data-list-card-detail", self.render_sequence_detail(saved))
+
+    def test_detail_reuses_published_links_until_an_edit(self) -> None:
+        base = self.add("First step", number=71)
+        later = self.add("Next step", number=72)
+        other = self.add("Unrelated", number=73)
+        self.add_after(later, base.number)
+        tag = list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, other.id, tag, source="morty")
+        base = the_list.update(MORTY.id, base.id, {"description": "Read #gpuhana."}, source="morty")
+        _ = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail scanned the folder")):
+            markup = self.render_sequence_detail(base)
+        self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
+        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+
+        _ = the_list.remove_tag(MORTY.id, other.id, tag, source="morty")
+        self.add_after(later, other.number)
+        changed = self.render_sequence_detail(base)
+        self.assertNotIn(list_page.list_tag_fragment(tag.text), changed)
+        self.assertEqual(sequence_numbers(sequence_section(changed)), [[71]])
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail rescanned the folder")):
+            self.assertEqual(sequence_numbers(sequence_section(self.render_sequence_detail(other))), [[73], [72]])
 
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")

@@ -1546,11 +1546,25 @@ class InvalidListRevision(Enum):
     REJECTED = "the full List reader rejected this revision"
 
 
+ListLinkVersion = tuple[record_store.FileStamp, record_store.FileStamp, record_store.FileStamp, str]
+
+
+def _projection_folder(folder: Path) -> Path:
+    return folder.with_name(f".{folder.name}-projection")
+
+
+def list_link_version(folder: Path) -> ListLinkVersion:
+    """Atomic item and projection replacements change their respective directory stamps."""
+    return (record_store.file_stamp(folder), record_store.file_stamp(_projection_folder(folder)),
+            _projection_allowance_stamp(), user_zone().key)
+
+
 @dataclass(frozen=True)
 class ListProjectionScan:
     rows: tuple[ListProjection, ...]
     unindexed: bool
     unreadable: bool
+    link_versions: tuple[tuple[Path, ListLinkVersion], ...] = ()
 
 
 class _SavedListProjection(TypedDict):
@@ -1573,7 +1587,7 @@ _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.Fi
 
 
 def _projection_path(folder: Path, identity: str) -> Path:
-    return folder.with_name(f".{folder.name}-projection") / f"{identity}.json.z"
+    return _projection_folder(folder) / f"{identity}.json.z"
 
 
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
@@ -1865,8 +1879,8 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
     folder = record_store.folder_identity(store.folder())
     rows: list[ListProjection] = []
     unindexed = unreadable = False
-    allowance = _projection_allowance_stamp()
-    zone = user_zone().key
+    version = list_link_version(folder)
+    _, _, allowance, zone = version
     for path in issues.source_paths(folder, "L*.md", sources=[]):
         if stopping():
             return ListProjectionScan(tuple(rows), True, unreadable)
@@ -1896,7 +1910,8 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
                 unreadable = True
                 if sources is not None:
                     sources.unavailable.add(path)
-    return ListProjectionScan(tuple(rows), unindexed, unreadable)
+    stable = bool(rows) and not (unindexed or unreadable) and version == list_link_version(folder)
+    return ListProjectionScan(tuple(rows), unindexed, unreadable, ((folder, version),) if stable else ())
 
 
 def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
@@ -1926,7 +1941,8 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
                 _ = _projection_rejections.pop(path, None)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),
-                              bool(failures.unavailable) or any(folder.unreadable for folder in folders))
+                              bool(failures.unavailable) or any(folder.unreadable for folder in folders),
+                              tuple(pair for folder in folders for pair in folder.link_versions))
 
 
 def list_projections(*, require_root: bool = False, sources: record_store.RecordReadFailures | None = None,
