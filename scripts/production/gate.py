@@ -4531,8 +4531,6 @@ class NightlyUnitDiagnostic:
 
 
 AWS_GATE_REPO_ROOT = Path("/var/lib/gate-trial/repo")
-QUEUED_TYPE_RECHECK = ("Commit locally, then run `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run "
-                       "--repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.")
 
 
 def _nightly_diagnostic_line(line: str, limit: int) -> str:
@@ -4547,7 +4545,7 @@ def _nightly_type_recheck(diagnostics: Sequence[NightlyUnitDiagnostic], limit: i
     arguments = shlex.join("./" + path if path.startswith("-") else path for path in files)
     listed = _nightly_diagnostic_line(arguments, limit)
     if listed != arguments:
-        return f"Files include {listed}\n{QUEUED_TYPE_RECHECK}"
+        return f"Files include {listed}\nRun `basedpyright` on these files to see every diagnostic."
     return f"Run `basedpyright {listed}` to see every diagnostic in these files."
 
 
@@ -4599,7 +4597,7 @@ def _notify_nightly_type_authors(repo: Path, tip: str, notice_id: str, type_fail
         try:
             limit = conf.read("gate").whole("nightly.type_line_bytes")
         except conf.Unusable as error:
-            diagnostics_text = f"{error}\n{QUEUED_TYPE_RECHECK}"
+            diagnostics_text = str(error)
         else:
             diagnostics_text = _nightly_diagnostic_excerpt(lines, limit) + "\n" + _nightly_type_recheck(items, limit)
         try:
