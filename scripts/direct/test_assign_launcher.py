@@ -83,6 +83,32 @@ class RepairState(TypedDict):
 
 
 @final
+class RestoredImportTests(unittest.TestCase):
+    def test_uncertain_restore_skips_launch_imports(self) -> None:
+        probe = """
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.direct import assign, progress_history
+
+args = assign.Arguments(role="review", resume_pass="saved")
+with (patch.object(assign, "require_live_director"),
+      patch.object(assign, "parse_arguments", return_value=args),
+      patch.object(progress_history, "restored_assignment", return_value=progress_history.UncertainDispatch("uncertain"))):
+    code = assign.main()
+for name in ("scripts.production.worker", "scripts.herdr.worker_panes"):
+    if name in sys.modules:
+        print(name)
+raise SystemExit(code)
+"""
+        result = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, worker.ExitCode.UNCERTAIN, result.stderr)
+        self.assertEqual(result.stderr, "assign.sh: uncertain\n")
+        self.assertEqual(result.stdout, "")
+
+
+@final
 class FailedLaunchRunTests(HookAssignmentFixture):
     @override
     def setUp(self) -> None:

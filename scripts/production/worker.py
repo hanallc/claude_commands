@@ -52,6 +52,7 @@ from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_STA
 from scripts.production import development_roles, display_cells, hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
+from scripts.production.worker_codes import DispatchSubmission as DispatchSubmission, ExitCode as ExitCode
 from scripts.whoami import quota_state
 
 from scripts.herdr import pane_reader, herdr
@@ -63,7 +64,6 @@ class WorkerIdAtUse(Enum):
     BY_NAME = "use the worker name"
 WorkerName = staff.WorkerName
 WorkerRole = staff.WorkerRole
-ExitCode = worker_panes.ExitCode
 CompletionRecovery = worker_panes.CompletionRecovery
 
 
@@ -1242,12 +1242,6 @@ class StartAtDispatch:
 
 
 START_AT_DISPATCH = StartAtDispatch()
-
-
-class DispatchSubmission(IntEnum):
-    """Submission leaves the pass active for its completion hook."""
-
-    SUBMITTED = 0
 
 
 class LaunchRow(IntEnum):
