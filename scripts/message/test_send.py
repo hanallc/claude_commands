@@ -3221,7 +3221,7 @@ class SendTests(SendFixture):
         self.assertEqual([m.text for m in self.relayed], ["reply"])
         self.assertFalse(any((send.STATE / "unresolved-replies").glob("*.jsonl")))
 
-    def test_failed_replacement_keeps_a_reply_and_limits_definite_failures(self) -> None:
+    def test_failed_replacement_keeps_a_reply_until_the_deadline_after_refusals(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("original", "verify")
         address = f"uds:{self.root / 'original.sock'}"
@@ -3238,8 +3238,11 @@ class SendTests(SendFixture):
         self.assertTrue(row.get("socket_reply"))
         with (mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "refused")) as attempt,
               mock.patch.object(review_hold, "start_kept_delivery") as start):
-            self.assertEqual([send.deliver_kept(owner) for _ in range(4)], [3, 3, 0, 0])
-            self.assertEqual(attempt.call_count, 3)
+            self.assertEqual([send.deliver_kept(owner) for _ in range(4)], [3] * 4)
+            self.assertEqual(send.delivery_copies([send.kept_attempt_key(row)], owner), 0)
+            with mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=16)):
+                self.assertEqual(send.deliver_kept(owner), 0)
+            self.assertEqual(attempt.call_count, 4)
             start.assert_called_once_with("session:survey")
         self.assertFalse(send.read_queue(send.queue_for(owner)))
         notice, = send.read_queue(send.queue_for("session:survey"))

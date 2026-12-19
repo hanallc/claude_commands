@@ -481,10 +481,14 @@ def isolated(command: list[str], request: str, budget: float) -> Decision:
             Thread(target=child.communicate, daemon=True).start()
 
 
-def bounded(operation: Literal["check", "event", "cancel"], root: Path, attempt: Attempt, *,
+def bounded(operation: Literal["check", "event"], root: Path, attempt: Attempt, *,
             event: bool = False, outcome: str = "") -> Decision:
     request = json.dumps({"root": str(root), "attempt": asdict(attempt), "event": event, "outcome": outcome})
     return isolated([sys.executable, "-I", "-S", str(_WORKER_PATH), operation], request, GUARD_IO_CEILING_SECONDS)
+
+
+def cancel(root: Path, attempt: Attempt) -> None:
+    _ = _stored_check(root, attempt, cancel=True)
 
 
 def check(root: Path, attempt: Attempt, *, event: bool = False) -> Decision:
@@ -664,8 +668,8 @@ def worker(operation: str) -> Decision:
                       cast(str, fields["text"]), cast(str, fields["host"]),
                       cast(float, fields["at"]), fields["protected"] is True)
     root = Path(cast(str, raw["root"]))
-    if operation in ("check", "cancel"):
-        return _stored_check(root, attempt, event=raw["event"] is True, cancel=operation == "cancel")
+    if operation == "check":
+        return _stored_check(root, attempt, event=raw["event"] is True)
     if operation == "event":
         record_event(root, attempt, cast(str, raw["outcome"]))
         return Decision()

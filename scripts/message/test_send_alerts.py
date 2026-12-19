@@ -1548,6 +1548,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
 
+    def test_submitted_account_move_timeout_logs_unconfirmed(self) -> None:
+        options = local_options(["--to", "codex:thread-one", "--from", "shutdown", "--text", "Resume."])
+        with (mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.QueueTimedOut(0.5, submitted=True)),
+              mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row("thread-one")], []))):
+            result = send.send(options._replace(acceptance=send.MovePromptAcceptance()))
+        self.assertIsInstance(result, send.UncertainRelayDelivery)
+        self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
+
     def test_codex_keeps_a_timeout_but_preserves_refusals_and_move_ownership(self) -> None:
         failures = (
             (codex_daemon.QueueFailed("thread is closed"), "thread is closed"),
