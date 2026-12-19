@@ -568,6 +568,28 @@ class ReviewSnapshot:
     list_detail_sources: frozenset[Path] = frozenset()
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
+    saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
+
+    def stored_question(self, key: str) -> ReviewItem | None:
+        """Read only the requested closed question. Prefer a current open copy."""
+        if not key.startswith('question/'):
+            return None
+        item = pick_list_review((row for row in self.numbered_reviews if row.key == key), self.members)
+        if item is None or item.state is not ReviewState.DONE:
+            return None
+        return review_items.read_cold_question(item, self.members, self.zone)
+
+    def saved_item_url(self, key: str, *, attachment: bool = False) -> str:
+        if url := self.saved_links.get(key):
+            return url
+        if record := self.stored_question(key):
+            origin = review_items.submission_origin(record)
+            if isinstance(origin, new_item_dialog.ReviewSubmission):
+                if url := self.saved_links.get('submission/question/' + origin.request_id):
+                    return url
+            if not attachment:
+                return page_frame.STUDIO_PAGE_PATH + '#' + urlencode({'stored-question': key})
+        return ''
 
     def __post_init__(self) -> None:
         # The console passes records to List detail. Keep its lookup on the same publication.
@@ -1434,8 +1456,57 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                                             sources=sources, members=members)
 
 
+def saved_item_links(rows: list[the_list.ListReviewRow], numbered: tuple[ReviewItem, ...]) -> dict[str, str]:
+    """Prefer a direct Review link. Use the highest List number to break ties."""
+    targets: dict[str, tuple[bool, int, str]] = {}
+    destinations: dict[ListDestination, str] = {}
+    aliases: list[tuple[str, str]] = []
+
+    def add(key: str, destination: ListDestination, direct: bool = False) -> None:
+        if key and (url := destinations.get(destination)):
+            candidate = (direct, destination.number, url)
+            if key not in targets or candidate > targets[key]:
+                targets[key] = candidate
+
+    for row in rows:
+        item = row.item
+        destination = row.destination
+        destinations[destination] = item_links.ItemLinkTarget(
+            row.keeper, item.number, '', item.state is list_records.ItemState.CLOSED).studio_url()
+        for key in item.reviews:
+            add(key, destination, True)
+        if isinstance(question := item.native_question, list_records.NativeQuestionItem):
+            add(question.source_key, destination)
+        if isinstance(report := item.report, list_records.ListReport):
+            add(report.evidence_key, destination)
+            add(report.original_evidence_key, destination)
+            if report.submission_scope:
+                add(report.submission_scope, destination)
+                aliases.append((report.submission_scope, report.evidence_key))
+
+    for review in numbered:
+        if isinstance(review.source, review_items.InvestigationSource):
+            record = review.source.record
+            if isinstance(record.list_destination, ListDestination):
+                add(review.key, record.list_destination)
+            if record.submission_scope:
+                aliases.append((record.submission_scope, review.key))
+        elif isinstance(origin := review_items.submission_origin(review), new_item_dialog.ReviewSubmission):
+            source = 'submission/question/' + origin.request_id
+            aliases.append((source, review.key))
+            identity = review.id.rpartition('/')[2]
+            aliases.append((new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
+                                                           review.owner, identity, origin.request_id), source))
+    for alias, key in aliases:
+        if key in targets or alias in targets:
+            best = max(targets.get(key, (False, 0, '')), targets.get(alias, (False, 0, '')))
+            targets[alias] = targets[key] = best
+    return {key: value[2] for key, value in targets.items()}
+
+
 @dataclass(frozen=True)
 class PublishedListRecords:
+    saved_links: Mapping[str, str]
     details: dict[ListReviewKey, ReviewItem]
     sources: frozenset[Path]
     item_targets: Mapping[int, item_links.ItemLinkTarget]
@@ -1485,7 +1556,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
         _ = sources.entries.setdefault(path, entries)
     sources.notices.update(inputs.notices)
     published.update(zip(pending, items, strict=True))
-    return PublishedListRecords(published, frozenset(inputs.before_read.keys() - inputs.entries.keys()),
+    return PublishedListRecords(saved_item_links(publication.rows, numbered_reviews), published,
+                                frozenset(inputs.before_read.keys() - inputs.entries.keys()),
                                 item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases))
 
 
@@ -1691,7 +1763,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         submission_keys=submission_keys, source_checks=sources.checks(), list_handoffs=handoffs,
         numbered_reviews=numbered_reviews,
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
-        item_targets=list_records.item_targets)
+        item_targets=list_records.item_targets, saved_links=list_records.saved_links)
     complete = pack_complete_snapshot(snapshot, prepared.started)
     if sources.pending_loads and not actions.unavailable:
         # Review reads card details only when the user opens the card.
@@ -1783,7 +1855,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
     fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
                     list_handoffs=replace(previous, rows=rows, investigation_history=history), numbered_reviews=numbered,
                     list_detail_records=published.details, list_detail_sources=published.sources,
-                    item_targets=published.item_targets, saved_list_records={})
+                    item_targets=published.item_targets, saved_links=published.saved_links, saved_list_records={})
     if not updated:
         return (fresh if fresh.item_targets == snapshot.item_targets
                 else pack_complete_snapshot(replace(fresh, read_at=read_at), started))
@@ -5952,13 +6024,14 @@ function followItemLink(options){
  legacyReviewPlace(linked);
  const linkedItem = linked.get('jump') || linked.get('item');
  const linkedKey=recordItemLink(linked,reviewRecordLinks).key;
- if(linkedItem && !index.has(linkedKey)){
+ if(linkedItem && !options?.unappliedOnly){
   const query=new URLSearchParams({filed:linkedItem});
+  if(index.has(linkedKey)) query.set('indexed','1');
   if(recordItemKind(linked,reviewRecordLinks)==='id') query.set('item-kind','id');
   void fetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
     .then(response=>response.ok ? response.json() : null)
     .then(filed=>{
-      if(filed?.url && view.itemLinkKey()===linkedKey && !index.has(linkedKey)) location.replace(filed.url);
+      if(filed?.url && view.itemLinkKey()===linkedKey) location.replace(filed.url);
     }).catch(()=>{});
  }
  const applyLink=unappliedOnly=>view.followItemLink({...options,unappliedOnly,beforeJump:key=>{
