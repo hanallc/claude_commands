@@ -998,7 +998,10 @@ A failed delivery prints its cause. A test failure keeps its marker after a fail
 
 `SharedMachine` is the default and keeps the existing shared scheduling behavior.
 `HoldExemptNamedModuleMachine` uses shared scheduling and skips the build hold.
-`WholeMachine` uses one job per CPU and runs every discovered module without reruns.
+`WholeMachine` multiplies the CPU count by `whole_machine_jobs_per_cpu` in `config/gate.conf`.
+The gate rounds the result down to a minimum of one job.
+The default factor of 1.0 permits one job per CPU.
+The full run uses every discovered module without reruns.
 It uses no admission service, hold check, queue reservation, memory governor, CPU pool, systemd scope, or test ledger.
 All three modes use the same launch loop, commands, test environments, module timeouts, tripwires, and process cleanup.
 `WholeMachine` prints each completed job's name, exit status, and seconds.

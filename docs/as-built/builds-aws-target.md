@@ -1609,7 +1609,7 @@ The worker divides the sum of module times by the vCPU count to estimate the par
 The worker identifies full runs by the queue step (`test-all` or `test-nightly`).
 If the request has no job record, the worker uses `gate` mode to identify a full run.
 For a full run with all module times, the worker uses the median duration of recent complete AWS runs when available.
-Those runs must match the candidate vCPU count, use one job per vCPU, and include tests.
+Those runs must include tests and match both the vCPU count and the job limit from `whole_machine_jobs_per_cpu`.
 The worker excludes runs that reuse results from earlier boxes.
 For `test-affected`, the worker scales that median by the selected share of module time.
 The worker sums the slowest recent passes for the selected modules.

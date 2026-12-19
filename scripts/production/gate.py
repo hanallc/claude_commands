@@ -244,6 +244,10 @@ class NoBoxModuleMemoryStop(Enum):
     DISABLED = auto()
 
 
+def whole_machine_jobs(settings: conf.ConfigRead, cpus: int) -> int:
+    return max(1, math.floor(settings.number("whole_machine_jobs_per_cpu") * cpus))
+
+
 @dataclass(frozen=True)
 class WholeMachine:
     """Use every CPU without shared admission or holds. Allow failure reruns for all modules when enabled."""
@@ -2548,6 +2552,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         max_running_jobs = 1
     try:
         settings = conf.read("gate")
+        if isinstance(machine, WholeMachine):
+            max_running_jobs = whole_machine_jobs(settings, os.cpu_count() or 1)
         rerun_limit = settings.whole("rerun.max_failed_modules")
         memory_stop_reruns = settings.whole("memory_stop_reruns") if shared else 0
         type_heap_mib = settings.whole("type_checker_heap_mib") if type_dirs else 0
@@ -2565,8 +2571,6 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         module_memory_limit_mib = governor_gib * 1024
         module_memory_limit_text = f"the memory limit of {governor_gib:g} GiB"
     report_pending_jobs = isinstance(machine, WholeMachine) and machine.report_pending_jobs
-    if isinstance(machine, WholeMachine):
-        max_running_jobs = os.cpu_count() or 1
     if named and not imports:
         module_time_limit_s = math.inf
     elif module_time_limit_s <= 0:
@@ -2639,7 +2643,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     if shared:
         print(f"Runner: {len(modules)} modules, memory governor {governor_gib:g} GiB", flush=True)
     else:
-        print_module_record(f"Runner: {len(modules)} modules, whole machine, {max_running_jobs} CPUs")
+        print_module_record(f"Runner: {len(modules)} modules, whole machine, {os.cpu_count() or 1} CPUs")
     if isinstance(time_limit, gate_record.ReadGateTimeLimit):
         try:
             time_limit = gate_record.read_time_limit(

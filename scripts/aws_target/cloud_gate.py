@@ -58,6 +58,7 @@ from scripts.build_queue import admission_records
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
 from scripts.production import gate_routes
+from scripts.production.gate import whole_machine_jobs
 from scripts.aws_target.gate_availability import (CPU_TRIAL_VCPUS as CPU_TRIAL_VCPUS,
     GateQuotaCapacity, gate_quota_capacity as gate_quota_capacity, read as read, settings as settings)
 
@@ -898,7 +899,7 @@ def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
                   AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND suite != 'types')
                   AND NOT EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND module_started_at IS NULL)
                 ORDER BY r.started_at DESC, r.id DESC LIMIT ?
-            """, (vcpus, vcpus, f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
+            """, (vcpus, whole_machine_jobs(conf.read('gate'), vcpus), f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
             if not rows:
                 return 0.0
             duration = median(wall for _, wall in rows)
@@ -1856,7 +1857,8 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('named modules')
             targeted = (request.get('deadline_part') is True
                         or mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False))
-            return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+            jobs = whole_machine_jobs(conf.read('gate'), vcpus)
+            return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), jobs, targeted)
 
         def record_deadline(offers: Sequence[GateLaunchVariant]) -> None:
             for offer in offers:

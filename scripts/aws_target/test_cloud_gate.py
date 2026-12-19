@@ -999,7 +999,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         # A limit stop line goes to the fixture state folder, never to the live record.
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog"),
                                                                       "XDG_STATE_HOME": str(self.root / "state-home")})))
-        override_fixture_settings(self.root / "gate.conf", "gate_time_limit_factor=2")
+        override_fixture_settings(self.root / "gate.conf", "gate_time_limit_factor=2\nwhole_machine_jobs_per_cpu=1.0")
         override_fixture_settings(self.root / "test_times.conf", "slowest.claude_commands.runs=3\ngate_failure_log_kib=4")
         # The fixture keeps two sizes, so the shipped type list can change without these cases.
         override_fixture_settings(self.root / 'cloud_gate.conf',
@@ -1533,8 +1533,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                'Starting module: fixture/nested/test_busy.py\n')
         config = self.root / 'cloud_gate.conf'
         for attempt in ('time-limit', 'result-timeout', 'spot-deadline', 'list-timeout', 'spot-list-timeout',
-                        'spot-during-list', 'spot-boot-log-timeout', 'ec2-recovered'):
+                        'spot-during-list', 'spot-boot-log-timeout', 'ec2-recovered', 'double-jobs'):
             with self.subTest(attempt=attempt):
+                if attempt == 'double-jobs':
+                    override_fixture_settings(self.root / 'gate.conf', 'whole_machine_jobs_per_cpu=2.0')
+                    with closing(sqlite3.connect(index.index_path())) as connection, connection:
+                        connection.execute("UPDATE gate_runs SET wall_s = 100 WHERE id = 'normal'").close()
+                        connection.execute('''INSERT INTO gate_runs
+                            (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
+                            VALUES ('double', '2026-01-01', 'gate', 32, 64, 0, 0, 'full', 7, 1)''').close()
                 _ = journal.write_bytes(startup_history)
                 folder = self.root / attempt
                 folder.mkdir()
