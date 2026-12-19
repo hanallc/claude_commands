@@ -145,6 +145,26 @@ class ObsoleteRecordsTests(unittest.TestCase):
         self.assertEqual(archive.run(self.plan, apply=True), 0)
         self.assertEqual(the_list.change_item_records(), items)
 
+    def test_apply_resumes_partial_links_after_a_new_pending_change(self) -> None:
+        rows = archive.read_plan(self.plan)
+        _ = archive.run(self.plan, apply=True, import_only=True)
+        first = rows[0]
+        dest = first.destination
+        _ = the_list.link(dest.keeper, f"L{dest.number}", [first.key], source=archive.SOURCE)
+        pending = "| C78 | New work |"
+        _ = self.table.write_text(self.table.read_text().replace("\n\n## Reviewed", f"\n{pending}\n\n## Reviewed"))
+        self.assertEqual(archive.run(self.plan, apply=True), len(rows))
+        self.assertIn(pending, self.table.read_text())
+
+    def test_apply_refuses_a_changed_removal_before_any_write(self) -> None:
+        changed = self.table.read_text().replace("| C31 | Repeat |", "| C31 | Revised |")
+        _ = self.table.write_text(changed)
+        with self.assertRaisesRegex(ValueError, "The sources differ from the saved plan"):
+            _ = archive.run(self.plan, apply=True)
+        self.assertEqual(self.table.read_text(), changed)
+        self.assertEqual(len(the_list.change_item_records()), 1)
+        self.assertTrue(all(Path(row.file).exists() for row in archive.read_plan(self.plan)))
+
     def test_count_change_refuses_before_any_link(self) -> None:
         self.proposal("P900", "Decline all")
         with self.assertRaisesRegex(ValueError, "one decision with an item: expected 1, got 0"):
