@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 import errno
 import io
@@ -38,7 +38,7 @@ from unittest import mock
 from scripts.aws_target import admin_secrets, deploy, plan_identity, plan_run, test_deploy, test_plan_identity, test_test_identity
 from scripts.aws_target.aws_cli import AwsCli, AwsExecutor, command_arguments, execute_command
 from scripts.aws_target.aws_cli_host_test_support import AwsCliHosts
-from scripts.lib.process_group import send_process_group
+from scripts.lib import process_supervisor
 
 SOURCE = Path(__file__).resolve().parent
 MODEL = Path('iam/2010-05-08/service-2.sdk-extras.json')
@@ -708,19 +708,21 @@ class CliDriver:
         return text.startswith('#!') and 'python' in text.splitlines()[0] and 'import awscli.clidriver' in text
 
     def start(self) -> None:
-        requests, request_end = os.pipe()
-        reply_end, replies = os.pipe()
         # The CLI wrapper removes these before it starts the program.
         environment = {name: value for name, value in os.environ.items() if name not in ('PYTHONPATH', 'NIX_PYTHONPATH')}
-        self.process: subprocess.Popen[bytes] = subprocess.Popen(
-            [self.python, str(self.script), str(self.program), str(requests), str(replies),
-             str(SOURCE / "aws_cli_host_test_support.py")],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True, pass_fds=(requests, replies), env={**environment, 'HOME': str(self.script.parent)})
-        os.close(requests)
-        os.close(replies)
-        self.requests: io.TextIOWrapper = os.fdopen(request_end, 'w')
-        self.replies: io.TextIOWrapper = os.fdopen(reply_end)
+        with ExitStack() as scope, ExitStack() as child_ends:
+            requests, request_end = os.pipe()
+            _ = child_ends.callback(os.close, requests)
+            self.requests: io.TextIOWrapper = scope.enter_context(os.fdopen(request_end, 'w'))
+            reply_end, replies = os.pipe()
+            _ = child_ends.callback(os.close, replies)
+            self.replies: io.TextIOWrapper = scope.enter_context(os.fdopen(reply_end))
+            self.process: process_supervisor.ManagedProcess[bytes] = scope.enter_context(process_supervisor.launch(
+                [self.python, str(self.script), str(self.program), str(requests), str(replies),
+                 str(SOURCE / "aws_cli_host_test_support.py")],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=(requests, replies), env={**environment, 'HOME': str(self.script.parent)}))
+            self.scope: ExitStack = scope.pop_all()
 
     def run(self, words: list[str], environment: dict[str, str]) -> CliReply | CliTimedOut:
         """Run one call with the CLI words after the program name."""
@@ -749,12 +751,10 @@ class CliDriver:
 
     def close(self) -> None:
         # The outer deadline can expire before the driver reaps its child.
-        if self.process.returncode is None:
-            with suppress(ProcessLookupError):
-                send_process_group(self.process.pid, signal.SIGKILL)
-            _ = self.process.wait()
-        self.requests.close()
-        self.replies.close()
+        try:
+            self.process.send_group_signal(signal.SIGKILL)
+        finally:
+            self.scope.close()
 
 
 def replay_batch(binary: str, root: Path, endpoint: str, items: list[tuple[int, CliCommand]]
