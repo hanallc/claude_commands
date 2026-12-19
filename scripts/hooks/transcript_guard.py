@@ -36,9 +36,29 @@ SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
 INTERPRETER = re.compile(r"python[\d.]*|py|pypy\d*|perl|ruby|node|awk|gawk|mawk")
 PYTHON = re.compile(r"python[\d.]*|py|pypy\d*")
 HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?:\n|$)", re.DOTALL)
-# Python calls that change the path they are called on. A write call's arguments are the content, not a path.
-PATH_METHODS = frozenset({"write_text", "write_bytes", "touch", "unlink", "rmdir", "symlink_to", "hardlink_to"})
-MOVE_METHODS = frozenset({"rename", "replace"})
+# Python methods that change the path they are called on. A write method's arguments are the content, not a path.
+PATH_METHODS = frozenset({"write_text", "write_bytes", "touch", "unlink", "rmdir", "mkdir", "symlink_to", "hardlink_to"})
+# Functions that change each path argument, called bare or from os or shutil.
+FILE_FUNCTIONS = frozenset({"remove", "unlink", "truncate", "rmdir", "removedirs", "rename", "renames", "replace", "link",
+                            "symlink", "rmtree", "move", "copy", "copy2", "copyfile", "copytree", "copymode", "copystat",
+                            "utime", "chmod", "chown"})
+# shutil functions that read their first path and write the others.
+COPY_FUNCTIONS = frozenset({"copy", "copy2", "copyfile", "copytree", "copymode", "copystat"})
+# Keyword arguments that are never a path.
+NOT_PATH_KEYWORDS = frozenset({"mode", "encoding", "errors", "newline", "buffering", "closefd", "opener", "exist_ok",
+                               "parents", "missing_ok", "follow_symlinks", "dirs_exist_ok", "ignore_errors", "onerror",
+                               "onexc", "symlinks", "ignore", "copy_function", "data", "length", "times", "ns",
+                               "dir_fd", "src_dir_fd", "dst_dir_fd", "target_is_directory", "flags"})
+# Calls and attributes whose result text the guard can read from their arguments.
+SAFE_PATH_CALLS = frozenset({"Path", "pathlib.Path", "PurePath", "PosixPath", "str", "open", "io.open", "os.path.join",
+                             "os.path.expanduser", "os.path.abspath", "os.path.realpath", "os.path.normpath",
+                             "os.path.dirname", "Path.home", "Path.cwd", "os.getcwd", "tempfile.gettempdir"})
+SAFE_PATH_METHODS = frozenset({"with_suffix", "with_name", "with_stem", "joinpath", "expanduser", "resolve", "absolute"})
+SAFE_PATH_ATTRIBUTES = frozenset({"parent", "name", "stem", "suffix"})
+# Calls that run other code, so the guard cannot see their writes.
+RUNNERS_OF_CODE = frozenset({"exec", "eval", "compile", "__import__", "getattr", "os.system", "os.popen",
+                             "importlib.import_module", "runpy.run_path", "runpy.run_module"})
+PROOF_DEPTH = 8
 OPEN_WRITE_MODE = re.compile(r"[wax+]")
 # Inline program text that writes, moves or removes a file.
 WRITE_CODE = re.compile("|".join((
@@ -222,85 +242,173 @@ def command_refusal(program: str, words: list[str], text: str, cwd: Path, roots:
             return f"{program} code that writes in a projects folder"
         # A Python file or module run holds none of the inline code in the command text.
         sources = python_sources(words, text)
-        if sources is not None and (not sources or any(python_writes_conversation(source, cwd, roots) for source in sources)):
+        if sources is not None and (not sources or any(python_writes_conversation(source, text, cwd, roots)
+                                                       for source in sources)):
             return f"{program} code that writes in a projects folder"
     return ""
 
 
 def python_sources(words: Sequence[str], text: str) -> list[str] | None:
-    """The inline Python of a command: its -c text or its here-documents; None for a file or module run.
+    """The inline Python of a command: its -c text, else its here-documents; None for a file or module run.
 
     An empty list means standard input code that the text does not show, such as a pipe.
     """
-    for index, word in enumerate(words):
-        if word == "-c" and index + 1 < len(words):
-            return [words[index + 1]]
-        if word == "-m" or not word.startswith("-"):
-            return None
-    return [match[3] for match in HEREDOC.finditer(text)]
+    if "-c" in words[:-1]:
+        return [words[words.index("-c") + 1]]
+    if bodies := [match[3] for match in HEREDOC.finditer(text)]:
+        return bodies
+    if any(word == "-m" or not word.startswith("-") for word in words):
+        return None
+    return []
 
 
-def python_writes_conversation(source: str, cwd: Path, roots: Sequence[Path]) -> bool:
-    """Whether a write call in the Python source targets a projects path. Unreadable code counts as a write.
+def python_writes_conversation(source: str, text: str, cwd: Path, roots: Sequence[Path]) -> bool:
+    """Whether the Python source can write a conversation file. False only when the code proves each write target.
 
-    Only the target of each write counts: the path that a write method is called on, the path that open
-    gets in a write mode, or the path arguments of an os or shutil call. Text that a call writes does not count.
+    A target is proved when it is built only from text, safe path calls and names with plain assignments,
+    and the text names no projects folder, or names only a memory file. Code that does not parse counts as a write.
     """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return True
-    values: dict[str, list[ast.expr]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for name in (target for target in node.targets if isinstance(target, ast.Name)):
-                values.setdefault(name.id, []).append(node.value)
-        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name) and node.value:
-            values.setdefault(node.target.id, []).append(node.value)
-        elif isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name):
-            values.setdefault(node.optional_vars.id, []).append(node.context_expr)
-
-    def text(node: ast.expr, depth: int = 0) -> str:
-        parts = [ast.get_source_segment(source, node) or ""]
-        if depth < 4:
-            for name in (item for item in ast.walk(node) if isinstance(item, ast.Name)):
-                parts.extend(text(value, depth + 1) for value in values.get(name.id, ()))
-        return "\n".join(parts)
-
-    def conversation(node: ast.expr) -> bool:
-        named = text(node)
-        if not (PROJECTS_TEXT.search(named) or (CONVERSATION_SUFFIX in named and any(under(cwd, root) for root in roots))):
-            return False
-        return CONVERSATION_SUFFIX in named or "/memory" not in named
-
+    proof = PythonPaths(tree)
     for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-        if any(conversation(node) for node in write_targets(call)):
-            return True
+        name = dotted(call.func)
+        if name in RUNNERS_OF_CODE or name.split(".")[0] == "subprocess" or name.startswith(("os.exec", "os.spawn")):
+            if WRITE_CODE.search(text):
+                return True
+            continue
+        for target in write_targets(call):
+            named = proof.text(target)
+            if named is None or not other_file(named, cwd, roots):
+                return True
     return False
 
 
+def other_file(named: str, cwd: Path, roots: Sequence[Path]) -> bool:
+    """Whether a proved target text names a file outside the conversation files."""
+    if CONVERSATION_SUFFIX in named and any(under(cwd, root) for root in roots):
+        return False
+    if "projects" not in named:
+        return True
+    return "/memory/" in named and ".." not in named and CONVERSATION_SUFFIX not in named
+
+
+def dotted(node: ast.expr) -> str:
+    """The dotted name of a name or attribute chain, such as os.path.join; "" for any other expression."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (owner := dotted(node.value)):
+        return f"{owner}.{node.attr}"
+    return ""
+
+
+class PythonPaths:
+    """The text a path expression can hold, from the literal parts and plain assignments of one program."""
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.values: dict[str, list[ast.expr]] = {}
+        stored: dict[str, int] = {}
+        bound: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                stored[node.id] = stored.get(node.id, 0) + 1
+            elif isinstance(node, ast.arg):
+                bound.add(node.arg)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                bound.update(node.names)
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                self.values.setdefault(node.targets[0].id, []).append(node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+                self.values.setdefault(node.target.id, []).append(node.value)
+            elif isinstance(node, ast.withitem) and isinstance(node.optional_vars, ast.Name):
+                self.values.setdefault(node.optional_vars.id, []).append(node.context_expr)
+        # A name is plain only when each of its bindings is a recorded assignment.
+        self.plain: set[str] = {name for name, values in self.values.items()
+                      if name not in bound and stored.get(name, 0) == len(values)}
+
+    def text(self, node: ast.expr, depth: int = 0) -> str | None:
+        """The text the expression can hold, or None when the code does not prove it."""
+        if depth > PROOF_DEPTH:
+            return None
+        if isinstance(node, ast.Constant):
+            return node.value if isinstance(node.value, str) else node.value.decode(errors="replace") if isinstance(node.value, bytes) else ""
+        if isinstance(node, ast.JoinedStr):
+            return self.joined(node.values, depth)
+        if isinstance(node, ast.FormattedValue):
+            return self.text(node.value, depth + 1)
+        if isinstance(node, ast.BinOp):
+            return self.joined((node.left, node.right), depth, "/")
+        if isinstance(node, ast.Name):
+            if node.id not in self.plain:
+                return None
+            return self.joined(self.values[node.id], depth, "\n")
+        if isinstance(node, ast.Attribute) and node.attr in SAFE_PATH_ATTRIBUTES:
+            return self.text(node.value, depth + 1)
+        if isinstance(node, ast.Call):
+            name = dotted(node.func)
+            arguments = (*node.args, *(keyword.value for keyword in node.keywords))
+            if name in SAFE_PATH_CALLS:
+                return self.joined(arguments, depth, "/")
+            if isinstance(node.func, ast.Attribute) and node.func.attr in SAFE_PATH_METHODS:
+                return self.joined((node.func.value, *arguments), depth, "/")
+        return None
+
+    def joined(self, nodes: Sequence[ast.expr], depth: int, separator: str = "") -> str | None:
+        parts: list[str] = []
+        for node in nodes:
+            part = self.text(node, depth + 1)
+            if part is None:
+                return None
+            parts.append(part)
+        return separator.join(parts)
+
+
 def write_targets(call: ast.Call) -> list[ast.expr]:
-    """The path expressions that a call writes, moves or removes; empty for a call that writes no file."""
+    """The path expressions that a call can write, move or remove; empty for a call that writes no file.
+
+    A path keyword argument, a mode that is not text, and a bare call of a file function count as writes.
+    """
     function = call.func
-    name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else ""
+    name = dotted(function)
+    attribute = function.attr if isinstance(function, ast.Attribute) else ""
     owner = function.value if isinstance(function, ast.Attribute) else None
-    module = owner.id if isinstance(owner, ast.Name) and owner.id in ("os", "shutil") else ""
-    mode = next((argument for argument in (*call.args[1 if name == "open" and owner is None else 0:][:1],
-                                           *(keyword.value for keyword in call.keywords if keyword.arg == "mode"))), None)
-    if module == "os" and name in ("remove", "unlink", "truncate", "rmdir"):
-        return call.args[:1]
-    if module == "os" and name in MOVE_METHODS or module == "shutil" and name == "move":
-        return list(call.args)
-    if module == "shutil":
-        return call.args[:1] if name == "rmtree" else call.args[1:]
-    if name == "open" and isinstance(mode, ast.Constant) and isinstance(mode.value, str) and OPEN_WRITE_MODE.search(mode.value):
-        return call.args[:1] if owner is None else [owner]
-    if owner is not None and (name in PATH_METHODS or name.startswith("write")):
-        return [owner]
+    paths = [keyword.value for keyword in call.keywords if keyword.arg not in NOT_PATH_KEYWORDS]
+    module = name.rsplit(".", 1)[0] if "." in name else ""
+    leaf = name.rsplit(".", 1)[-1] if name else attribute
+    if module in ("os", "shutil") or (owner is None and leaf in FILE_FUNCTIONS):
+        if module == "shutil" and leaf in COPY_FUNCTIONS:
+            return [*call.args[1:], *paths]
+        if leaf in FILE_FUNCTIONS:
+            return [*call.args, *paths]
+        if module in ("os", "shutil") and leaf in ("open", "makedirs", "mkdir"):
+            return [*call.args[:1], *paths]
+    if leaf == "open" and (owner is None or module in ("io", "builtins")):
+        return [*call.args[:1], *paths] if writes_mode(call, 1) else []
+    if owner is None:
+        return []
+    if dotted(owner) in ("sys.stdout", "sys.stderr"):
+        return []
+    if attribute == "open":
+        return [owner, *paths] if writes_mode(call, 0) else []
+    if attribute in PATH_METHODS or attribute.startswith("write"):
+        return [owner, *call.args[:1]] if dotted(owner) in ("Path", "pathlib.Path") else [owner]
     # Path.rename and Path.replace take one target; str.replace takes two or more arguments.
-    if owner is not None and name in MOVE_METHODS and len(call.args) == 1 and not call.keywords:
-        return [owner, *call.args]
+    if attribute == "rename" or (attribute == "replace" and (len(call.args) == 1 or paths)):
+        return [owner, *call.args, *paths]
     return []
+
+
+def writes_mode(call: ast.Call, position: int) -> bool:
+    """Whether an open call can write: a write mode, or a mode that is not a text constant."""
+    mode = next((keyword.value for keyword in call.keywords if keyword.arg == "mode"),
+                call.args[position] if len(call.args) > position else None)
+    if mode is None:
+        return False
+    return not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)) or OPEN_WRITE_MODE.search(mode.value) is not None
 
 
 def names_projects(text: str, cwd: Path, roots: Sequence[Path]) -> bool:

@@ -100,9 +100,23 @@ class TranscriptGuardTests(unittest.TestCase):
             f"import shutil\nshutil.copy('/tmp/forged', '{path}')",
             f"import shutil\nshutil.rmtree('~/.claude/projects/{PROJECT}')",
             f"p = '{path}'\nopen(p, 'w').write('x') (",
+            f"def f(p):\n    open(p, 'w').write('x')\nf('{path}')",
+            f"for p in ['{path}']:\n    Path(p).unlink()",
+            f"a, b = '{path}', 1\nopen(a, 'w').write('x')",
+            f"m = input()\nopen('{path}', m).write('x')",
+            f"import shutil\nshutil.copy('/tmp/x', dst='{path}')",
+            f"import os\nos.rename(src='/tmp/x', dst='{path}')",
+            f"Path.write_text(Path('{path}'), 'x')",
+            f"from os import unlink\nunlink('{path}')",
+            f"import shutil\nshutil.rmtree('~/.claude/projects/{PROJECT}/memory/..')",
         ):
             with self.subTest(code=code):
                 self.assertNotEqual(self.bash(f"python3 - <<'PY'\n{code}\nPY"), "")
+        for command in (f"python3 -W ignore -c \"open('{path}', 'a').write('x')\"",
+                        f"python3 -X dev -c \"open('{path}', 'a').write('x')\"",
+                        f"python3 /dev/stdin <<'PY'\nopen('{path}', 'a').write('x')\nPY"):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.bash(command), "")
 
     def test_python_allows_a_write_to_another_file_whose_text_names_a_projects_path(self) -> None:
         path = f"~/.claude/projects/{PROJECT}/session.jsonl"
