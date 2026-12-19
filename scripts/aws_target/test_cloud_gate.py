@@ -999,7 +999,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         # A limit stop line goes to the fixture state folder, never to the live record.
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog"),
                                                                       "XDG_STATE_HOME": str(self.root / "state-home")})))
-        override_fixture_settings(self.root / "gate.conf", "gate_time_limit_factor=2")
+        override_fixture_settings(self.root / "gate.conf", "gate_time_limit_factor=2\nwhole_machine_jobs_per_cpu=1.0")
         override_fixture_settings(self.root / "test_times.conf", "slowest.claude_commands.runs=3\ngate_failure_log_kib=4")
         # The fixture keeps two sizes, so the shipped type list can change without these cases.
         override_fixture_settings(self.root / 'cloud_gate.conf',
@@ -1462,6 +1462,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         override_fixture_settings(self.root / 'gate.conf', 'gate_time_limit_factor=5.0')
         for name, limit, startup, remaining in (
             ('named-upload', 0.0, 0.0, 1.0),
+            ('booking-upload', 500.0, 60.0, 1000.0),
             ('queue-affected', 1866.356, 60.016, 269.194),
             ('verify-affected', 1977.200, 60.024, 222.045),
         ):
@@ -1473,16 +1474,24 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 expires = int(self.now) + 1200
                 request = {**self.request, 'attempt': name, 'source_key': '', 'expires': expires}
                 book = self.book
-                if name == 'named-upload':
-                    staging = self.root / 'staged'
+                upload = name in ('named-upload', 'booking-upload')
+                if upload:
+                    self.fake.commands.clear()
+                    staging = self.root / ('staged-' + name)
                     self.book.stage_gate_start(staging, self.settings, int(self.now))
                     book = ledger.CostLedger(staging)
-                    request.update(named_modules=True, placement_claim=name)
+                    request.update(placement_claim=name)
+                    if name == 'named-upload':
+                        request.update(named_modules=True)
+                    else:
+                        saved = ledger.gate_booking(cloud_gate.settings(), name, int(self.now), expires - 600)
+                        self.assertIsInstance(book.reserve_gate(self.settings, replace(saved, placement_claim=name)),
+                                              ledger.GateReserved)
                 cloud_gate.save(folder / 'request.json', request)
 
                 def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
-                    if 'put-object' in arguments and name == 'named-upload':
-                        self.now = float(ledger.instant(request, 'expires'))
+                    if 'put-object' in arguments and upload:
+                        self.now = float(expires if name == 'named-upload' else expires - 599)
                     return self.fake(arguments, **options)
 
                 worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=transport),
@@ -1492,7 +1501,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 with (mock.patch.object(gate_record, 'read_time_limit', return_value=gate_record.GateTimeLimit(limit, 5.0)),
                       mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=startup)):
                     outcome = worker.execute(folder, request, self.deployment, outcome_path=path)
-                if name == 'named-upload':
+                if upload:
                     self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
                 else:
                     estimate = 374 if name == 'queue-affected' else 396
@@ -1502,11 +1511,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertCountEqual(ledger.rows(cloud_gate.read(path), 'dropped_offers'), [
                     {'region': 'fixture-region', 'instance_type': size, 'zone': zone, 'reason': 'launch_deadline'}
                     for size in ('m7a.8xlarge', 'm7a.4xlarge') for zone in ('a', 'b')])
-                if name == 'named-upload':
+                if upload:
                     self.assertTrue(any('put-object' in command for command in self.fake.commands))
                     self.assertEqual(book.read_open_gate_evidence().gate_reservations, [])
                     self.assertNotIn('arguments', cloud_gate.read(folder / 'launch.json'))
                 booking = next(row for row in book.read_snapshot().gate_reservations if row.attempt == name)
+                if name == 'booking-upload':
+                    self.assertLess(booking.expires, self.now)
+                    self.assertLess(self.now, expires)
                 self.assertEqual(booking.state, ledger.GateAbsent(int(self.now)))
         self.assertEqual(self.fake.launches, [])
 
@@ -1568,8 +1580,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                'Starting module: fixture/nested/test_busy.py\n')
         config = self.root / 'cloud_gate.conf'
         for attempt in ('time-limit', 'result-timeout', 'spot-deadline', 'list-timeout', 'spot-list-timeout',
-                        'spot-during-list', 'spot-boot-log-timeout', 'ec2-recovered'):
+                        'spot-during-list', 'spot-boot-log-timeout', 'ec2-recovered', 'double-jobs'):
             with self.subTest(attempt=attempt):
+                if attempt == 'double-jobs':
+                    override_fixture_settings(self.root / 'gate.conf', 'whole_machine_jobs_per_cpu=2.0')
+                    with closing(sqlite3.connect(index.index_path())) as connection, connection:
+                        connection.execute("UPDATE gate_runs SET wall_s = 100 WHERE id = 'normal'").close()
+                        connection.execute('''INSERT INTO gate_runs
+                            (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
+                            VALUES ('double', '2026-01-01', 'gate', 32, 64, 0, 0, 'full', 7, 1)''').close()
                 _ = journal.write_bytes(startup_history)
                 folder = self.root / attempt
                 folder.mkdir()

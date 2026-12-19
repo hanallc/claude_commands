@@ -1537,6 +1537,12 @@ esac
                     run, "attempt", "commit", "tree", "remote-host", 9, 15, mode, split=True)
                 self.assertEqual(record["selection"], "subset")
 
+        for jobs in (16, 24, 32):
+            with self.subTest(jobs=jobs), mock.patch.object(os, "cpu_count", return_value=16):
+                suite = gate.GateSuiteRun((job,), 2, 0, max_jobs=jobs)
+                record = gate_box.completion_record(suite, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
+                self.assertEqual((record["vcpus"], record["max_jobs"]), (16, jobs))
+
     def test_controller_reclassifies_an_older_guest_record_before_import(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

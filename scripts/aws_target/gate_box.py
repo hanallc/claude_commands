@@ -379,8 +379,7 @@ try:
         timings = json.loads((root / 'module_seconds.json').read_text())
     result['tools_ready_at'] = time.time()
     result['module_time_limit_s'] = links['module_time_limit_s']
-    result['max_running_jobs'] = os.cpu_count() or 1
-    result['vcpus'] = result['max_running_jobs']
+    result['vcpus'] = os.cpu_count() or 1
     sample_memory()
     memory_thread = threading.Thread(target=monitor_memory, args=(memory_stop,), daemon=True)
     cancellation.start_masked_thread(memory_thread)
@@ -439,6 +438,7 @@ try:
             gate = gate_runner.run_suites(repo, full=True, machine=machine,
                                         suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
+        result['max_running_jobs'] = getattr(gate, 'max_jobs', result['vcpus'])
         if links.get('production'):
             result['record'] = completion_record(gate, links['attempt'], links['commit'], links['tree'], os.uname().nodename,
                                                  result['gate_started_at'], time.time(), links['mode'],
@@ -1708,7 +1708,8 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
             'ended_at': datetime.fromtimestamp(ended, UTC).isoformat(), 'wall_s': value.seconds,
             'hold_wait_s': 0, 'selection': completion_selection(mode, split=split),
             'reason': 'time limit' if value.time_limit_report else 'cloud gate',
-            'vcpus': os.cpu_count() or 1, 'status': int(not value.passed), 'max_jobs': os.cpu_count() or 1,
+            'vcpus': os.cpu_count() or 1, 'status': int(not value.passed),
+            'max_jobs': getattr(value, 'max_jobs', os.cpu_count() or 1),
             'peak_mib': value.peak_memory_mib, 'cap_mib': 0, 'checkout': '/var/lib/gate-trial/repo',
             'branch': 'HEAD', 'sha': commit, 'tree': tree, 'source': store.CLOUD_GATE_SOURCE, 'step': mode,
             'aborted': False, 'dirty': False, 'dirty_paths': [], 'dirty_path_count': 0,

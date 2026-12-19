@@ -57,6 +57,7 @@ from scripts.build_queue import admission_records
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
 from scripts.production import gate_routes
+from scripts.production.gate import whole_machine_jobs
 from scripts.aws_target.gate_availability import (CPU_TRIAL_VCPUS as CPU_TRIAL_VCPUS,
     GateQuotaCapacity, gate_quota_capacity as gate_quota_capacity, read as read, settings as settings)
 
@@ -873,6 +874,7 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
 
 def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
     """Measure whole AWS test runs. Exclude type checks alone and results from earlier boxes."""
+    jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     try:
         with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
@@ -884,7 +886,7 @@ def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
                   AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND suite != 'types')
                   AND NOT EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND module_started_at IS NULL)
                 ORDER BY r.started_at DESC, r.id DESC LIMIT ?
-            """, (vcpus, vcpus, f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
+            """, (vcpus, jobs, f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
             if not rows:
                 return 0.0
             duration = median(wall for _, wall in rows)
@@ -1850,7 +1852,8 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('named modules')
             targeted = mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False)
             with self._cli_timing.step(f'history_limit_{vcpus}'):
-                return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+                jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
+                return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), jobs, targeted)
 
         def record_deadline(offers: Sequence[GateLaunchVariant]) -> None:
             for offer in offers:
@@ -2196,11 +2199,11 @@ class GateWorker:
                     # Keep the original cursor for a time-only second pass.
                     cursor = next_variant if with_headroom and not capacity_refused and not unauthorized else offset + 1
                     save(path, launch_order(cursor))
-            if with_headroom and without_headroom and self.clock() < expires:
+            if with_headroom and without_headroom and self.clock() <= last_valid_send:
                 return None
             if skipped_for_time:
                 record_lifetime_stop(request, 'launch refused')
-                if not capacity_refused and self.clock() < expires:
+                if not capacity_refused and self.clock() <= last_valid_send:
                     return time_refusal
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             if permission_refusal and not capacity_refused:
