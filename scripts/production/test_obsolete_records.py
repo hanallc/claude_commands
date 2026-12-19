@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,9 +13,10 @@ import unittest
 from unittest.mock import patch
 
 from scripts.message import session_send
-from scripts.production import investigation, list_records, obsolete_records as archive, the_list
+from scripts.production import change_review, investigation, list_records, obsolete_records as archive, the_list
 from scripts.production.staff_rows_test_support import OTHER
-from scripts.review_links import list_page
+from scripts.review_links import change_page, list_page, settings_page
+from scripts.review_links.list_page_test_support import ListPageFixture, MORTY
 
 
 class ObsoleteRecordsTests(unittest.TestCase):
@@ -234,3 +236,87 @@ class ObsoleteRecordsTests(unittest.TestCase):
         self.assertEqual(self.plan.read_bytes(), preview)
         self.assertEqual(archive.run(self.plan, apply=True), 0)
         self.assertEqual(the_list.change_item_records(), saved)
+
+    def test_import_shows_only_live_records(self) -> None:
+        for name in ("P570", "P900"):
+            path = self.folder / (name + ".md")
+            _ = path.write_text(path.read_text() + f"Body of {name}.\n")
+        plan = self.root / "with-text.json"
+        _ = archive.run(plan, apply=False)
+        _ = archive.run(plan, apply=True)
+        self.assertFalse((self.folder / "P900.md").exists())
+        first = list_records.load(OTHER.id, "L1")
+        body = list_page.import_details(first.reviews)
+        self.assertIn("Body of P570.", body)
+        self.assertNotIn("Body of P900.", body)
+        self.assertEqual(list_page.import_verdict([self.key("P900")]), "")
+        change = next(row for row in archive.read_plan(plan) if row.key == "linus/C31")
+        linked = list_records.load(OTHER.id, f"L{change.destination.number}")
+        with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.table.parent)}):
+            body = list_page.import_details(linked.reviews)
+        self.assertNotIn("duplicate of C34", body)
+        self.assertIn("Original", body)
+
+
+class ImportPageTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_fragment_reads_one_item_without_loading_closed_rows(self) -> None:
+        _ = self.add("Current work", number=1)
+        with the_list.locked_store(MORTY.id) as locked:
+            number, = the_list.reserve_change_backfill_numbers(MORTY.id, 1, {"L1"})
+            item = archive.closed_item(archive.Destination("linus/C1", number, MORTY.id, True, "Saved work",
+                                                         "2026-01-01", "2026-01-03", MORTY.id))
+            the_list.save_item(locked.records(), item)
+            the_list.index_closed_imports(MORTY.id, [item.id])
+        with patch.object(settings_page, "studio_shows_closed", return_value=False), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, f"#item={MORTY.id}%2FL2&reveal=1")
+            self.studio_review_check("""
+ await until(()=>row(2) && recordIsOpen(row(2)) && recordDetails(row(2))?.querySelector('.list-panel'));
+ const reads=performance.getEntriesByType('resource').map(r=>new URL(r.name).searchParams);
+ check(reads.filter(q=>q.has('detail')).length===1,'The old link requests one detail.');
+ check(!reads.some(q=>q.has('closed-rows')),'The old link leaves the other Closed rows on the server.');
+""")
+
+    def test_old_link_shows_one_change_without_growing_the_first_page(self) -> None:
+        _ = self.add("Current work", number=1)
+        root = self.root / "reviews"
+        _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
+
+        def render(query: str = "") -> bytes:
+            return list_page.render(root, rows_from=list_page.StudioRows.PUBLISHED, include_counts=False, query=query)
+
+        before = render()
+        table = self.root / "change-reviews/change-review - linus.md"
+        table.parent.mkdir(exist_ok=True)
+        _ = table.write_text("## To review\n\n| # | Change |\n| --- | --- |\n\n## Reviewed\n\n"
+                             + "| # | Change | Verdict | Date | How to check | Item |\n"
+                             + "| --- | --- | --- | --- | --- | --- |\n"
+                             + "| C1 | Earlier change | Works well | 2026-01-03 | Try the switch | |\n"
+                             + "| C10 | Unrelated change | Failed | 2026-01-04 | | |\n")
+        items = [archive.closed_item(archive.Destination(f"linus/C{key}", number, MORTY.id, True, title,
+                                                       "2026-01-01", "2026-01-03", MORTY.id))
+                 for key, number, title in ((1, 2, "Saved work"), (10, 3, "Other import"))]
+        with the_list.locked_store(MORTY.id) as locked:
+            numbers = the_list.reserve_change_backfill_numbers(MORTY.id, len(items), {"L1"})
+            self.assertEqual(list(numbers), [2, 3])
+            for item in items:
+                the_list.save_item(locked.records(), item)
+            the_list.index_closed_imports(MORTY.id, [item.id for item in items])
+        first = render()
+        self.assertEqual(len(first), len(before))
+        self.assertNotIn(b"data-closed-imports", first)
+        linked = render(f"item={MORTY.id}/L2&reveal=1")
+        self.assertIn(b"Works well", linked)
+        self.assertNotIn(b"Other import", linked)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, items[0]),
+                                              status=change_page.DeliveryStatus(root), review_records={})
+        for text in (b"Earlier change", b"Try the switch", b"Works well", b"2026-01-03"):
+            self.assertIn(text, detail)
+        for text in (b"Unrelated change", b"No description yet", b"No change:", b"Linked review status unavailable"):
+            self.assertNotIn(text, detail)
+
+        with patch.object(change_review, "review_snapshot", wraps=change_review.review_snapshot) as read:
+            rows = list_page.render_closed_rows(root)
+        self.assertEqual(read.call_count, 1)
+        self.assertIn(b"<small>Works well</small>", rows)
+        self.assertIn(b"<small>Failed</small>", rows)
