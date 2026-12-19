@@ -2768,7 +2768,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertTrue(send.once_accepted(key))
         prompts = [command for command in world.commands if command[:2] == ("agent", "prompt")]
         self.assertEqual(len(prompts), 2)
-        self.assertIn(body, prompts[-1][3])
+        for line in body.splitlines():
+            self.assertIn(line, prompts[-1][3].splitlines())
 
     def test_worker_message_requires_one_prompt_to_start_a_turn(self) -> None:
         message = "Detached run: private-run\nResult: PASS"
