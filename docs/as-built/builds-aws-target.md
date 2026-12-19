@@ -592,7 +592,14 @@ The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
 Promotion without tests uses natedev.
-When a passing AWS gate requests type checks, natedev runs those checks.
+When the AWS box runs type checks, it reads `MemAvailable` before the first job.
+The runner starts groups while their reservations fit the available memory and a CPU slot is free.
+It counts the larger of each running job's reservation and its measured peak.
+Each group reserves the larger of its heap plus overhead and its recorded peak with the memory margin.
+One group can always run alone.
+The runner starts groups with longer recorded times first. It orders groups without times by Python source size.
+The AWS upload currently supplies times for test modules only.
+If the AWS box cannot install the checker, natedev runs the type check after the tests pass.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
 The AWS limit of the Builds page counts these slots.
