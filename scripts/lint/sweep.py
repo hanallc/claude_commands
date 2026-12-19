@@ -6241,7 +6241,7 @@ def send_sweep_keep(path: Path, key: str, reason: str) -> None:
     recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
     detail = removal_guard.single_line(reason).rstrip(".")
     message = f"{path} kept: {detail}. It needs a person before removal."
-    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", recipient.message(message),
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--program", "--from", "sweep", "--text", recipient.message(message),
                                                   "--key", key, "--once-per-key", urgent=False),
                             capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     if result.returncode not in (0, 1):
@@ -6614,7 +6614,7 @@ def sweep_unused_folders_all_machines() -> int:
         if switch.allowed(NIGHTLY_SWEEP_ALERT):
             try:
                 recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
-                _ = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "nightly", urgent=False),
+                _ = subprocess.run(session_send.send_argv("--to", recipient.address, "--program", "--from", "nightly", urgent=False),
                                    input=recipient.message(detail),
                                    check=True, capture_output=True, text=True, timeout=send_budget.seconds())
             except (Exception, KeyboardInterrupt) as notice_error:

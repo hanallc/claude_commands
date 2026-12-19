@@ -531,7 +531,7 @@ class AllMachineSweepTests(unittest.TestCase):
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender):
             sweep.send_sweep_keep(Path("/fixture/kept"), "fixture-key", "Folder kept.")
         sender.assert_called_once_with(session_send.send_argv(
-            "--to", f"staff:{self.alert_holder.id}", "--from", "sweep", "--text",
+            "--to", f"staff:{self.alert_holder.id}", "--program", "--from", "sweep", "--text",
             "/fixture/kept kept: Folder kept. It needs a person before removal.", "--key", "fixture-key", "--once-per-key", urgent=False),
             check=False, capture_output=True, text=True, timeout=5)
 

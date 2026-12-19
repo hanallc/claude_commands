@@ -4349,7 +4349,7 @@ def _warn_session(session: str, target: str, why: str, seconds: int) -> None:
     if isinstance(tab, SessionNotFound):
         return
     try:
-        _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--from", "shutdown",
+        _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--program", "--from", "shutdown",
             "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers.",
             urgent=False),
             capture_output=True, timeout=_WARN_SEND_SECONDS, check=False)

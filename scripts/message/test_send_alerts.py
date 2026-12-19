@@ -2291,6 +2291,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with mock.patch.object(send, "run", return_value=(0, "SENT: fixture\n", "")) as transport:
                 send.deliver_template_fix("quota", "Fix the quota push today.")
             argv = cast(list[str], transport.call_args.args[0])
+            self.assertIn("--program", argv)
             self.assertEqual(argv[argv.index("--to") + 1], f"staff:{holder.id}")
             self.assertEqual(argv[-1], "Fix the quota push today.")
             record = staff.StaffSnapshot((replace(holder, duties=()), fallback))

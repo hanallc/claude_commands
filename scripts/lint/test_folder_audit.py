@@ -1390,6 +1390,14 @@ class FolderAuditTests(unittest.TestCase):
             files = folder_audit.transcripts()
         self.assertEqual(folder_audit.makers([stray, other, prefix, project, self.rust / "unnamed"], files), named)
 
+    def test_a_folder_notice_leaves_recovery_to_send(self) -> None:
+        loose = [folder_audit.Loose(self.temp / "stray", time.time(), "maker")]
+        with (unittest.mock.patch.object(folder_audit, "audit", return_value=loose),
+              unittest.mock.patch.object(folder_audit.switch, "allowed", return_value=True),
+              unittest.mock.patch.object(subprocess, "run") as sender, redirect_stdout(io.StringIO())):
+            self.assertEqual(folder_audit.main(["--send"]), 0)
+        self.assertIn("--program", cast(list[str], sender.call_args.args[0]))
+
     def test_a_folder_without_a_creation_command_prints_unknown_and_gets_no_message(self) -> None:
         stray = folder(self.temp / "unproven")
         transcript = self.root / "observer.jsonl"

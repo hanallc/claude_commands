@@ -2011,6 +2011,24 @@ class SendTests(SendFixture):
             self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(len(self.relayed), 2)
 
+    def test_program_repeat_without_a_recipient_queue_reaches_the_reader(self) -> None:
+        self.session("recipient", "Recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
+        reader = self.staff_rows["id-1"]
+        args = ["--here", "--to", "session:recipient", "--from", "gate", "--text", "Gate report.",
+                "--key", "notice:gate", "--recipient-key", "stable-recipient", "--repeat-minutes", "60"]
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}),
+              mock.patch.object(send, "_can_keep_transport", return_value=False),
+              mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(send.send(send.parse(args)).outcome, "failed")
+            with mock.patch.object(send, "_owner_released", return_value=True):
+                result = send.send(send.parse([*args, "--program"]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(len(self.relayed), 1)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("Gate report.", notice["text"])
+
     def test_exhausted_direct_relay_keeps_the_message_for_the_recipient(self) -> None:
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")

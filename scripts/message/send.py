@@ -1178,7 +1178,7 @@ class UnconfirmedPostmasterDelivery(UncertainRelayDelivery):
     """The postmaster owns delivery; retain the key and do not send again."""
 
 
-class UnconfirmedRepeatDelivery(UnconfirmedPostmasterDelivery):
+class UnconfirmedRepeatDelivery(UncertainRelayDelivery):
     """A repeat found no receipt for the previous attempt."""
 
 
@@ -1524,6 +1524,7 @@ class Options(NamedTuple):
     peer_receipt: str = ""
     prior_copies: int = 0
     failure_log: list[tuple[Message, datetime, Route]] | None = None
+    program: bool = False
 
     @property
     def retains_body(self) -> bool:
@@ -7504,7 +7505,7 @@ def deliver_template_fix(text_id: str, text: str) -> None:
     try:
         recipient = duty_alert.recipient(staff.Duty.TEMPLATE_FIX_NOTICES)
         command = [sys.executable, str(Path(__file__).resolve()), "--to", recipient.address, "--from", "push template review",
-                   "--summary", "Fix push template " + text_id, "--text", recipient.message(text)]
+                   "--program", "--summary", "Fix push template " + text_id, "--text", recipient.message(text)]
         code, out, err = run(command, "", send_budget.seconds())
         if code != 0:
             log_template_fix_error(text_id, (err or out).strip() or ("timed out" if code is None else f"exit {code}"))
@@ -7992,6 +7993,7 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--through-silence", action="store_true", help="to `user`: send during silence with the same review and priority")
     _ = parser.add_argument("--user-asked", action="store_true", help="Send a requested nate.adhoc push as written.")
     _ = parser.add_argument("--from", dest="sender", help="the sender name the recipient sees")
+    _ = parser.add_argument("--program", action="store_true", help="keep a failed program message for a reader")
     _ = parser.add_argument("--human", action="store_true", help="the message was written by a person, including a verbatim human relay")
     _ = parser.add_argument("--no-accounting", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--review-delivery", action="store_true", help=argparse.SUPPRESS)
@@ -8178,7 +8180,7 @@ def parse(argv: list[str]) -> Options:
                       file=optional_str(get["file"]), answerable=get["answerable"] is True, text_id=text_id, values=tuple(raw_values),
                       commands=tuple(commands), clears_when=optional_str(get["clears_when"]) or "",
                       self_clearing=get["self_clearing"] is True,
-                      human=get["human"] is True, no_accounting=get["no_accounting"] is True,
+                      program=get["program"] is True, human=get["human"] is True, no_accounting=get["no_accounting"] is True,
                       report_recipient=get["report_recipient"] is True,
                       shown_sender=ShownSender(forwarded_sender) if forwarded_sender is not None else SenderNotResolved(),
                       sender_origin=origin, due=due, reference=reference,
@@ -8429,7 +8431,9 @@ def submit_peer_copy(options: Options) -> Result:
         return result
 
 
-def send(options: Options) -> Result:
+def send(options: Options, *, program: bool = False) -> Result:
+    if program:
+        options = options._replace(program=True)
     review_hold.prepare_message_keys(STATE)
     if options.kept_entry is None and (any((STATE / "unresolved-replies").glob("*.jsonl"))
                                        or any((STATE / "socket-reply-queues").glob("*.jsonl"))):
@@ -9321,13 +9325,15 @@ def program_sender(options: Options, membership: staff.StaffSnapshot) -> bool:
     if (options.to == USER or options.human or options.retains_body or options.review_delivery
             or not isinstance(options.selection, RosterLookup) or options.no_accounting):
         return False
+    if options.program:
+        return True
     if options.sender and reader_address(options.sender, membership):
         return False
     return isinstance(origin_stamp(options.sender_origin), UnavailableSender)
 
 
 def program_receipt(options: Options, sender: str, body: str) -> str:
-    return text_hash(repr((options.to, sender, options.key, body))) if options.key else uuid.uuid4().hex
+    return text_hash(repr((options.to, sender, options.key, body)))
 
 
 PENDING_READER = staff.StaffId("pending-message-reader")
@@ -9409,7 +9415,8 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
     if failures:
         message, started, route = failures[-1]
     else:
-        message = Message(options.to, options.sender or default_sender(), options.summary or "", text, options.key)
+        message = Message(options.to, options.sender or default_sender(), options.summary or "", text, options.key,
+                          stamp=origin_stamp(options.sender_origin))
         started, route = now(), NO_CLAUDE_ROUTE
     target = resolve_staff_recipient(options.to, membership)
     director = None

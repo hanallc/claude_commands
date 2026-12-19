@@ -848,12 +848,12 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
     digest = hashlib.sha256(f"{event.thread_id}\n{event.reply}".encode()).hexdigest()
     message = f"Worker turn has no staff row.\nThread {event.thread_id}\nDirectory {directory}\n\n{tail}"
     options = send.parse(session_send.send_arguments(
-        "--to", str(owner.id), "--from", "worker-turn-end", "--text", message,
+        "--to", str(owner.id), "--program", "--from", "worker-turn-end", "--text", message,
         "--key", f"worker-turn-no-staff:{digest}", "--recipient-key", f"staff:{owner.id}",
         "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
     ))
     result = send.send(options)
-    if result.outcome not in ("sent", "queued", "skipped"):
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
         _log_hook_event(event, f"missing worker notice failed: {result.detail}", "unknown")
 
 
@@ -872,13 +872,13 @@ def _report_hook_failure(event: WorkerEvent, error: Exception) -> None:
         source = (event.source_event_id or (f"stop:{uuid.uuid4()}" if event.kind == EventKind.TURN_END
                   else hashlib.sha256(json.dumps((event.kind, event.reply, text)).encode()).hexdigest()))
         options = send.parse(session_send.send_arguments(
-            "--to", str(director.id), "--from", "worker-turn-end", "--text", f"{row.name}: {text}",
+            "--to", str(director.id), "--program", "--from", "worker-turn-end", "--text", f"{row.name}: {text}",
             "--key", f"worker-turn-hook-failed:{event.thread_id}:{source}",
             "--recipient-key", f"staff:{director.id}",
             "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
         ))
         result = send.send(options)
-        if result.outcome not in ("sent", "queued", "skipped"):
+        if result.outcome not in ("sent", "queued", "kept", "skipped"):
             _log_hook_event(event, f"hook failure notice failed: {result.detail}", row.name)
     except Exception as failure:  # A failed report must not hide the hook failure.
         print(f"turn_end: {text}; the report failed: {type(failure).__name__}: {failure}", file=sys.stderr)
@@ -2026,7 +2026,7 @@ def report_ended_turns() -> list[str]:
             text = (f"{row.name}: the last turn of pass {instance} ended with no DONE. {send.one_line(reason)}\n"
                     f"Run worker.py end {row.name} to save this in the reply file and end the pass.")
             options = send.parse(session_send.send_arguments(
-                "--to", str(parent.id), "--from", "worker-turn-end", "--text", text,
+                "--to", str(parent.id), "--program", "--from", "worker-turn-end", "--text", text,
                 "--key", f"worker-turn-ended:{row.id}:{instance}", "--once-per-key",
                 "--recipient-key", f"staff:{parent.id}", urgent=False,
             ))

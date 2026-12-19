@@ -543,7 +543,7 @@ def remove_stray_producer(name: str, session: str) -> int:
 
 
 def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
-             key: str = "") -> restart_support.MessageSendOutcome:
+             key: str = "", program: bool = False) -> restart_support.MessageSendOutcome:
     address = str(row.id)
     if not require_live:
         prefix = "codex:" if isinstance(staff.backend(row), staff.CodexBackend) else "session:"
@@ -551,7 +551,7 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
     try:
         result = restart_support.send_message(address, "agents lifecycle", text, key=key,
                                               recipient_kind=row.kind if require_live else None,
-                                              once_per_key=bool(key))
+                                              once_per_key=bool(key), program=program)
     except (OSError, ValueError, RuntimeError) as error:
         result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
     accepted = (restart_support.message_was_accepted(result) if key else restart_support.message_was_delivered(result))
@@ -965,7 +965,7 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
             if not already_exited:
                 held = staff.exit(str(row.id), why)
         else:
-            _ = _message(row, review_hold.PAUSE_NOTICE)
+            _ = _message(row, review_hold.PAUSE_NOTICE, program=True)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
     return code
 

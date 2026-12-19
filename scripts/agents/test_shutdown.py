@@ -681,6 +681,7 @@ class PauseWorkersTests(StaffTestCase):
             return subprocess.CompletedProcess(command, code, sent.getvalue(), diagnostics.getvalue())
 
         with (self.subTest(notice="offline handoff"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}),
               patch.object(review_hold, "start_kept_delivery"),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(stop_resume, "stop_unit_workers", return_value=()),

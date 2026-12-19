@@ -45,6 +45,18 @@ class _ClaimInterrupted(BaseException):
     """Stop the claim without running error recovery."""
 
 
+class MergeWakeTests(unittest.TestCase):
+    def test_merge_wake_leaves_recovery_to_send(self) -> None:
+        import subprocess
+
+        from scripts.message import session_send
+
+        with (patch.object(session_send, "session_send_argv", return_value=["send.py", "--urgent"]),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            land_queue.send_merge_wake(staff.StaffId("fixture"), "Merge complete.")
+        self.assertIn("--program", cast(list[str], run.call_args.args[0]))
+
+
 class LandQueueTests(unittest.TestCase):
     root: Path = Path()
     wakes: list[tuple[staff.StaffId, str]] = []
