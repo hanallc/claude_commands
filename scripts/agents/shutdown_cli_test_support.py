@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -380,7 +380,32 @@ def setup_pinned_panes(world: PaneWorld, test: StaffTestCase) -> None:
         SETUP_PANES(world, test)
 
 
-class ShutdownStaffFixture(StaffTestCase):
+class ShutdownFixture(unittest.TestCase):
+    root: Path = Path()
+
+    @cached_property
+    def nested_cleanups(self) -> ExitStack:
+        return ExitStack()
+
+    @override
+    def addCleanup[**P](self, function: Callable[P, object], /, *args: P.args, **kwargs: P.kwargs) -> None:
+        # unittest discards cleanup errors when a nested fixture has no test result.
+        if getattr(self, "_outcome", None) is None:
+            _ = self.nested_cleanups.callback(function, *args, **kwargs)
+        else:
+            super().addCleanup(function, *args, **kwargs)
+
+    @override
+    def doCleanups(self) -> None:
+        super().doCleanups()
+        try:
+            self.nested_cleanups.close()
+        except Exception as error:
+            error.add_note(f"Failed to clean up fixture at {self.root}")
+            raise
+
+
+class ShutdownStaffFixture(ShutdownFixture, StaffTestCase):
     owner_server: ClassVar[SharedStaffOwner]
 
     @cached_property
@@ -389,11 +414,9 @@ class ShutdownStaffFixture(StaffTestCase):
         return self.owner_server
 
 
-class ShutdownRepositoryFixture(unittest.TestCase):
-    repository_root: ClassVar[Path]
-    repository_snapshot: ClassVar[Path]
-    snapshot_available: ClassVar[bool] = False
+class ShutdownRepositoryFixture(ShutdownFixture):
     root: Path = Path()
+    available_roots: ClassVar[list[Path]] = []
     checkout: Path = Path()
     worktree: Path = Path()
     doc: Path = Path()
@@ -402,34 +425,36 @@ class ShutdownRepositoryFixture(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         folder = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="shutdown-repository-"))
-        cls.repository_root = Path(folder).resolve() / "case"
-        cls.repository_snapshot = cls.repository_root.with_name("snapshot")
-        cls.repository_root.mkdir()
-        builder = cls()
-        builder.root = cls.repository_root
-        with mock.patch.dict(os.environ, {"HOME": str(builder.root)}):
-            builder.build_repository()
-        _ = shutil.copytree(cls.repository_root, cls.repository_snapshot)
-        shutil.rmtree(cls.repository_root)
-        cls.snapshot_available = True
-        cls.addClassCleanup(setattr, cls, "snapshot_available", False)
+        cls.available_roots = []
+        cls.addClassCleanup(cls.available_roots.clear)
+        for name in ("nested", "case"):
+            root = Path(folder).resolve() / name
+            root.mkdir()
+            builder = cls()
+            builder.root = root
+            with mock.patch.dict(os.environ, {"HOME": str(root)}):
+                builder.build_repository()
+            _ = root.rename(root.with_suffix(".snapshot"))
+            cls.available_roots.append(root)
 
     def bind_repository(self) -> None:
         self.checkout = self.root / "checkout"
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
 
+    def release_repository(self, root: Path) -> None:
+        shutil.rmtree(root)
+        type(self).available_roots.append(root)
+
     def restore_repository(self) -> None:
         cls = type(self)
-        if cls.snapshot_available:
-            cls.snapshot_available = False
-            self.addCleanup(setattr, cls, "snapshot_available", True)
-            self.root = cls.repository_root
-            self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-            _ = shutil.copytree(cls.repository_snapshot, self.root)
+        if cls.available_roots:
+            self.root = cls.available_roots.pop()
+            self.addCleanup(self.release_repository, self.root)
+            _ = shutil.copytree(self.root.with_suffix(".snapshot"), self.root)
             self.bind_repository()
         else:
-            # Nested fixtures need separate roots to preserve the outer repository.
+            # Give each additional fixture a private repository.
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
             with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
                 self.build_repository()
@@ -736,8 +761,8 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
     def setUp(self) -> None:
         _ = self.enterContext(fake_cargo_output_roots(children=True))
         self.staff = ShutdownStaffFixture()
-        self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
+        self.staff.setUp()
         self.restore_repository()
         from scripts.production.staff_test_support import private_publication_peer
 

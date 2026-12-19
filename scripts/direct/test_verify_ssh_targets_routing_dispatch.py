@@ -71,9 +71,12 @@ import sys
 source = Path(os.environ["TEST_SOURCE_REPO"])
 with open(source / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
-from scripts.aws_target import gpu_size_trial
 ''' + support.BUILD_TARGETS_STATUS + r'''
-if sys.argv[1] == "run-hana-gpu":
+def main():
+    if sys.argv[1] != "run-hana-gpu":
+        return build_targets_status()
+    from scripts.aws_target import gpu_size_trial
+
     words = sys.argv[sys.argv.index("--") + 1:]
     with (Path(os.environ["TEST_RUNNER_STATE"]) / "gpu-commands.jsonl").open("a") as commands:
         print(json.dumps(words), file=commands)
@@ -86,8 +89,10 @@ if sys.argv[1] == "run-hana-gpu":
     else:
         assert kind == "check" and words[:2] == ["cargo", "check"], words
     Path(sys.argv[sys.argv.index("--result-file") + 1]).write_text("outcome=passed\nseconds=1\n")
-    raise SystemExit(0)
-raise SystemExit(build_targets_status())
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 ''')
         requests: list[wire.PlacementRequest] = []
         rule = self.admission.server._machine_rule  # pyright: ignore[reportPrivateUsage]
