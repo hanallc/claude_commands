@@ -2884,6 +2884,52 @@ sys.exit(1)
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
         self.assertFalse(folder.parent.exists())
 
+    def test_private_temp_cleanup_stays_inside_reservation(self) -> None:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.skipTest("The cleanup test needs Bubblewrap (bwrap)")
+        external = self.root / "external"
+        outside = external / "outside"
+        outside.mkdir(parents=True)
+        _ = (outside / "keep").write_text("original")
+        linked = self.finished_run("linked", pid=DEAD_PID)
+        link = self.reserve_temp(linked)
+        link.rmdir()
+        link.symlink_to(outside, target_is_directory=True)
+        changed = self.finished_run("changed", pid=DEAD_PID)
+        reserved = self.reserve_temp(changed)
+        self.update_record(changed, temp_folder=str(outside))
+        child = self.finished_run("child", pid=DEAD_PID)
+        private = self.reserve_temp(child)
+        self.update_record(child, command=[
+            "/bin/sh", "-ec", 'touch "$TMPDIR/private"; export TMPDIR="$1"; echo child > "$TMPDIR/data"',
+            "child", str(outside),
+        ])
+        script = """
+import json, os, subprocess, sys
+from pathlib import Path
+from scripts.agents import detached_runs
+path = Path(sys.argv[1])
+environment = os.environ.copy()
+command = detached_runs.command_to_exec(json.loads(path.read_text()), path, environment, [])
+subprocess.run(command, env=environment, check=True)
+print(detached_runs.prune_finished(path.parent))
+"""
+        # Bind the parent so that the test can detect removal of the outside folder itself.
+        result = subprocess.run([
+            bwrap, "--ro-bind", "/", "/", "--bind", str(external), str(external),
+            "--bind", str(self.session), str(self.session), sys.executable, "-c", script, str(child),
+        ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "['child']")
+        self.assertIn(str(linked), result.stderr)
+        self.assertIn(str(changed), result.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(reserved.is_dir())
+        self.assertFalse(private.parent.exists())
+        self.assertEqual((outside / "keep").read_text(), "original")
+        self.assertEqual((outside / "data").read_text(), "child\n")
+
     def test_private_temp_reservation_failure(self) -> None:
         path = self.record(["fixture"])
         with (patch.object(atomic_file, "write_text_atomic", side_effect=OSError("fixture")),
