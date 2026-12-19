@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 from functools import cache
+import atexit
 import html
 import json
 from math import ceil
@@ -25,7 +26,7 @@ from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThre
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.review_links import console_theme, latest_save, page_frame, page_version, review_link, setting_controls
+from scripts.review_links import accounts_renderer, console_theme, latest_save, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -42,6 +43,9 @@ PAGE_PATH = f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 MOVES_DIALOG = "accounts-moves-dialog"
 FAULTS_DIALOG = "accounts-faults-dialog"
 CHILD = (str(Path(__file__).resolve().parents[1] / "lib/py"), "-m", "scripts.review_links.accounts_page")
+
+RENDERER = accounts_renderer.Renderer((*CHILD, "--warm"))
+_ = atexit.register(RENDERER.close)
 
 
 @dataclass(frozen=True)
@@ -2600,7 +2604,7 @@ def render_with_facts() -> AccountsRender:
     seconds = conf.read("review_links").number("accounts_page_seconds")
     started = time.perf_counter()
     try:
-        done = subprocess.run(CHILD, capture_output=True, timeout=seconds, check=False)
+        done = RENDERER.run(seconds)
     except subprocess.TimeoutExpired as error:
         raise OSError(f"the page took longer than {seconds:g} s") from error
     elapsed = time.perf_counter() - started
@@ -5099,4 +5103,4 @@ SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(accounts_renderer.serve(main) if sys.argv[1:] == ["--warm"] else main())

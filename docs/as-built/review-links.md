@@ -1825,7 +1825,13 @@ A malformed retry or any other response shows `The retry did not start. Try agai
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
-The first request waits for a render in a child process (`accounts_page.py`).
+The server starts one child that imports `accounts_page.py` once.
+This child forks a separate process for each render. Each process reads the current data.
+The first request waits for its render.
+If the child dies, the server starts a new child and tries once more within the same time limit.
+A render failure leaves the child available for the next request.
+A timeout stops the process group. The next request starts a new child.
+The control socket closes when the server exits or restarts with new code. The old child then exits.
 The server records the data revision before it starts each render.
 The revision is the usage store file metadata plus the name, change time and size of each move progress record.
 File absence is a revision.

@@ -45,7 +45,7 @@ from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
-from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
+from scripts.review_links import accounts_page, accounts_renderer, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
     assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
@@ -8079,13 +8079,13 @@ window.fetch=async(path,options)=>{
 
     def test_render_runs_the_page_in_a_child_and_names_its_failure(self) -> None:
         diagnostics = b"fixture child warning\nreview-links: move failed: Fixture start failed.\n"
-        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, b"<p>page</p>",
+        with (patch.object(accounts_page.RENDERER, "run", return_value=subprocess.CompletedProcess((), 0, b"<p>page</p>",
                                                                                        diagnostics)) as run,
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(accounts_page.render(), b"<p>page</p>")
-        self.assertEqual(run.call_args.args[0], accounts_page.CHILD)
+        run.assert_called_once_with(30)
         self.assertEqual(errors.getvalue(), "")
-        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, b'<p data-page-facts></p>', b"")),
+        with (patch.object(accounts_page.RENDERER, "run", return_value=subprocess.CompletedProcess((), 0, b'<p data-page-facts></p>', b"")),
               patch.object(time, "perf_counter", side_effect=[10, 10.75]),
               patch.object(time, "time", return_value=100)):
             rendered = accounts_page.render_with_facts()
@@ -8094,12 +8094,64 @@ window.fetch=async(path,options)=>{
         self.assertIn(b'data-read-at="100.000000"', markup)
         self.assertIn(b'data-render-median="0.500000"', markup)
         self.assertIn(b'data-render-count="2"', markup)
-        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 1, b"", b"Traceback\nOSError: no staff\n")),
+        with (patch.object(accounts_page.RENDERER, "run", return_value=subprocess.CompletedProcess((), 1, b"", b"Traceback\nOSError: no staff\n")),
               self.assertRaisesRegex(OSError, "exited 1: OSError: no staff$")):
             _ = accounts_page.render()
-        with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired((), 30)),
+        with (patch.object(accounts_page.RENDERER, "run", side_effect=subprocess.TimeoutExpired((), 30)),
               self.assertRaisesRegex(OSError, "took longer than 30 s")):
             _ = accounts_page.render()
+
+    def test_warm_render_isolates_each_page_and_recovers_from_failure(self) -> None:
+        mode = self.review_root.parent / "render-mode"
+        program = """
+import os, signal, sys
+from pathlib import Path
+from scripts.review_links import accounts_page, accounts_renderer
+
+def page():
+    mode = Path(sys.argv[1]).read_text()
+    if mode == "crash":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "hang":
+        signal.pause()
+    if mode == "error":
+        raise OSError("no staff")
+    print("fixture warning", file=sys.stderr)
+    return b"<p>page</p>" * 30000
+
+accounts_page.page = page
+raise SystemExit(accounts_renderer.serve(accounts_page.main) if len(sys.argv) > 2 else accounts_page.main())
+"""
+        command = (accounts_page.CHILD[0], "-c", program, str(mode))
+        renderer = accounts_renderer.Renderer((*command, "--warm"))
+        self.addCleanup(renderer.close)
+        _ = self.enterContext(patch.object(accounts_page, "RENDERER", renderer))
+        _ = mode.write_text("ok")
+        cold = subprocess.run(command, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(accounts_page.render(), cold.stdout)
+        child = renderer.child
+        assert child is not None
+        _ = mode.write_text("crash")
+        with self.assertRaisesRegex(OSError, "exited -9: no message$"):
+            _ = accounts_page.render()
+        _ = mode.write_text("error")
+        with self.assertRaisesRegex(OSError, "exited 1: OSError: no staff$"):
+            _ = accounts_page.render()
+        self.assertIs(renderer.child, child)
+        child.kill()
+        _ = mode.write_text("ok")
+        self.assertEqual(accounts_page.render(), cold.stdout)
+        self.assertIsNot(renderer.child, child)
+        _ = mode.write_text("hang")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _ = renderer.run(0.25)
+        self.assertIsNone(renderer.child)
+        _ = mode.write_text("ok")
+        self.assertEqual(accounts_page.render(), cold.stdout)
+        replacement = renderer.child
+        assert replacement is not None
+        renderer.close()
+        self.assertIsNotNone(replacement.returncode)
 
     def test_render_entry_point_keeps_console_actions_out_of_the_child(self) -> None:
         import sys
