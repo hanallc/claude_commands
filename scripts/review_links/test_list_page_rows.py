@@ -22,7 +22,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links import (
-    list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
+    for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
     question_record, review_items,
 )
 from scripts.review_links.browser_test_support import assert_status_states
@@ -1025,8 +1025,7 @@ class ListPageTests(ListPageFixture):
         self.assertIn("natemerge, the merge director of sdlc", text(without_role_colors(markup)))
         self.assertRegex(markup, r'Go sends your go to <span[^>]*data-color-text="role.unit-director"[^>]*>natemerge</span>\.')
         sent = "Go sent to natemerge. This log shows when natemerge starts and when it is done."
-        # The card holds the Go and No lines only in its templates; the page shows one after the click.
-        self.assertEqual((markup.count('<template data-go-done="go">'), markup.count('class="list-go-sent"')), (1, 2))
+        self.assertNotIn('class="list-go-sent"', markup)
         _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
@@ -1093,10 +1092,87 @@ class ListPageTests(ListPageFixture):
         closed = the_list.close_go_no(MORTY.id, item.id, ask.ask_id, source="nate")
         with (patch.object(change_page, "send_to_staff", side_effect=[OSError("offline"), change_page.DeliveryConfirmed()]) as sender,
               redirect_stderr(io.StringIO())):
-            list_page.deliver_go_no(list_page.GoNo(MORTY.id, item, closed))
+            self.assertEqual(list_page.deliver_go_no(list_page.GoNo(MORTY.id, item, closed)), "The team did not receive No.")
         self.assertEqual([attempt.args[0] for attempt in sender.call_args_list], [OTHER.id, OWNER.id])
         self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
         self.assertIn("Drop this step.", cast(str, sender.call_args.args[2]))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_go_and_no_remove_the_request_before_the_reply_and_restore_it_on_failure(self) -> None:
+        item = self.add("Push the branch", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                             what="Push the branch.", why="The push needs approval.", config=False,
+                             requester=MORTY.id, source="morty")
+        self.browser_action_sequence(r"""
+ const group=document.querySelector('[data-go-box]'),card=group.querySelector('[data-go-card]');
+ group.open=true;
+ for(const answer of ['go','no']){
+  const restored=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{
+    if(!card.isConnected) return;
+    observer.disconnect();
+    resolve();
+   });
+   observer.observe(group,{subtree:true,childList:true});
+  });
+  const before=requests.length;
+  card.querySelector('[data-go-box-form="'+answer+'"] button').click();
+  check(requests.length===before+1,answer+' starts one POST');
+  check(!card.isConnected && group.hidden,answer+' removes the last request before the reply');
+  finishPost({reason:'The disk is full.',status:503});
+  await restored;
+  const failure=card.querySelector('.go-failure');
+  check(!group.hidden && group.querySelector('.go-count').textContent==='1',answer+' restores the count');
+  check(!failure.hidden && failure.textContent==='Not sent: The disk is full.',answer+' shows the failure');
+ }
+""", add_item=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_for_you_owns_the_go_after_the_dialog_closes(self) -> None:
+        item = self.add("Push the branch", number=1)
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                               what="Push the branch.", why="The push needs approval.", config=False,
+                               requester=MORTY.id, source="morty")
+        with patch.object(list_page, "counts_strip", return_value=""):
+            _ = (self.root / "studio.html").write_bytes(self.render_card_fixture(self.root / "reviews"))
+        row = for_you.ForYouRow(f"list-go/{MORTY.id}/{item.id}/{ask.ask_id}", "action", item.title, "", "", "",
+                               MORTY.id, ask.why, "", "", "open", "automatic", "", question_href="/console/list.html#item=L1")
+        with patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((row,), ())):
+            markup = for_you_page.render().decode()
+        self.browser_actions(markup, "", r"""<script>
+(async()=>{
+ const errors=[],card=document.querySelector('[data-action^="list-go/"]');
+ try{
+  let answer;
+  window.fetch=async (path,options)=>{
+   if(options.method!=='POST') throw new Error('Unexpected refresh');
+   return new Promise(resolve=>{answer=resolve;});
+  };
+  const link=card.querySelector('a[data-review-item-link]');
+  link.href='studio.html';
+  const loaded=new Promise(resolve=>bugFrame.addEventListener('load',resolve,{once:true}));
+  link.click();
+  await loaded;
+  const group=bugFrame.contentDocument.querySelector('[data-go-box]');
+  group.open=true;
+  group.querySelector('[data-go-box-form="go"] button').click();
+  if(!card.hidden || bugDialog.open || !answer) throw new Error('For you must hide the request before the reply.');
+  const notice=document.querySelector('[data-for-you-notice]');
+  const reported=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{observer.disconnect();resolve();});
+   observer.observe(notice,{childList:true});
+  });
+  answer({ok:true,json:async()=>({send_failure:'Delivery failed.'})});
+  await reported;
+  if(!card.hidden || notice.hidden || !notice.textContent.startsWith('Not sent: Delivery failed.'))
+   errors.push('Show the delivery failure and keep the saved request closed.');
+ }catch(error){errors.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';
+ result.textContent=JSON.stringify(errors);
+ document.body.append(result);
+})();
+</script>""")
 
     def test_go_requests_show_in_the_studio_box_and_no_closes_one(self) -> None:
         # List 678: open Go requests show oldest first in a box above the filters. Needs me does not count them.
@@ -1134,7 +1210,7 @@ class ListPageTests(ListPageFixture):
         with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")) as delivery,
               patch.object(change_page, "alert_delivery_failures") as alert,
               redirect_stderr(io.StringIO()) as errors):
-            list_page.deliver_go_no(closed)
+            self.assertTrue(list_page.deliver_go_no(closed))
         alert.assert_called_once()
         delivery.assert_called_once()
         self.assertIn("not sent to", errors.getvalue())

@@ -318,6 +318,9 @@ under that directory. This avoids half-applied durable-state writes.
 - A typed `verify.sh` call or `copies.py run` detaches by itself (List 1079).
   It returns at once, and its result arrives as your next message.
   A stop or move of your session does not end it. Never wrap it in another program; that call runs attached.
+- Run at most one test function directly, one at a time (List 286).
+  Run more tests through the queue with `copies.py run`.
+  `sitecustomize.py` refuses a second direct test in the same command or session.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Saved run output (traces, captures, logs) stays under a few GB: read each run
   and delete it before the next. No job frees disk space automatically;

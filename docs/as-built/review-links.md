@@ -3241,12 +3241,17 @@ Each card shows:
 6. The wait time: “waits <n> min”, “waits <n> h” or “waits <n> days”.
 7. The Go and No buttons, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
 
-Go sends a signed POST to `/console/list-go`, as the row Go did. The card changes to the “Go sent to” line.
-A press shows “Sending your Go…” (or “Sending your No…”) at once, until the server answers.
+Page actions must update the view immediately. Save and send in the background.
+A Go or No press removes the request and updates the count before the server answers.
+For you opens Studio for a `list-go` row. For you takes the matching request and closes the dialog.
+Both pages use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
+A failed save restores the request and shows “Not sent: <reason>”.
+A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
-The card changes to “No sent to <agent>. The team drops this step.” The next refresh drops the card.
+For requests without words, the pages ask for the delivery result with `X-Review-Delivery-Result: go`.
+Requests with words keep the separate delivery check.
 The Show line says “Go requests are not counted here and do not show in this list.” while a request is open.
 The List projection keeps What and Why of an open Go request, so the box needs no full read of the record.
 The console menu has a **Go** entry with the open Go count on every console page. It hides at zero.
@@ -3307,7 +3312,7 @@ An accepted click does these steps in this order:
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At each server start, the server reads the item of each kept record. It removes the record when no ask holds its go id, and keeps it when the read fails.
 3. The page applies the saved marks. The row can leave Needs me.
-   A Go card in the Studio Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
+   The item log shows the recipient of the Go.
    An Approved box goes away.
 4. The server sends the Go to the ask target through the List Tell sender.
    The `go-copies` duty holder gets a copy when the holder differs from the target.
