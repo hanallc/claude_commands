@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
@@ -19,7 +20,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Literal, TextIO, TypedDict, cast, final, override
+from typing import BinaryIO, ClassVar, Literal, TextIO, TypedDict, cast, final, override
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -1321,6 +1322,24 @@ class HerdrClaimFixture(AssignClaudeLauncherFixture):
 
 @final
 class AssignLauncherTests(HookAssignmentFixture):
+    project_seed: ClassVar[Path | None] = None
+
+    @override
+    def commit_project(self, message: str = "Initial fixture") -> None:
+        # Only the initial project has a .git directory. Later commits use the linked worktree.
+        if not (self.project / ".git").is_dir():
+            super().commit_project(message)
+            return
+        cls = type(self)
+        if cls.project_seed is None:
+            super().commit_project(message)
+            seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "project"
+            _ = shutil.copytree(self.project, seed)
+            cls.project_seed = seed
+            cls.addClassCleanup(setattr, cls, "project_seed", None)
+        else:
+            _ = shutil.copytree(cls.project_seed, self.project, dirs_exist_ok=True)
+
     berth_start = datetime(2026, 12, 5, 12, 13, 7, tzinfo=timezone.utc)
 
     @override

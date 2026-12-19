@@ -7174,6 +7174,7 @@ class ActionTest(unittest.TestCase):
 class CommitTest(unittest.TestCase):
     """Each write commits the list alone when it sits in a git work tree, in a scratch repository."""
 
+    repo_seed: ClassVar[Path | None] = None
     repo: Path = Path()
     path: Path = Path()
 
@@ -7187,13 +7188,21 @@ class CommitTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(Path(directory.name) / "list-state")}))
         self.repo = Path(directory.name) / "vault"
-        self.repo.mkdir()
-        _ = self.git("init", "-q", "-b", "main")
-        for key, value in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
-            _ = self.git("config", key, value)
-        _ = (self.repo / "note.md").write_text("note\n", encoding="utf-8")
-        _ = self.git("add", "note.md")
-        _ = self.git("commit", "-q", "-m", "note")
+        cls = type(self)
+        if cls.repo_seed is None:
+            self.repo.mkdir()
+            _ = self.git("init", "-q", "-b", "main")
+            for key, value in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
+                _ = self.git("config", key, value)
+            _ = (self.repo / "note.md").write_text("note\n", encoding="utf-8")
+            _ = self.git("add", "note.md")
+            _ = self.git("commit", "-q", "-m", "note")
+            seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "seed"
+            _ = shutil.copytree(self.repo, seed)
+            cls.repo_seed = seed
+            cls.addClassCleanup(setattr, cls, "repo_seed", None)
+        else:
+            _ = shutil.copytree(cls.repo_seed, self.repo)
         self.path = self.repo / "change-review" / "change-review - hana.md"
 
     def last(self) -> tuple[str, list[str]]:
@@ -8080,11 +8089,20 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         _ = self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
+    snapshot: ClassVar[Path]
+    seed_commits: ClassVar[tuple[str, str]]
+
+    @classmethod
     @override
-    def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
+    def setUpClass(cls) -> None:
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "case"
+        root.mkdir()
+        builder = cls()
+        builder.build_checkout(root)
+        cls.seed_commits = builder.previous, builder.foreign
+        cls.snapshot = root.rename(root.with_name("snapshot"))
+
+    def build_checkout(self, root: Path) -> None:
         origin, seed = root / "origin.git", root / "seed"
         seed.mkdir()
         _ = self.git("init", "--bare", str(origin), cwd=root)
@@ -8108,6 +8126,16 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         for doc, branch in ((self.own_doc, "own-merge"), (self.other_doc, "other-merge")):
             _ = doc.write_text(f"- **Merge branch:** `{branch}`\n"
                                + f"- **Change review:** `{root / 'review.md'}`\n", encoding="utf-8")
+
+    @override
+    def setUp(self) -> None:
+        root = self.snapshot.with_name("case")
+        _ = shutil.copytree(self.snapshot, root)
+        self.addCleanup(shutil.rmtree, root)
+        self.repo = root / "clone"
+        self.previous, self.foreign = self.seed_commits
+        self.own_doc = root / "own/own-production.md"
+        self.other_doc = root / "other/other-production.md"
         _ = self.enterContext(mock.patch.object(change_review, "showrunner_of",
                                                side_effect=change_review.ChangeReviewError("not running")))
 
@@ -8233,20 +8261,33 @@ class RepositoryTest(unittest.TestCase):
         _ = self.git("commit", "-q", "-m", message, day=day)
         return self.git("rev-parse", "HEAD")
 
+    snapshot: ClassVar[Path]
+    seed_previous: ClassVar[str]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        builder = cls()
+        cls.snapshot = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        builder.repo = cls.snapshot
+        _ = builder.git("init", "-q", "-b", "merge")
+        builder.previous = builder.commit("base.py", "checkpoint(u): base\n\nChange-Review: none — base")
+        _ = builder.git("checkout", "-q", "-b", "unit")
+        _ = builder.git("checkout", "-q", "merge")
+        _ = builder.commit("other.py", "checkpoint(other): no trailer, merged into the unit")
+        _ = builder.git("update-ref", "refs/remotes/origin/merge", "HEAD")
+        _ = builder.git("checkout", "-q", "unit")
+        _ = builder.git("merge", "-q", "--no-ff", "-m", "merge(u): origin/merge", "origin/merge")
+        cls.seed_previous = builder.previous
+
     @override
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.repo = Path(directory.name)
         _ = self.enterContext(isolated_staff_file(self.repo / "staff.json", {}))
-        _ = self.git("init", "-q", "-b", "merge")
-        self.previous = self.commit("base.py", "checkpoint(u): base\n\nChange-Review: none — base")
-        _ = self.git("checkout", "-q", "-b", "unit")
-        _ = self.git("checkout", "-q", "merge")
-        _ = self.commit("other.py", "checkpoint(other): no trailer, merged into the unit")
-        _ = self.git("update-ref", "refs/remotes/origin/merge", "HEAD")
-        _ = self.git("checkout", "-q", "unit")
-        _ = self.git("merge", "-q", "--no-ff", "-m", "merge(u): origin/merge", "origin/merge")
+        _ = shutil.copytree(self.snapshot, self.repo, dirs_exist_ok=True)
+        self.previous = self.seed_previous
 
     def test_the_image_cutoff_uses_committer_time_in_unit_and_merge_readers(self) -> None:
         stamps = (1794805199, 1794805200)

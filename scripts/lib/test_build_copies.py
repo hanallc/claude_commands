@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import cast, override
+from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
 
@@ -70,6 +70,8 @@ print(os.getenv("CLAUDE_SESSION_NAME", ""))
 
 
 class BuildCopiesTests(unittest.TestCase):
+    repo_seed: ClassVar[Path | None] = None
+    seed_commit: ClassVar[str]
     root: Path = Path()
     source: Path = Path()
     base: str = ""
@@ -85,13 +87,23 @@ class BuildCopiesTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(tmp_sweep, "process_paths", return_value=uses))
         _ = self.enterContext(mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses))
         self.source = self.root / "source-folder"
-        self.source.mkdir()
-        _ = self.git(self.source, "init", "-q", "-b", "trunk")
-        _ = self.git(self.source, "remote", "add", "origin", "git@example.invalid:group/widget.git")
-        _ = (self.source / "same.txt").write_text("unchanged\n")
-        _ = (self.source / "change.txt").write_text("first commit\n")
-        _ = (self.source / ".gitignore").write_text("target/\n")
-        self.base = commit_repository(self.source, "first")
+        cls = type(self)
+        if cls.repo_seed is None:
+            self.source.mkdir()
+            _ = self.git(self.source, "init", "-q", "-b", "trunk")
+            _ = self.git(self.source, "remote", "add", "origin", "git@example.invalid:group/widget.git")
+            _ = (self.source / "same.txt").write_text("unchanged\n")
+            _ = (self.source / "change.txt").write_text("first commit\n")
+            _ = (self.source / ".gitignore").write_text("target/\n")
+            self.base = commit_repository(self.source, "first")
+            seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "seed"
+            _ = shutil.copytree(self.source, seed)
+            cls.seed_commit = self.base
+            cls.repo_seed = seed
+            cls.addClassCleanup(setattr, cls, "repo_seed", None)
+        else:
+            _ = shutil.copytree(cls.repo_seed, self.source)
+            self.base = cls.seed_commit
 
     def git(self, folder: Path, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(folder), *arguments], check=True, capture_output=True,

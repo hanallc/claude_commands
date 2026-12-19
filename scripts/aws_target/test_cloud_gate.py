@@ -21,6 +21,7 @@ import gzip
 import inspect
 import json
 import os
+import shutil
 import re
 import selectors
 import shlex
@@ -33,7 +34,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
 from types import SimpleNamespace
-from typing import BinaryIO, Literal, TextIO, cast, override
+from typing import BinaryIO, ClassVar, Literal, TextIO, cast, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -7706,6 +7707,7 @@ class GateDispatchJournalTests(unittest.TestCase):
 
 
 class CloudRouteTests(CloudGateHangGuard, CostFixture):
+    repo_seed: ClassVar[Path | None] = None
     def test_aws_bootstrap_uses_the_candidate_rerun_limit_for_selected_modules(self) -> None:
         gate_jobs = self.root / 'guest-gate-jobs'
         gate_jobs.mkdir()
@@ -7921,16 +7923,24 @@ print('200', end='')
             'credential_file=~/.config/aws-build/credentials\n')
         self.repo = self.root / 'repo'
         folder = self.repo / 'scripts/fixture'
-        folder.mkdir(parents=True)
-        for name in ('test_one.py', 'test_two.py'):
-            _ = (folder / name).write_text('import unittest\n')
-        runner = self.repo / 'scripts/production/gate.py'
-        runner.parent.mkdir()
-        _ = runner.write_text('from enum import Enum\n' + inspect.getsource(gate.SuiteMode))
-        for args in (('init', '-q', '-b', 'fixture'), ('config', 'user.name', 'Fixture'),
-                     ('config', 'user.email', 'fixture@example.invalid'), ('add', '.'), ('commit', '-qm', 'Fixture'),
-                     ('remote', 'add', 'origin', '/private/origin'), ('update-ref', 'refs/remotes/origin/main', 'HEAD')):
-            _ = gate.checked_git(self.repo, *args)
+        cls = type(self)
+        if cls.repo_seed is None:
+            folder.mkdir(parents=True)
+            for name in ('test_one.py', 'test_two.py'):
+                _ = (folder / name).write_text('import unittest\n')
+            runner = self.repo / 'scripts/production/gate.py'
+            runner.parent.mkdir()
+            _ = runner.write_text('from enum import Enum\n' + inspect.getsource(gate.SuiteMode))
+            for args in (('init', '-q', '-b', 'fixture'), ('config', 'user.name', 'Fixture'),
+                         ('config', 'user.email', 'fixture@example.invalid'), ('add', '.'), ('commit', '-qm', 'Fixture'),
+                         ('remote', 'add', 'origin', '/private/origin'), ('update-ref', 'refs/remotes/origin/main', 'HEAD')):
+                _ = gate.checked_git(self.repo, *args)
+            seed = Path(cls.enterClassContext(TemporaryDirectory())) / "seed"
+            _ = shutil.copytree(self.repo, seed)
+            cls.repo_seed = seed
+            cls.addClassCleanup(setattr, cls, "repo_seed", None)
+        else:
+            _ = shutil.copytree(cls.repo_seed, self.repo)
         self.modules = [('fixture', path) for path in sorted(folder.glob('test_*.py'))]
         _ = self.enterContext(mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state))
         self.admission = caller_admission(self, self.root, {'BUILDLOG_DIR': str(self.root / 'buildlog')})

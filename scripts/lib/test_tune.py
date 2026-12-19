@@ -2,22 +2,26 @@
 from __future__ import annotations
 
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from copy import deepcopy
+from functools import cached_property
 import io
 import os
 import platform
 from pathlib import Path
 import fcntl
 import shlex
+import shutil
+import tempfile
 import subprocess
 import sys
 import time
-from typing import cast, override
+from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
 
 from scripts.lib import conf, live_settings, mac_wake, main_publish, main_push_lock, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
+from scripts.lib.test_main_publish import PublicationRepository, pending_rows
 from scripts.production import change_review, promotion, staff
 
 SCRIPT = Path(__file__).with_name("tune.py")
@@ -34,7 +38,24 @@ MEMBERS = staff.StaffSnapshot((DWIGHT, BOB, MODELS))
 MAP_HEADER = "# Map a showrunner or unit to the producer it reports to.\n"
 
 
-class TuneTests(PublicationTestCase):
+class TuneTests(unittest.TestCase):
+    seed: ClassVar[Path]
+    template: ClassVar[PublicationRepository]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "case"
+        root.mkdir()
+        cls.template = PublicationRepository(root)
+        cls.seed = root.rename(root.with_name("seed"))
+
+    @cached_property
+    def repository(self) -> PublicationRepository:
+        _ = shutil.copytree(self.seed, self.template.root)
+        self.addCleanup(shutil.rmtree, self.template.root)
+        return deepcopy(self.template)
+
     @override
     def setUp(self) -> None:
         # A terminal run has no agent session; a test that needs one sets it.
