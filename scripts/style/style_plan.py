@@ -1043,9 +1043,9 @@ def approved_module_file(repo: Path, path: str, moves: tuple[FileRename, ...], p
 
 
 def approved_renamed_file(repo: Path, moved: FileRename, moves: tuple[FileRename, ...],
-                          pairs: tuple[ApprovedRename, ...], *, declarations: tuple[ApprovedRename, ...] = ()) -> bool:
-    """Whether the new file of an approved file rename is the old file at HEAD with only the edits approved_module_file
-    allows, so no definition moves into or out of it.
+                          pairs: tuple[ApprovedRename, ...], *, declarations: tuple[ApprovedRename, ...] = (),
+                          extractions: tuple[style_ledger.HeldFinding, ...] = ()) -> bool:
+    """Check the renamed file against HEAD and any approved extraction replacements.
 
     The old file must be gone and no file may be at the new path in HEAD. Self references such as `crate::ledger::lock`
     take the new name. The file's `use` and `mod` lines may take another order, which moves no definition between files.
@@ -1062,6 +1062,15 @@ def approved_renamed_file(repo: Path, moved: FileRename, moves: tuple[FileRename
     if texts[0] == texts[1]:
         return True
     expected = renamed_text(repo, moved.old, texts[0], moves, pairs, declarations=declarations)
+    if isinstance(expected, RenamedText) and expected.matches(texts[1]):
+        return True
+    if not extractions:
+        return False
+    try:
+        caller = extraction_caller(texts[0], extractions)
+    except style_footprint.UnreadableTokenSpans:
+        return False
+    expected = renamed_text(repo, moved.old, caller, moves, pairs, declarations=declarations)
     return isinstance(expected, RenamedText) and expected.matches(texts[1])
 
 
@@ -1553,27 +1562,93 @@ def gate(repo: Path, ticket_id: str) -> int:
         return 1
 
 
+def extraction_items(text: str) -> Counter[tuple[str, ...]]:
+    """Compare complete Rust items, including impl bodies and inline tests."""
+    words = tuple(token.value for token in style_footprint.tokens(text))
+    items = style_footprint.source_items(words)
+    result = Counter[tuple[str, ...]]()
+    for item in items or ():
+        if item.kind == "use":
+            continue
+        prefix = words[item.start:item.keyword]
+        if prefix[:4] == ("#", "[", "must_use", "]"):
+            prefix = prefix[4:]
+        if prefix[-4:] == ("pub", "(", "crate", ")"):
+            prefix = (*prefix[:-4], "pub")
+        code = prefix + words[item.keyword:item.end]
+        commas = style_footprint.trailing_commas(code, style_footprint.KEYWORDS_BEFORE_2024)
+        result[tuple(word for i, word in enumerate(code) if i not in commas)] += 1
+    return result
+
+
+def extraction_target(repo: Path, path: str, library: str, name: str) -> bool:
+    """Follow a direct library export to the file that supplies the approved item."""
+    root = crate_root(repo, path)
+    if not isinstance(root, PurePosixPath) or crate_library(repo, root) != Library(library):
+        return False
+    entry = root / "lib.rs"
+    words = tuple(token.value for token in style_footprint.tokens((repo / entry).read_text()))
+    items = style_footprint.source_items(words) or ()
+    if path == str(entry):
+        return any(item.name == name for item in items)
+    module = PurePosixPath(path).stem
+    return (PurePosixPath(path) == root / (module + ".rs")
+            and any(words[item.keyword:item.end] == ("mod", module, ";") for item in items)
+            and any(words[item.start:item.end] == ("pub", "use", module, "::", name, ";") for item in items))
+
+
 def extracted_sources(repo: Path, approved: ApprovedTicket, edits: frozenset[str]) -> frozenset[str]:
-    """Require an approved extraction and the old definitions at new sites in the ticket."""
-    sources = {finding.path for finding in approved.findings if style_ledger.crate_extraction(finding)}
-    removed = {move.old for move in approved.moves if move.old in sources
-               and not any(os.path.lexists(repo / path) for path in (move.old, move.new, *move.module_folders))}
+    """Require all old items in the module that the approved replacement imports."""
+    removed = [move.old for move in approved.moves
+               if not any(os.path.lexists(repo / path) for path in (move.old, move.new, *move.module_folders))]
     if not removed:
         return frozenset()
-
-    def definitions(text: str) -> set[str]:
-        items = style_footprint.source_items(tuple(token.value for token in style_footprint.tokens(text)))
-        return {item.title for item in items or () if item.name and item.kind not in {"mod", "macro"}}
-
     head = style_footprint.RevisionTree(repo, "HEAD")
-    added: set[str] = set()
-    for path in edits:
-        target = repo / path
-        if path.endswith(".rs") and not target.is_symlink() and target.is_file():
-            previous = definitions(head.text(path)) if path in head.paths else set[str]()
-            added.update(definitions(target.read_text()) - previous)
-    return frozenset(path for path in removed if path in head.paths
-                     and (original := definitions(head.text(path))) and original <= added)
+    extracted: set[str] = set()
+    for old in removed:
+        imports = {(match[1], match[2]) for finding in approved.findings
+                   if finding.path == old and style_ledger.crate_extraction(finding)
+                   if (match := re.fullmatch(r"(?:pub(?:\(crate\))?\s+)?use\s+(\w+)::(\w+);", finding.after.strip()))}
+        if len(imports) != 1 or old not in head.paths:
+            continue
+        library, name = imports.pop()
+        original = extraction_items(head.text(old))
+        for path in edits:
+            target = repo / path
+            if not path.endswith(".rs") or target.is_symlink() or not target.is_file():
+                continue
+            if crate_root(repo, path) == crate_root(repo, old) or not extraction_target(repo, path, library, name):
+                continue
+            current = extraction_items(target.read_text())
+            if path in head.paths:
+                current -= extraction_items(head.text(path))
+            if original and original <= current:
+                extracted.add(old)
+                break
+    return frozenset(extracted)
+
+
+def extraction_caller(text: str, extractions: tuple[style_ledger.HeldFinding, ...]) -> str:
+    """Apply the approved item replacements and remove only imports that they make unused."""
+    removed: set[str] = set()
+    for finding in extractions:
+        if not finding.before or text.count(finding.before) != 1:
+            continue
+        text = text.replace(finding.before, finding.after)
+        removed.update(token.value for token in style_footprint.tokens(finding.before))
+    if not removed:
+        return text
+    spans = style_footprint.token_spans(text)
+    words = tuple(span.token.value for span in spans)
+    items = style_footprint.source_items(words)
+    for item in reversed(items or ()):
+        if item.kind != "use" or item.start != item.keyword:
+            continue
+        name = words[item.end - 2]
+        if name in removed and words.count(name) == 1 and re.fullmatch(r"use \w+(?:::\w+)+;", text[
+                spans[item.start].start:spans[item.end - 1].end]):
+            text = text[:spans[item.start].start] + text[spans[item.end - 1].end:]
+    return text
 
 
 def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_base: str = "") -> int:
@@ -1628,7 +1703,9 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         if not os.path.lexists(repo / move.new) and os.path.lexists(repo / move.old):
             continue
         declarations = approved_rename_pairs(tuple(finding for finding in findings if finding.path == move.old))
-        if not approved_renamed_file(repo, move, moves, pairs, declarations=declarations):
+        extractions = tuple(finding for finding in findings
+                            if finding.path == move.old and style_ledger.crate_extraction(finding))
+        if not approved_renamed_file(repo, move, moves, pairs, declarations=declarations, extractions=extractions):
             changed.append(move)
     if changed:
         raise style_ledger.LedgerError("renamed files with other changes: " + ", ".join(

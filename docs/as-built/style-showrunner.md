@@ -506,17 +506,15 @@ It then replaces the phase or appends it under `## Phases`.
   Its change was not a pure move: `crates/tui_pane/src/backdrop/band.rs: a glob use`.
   On a ledger copy, widening those 17 paths let the gate pass in phase 60.
 
-  A renamed file must match the old file at `HEAD` with only approved rename edits.
-  The gate accepts an extraction in place of a rename only when both files and both child module folders are absent.
-  The ticket must hold an approved restructure for the old path under `behavior-lives-in-its-most-cohesive-crate`.
-  The gate checks that other permitted Rust files add the original named definitions by kind and name.
-  It excludes modules and macro calls from this check.
-  It requires at least one definition.
-  If the source remains, the ticket still requires the rename.
-  When a yield would release every finding, `ticket yield --finding` can defer only the named file renames.
-  Each rename must have one move and no recorded needs.
-  The remaining findings must all be approved crate extractions and cover each source path.
-  The ledger keeps the extractions on the ticket and leaves the renames filed for later work.
+  The gate compares the renamed file with the file at `HEAD` after approved rename edits.
+  An approved extraction under `behavior-lives-in-its-most-cohesive-crate` can also change the same source.
+  The gate accepts the exact approved replacement and removal of simple imports that the replacement makes unused.
+  If the source remains, the worker must still rename it.
+  If both paths and both child module folders are absent, the gate checks the library import in the approved replacement.
+  The library must add all original definitions in its root or the module that directly exports the item.
+  The gate compares Rust tokens, including method bodies and inline tests.
+  It allows changes to comments, formatting, `pub(crate)` versus `pub`, and a leading `#[must_use]`.
+  The worker keeps both findings on the ticket.
   Failure reports `<new> (renamed from <old>: change is not only the rename)`.
   Each rename must be applied in the worktree.
   Failure reports `review: <id>: <before> -> <after> not applied in <path>`.

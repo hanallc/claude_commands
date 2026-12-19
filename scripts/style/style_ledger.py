@@ -4795,8 +4795,6 @@ class Ledger:
             findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
             needs = tuple(self.finding_needs(finding.finding_id) for finding in findings)
             yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
-            if len(yielded) == len(findings) and self._can_defer_file_renames(id, named, findings):
-                yielded = tuple(YieldedFinding(identity, "named") for identity in named)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 current = self._ticket(id)
@@ -4850,29 +4848,6 @@ class Ledger:
         )
         if ticket["proposal"] in removed:
             _ = self._connection.execute("UPDATE tickets SET proposal=? WHERE id=?", (min(kept), ticket["id"]))
-
-    def _can_defer_file_renames(self, ticket: str, named: tuple[str, ...], findings: tuple[HeldFinding, ...]) -> bool:
-        """Keep the extraction when its source files also have independent file names to change."""
-        kept = tuple(finding for finding in findings if finding.finding_id not in named)
-        if not kept or not all(crate_extraction(finding) for finding in kept):
-            return False
-        sources = {finding.path for finding in kept}
-        for finding in findings:
-            if finding.finding_id not in named:
-                continue
-            move = file_rename(finding.kind, finding.path, finding.after)
-            if (not isinstance(move, FileRename) or move.old not in sources or self.finding_needs(finding.finding_id)
-                    or approved_renames.stated_file_renames(finding.kind, finding.path, finding.after,
-                                                            before=finding.before) != (move,)):
-                return False
-        origin = self.ticket_origin(ticket)
-        if not isinstance(origin, ApprovedProposal):
-            return False
-        # Use the same decision checks as the gate before separating the two approvals.
-        planner = import_module("scripts.style.style_plan")
-        approve = cast(Callable[[Ledger, str, ApprovedProposal], object], planner.approved_ticket)
-        _ = approve(self, ticket, origin)
-        return True
 
     def _finding_yield_closure(self, base: str, tip: str, named: tuple[str, ...],
                                findings: tuple[HeldFinding, ...]) -> tuple[YieldedFinding, ...]:

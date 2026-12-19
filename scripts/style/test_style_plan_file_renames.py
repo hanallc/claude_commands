@@ -393,16 +393,29 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(result, 1, output)
         self.assertIn(self.RENAMED_REFUSAL, output)
 
-    def extraction_ticket(self, rule_name: str = "behavior-lives-in-its-most-cohesive-crate") -> str:
+    def extraction_ticket(self, rule_name: str = "behavior-lives-in-its-most-cohesive-crate",
+                          source: str = "pub fn sample() {}\n", *, mixed: bool = False) -> str:
         rename, extraction = self.rule("file-rename"), self.rule(rule_name)
         old = "crates/alpha/src/probe.rs"
-        decision = self.file_rename_decision(rename, ((old, "Rename probe.rs to sample.rs."),))
-        shared = self.approved_decision(extraction, (old,), "restructure", name="shared")
+        gauge = "crates/alpha/src/gauge.rs"
+        renames = [(old, "Rename probe.rs to sample.rs.")]
+        if mixed:
+            renames.append((gauge, "Rename gauge.rs to level.rs."))
+        decision = self.file_rename_decision(rename, tuple(renames), (
+            ("crates/beta/src/lib.rs", "mod shared;\npub use shared::sample;\n"),
+            (old, source), (gauge, "use crate::fetch;\npub fn level() { fetch(); }\n")))
+        shared = self.approved_decision(extraction, (), "restructure", name="shared")
         with self.ledger() as ledger:
+            blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == extraction)
+            for path, _ in renames:
+                before, after = (("pub fn level() { fetch(); }", "pub fn level() { beta::read(); }")
+                                 if path == gauge else (source, "pub use beta::sample;"))
+                finding = ledger.hold(extraction, path, 1, "extract", "restructure", before, after, blob, "outside")
+                ledger.file_held(finding.finding_id, shared)
             findings = ledger.proposal_findings(decision) + ledger.proposal_findings(shared)
             ticket = ledger.next_ticket_id()
             ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha",
-                              [old], [rename, extraction], proposal=str(decision), proposals=(shared,),
+                              [path for path, _ in renames], [rename, extraction], proposal=str(decision), proposals=(shared,),
                               finding_ids=tuple(finding.finding_id for finding in findings))
             ledger.ticket_assign(ticket, "main")
         self.widen_for_pipeline(ticket, "crates/beta/src/shared.rs")
@@ -428,19 +441,42 @@ class StylePlanTests(StylePlanFixture):
         self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
         self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
 
-    def test_yield_defers_the_rename_of_a_file_the_extraction_still_edits(self) -> None:
-        ticket = self.extraction_ticket()
-        ledger = self.ledger()
-        rename, extraction = ledger.ticket_get(ticket)["finding_ids"]
-        self.write("crates/alpha/src/probe.rs", "pub use shared::sample;\n")
+    def test_partial_extraction_cannot_replace_a_file_rename(self) -> None:
+        ticket = self.extraction_ticket(source="pub fn sample() { run(); }\nfn run() {}\n")
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() { run(); }\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\nfn run() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_an_unrelated_file_cannot_supply_a_missing_item(self) -> None:
+        ticket = self.extraction_ticket(source="pub fn sample() {}\nfn run() {}\n")
+        self.widen_for_pipeline(ticket, "crates/beta/src/other.rs")
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
         self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
-        self.assertIn("file rename not applied", self.reference_gate(ticket)[1])
-        with self.assertRaisesRegex(style_ledger.LedgerError, "every finding"):
-            _ = ledger.ticket_yield_findings(ticket, (rename, extraction))
-        yielded = ledger.ticket_yield_findings(ticket, (rename,))
-        self.assertEqual([entry.finding_id for entry in yielded], [rename])
-        self.assertEqual(ledger.ticket_get(ticket)["finding_ids"], [extraction])
+        self.write("crates/beta/src/other.rs", "pub fn sample() {}\nfn run() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_extraction_requires_the_methods_of_each_impl(self) -> None:
+        source = "pub fn sample() {}\npub struct Sample;\nimpl Sample { fn read() {} fn save() {} }\n"
+        ticket = self.extraction_ticket(source=source)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", source.replace(" fn save() {}", ""))
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write("crates/beta/src/shared.rs", source)
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+
+    def test_extraction_and_a_renamed_caller_pass_without_a_yield(self) -> None:
+        ticket = self.extraction_ticket(mixed=True)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\npub fn read() {}\n")
+        self.assertIn("file rename not applied in crates/alpha/src/gauge.rs", self.reference_gate(ticket)[1])
+        (self.repo / "crates/alpha/src/gauge.rs").unlink()
+        new = "crates/alpha/src/level.rs"
+        self.write(new, "pub fn level() { beta::read(); }\n")
         self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+        self.write(new, "pub fn level() { beta::read(); }\nfn unrelated() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
 
     def test_approved_file_rename_refuses_a_copy_or_a_removed_file(self) -> None:
         old, new = "crates/alpha/src/ledger/lock.rs", "crates/alpha/src/ledger/mutation_lock.rs"
