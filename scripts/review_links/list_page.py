@@ -5572,6 +5572,8 @@ def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay,
         row = {"key": entry.key, "number": str(item.number), "owner": record_table.identity_value(str(item.owner)),
                "producer": record_table.identity_value(item.producer), "itemType": type_value(list_records.item_type(item)),
                "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner}
+        if item.title != text.title:
+            row["displayTitle"] = item.title
         if text.request:
             row["requestWords"] = text.request
         if item.tags:
@@ -6055,6 +6057,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             linked_row = row
         else:
             rows.append(row)
+    row_owners = owners.copy()
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
     for index, entry in enumerate(closed):
         owners.add(entry.item.owner)
@@ -6067,10 +6070,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
         # A link can open its Closed item before the Closed rows load.
         if (folder_identity(entry.keeper), entry.item.number) in targets or selection.reveals(entry, False):
+            row_owners.add(entry.item.owner)
             rows.append(linked_closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
                                    links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key]))
+    owner_labels = json.dumps(sorted(owner_name(members, owner) for owner in row_owners))
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
@@ -6134,6 +6139,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-park-retry-seconds="{park_retry}"' + deadline_attr
                + f' data-undo-seconds="{undo_seconds}"'
                + f' data-undo-enabled="{str(undo_seconds > 0).lower()}"'
+               + f' data-owner-labels="{html.escape(owner_labels, quote=True)}"'
                + f' data-tag-undo-seconds="{undo_seconds}"'
                + f' {card_motion.attributes()}'
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
@@ -7456,6 +7462,46 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 
+// Each pending row has a position in the sorted table and the same filter data as its rendered row.
+const studioRowsURL=location.pathname+location.search;
+const pendingStudioRows=new Map();
+let studioQueue=[];
+function readStudioIndex(){
+ const index=content.querySelector('[data-studio-index]');
+ if(!index) return;
+ const [count,columns,sort]=JSON.parse(index.textContent);
+ index.remove();
+ const fields=Object.entries(columns);
+ for(let position=0;position<count;position++){
+  const value=column=>column[column.length===1 ? 0 : position];
+  const dataset={};
+  for(const [name,column] of fields){
+   const field=value(column);
+   if(field!==null) dataset[name]=field;
+  }
+  dataset.key??=dataset.keeper+'/L'+dataset.number;
+  dataset.sortValues=sort.map(value);
+  shownVersion?.rows?.set(dataset.key,Number(dataset.order));
+  dataset.key=decodeURIComponent(dataset.key);
+  pendingStudioRows.set(dataset.key,{dataset,position,anchor:document.createComment('')});
+ }
+}
+readStudioIndex();
+function orderStudioRows(rows){
+ const table=studioTable(content);
+ let previous=table.tHead;
+ for(const item of rows){
+  const node=item.anchor ?? item;
+  if(previous.nextSibling!==node) previous.after(node);
+  previous=node;
+ }
+ studioQueue=rows;
+}
+function studioItems(){
+ if(!pendingStudioRows.size) return [...content.querySelectorAll('[data-list-item]')];
+ const rows=studioQueue.map(item=>item.loaded ?? item);
+ return rows.concat([...content.querySelectorAll('[data-linked-item] [data-list-item]')]);
+}
 let studioPointerHold=null;
 function clearStudioPointerHold(hold){
  if(!hold || studioPointerHold!==hold) return;
@@ -7664,6 +7710,72 @@ function keepClosedRows(fresh){
   present.add(row.dataset.key);
  }
 }
+async function loadStudioRows(savedTop){
+ // The table records its own adjustment before the browser sends the scroll event.
+ const cancel=()=>{if(scrollY!==recordScrollTop) savedTop=undefined;};
+ if(Number.isFinite(savedTop)) addEventListener('scroll',cancel);
+ try{
+  const place=location.hash,list=content;
+  await readStudioBatches();
+  if(list===content && Number.isFinite(savedTop) && location.hash===place) scrollTo({top:savedTop,behavior:'instant'});
+ }finally{removeEventListener('scroll',cancel);}
+}
+async function readStudioBatches(){
+ const list=content;
+ await firstContentfulPaint();
+ const height=studioTable(list).querySelector('.list-row')?.getBoundingClientRect().height || desktopRowHeight;
+ const size=Math.max(1,Math.ceil(innerHeight/height));
+ while(list===content && pendingStudioRows.size){
+  const priority=[tableView.linkedItem,...tableView.opened,pendingQuestionFocus?.key];
+  const batch=new Set(priority.map(key=>pendingStudioRows.get(key)).filter(Boolean));
+  for(const item of studioQueue){
+   if(!item.hidden && pendingStudioRows.has(item.dataset.key)) batch.add(item);
+   if(batch.size>=maxWindowRows) break;
+  }
+  for(const item of pendingStudioRows.values()){
+   if(batch.size>=maxWindowRows) break;
+   batch.add(item);
+  }
+  const headers={'X-Studio-Rows':Array.from(batch,item=>item.position).join(','),'If-Match':initialTag};
+  const response=await fetch(studioRowsURL,{headers,cache:'no-store',signal:listRequestSignal()});
+  if(!response.ok || response.headers.get('ETag')!==initialTag) throw new Error('Studio rows changed.');
+  const table=document.createElement('table');
+  table.innerHTML=await response.text();
+  const rows=[...table.tBodies];
+  if(rows.length!==batch.size) throw new Error('Studio rows are missing.');
+  while(rows.length){
+   await waitForStudioPointerHold();
+   if(list!==content) return;
+   let linked=false,opened=false;
+   tableView.preserveRecordRowTop(()=>{
+    for(const row of rows.splice(0,size)){
+     const key=decodeURIComponent(row.dataset.key),item=pendingStudioRows.get(key);
+     if(!batch.delete(item)) throw new Error('Studio row changed.');
+     row.dataset.key=key;
+     row.hidden=item.hidden;
+     item.anchor.replaceWith(row);
+     item.loaded=row;
+     pendingStudioRows.delete(key);
+     if(key===tableView.linkedItem) linked=true;
+     if(tableView.opened.has(key)) opened=true;
+    }
+   });
+   if(linked) tableView.followItemLink({inheritFilters:true,revealInView:true});
+   else if(opened) tableView.apply(false);
+   resumeQuestionFocus();
+   const picker=document.activeElement;
+   if(picker?.matches('[data-link-add-input][aria-expanded="true"]')) showLinkMatches(picker,true);
+   if(rows.length) await new Promise(resolve=>setTimeout(resolve,0));
+  }
+ }
+ studioQueue=[];
+ if(list===content){
+  void loadListCounts();
+  watchClosedRowsEnd();
+  loadClosedRowsWhenShown();
+ }
+}
+
 const clearsAwaitingSnapshot=new Set();
 const prioritySaves=new Set();
 const signedClearButtons=new WeakSet();
@@ -7810,9 +7922,22 @@ function refreshAfterOverlayPark(){
  overlayParkRefreshes.delete(item);
  void pageRefresh.refresh(true);
 }
+// A failed batch needs the complete page even if an editor holds the first retry.
+const recoveryEditor=new MutationObserver(()=>{
+ if(listEditorOpen()) return;
+ recoveryEditor.disconnect();
+ if(refreshNeeded && pendingStudioRows.size) refreshAfterListSave(false);
+});
+function editorHoldsRefresh(){
+ const editing=listEditorOpen();
+ if(editing && refreshNeeded && pendingStudioRows.size)
+  recoveryEditor.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['hidden']});
+ else recoveryEditor.disconnect();
+ return editing;
+}
 function refreshAfterListSave(needed){
  refreshNeeded ||= needed;
- if(saving) return;
+ if(saving || (refreshNeeded && pendingStudioRows.size && editorHoldsRefresh())) return;
  if(listOverlayBlocksRefresh()){refreshAfterOverlayPark();return;}
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
@@ -8688,8 +8813,9 @@ function presentListDetail(item,result,view=tableView){
   view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,view}));
 }
 const tableView=createRecordTable({content:()=>content,
+ pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,
  sortValues:data=>{
-  const values=JSON.parse(data.sortValues);
+  const values=Array.isArray(data.sortValues) ? data.sortValues : JSON.parse(data.sortValues);
   if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
   return values;
  },
@@ -8751,7 +8877,7 @@ const tableView=createRecordTable({content:()=>content,
  missingItem:raw=>{
   const key=resolveListKey(content,raw);
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
-  if(!number) return '';
+  if(!number || pendingStudioRows.has(key)) return '';
   if(!closedKeys.has(key)){
    if(!missingRows.has(key)){
     missingRows.set(key,'');
@@ -8807,10 +8933,26 @@ function listOwnsFocus(){
  const frame=window.frameElement;
  return frame!==null && frame.ownerDocument.activeElement===frame;
 }
+let pendingQuestionFocus=null;
+function resumeQuestionFocus(){
+ const pending=pendingQuestionFocus;
+ if(!pending || pendingStudioRows.has(pending.key)) return;
+ pendingQuestionFocus=null;
+ if(document.activeElement!==pending.focus || !listOwnsFocus()) return;
+ const row=rowIn(content,pending.key);
+ if(row && !row.hidden) row.querySelector('.list-toggle')?.focus();
+ else focusAfterQuestion(pending.source && rowIn(content,pending.source));
+}
 function focusAfterQuestion(item){
- const rows=[...content.querySelectorAll('[data-list-item]')],index=rows.indexOf(item);
- const candidates=[...rows.slice(index+1),...rows.slice(0,index).reverse()];
+ pendingQuestionFocus=null;
+ const rows=studioItems(),index=rows.indexOf(item);
+ const candidates=index<0 ? rows : [...rows.slice(index+1),...rows.slice(0,index).reverse()];
  for(const row of candidates){
+  if(row.hidden) continue;
+  if(row.anchor){
+   pendingQuestionFocus={key:row.dataset.key,source:item?.dataset.key,focus:document.activeElement};
+   return;
+  }
   const toggle=row.querySelector('.list-toggle');
   if(toggle?.getClientRects().length){
    toggle.focus();
@@ -8927,7 +9069,7 @@ async function retryListRead(button,read){
   if(notice.isConnected && !complete) notice.hidden=false;
  }
 }
-function bindListControls(){
+function bindListControls(measureOwners=true){
  applyDeliveredSeen(content.getAttribute("''' + DELIVERED_SEEN_ATTRIBUTE + r'''"));
  for(const retry of content.querySelectorAll('[data-retry-list-read]'))
   retry.onclick=()=>void retryListRead(retry,()=>pageRefresh.refresh(true));
@@ -8935,13 +9077,15 @@ function bindListControls(){
  bindFilterPickers();
  const delivered=content.querySelector('#filter-show-delivered');
  if(delivered) delivered.onclick=()=>void markDeliveredSeen();
+ if(!measureOwners) return;
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
  if(ownerNames.length){
   const measure=document.createElement('canvas').getContext('2d');
   if(measure){
    measure.font=getComputedStyle(ownerNames[0]).font;
-   const names=new Set(Array.from(ownerNames,name=>name.textContent));
+   const names=new Set(JSON.parse(content.dataset.ownerLabels || '[]'));
+   for(const name of ownerNames) names.add(name.textContent);
    for(const name of names) ownerNameWidth=Math.max(ownerNameWidth,measure.measureText(name).width);
    ownerNameWidth=Math.ceil(ownerNameWidth);
   }
@@ -10663,6 +10807,7 @@ function applyLinkedReviewUpdate(row,update,view){
  if(!update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
 }
 function keepRowBelowHeader(update){
+ if(!tableView.openItem) return update();
  tableView.preserveRecordRowTop(()=>{
   update();
   measurePageActions();
@@ -10694,6 +10839,8 @@ function applyStudioDelta(list,shown,delta){
   throw new Error('The Studio refresh is missing a row.');
  // Leave the displayed rows in place until all holds and asynchronous reads finish.
  const available=new Map(Array.from(content.querySelectorAll('[data-list-item]'),row=>[row.dataset.key,row]));
+ list.studioUpdates=!delta.order && !content.querySelector('[data-linked-item] [data-list-item]') ?
+  [...table.tBodies].map(row=>[available.get(decodeURIComponent(row.dataset.key)),row]) : null;
  for(const row of table.tBodies) available.set(decodeURIComponent(row.dataset.key),row);
  const ordered=new Map();
  for(const [key,index] of next){
@@ -10702,6 +10849,7 @@ function applyStudioDelta(list,shown,delta){
   ordered.set(row,index);
  }
  list.studioRows=ordered;
+ list.sameShell=delta.sameShell;
  return next;
 }
 function installStudioRows(list){
@@ -10720,6 +10868,25 @@ function installStudioRows(list){
   if(Number(row.dataset.order)!==index) row.dataset.order=index;
  }
  delete list.studioRows;
+}
+// Keep the live table attached. Moving it to the parsed document invalidates every row's layout.
+function patchStudioList(fresh){
+ const table=studioTable(content),incoming=studioTable(fresh);
+ const wrapper=table.parentNode,placeholder=incoming.parentNode;
+ for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
+ table.tHead.replaceWith(incoming.tHead);
+ wrapper.querySelector('[data-empty]').replaceWith(placeholder.querySelector('[data-empty]'));
+ const top=content.querySelector('.page-top');
+ for(const child of [...content.children]) if(child!==top && child!==wrapper) child.remove();
+ fresh.querySelector('.page-top').remove();
+ while(placeholder.previousSibling) top.after(placeholder.previousSibling);
+ while(placeholder.nextSibling) wrapper.after(placeholder.nextSibling);
+ for(const name of ['--list-owner-width','--list-state-width','--list-next-width'])
+  fresh.style.setProperty(name,content.style.getPropertyValue(name));
+ fresh.dataset.selectedProducer=content.dataset.selectedProducer;
+ for(const {name} of [...content.attributes]) if(!fresh.hasAttribute(name)) content.removeAttribute(name);
+ for(const {name,value} of fresh.attributes) if(content.getAttribute(name)!==value) content.setAttribute(name,value);
+ listAliases.set(content,listAliases.get(fresh));
 }
 function finishListRefresh(){
  void loadListCounts();
@@ -10743,7 +10910,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
  const headers=etag ? {'If-None-Match':etag} : undefined;
- if(shown?.rows) headers[studioDeltaHeader]='1';
+ if(shown?.rows && !pendingStudioRows.size) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
  const response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
@@ -10797,7 +10964,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   await refreshListOverlay(item,view,{snapshot,current:overlayCurrent});
   return;
  }
- const held=()=>!saveAllowsApply() || listEditorOpen() ||
+ const held=()=>!saveAllowsApply() || editorHoldsRefresh() ||
   document.querySelector('.list-schedule-dialog[open]') ||
   parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
@@ -10845,8 +11012,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const facts=pageRefreshFacts(page);
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
- refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ refreshNeeded=false;
+ resumeQuestionFocus();
  shownVersion=studioVersion(freshEtag,facts,rows);
  finishListRefresh();
  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
@@ -10855,6 +11023,15 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  return {...facts,answeredAt:shownVersion ? answeredAt : undefined,aroundStatusDraw:keepRowBelowHeader};
 }
 function applyListSnapshot(fresh){
+ // A row edit usually leaves every control in place. Keep focus, drafts and scroll in the live tree.
+ if(fresh.sameShell && fresh.studioUpdates && !clearsAwaitingSnapshot.size &&
+    !fresh.querySelector('[data-closed-row]') && fresh.studioUpdates.every(([old,row])=>
+     old && old!==tableView.openItem && !old.contains(document.activeElement) && old.dataset.ownerName===row.dataset.ownerName)){
+  for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
+  content.dataset.rowSearchVersion=fresh.dataset.rowSearchVersion;
+  tableView.apply(false);
+  return;
+ }
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
  const focus=field?.id,start=field?.selectionStart,end=field?.selectionEnd;
  const direction=field?.selectionDirection;
@@ -10880,8 +11057,21 @@ function applyListSnapshot(fresh){
  if(content.querySelector('[data-go-box]')?.open) fresh.querySelector('[data-go-box]')?.setAttribute('open','');
  const linked=tableView.linkedItem;
  const missingLink=linked && !rowIn(content,linked);
- installStudioRows(fresh);
- keepClosedRows(fresh);
+ const freshOwnersChanged=fresh.dataset.ownerLabels!==content.dataset.ownerLabels;
+ const patch=fresh.studioUpdates?.every(([old])=>old) && !fresh.querySelector('[data-closed-row]') &&
+  fresh.dataset.closedVersion===content.dataset.closedVersion;
+ const top=content.querySelector('.page-top'),nextTop=fresh.querySelector('.page-top');
+ const controls=top.querySelector('[data-page-top-controls]');
+ const tabScroll=controls.scrollTop;
+ controls.replaceChildren(...nextTop.querySelector('[data-page-top-controls]').childNodes);
+ picker?.blur();
+ if(patch){
+  patchStudioList(fresh);
+  fresh=content;
+ }else{
+  installStudioRows(fresh);
+  keepClosedRows(fresh);
+ }
  const linkedArrives=missingLink && rowIn(fresh,linked);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
@@ -10899,22 +11089,19 @@ function applyListSnapshot(fresh){
  if(nextItem && recordIsOpen(tableView.openItem)) nextItem.querySelector('.list-toggle').setAttribute('aria-expanded','true');
  const links=!deferred && nextItem && !nextItem.dataset.listReviewVersion &&
   recordDetails(nextItem).querySelector('[data-list-review-links]');
- // Keep the title, status, and actions that the page frame observes.
- const top=content.querySelector('.page-top'),nextTop=fresh.querySelector('.page-top');
- const controls=top.querySelector('[data-page-top-controls]');
- const tabScroll=controls.scrollTop;
- controls.replaceChildren(...nextTop.querySelector('[data-page-top-controls]').childNodes);
- nextTop.replaceWith(top);
- picker?.blur();
- content.replaceWith(fresh);content=fresh;
+ if(!patch){
+  nextTop.replaceWith(top);
+  pendingStudioRows.clear();studioQueue=[];
+  content.replaceWith(fresh);content=fresh;
+ }
  closedKeys=knownClosedRows(content);
  closedPending=pendingClosedRows(content);
- bindListControls();tableView.replace();
+ bindListControls(!patch || freshOwnersChanged);tableView.replace();
  if(linkedArrives){
   tableView.followItemLink({inheritFilters:true,revealInView:true});
   if(tableView.openItem?.dataset.key===linked) tableView.releaseLink(linked);
  }
- controls.scrollTop=tabScroll;
+ if(tabScroll) controls.scrollTop=tabScroll;
  const clearingOverlay=activeListCard()?.item;
  const clearingKey=clearingOverlay?.dataset.key;
  const overlaySnapshot=clearsAwaitingSnapshot.has(clearingKey) && rowIn(content,clearingKey);
@@ -12018,23 +12205,30 @@ function toggleSequencePicker(button){
  showLinkMatches(input);
 }
 /** Item 1089: show the page rows that match the typed number or words, without the item and its links. */
-function showLinkMatches(input){
+function showLinkMatches(input,retain=false){
  const add=input.closest('[data-link-add]'),box=add.querySelector('[data-link-add-matches]');
  const words=input.value.trim().toLowerCase().replace(/^#/,'');
  const own=recordFromDetail(input)?.dataset.number;
  const section=add.closest('[data-sequence]');
  const linked=new Set([...section.querySelectorAll('[data-sequence-number]')].map(card=>card.dataset.sequenceNumber));
+ const selected=retain && box.querySelector('[aria-selected="true"]')?.dataset.linkAddNumber;
  const found=new Map();
- for(const row of words ? document.querySelectorAll('tbody[data-list-item]') : []){
+ const rows=words ? studioItems().concat(closedPending) : [];
+ const titleOf=row=>!row.querySelector ? row.dataset.displayTitle ?? row.dataset.title :
+  row.querySelector('td[data-label="Item"] strong')?.textContent ?? '';
+ const exact=rows.find(row=>row.dataset.number===words);
+ if(exact && words!==own && !linked.has(words)) found.set(words,titleOf(exact));
+ for(const row of rows){
   const number=row.dataset.number;
   if(!number || number===own || linked.has(number) || found.has(number)) continue;
-  const title=row.querySelector('td[data-label="Item"] strong')?.textContent ?? '';
+  const title=titleOf(row);
   if(number.startsWith(words) || title.toLowerCase().includes(words)) found.set(number,title);
   if(found.size===8) break;
  }
- box.replaceChildren(...[...found].map(([number,title],index)=>{
+ const chosen=found.has(selected) ? selected : found.keys().next().value;
+ box.replaceChildren(...[...found].map(([number,title])=>{
   const option=document.createElement('li'),mark=document.createElement('b');
-  option.setAttribute('role','option');option.setAttribute('aria-selected',String(index===0));
+  option.setAttribute('role','option');option.setAttribute('aria-selected',String(number===chosen));
   option.dataset.linkAddNumber=number;mark.textContent='#'+number;option.append(mark,title);
   return option;
  }));
@@ -12258,9 +12452,24 @@ function openStoredQuestion(key){
  const query=new URLSearchParams({'stored-question':key});
  openReviewFrame(studioCardPath+'?'+query,'Question',{key,restore:()=>content.querySelector('#list-search')?.focus({preventScroll:true})});
 }
+function expandStudioNumber(){
+ const number=/^#L([1-9][0-9]*)$/.exec(location.hash)?.[1];
+ if(!number) return;
+ const keys=new Set([...pendingStudioRows.keys(),...closedKeys,
+  ...Array.from(content.querySelectorAll('[data-list-item]'),row=>row.dataset.key)]);
+ const matches=[...keys].filter(key=>key.endsWith('/L'+number));
+ if(matches.length===1) history.replaceState(null,'','#'+new URLSearchParams({item:matches[0]}));
+}
+expandStudioNumber();
 const storedQuestion=recordPlaceParams().get('stored-question');
-tableView.place({revealOnLoad:true});
+const savedStudioTop=tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
+if(pendingStudioRows.size){
+ void loadStudioRows(savedStudioTop).catch(()=>{
+  if(!pendingStudioRows.size) return;
+  refreshAfterListSave(true);
+ });
+}
 if(storedQuestion) openStoredQuestion(storedQuestion);
 content.addEventListener('keydown',event=>{
  if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || event.target.closest('[data-title-editor],[data-description-editor]') ||
@@ -12289,7 +12498,7 @@ addEventListener('popstate',event=>{
  }
  tableView.restorePlace(event);
 });
-addEventListener('hashchange',tableView.restorePlace);
+addEventListener('hashchange',event=>{expandStudioNumber();tableView.restorePlace(event);});
 window.consoleNavigate=place=>{
  const target=new URL(place,location.href);
  const params=recordPlaceParams({},target);
@@ -12342,7 +12551,9 @@ if(window.frameElement?.hasAttribute('data-studio-card-host')){
  host.dispatchEvent(new Event('studio-card-ready'));
 }
 void loadListCounts();
-watchClosedRowsEnd();loadClosedRowsWhenShown();
+// A new batch can move the end marker before the browser reports its position.
+if(!pendingStudioRows.size) watchClosedRowsEnd();
+loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

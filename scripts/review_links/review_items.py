@@ -939,7 +939,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         ChangeSource(path, row, assignment, slots, handed_at, validators, answered_by, answered_at),
         entry.urgency, after, queue,
         row['#'] if local else prefix+'/'+row['#'], change_review.prerequisite_key(entry.after, path, current),
-        entry.value, change_review.describe(row | {'#':shown},record=members),
+        entry.value, change_review.describe(row, record=members),
         review_events.waiting_why(slots.waiting_why), answer_time=status_time,
         body_answer_events=frozenset(body_answer_events))
 
@@ -2749,7 +2749,9 @@ def ready_investigations(owner: staff.StaffId, *, sources: list[Path] | None = N
 
 
 def next_item_text(item: ReviewItem) -> str:
-    """Keep the read command separate from the investigation title and answer."""
+    """Keep the agent's reply argument on its own line, apart from the title nate reads."""
+    if item.type == ReviewType.CHANGE:
+        return change_review.with_reply_row(item.text, item.id)
     if isinstance(item.source, InvestigationSource):
         record = item.source.record
         return f"{item.text}\n  investigation.py read --owner {record.owner} --id {record.id}"
