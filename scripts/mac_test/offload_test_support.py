@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, NotRequired, Protocol, TypedDict, cast, override
 from unittest.mock import patch
 
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_start as process_identity
 from scripts.copies.copies_test_support import copies_environment
@@ -652,9 +653,11 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             "BUILD_HOLD_RELEASE_DIR": str(self.root / "release"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "",
-            "PYTHONPYCACHEPREFIX": str(self.private_tools() / "bytecode"),
         }
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        bytecode = child_bytecode_environment(self.private_tools() / "bytecode")
+        if "PYTHONPYCACHEPREFIX" in bytecode:
+            _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        self.environment.update(bytecode)
         self.start_admission()
 
     def start_admission(self) -> None:

@@ -5513,6 +5513,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "The Go could not be saved. Try again.", error)
             return
         reply: dict[str, object] = {"state": "sent", **({"detail_unavailable": True} if current is None else current)}
+        if not carries_words and self.headers.get("X-Review-Delivery-Result") == "go":
+            try:
+                reply.update(held_delivery_result(list_page.deliver_go(server.store_folder, go_id)))
+            except (OSError, ValueError) as error:
+                print(f"review-links List Go delivery: {error}", file=sys.stderr)
+                reply["send_failure"] = "The server saved the Go but could not confirm delivery."
+            self.json_response(200, reply)
+            return
         with server.item_delivery(carries_words) as check:
             if check:
                 reply.update(words_receipt=True, delivery=check)
@@ -5540,11 +5548,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "The No could not be saved. Try again.", error)
             return
+        if self.headers.get("X-Review-Delivery-Result") == "go":
+            try:
+                failure = list_page.deliver_go_no(closed)
+            except (OSError, ValueError) as error:
+                print(f"review-links List No delivery: {error}", file=sys.stderr)
+                failure = "The server saved No but could not confirm delivery."
+            self.json_response(200, {"state": "closed", "send_failure": failure})
+            return
         try:
             self.json_response(200, {"state": "closed"})
         finally:
             try:
-                list_page.deliver_go_no(closed)
+                _ = list_page.deliver_go_no(closed)
             except (OSError, ValueError) as error:
                 print(f"review-links List No delivery: {error}", file=sys.stderr)
 

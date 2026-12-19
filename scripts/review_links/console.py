@@ -1446,10 +1446,11 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const marked = entries.filter(entry => entry.querySelector('.new-mark'));
   const labels = new Map(marked.map(entry => [entry, entry.getAttribute('aria-label')]));
   const menuNew = document.getElementById('menu-new');
-  let fresh = new Set();
+  let fresh = new Set(), unsaved = '';
   function showNews() {
     marked.forEach(entry => {
-      const value = fresh.has(entry.dataset.page) && !entry.hasAttribute('aria-current');
+      // A page whose seen-save failed keeps its mark, so the failure shows (docs/console_pages.md).
+      const value = fresh.has(entry.dataset.page) && (!entry.hasAttribute('aria-current') || entry.dataset.page === unsaved);
       entry.querySelector('.new-mark').hidden = !value;
       entry.setAttribute('aria-label', labels.get(entry) + (value ? ' — New items' : ''));
     });
@@ -1459,17 +1460,20 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   async function loadNews() {
     const current = pages.find(entry => entry.hasAttribute('aria-current'));
     if (!current?.dataset.url || document.visibilityState !== 'visible') return;
+    // Rebuilds and For you do not have news marks.
+    // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
+    const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
+      ? '' : current.dataset.page;
     try {
-      // Rebuilds and For you do not have news marks.
-      // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
-      const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
-        ? '' : current.dataset.page;
       const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
         body: new URLSearchParams({open: opened})});
-      if (!response.ok) return;
+      if (!response.ok) throw new Error('HTTP ' + response.status);
       fresh = new Set((await response.json()).new);
-      showNews();
-    } catch (_) {}
+      unsaved = '';
+    } catch (_) {
+      unsaved = opened;
+    }
+    showNews();
   }
   function select(identity, navigate = false, destination) {
     const kind = legacyTypes.get(identity);
