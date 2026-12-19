@@ -11691,6 +11691,15 @@ document.addEventListener('click',event=>{
  const editorNotice=returnEditor?.editor.closest('[data-description]')?.querySelector('[data-description-error]');
  if(editorNotice?.textContent===studioDetailFailure) showActionFailure(editorNotice);
  if(listCard) clearListOverlay();
+ const title='Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent;
+ if(!listCard && !recordIsOpen(row)){
+  const top=row.getBoundingClientRect().top;
+  tableView.openCard(row.dataset.key);tableView.apply();
+  scrollBy({top:row.getBoundingClientRect().top-top,behavior:'instant'});
+ }
+ openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listCard,sourceKey:row.dataset.key});
+});
+function openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listCard,sourceKey=returnFocus.key}={}){
  const frame=document.createElement('iframe');
  frame.title='Review card';
  frame.consoleLinkHandler=window.frameElement?.consoleLinkHandler;
@@ -11698,14 +11707,7 @@ document.addEventListener('click',event=>{
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
- const sourceKey=row.dataset.key;
- const card={kind:'review',frame,returnFocus,returnEditor,
-  title:'Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent};
- if(!listCard && !recordIsOpen(row)){
-  const top=row.getBoundingClientRect().top;
-  tableView.openCard(row.dataset.key);tableView.apply();
-  scrollBy({top:row.getBoundingClientRect().top-top,behavior:'instant'});
- }
+ const card={kind:'review',frame,returnFocus,returnEditor,title};
  let parsed;
  const showParsedCard=()=>{
   if(!frame.isConnected) return;
@@ -11774,9 +11776,15 @@ document.addEventListener('click',event=>{
   placeUndoNotices();
   reviewClose.focus({preventScroll:true});
  }
-});
+}
+function openStoredQuestion(key){
+ const query=new URLSearchParams({'stored-question':key});
+ openReviewFrame(studioCardPath+'?'+query,'Question',{key,restore:()=>content.querySelector('#list-search')?.focus({preventScroll:true})});
+}
+const storedQuestion=recordPlaceParams().get('stored-question');
 tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
+if(storedQuestion) openStoredQuestion(storedQuestion);
 content.addEventListener('keydown',event=>{
  if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || event.target.closest('[data-title-editor],[data-description-editor]') ||
     document.querySelector('dialog[open]') ||
@@ -11808,6 +11816,12 @@ addEventListener('hashchange',tableView.restorePlace);
 window.consoleNavigate=place=>{
  const target=new URL(place,location.href);
  const params=recordPlaceParams({},target);
+ const question=params.get('stored-question');
+ if(question){
+  closeActiveDialogCard({resume:false});
+  openStoredQuestion(question);
+  return;
+ }
  const key=params.get('item');
  const review=activeReview();
  const dialogEditor=descriptionEditor(activeListCard()?.item) ?? activeDialogCard?.returnEditor?.editor;
