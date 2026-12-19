@@ -7139,6 +7139,11 @@ function listRowChip(data){
  if(parked) return 'parked';
  return itemMarks(data).map(mark=>chipByMark[mark]).find(Boolean) ?? chipByState[data.state];
 }
+// Keep the row in place, but count it under its current state.
+function listFilterMatch(data,chips,show){
+ if(chips.length && data.unparkShow===show) return data.unparkMatch;
+ return chips.includes(show) ? show : chips[0];
+}
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
@@ -8477,11 +8482,12 @@ const tableView=createRecordTable({content:()=>content,
   const showRow=filterControl.row(content,'show');
   for(const row of rows){
    const chips=listFilterChips(row.dataset);
-   if(chips.length<2 || !matches(row,{...active,show:'all'})) continue;
-   const counted=chips.includes(active.show) ? active.show : chips[0];
+   const counted=listFilterMatch(row.dataset,chips,active.show);
+   if((chips.length<2 && counted===chips[0]) || !matches(row,{...active,show:'all'})) continue;
    for(const button of filterControl.buttons(showRow)){
     const value=filterControl.value(button);
-    if(value!==counted && chips.includes(value)) filterControl.setCount(button,Number(button.dataset.filterCount)+1);
+    const delta=Number(chips.includes(value))-Number(value===counted);
+    if(delta) filterControl.setCount(button,Number(button.dataset.filterCount)+delta);
    }
   }
   showQuestionChips(active.type);
@@ -8503,9 +8509,7 @@ const tableView=createRecordTable({content:()=>content,
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
   if(closedHidden(data)) return;
-  const chips=listFilterChips(data);
-  if(chips.length && data.unparkShow===show) return data.unparkMatch;
-  return chips.includes(show) ? show : chips[0];
+  return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,
  counts:(items,count,{counts,keys})=>
@@ -9048,6 +9052,10 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
+   if(confirmed.state==='Closed' || result.parked==='true'){
+    delete item.dataset.unparkShow;
+    delete item.dataset.unparkMatch;
+   }
    if(confirmed.state==='Closed'){
     closedKeys.add(key);
     if(!metadataOnly) view.closeCard(key);
@@ -9062,6 +9070,10 @@ function bindFeedbackForm(form,view=tableView){
     confirmed.unreadSort=unread ? (result.unread_sort ?? confirmed.unreadSort) : 0;
    }
    if(typeof result.conversation_chip==='string') confirmed.conversationChip=result.conversation_chip;
+   if(result.unpark_outcome && result.parked==='false'){
+    confirmed.replyChip=item.dataset.unparkReplyChip;
+    confirmed.replyPill=item.dataset.unparkReplyPill;
+   }
    if(typeof result.reply_chip==='string') confirmed.replyChip=result.reply_chip;
    if(typeof result.reply_pill==='string') confirmed.replyPill=result.reply_pill;
    if(typeof result.unpark_reply_chip==='string') item.dataset.unparkReplyChip=result.unpark_reply_chip;
@@ -9465,6 +9477,7 @@ function bindFeedbackForm(form,view=tableView){
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
    let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
+   let keptByFilter=false;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
    let refreshRefusal=false;
@@ -9505,9 +9518,8 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(unparking){
      // Keep the row in the selected Show filter until fresh rows arrive.
-     const selected=content.querySelector('[data-filter-row="show"] [aria-pressed="true"]');
-     if(selected && view===tableView && filterControl.value(selected)!=='all'){
-      const show=filterControl.value(selected);
+     const show=closedRowsSelection?.active.show;
+     if(view===tableView && show && show!=='all'){
       item.dataset.unparkShow=show;
       item.dataset.unparkMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
      }
@@ -9784,7 +9796,10 @@ function bindFeedbackForm(form,view=tableView){
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     if(wasVisible && item.hidden && view.opened.has(key)){
+     const show=item.dataset.unparkShow;
+     keptByFilter=unparking && show!==undefined && show===item.dataset.unparkMatch &&
+      show===closedRowsSelection?.active.show && !listFilterChips(item.dataset).includes(show);
+     if(wasVisible && (item.hidden || keptByFilter) && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);
       focusParkedAfterClose=focusUnpark && (inside || focus===document.body);
@@ -9926,11 +9941,12 @@ function bindFeedbackForm(form,view=tableView){
     if(!stale && focusUnpark && listOwnsFocus() &&
        (focusParkedAfterClose || document.activeElement===document.body || document.activeElement===unpark)){
      const currentUnpark=recordDetails(item).querySelector('[value="unpark"]:not([hidden])');
-     const target=saved && item.hidden ? content.querySelector('[data-filter-row="show"] [aria-pressed="true"]')
+     const focusFilter=saved && (item.hidden || keptByFilter);
+     const target=focusFilter ? content.querySelector('[data-filter-row="show"] [aria-pressed="true"]')
       : currentUnpark ?? item.querySelector('.list-toggle');
      if(target?.getClientRects().length){
       target.focus({preventScroll:true});
-      if(saved && item.hidden){
+      if(focusFilter){
        const status=content.querySelector('[data-hidden-action-status]');
        const top=target.getBoundingClientRect().top;
        const inset=stuckPageActionsBottom()+12;

@@ -3065,6 +3065,10 @@ With Undo on, a cleared Unpark shows only the fading Undo message.
 With Undo off, an open row shows “Unparked”.
 The row shows its new state as soon as the user presses **Unpark**.
 The current filter keeps the row visible until the next refresh.
+The filter counts change immediately.
+If the row no longer matches the filter after the save, the page closes the details.
+Focus moves from **Unpark** to the selected filter and brings it into view.
+With Undo off, each closed detail adds its confirmation beside the filter.
 Undo and a failed save restore the parking details.
 The item shows the reason for a failed save.
 After Unpark, the item's saved state sets its status chip.

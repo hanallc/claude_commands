@@ -243,7 +243,7 @@ class ListPageFirefoxTests(ListPageFixture):
   row.querySelector('.list-toggle').click();
   const button=recordDetails(row).querySelector('[value=unpark]');
   button.click();
-  if(!row.hidden || row.dataset.replyChip!=='answering') failures.push('Unpark changes the chip at once.');
+  if(!row.getClientRects().length || row.dataset.replyChip!=='answering') failures.push('Unpark changes the chip at once.');
   await undo();
   await until(()=>!row.hidden && recordIsOpen(row) && !button.disabled,'Undo did not restore the parked row.');
   if(!parking || row.dataset.parked!==parking || row.dataset.replyChip!=='parked' || button.hidden)
@@ -271,8 +271,11 @@ class ListPageFirefoxTests(ListPageFixture):
   await until(()=>!linked.hidden && linked.contains(row) && recordIsOpen(row),'The link did not open the parked row.');
   const button=recordDetails(row).querySelector('[value=unpark]');
   button.click();
-  if(!row.hidden || history.state.recordTable.linkedItem) failures.push('Held Unpark hides the row and releases the link.');
-  await until(()=>linked.hidden,'The linked section did not hide.');
+  const visible=()=>linked.contains(row) && row.getClientRects().length && recordIsOpen(row) &&
+   history.state.recordTable.linkedItem===key && row.dataset.parked==='false';
+  if(!visible()) failures.push('Unpark keeps the linked row in place.');
+  await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Undo did not appear.');
+  if(!visible()) failures.push('The linked row stays visible during Undo.');
   await undo();
   await until(()=>!linked.hidden && linked.contains(row) && !row.hidden && recordIsOpen(row),
    'Undo did not restore the linked row.');
