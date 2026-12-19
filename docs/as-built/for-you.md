@@ -36,8 +36,12 @@ The filer updates a changed card and keeps its key, requester, and creation time
 An identical request keeps the existing record.
 
 The refusal scan runs every minute on natedev.
-It sends one message per refusal to the unit and its showrunner.
-The message gives the command, the permission check reason, the refusal ID, and the commands for the unit.
+It sends a notice to the unit and its showrunner for each refusal.
+One hour after the first notice, the scan checks whether the unit recorded a resume or filed a question.
+If the unit did neither, the scan sends one reminder to the unit and its showrunner.
+For older notices without a time, the hour starts at the first scan after the update.
+Only the unit can file the question for Nate.
+Both messages give the command, the reason for the refusal, the refusal ID, and the commands for the unit.
 A Tool line names the tool when it is not Bash.
 A cut line follows the command when the command is cut.
 The scan releases its locks before it sends messages.
