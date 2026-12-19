@@ -395,6 +395,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         fake_ssh.chmod(0o755)
         _ = self.enterContext(use_local_timer())
         FakeProducerTimers(self.root).install(binaries)
+        _ = self.enterContext(mock.patch.object(review_hold, "start_reply_timer_check"))
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -1931,14 +1932,14 @@ with open(sys.argv[1], "a") as lock:
                             checkpoint = "mark_direct_relay_write" if fault == "exit-before-batch-write" else "read_relay"
                             stop_in_child(lambda: send.send(options), send, checkpoint, when="before")
                             if delayed_receipt:
+                                transcript.unlink()
                                 unconfirmed = send.release_producer_batch(batch_key)
-                                self.assertIsInstance(unconfirmed, send.UncertainBatchDelivery)
-                                self.assertIn(f"Notice for {fault}",
-                                              review_hold.uncertain_batch_log(batch_key.state_path).read_text())
+                                self.assertEqual(unconfirmed.outcome, "pending")
+                                self.assertEqual(review_hold.reserved_batch(batch_key), options.producer_release)
                                 record, = inbox.read_text(encoding="utf-8").splitlines()
                                 self.assertIn(f"Notice for {fault}", record)
                                 _ = transcript.write_text(record + "\n", encoding="utf-8")
-                                self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+                                self.assertEqual(send.release_producer_batch(batch_key), send.Result("skipped", send.ONCE_ACCEPTED))
                                 _ = review_hold.keep_producer_message(batch_key,
                                     review_hold.ReviewMessage("fixture", send.now().timestamp(),
                                                               "URGENT: A later group."), urgent=True)

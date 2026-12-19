@@ -2017,14 +2017,17 @@ def waits_text(opened: datetime, today: datetime) -> str:
 
 
 def go_box(cards: Sequence[GoCard], secret: str, names: staff_names.StaffNames, today: datetime) -> str:
-    """Show the open Go requests at the top of the Studio, oldest first. With no open request, show no box."""
+    """Show one closed line that counts the open Go requests above the Studio filters; it opens to the requests, oldest first.
+
+    With no open request, show no box.
+    """
     if not cards:
         return ''
     ordered = sorted(cards, key=lambda card: card.ask.opened)
-    return ('<section class="go-box" id="go-requests" data-go-box aria-labelledby="go-box-heading">'
-            + f'<h2 id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
-            + '<small>oldest first · work stops until you answer</small></h2>'
-            + '<ol>' + ''.join(go_card_html(card, secret, names, today) for card in ordered) + '</ol></section>')
+    return ('<details class="go-box" id="go-requests" data-go-box>'
+            + f'<summary id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
+            + '<small>oldest first · work stops until you answer</small><span class="go-toggle" aria-hidden="true"></span></summary>'
+            + '<ol>' + ''.join(go_card_html(card, secret, names, today) for card in ordered) + '</ol></details>')
 
 
 def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today: datetime) -> str:
@@ -2056,7 +2059,7 @@ def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today
             + '<button type="submit">No</button></form>'
             + f'<a class="go-ask" data-record-jump href="{href}">Ask a question</a>'
             + f'<small id="{card_id}-note">Go sends your go to {agent}.</small>'
-            + '<p class="go-failure" role="status" hidden></p></div>'
+            + '<p class="go-pending" role="status" hidden></p><p class="go-failure" role="status" hidden></p></div>'
             + f'<template data-go-done="go">{go_sent_html(ask, names)}</template>'
             + f'<template data-go-done="no"><p class="list-go-sent" role="status"><b>No sent to</b> {agent}. '
             + 'The team drops this step.</p></template></li>')
@@ -4744,8 +4747,6 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
 
     def send(item: list_records.ListItem, feedback: list_records.PageFeedback) -> list_records.PageFeedback:
         nonlocal outcome, attempted
-        settings = conf.read("review_links")
-        tries = settings.whole("delivery_tries")
         heading = {list_records.ReportVerdict.NOT_FIXED: "Not fixed",
                    "tell": "nate's words"}.get(feedback.action)
         message = feedback.words
@@ -4759,16 +4760,17 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         attempted = True
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
-        failures = change_page.send_with_retries(change_page.SENDER, recipients, message,
-                                                 tries, settings.number("delivery_pause_seconds"), key=key,
-                                                 confirm=repair or separate_words or feedback.studio_save_notice
-                                                 or feedback.action == "unpause",
-                                                 pending_recipients=pending_recipients if feedback.carries_action_words else None)
-        if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
+        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
+                                         confirm=repair or separate_words or feedback.studio_save_notice
+                                         or feedback.action == "unpause",
+                                         pending_recipients=pending_recipients if feedback.carries_action_words else None)
+        confirmed_failures = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
+        if failures and not confirmed_failures:
             if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
                 outcome = change_page.FailedDelivery(
                     feedback.request, source, item.id, "The owner did not receive the Studio notice.")
             return feedback
+        failures = confirmed_failures
         if isinstance(delivery, review_actions.StudioNoticeDelivery):
             row = f"{item.id}/Studio/{feedback.request}"
             page = change_page.ReviewPage(source, source.parent, (row,), "")
@@ -4779,7 +4781,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                 if feedback.state == "alerted":
                     return feedback
                 owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-                alerted = status.alert_studio_failure(saved, failures, tries, item_owner=owner,
+                alerted = status.alert_studio_failure(saved, failures, 1, item_owner=owner,
                                                       title="List feedback needs attention")
                 if alerted:
                     members = staff.snapshot()
@@ -4797,7 +4799,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if feedback.state == "sent":
             return feedback
         owners = tuple(owner for owner in alert_showrunners(item, staff.snapshot()) if owner.id not in recipients)
-        reached = change_page.alert_delivery_failures(failures, tries, source=source, row=item.id, message=message,
+        reached = change_page.alert_delivery_failures(failures, 1, source=source, row=item.id, message=message,
             recipients=tuple(owner.id for owner in owners), attempt=feedback.request, title="List feedback needs attention")
         if reached and not separate_words:
             return replace(feedback, state="alerted", alerted_to=", ".join(owner.name for owner in owners))
@@ -4926,15 +4928,18 @@ def deliver_go_no(closed: GoNo) -> None:
     """Tell the team of a Go request that nate pressed No, so that it drops the step."""
     keeper, item, ask = closed
     team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
-    settings = conf.read("review_links")
     source = list_records.folder(keeper) / f"{item.id}.md"
     text = (f"nate pressed No on the Go request {ask.ask_id} of {item.id} ({item.title}): {ask.what}\n"
             + "Drop this step. Do not do it.")
-    failures = change_page.send_with_retries(change_page.SENDER, (staff.StaffId(team),), text,
-                                             settings.whole("delivery_tries"), settings.number("delivery_pause_seconds"),
-                                             key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
-    for failure in failures:
-        print(f"review-links List No {item.id}: not sent to {failure.recipient}", file=sys.stderr)
+    failures = change_page.send_once(change_page.SENDER, (staff.StaffId(team),), text,
+                                     key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
+    failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
+    if failed:
+        print(f"review-links List No {item.id}: not sent to {team}", file=sys.stderr)
+        owners = tuple(owner.id for owner in alert_showrunners(item, staff.snapshot()) if owner.id != team)
+        _ = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=text,
+                                                recipients=owners, attempt=ask.ask_id + "-no",
+                                                title="List No needs attention")
 
 
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:
@@ -4983,9 +4988,6 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     keeper, item, ask = found
     members = staff.snapshot()
     target = members.by_id(ask.target)
-    settings = conf.read("review_links")
-    tries = settings.whole("delivery_tries")
-    pause = settings.number("delivery_pause_seconds")
     message = go_ledger.message(item, ask, entry, target.name if target is not None else ask.target)
     source = list_records.folder(keeper) / f"{item.id}.md"
     key = change_page.review_delivery_key(source, item.id, go_id)
@@ -4998,8 +5000,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     copy_fallback = entry.get("copy_fallback")
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        failures = change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
-                                                 pending_recipients=pending_words if entry.get("feedback") else None)
+        failures = change_page.send_once(change_page.SENDER, targets, text, key=key,
+                                         pending_recipients=pending_words if entry.get("feedback") else None)
         unconfirmed.update(failure.recipient for failure in failures
                            if isinstance(failure, change_page.UnconfirmedDelivery)
                            and failure.needs_staff_receipt and isinstance(failure.recipient, str))
@@ -5042,7 +5044,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed()
     owners = tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in pending)
-    _ = change_page.alert_delivery_failures(new, tries, source=source, row=item.id, message=message,
+    _ = change_page.alert_delivery_failures(new, 1, source=source, row=item.id, message=message,
                                             recipients=owners, attempt=go_id, title="List Go needs attention")
     reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
     for recipient in reported:
@@ -6346,11 +6348,16 @@ font-weight:600;cursor:pointer}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
 .list-go-sent b{color:var(--done)}
-.go-box{border:1px solid var(--warning);border-radius:14px;padding:14px 16px 16px;margin:0 0 18px}
-.go-box h2{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;margin:0 0 12px;font-size:1.02rem;color:var(--warning)}
+.go-box{border:1px solid var(--warning);border-radius:14px;padding:10px 16px;margin:0 0 18px}
+.go-box[open]{padding-bottom:16px}
+.go-box summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:1.02rem;font-weight:700;color:var(--warning);
+cursor:pointer;list-style:none}
+.go-box summary::-webkit-details-marker{display:none}
 .go-box .go-count{padding:0 10px;border-radius:999px;background:var(--warning);color:#1b1503;font-size:.88rem}
-.go-box h2 small{color:var(--ink-3);font-weight:400;font-size:.86rem}
-.go-box ol{display:grid;gap:10px;margin:0;padding:0;list-style:none}
+.go-box summary small{color:var(--ink-3);font-weight:400;font-size:.86rem}
+.go-toggle{margin-inline-start:auto;color:var(--accent);font-size:.88rem;font-weight:600}
+.go-toggle::after{content:"Show"}.go-box[open] .go-toggle::after{content:"Hide"}
+.go-box ol{display:grid;gap:10px;margin:12px 0 0;padding:0;list-style:none}
 .go-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;align-items:start;padding:13px 16px;
 border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:10px}
 .go-card:has(>.list-go-sent){display:block;padding:0;border:0}
@@ -6370,6 +6377,7 @@ border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:
 .go-side button:disabled{opacity:.45;cursor:default}
 .go-side small{display:block;margin-top:8px;color:var(--ink-3);font-size:.8rem}
 .go-failure{margin:8px 0 0;color:var(--error)}
+.go-pending{margin:8px 0 0;color:var(--warning);font-weight:600}
 .list-show-note{color:var(--ink-3);font-size:.86rem}
 @media (max-width:700px){.go-card{grid-template-columns:minmax(0,1fr)}.go-side{text-align:left}}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
@@ -10182,6 +10190,12 @@ document.addEventListener('submit',async event=>{
   refreshAfterListSave(saved || refreshListToken);
  }
 });
+// The Go box is one closed line. The Go entry of the menu opens the Studio at #go-requests, and the box opens there.
+function openGoBox(){
+ if(location.hash==='#go-requests') content.querySelector('[data-go-box]')?.setAttribute('open','');
+}
+openGoBox();
+addEventListener('hashchange',openGoBox);
 // A Go box form sends Go or No for one request. The card shows where the answer went; the next refresh drops it.
 document.addEventListener('submit',async event=>{
  const form=event.target instanceof Element ? event.target.closest('form[data-go-box-form]') : null;
@@ -10189,8 +10203,11 @@ document.addEventListener('submit',async event=>{
  event.preventDefault();
  const card=form.closest('[data-go-card]'),buttons=[...card.querySelectorAll('[data-go-box-form] button')];
  if(buttons.some(button=>button.disabled)) return;
- const failure=card.querySelector('.go-failure');
+ const failure=card.querySelector('.go-failure'),pending=card.querySelector('.go-pending');
  const data=new URLSearchParams(new FormData(form));
+ // The save can take many seconds. Show at once that the press is taken.
+ pending.textContent=form.dataset.goBoxForm==='go' ? 'Sending your Go…' : 'Sending your No…';
+ pending.hidden=false;
  data.set('page',location.href);
  buttons.forEach(button=>{button.disabled=true;});
  failure.hidden=true;
@@ -10205,6 +10222,7 @@ document.addEventListener('submit',async event=>{
   card.replaceChildren(done.content.cloneNode(true));
  }catch(error){
   buttons.forEach(button=>{button.disabled=false;});
+  pending.hidden=true;
   failure.textContent='Not sent: '+(error instanceof Error ? error.message : String(error));
   failure.hidden=false;
  }finally{
@@ -10490,6 +10508,7 @@ function applyListSnapshot(fresh){
  }
  restoreEvidenceDetails(fresh);
  logFolds.restore(fresh);
+ if(content.querySelector('[data-go-box]')?.open) fresh.querySelector('[data-go-box]')?.setAttribute('open','');
  keepClosedRows(fresh);
  const linked=tableView.linkedItem;
  const linkedArrives=linked && !rowIn(content,linked) && rowIn(fresh,linked);

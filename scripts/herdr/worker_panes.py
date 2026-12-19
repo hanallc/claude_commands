@@ -30,14 +30,14 @@ from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from functools import cache, partial
 from importlib import import_module
-from typing import TYPE_CHECKING, Protocol, Literal, cast, final
+from typing import BinaryIO, TYPE_CHECKING, Protocol, Literal, cast, final
 
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, operation_deadline, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
-from scripts.lib.transcripts import uncompressed_path
+from scripts.lib.transcripts import open_transcript, uncompressed_path
 from scripts.whoami import note_file, quota_state
 from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -1215,7 +1215,12 @@ class TranscriptCursor:
 
     stream: str
     position: int
-    prefix: str
+    digest: str
+
+    @property
+    def prefix(self) -> str:
+        """Give turn notices a distinct ID for each occurrence of the same line."""
+        return hashlib.sha256(f"{self.position}:{self.digest}".encode()).hexdigest()
 
     def at_or_after(self, boundary: TranscriptCursor) -> bool:
         return self.stream == boundary.stream and self.position >= boundary.position
@@ -1225,11 +1230,11 @@ class TranscriptCursor:
         if not isinstance(value, dict):
             return NoTranscriptTurn.UNRECORDED
         fields = cast(dict[str, object], value)
-        stream, position, prefix = fields.get("stream"), fields.get("position"), fields.get("prefix")
+        stream, position, digest = fields.get("stream"), fields.get("position"), fields.get("digest")
         if (not isinstance(stream, str) or not stream or not isinstance(position, int) or isinstance(position, bool)
-                or position < 1 or not isinstance(prefix, str) or not re.fullmatch(r"[a-f0-9]{64}", prefix)):
+                or position < 1 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
             return NoTranscriptTurn.UNRECORDED
-        return cls(stream, position, prefix)
+        return cls(stream, position, digest)
 
 
 def worker_input_digest(text: str) -> str:
@@ -1241,35 +1246,58 @@ def transcript_stream(row: staff.StaffRow, source: Path) -> str:
     return f"{row.current_session}:{uncompressed_path(source.resolve())}"
 
 
-def result_cursor_path(stream: str, receipt: str = "") -> Path:
-    from scripts.message import review_hold
-
-    name = hashlib.sha256((stream + "\0" + receipt).encode()).hexdigest()
-    return review_hold.message_state_directory() / "result-cursors" / name
-
-
-def result_record_digest(previous: str, data: bytes) -> str:
-    """Link each result record to all earlier records with a finalized digest."""
-    return hashlib.sha256(bytes.fromhex(previous) + data).hexdigest()
+class PromptMatch(Enum):
+    CURRENT = "current dispatch"
+    OTHER = "other dispatch"
+    NONE = "other message"
 
 
-def transcript_record_cursors[T: str | dict[str, object] | worker_admission.TornTranscriptRecord](
-    entries: Iterable[T], stream: str,
-) -> Generator[tuple[T, TranscriptCursor]]:
-    """Identify each record by its position and the hash of the transcript prefix."""
-    prefix = hashlib.sha256()
-    chain = prefix.hexdigest()
-    for position, entry in enumerate(entries, 1):
-        data = None if isinstance(entry, worker_admission.TornTranscriptRecord) else entry
-        encoded = json.dumps(data, sort_keys=True).encode() + b"\n"
-        prefix.update(encoded)
-        chain = result_record_digest(chain, encoded)
-        digest = prefix.hexdigest()
-        if b"Detached run: " in encoded:
-            # Older receipts and all other turns still use the original prefix digest.
-            if result_cursor_path(stream, chain).is_file():
-                digest = chain
-        yield entry, TranscriptCursor(stream, position, digest)
+def transcript_record_cursors(
+    source: Path, stream: str, matches_prompt: Callable[[str], PromptMatch],
+) -> Generator[tuple[dict[str, object] | worker_admission.TornTranscriptRecord, TranscriptCursor]]:
+    """Keep only reply evidence during the reverse scan. Replay it in order at the prompt."""
+
+    def line_cursor(end: int, line: bytes) -> TranscriptCursor:
+        # Count the final newline even when the writer has not added it yet.
+        if not line.endswith(b"\n"):
+            line += b"\n"
+            end += 1
+        return TranscriptCursor(stream, end, hashlib.sha256(line).hexdigest())
+
+    with open_transcript(source) as reader:
+        if reader.seekable():
+            tail: list[tuple[dict[str, object] | worker_admission.TornTranscriptRecord, TranscriptCursor]] = []
+            anchor = 0
+            for offset, line in reverse_transcript_lines(reader, raw=True):
+                entry = worker_admission.transcript_record(line)
+                if entry is None:
+                    continue
+                text = ""
+                if isinstance(entry, dict):
+                    text = worker_admission.transcript_entry(entry, None)
+                    if not text and not transcript_turn_boundary(entry) and not rollouts.is_compaction(
+                            cast(rollouts.RolloutRecordJson, cast(object, entry))):
+                        continue
+                cursor = line_cursor(offset + len(line), line)
+                tail.append((entry, cursor))
+                if text.startswith("user:\n"):
+                    match = matches_prompt(text.removeprefix("user:\n").strip())
+                    if match is PromptMatch.CURRENT:
+                        anchor = len(tail)
+                    elif match is PromptMatch.OTHER:
+                        break
+            if anchor:
+                del tail[anchor:]
+                yield from reversed(tail)
+                return
+            tail.clear()
+            _ = reader.seek(0)
+        offset = 0
+        for line in reader:
+            offset += len(line)
+            entry = worker_admission.transcript_record(line)
+            if entry is not None:
+                yield entry, line_cursor(offset, line)
 
 
 def transcript_turn_boundary(fields: dict[str, object]) -> bool:
@@ -1453,6 +1481,7 @@ class ReleasedWorkerPass(Enum):
     NO_PROMPT_DELIVERED = "no prompt was delivered"
     ENDED = "the pass ended"
     STALE_ACTIVE = "the launcher ended without finishing the pass"
+    WORKER_ENDED = "the worker process ended without finishing the pass"
 
 
 WorkerDispatchState = DispatchHoldsWorker | CompletedWorkerPass | ReleasedWorkerPass
@@ -1499,6 +1528,7 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
                           detached: RunningDetachedWorkers | DetachedWorkAtUse = DetachedWorkAtUse.READ,
                           record: staff.StaffSnapshot | None = None, related_runs: Sequence[Path] = (),
                           read: Callable[[Path], dict[str, object]] = run_state,
+                          codex: Callable[[], herdr.CodexConversations] | None = None,
                           ) -> WorkerDispatchState:
     """Check the worker lock, detached runs, and all saved passes for this worker."""
 
@@ -1522,7 +1552,7 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         passed = worker_pass(row, run, record=record)
         if passed:
             return _pass_dispatch_state(row, run, passed, passed.get("status"), passed.get("instance_id"),
-                                        live_runs_checked=False)
+                                        live_runs_checked=False, codex=codex)
         passes = []
     else:
         passes = [(directory, item) for directory in dict.fromkeys((run, *related_runs))
@@ -1534,26 +1564,113 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         if (not isinstance(latest, progress_history.RecordedDispatch)
                 or latest.status is progress_history.DispatchDetailNotRecorded.UNRECORDED):
             return ReleasedWorkerPass.NO_PROMPT_DELIVERED
-        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False)
+        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False, codex=codex)
 
     passes.sort(key=lambda item: _pass_started_at(item[1]), reverse=True)
     directory, passed = passes[0]
     newest = _pass_dispatch_state(row, directory, passed, passed.get("status"), passed.get("instance_id"),
-                                  live_runs_checked=True)
+                                  live_runs_checked=True, codex=codex)
     if isinstance(newest, DispatchHoldsWorker):
         return newest
     for directory, passed in passes[1:]:
         if passed.get("status") == "active":
             state = _pass_dispatch_state(row, directory, passed, "active", passed.get("instance_id"),
-                                         live_runs_checked=True)
+                                         live_runs_checked=True, codex=codex)
             if isinstance(state, DispatchHoldsWorker):
                 return state
     return newest
 
 
+# One read from the end of a transcript; a smaller block only means more reads.
+TRANSCRIPT_TAIL_CHUNK = 1 << 16
+
+
+def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False) -> Generator[tuple[int, bytes]]:
+    """Read complete lines from the end. Raw mode includes line endings and any unfinished line."""
+    position = stream.seek(0, os.SEEK_END)
+    end = position
+    fragments: list[bytes] = []
+    tail = True
+    while position:
+        size = min(TRANSCRIPT_TAIL_CHUNK, position)
+        position -= size
+        _ = stream.seek(position)
+        parts = stream.read(size).split(b"\n")
+        for part in reversed(parts[1:]):
+            start = end - len(part)
+            if tail:
+                if require_complete_tail and (part or fragments):
+                    return
+                if raw and (part or fragments):
+                    yield start, part + b"".join(reversed(fragments))
+                tail = False
+            else:
+                yield start, part + b"".join(reversed(fragments)) + (b"\n" if raw else b"")
+            fragments.clear()
+            end = start - 1
+        fragments.append(parts[0])
+        end -= len(parts[0])
+    if not tail or raw and fragments:
+        yield 0, b"".join(reversed(fragments)) + (b"\n" if raw and not tail else b"")
+
+
+def last_transcript_turn_event(source: Path, identity: str, since: float) -> TranscriptTurnEvent | None:
+    """Find the last turn event after the given time."""
+    if not source.is_absolute() or not identity or source.suffix != ".jsonl":
+        return None
+    try:
+        with source.open("rb") as stream:
+            if file_lock.device_key(source) != identity:
+                return None
+            for _, line in reverse_transcript_lines(stream, require_complete_tail=True):
+                if not line.strip():
+                    continue
+                fields = cast(object, json.loads(line))
+                if not isinstance(fields, dict):
+                    continue
+                record = cast(dict[str, object], fields)
+                at = rollouts.parse_timestamp(record.get("timestamp"))
+                payload = record.get("payload")
+                if at is None or record.get("type") != "event_msg" or not isinstance(payload, dict):
+                    continue
+                if at.timestamp() <= since:
+                    return None
+                if cast(dict[str, object], payload).get("type") == "task_started":
+                    return TranscriptTurnEvent(at.timestamp(), None)
+                if transcript_turn_boundary(record):
+                    return TranscriptTurnEvent(at.timestamp(), transcript_turn_error(record))
+        return None
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return None
+
+
+def _worker_turn_ended(row: staff.StaffRow, reason: str | CompletionRecovery, passed: dict[str, object], *,
+                       codex: Callable[[], herdr.CodexConversations] | None) -> bool:
+    """Prove from the worker itself that its turn ended and its process is gone; the launcher is not evidence."""
+    started = _pass_started_at(passed)
+    backend = staff.backend(row)
+    if (reason in (CompletionRecovery.WAITING_ON_RUNS, CompletionRecovery.WAITING_ON_REAP)
+            or started == float("-inf") or not isinstance(backend, staff.CodexBackend)):
+        return False
+    # The tail read takes milliseconds and the process read about 0.2 s, so the transcript goes first.
+    # A turn with no turn end, as in an account move, resumes; only a finished turn sends no DONE.
+    try:
+        source = worker_admission.transcript_source(row, backend)
+        last = last_transcript_turn_event(source, file_lock.device_key(source), started)
+    except (OSError, ValueError):
+        return False
+    if last is None or last.error is None:
+        return False
+    # A live worker process or app-server thread, with or without its launcher, keeps the pass.
+    snapshot = codex() if codex is not None else None
+    return isinstance(herdr.read_conversation(str(row.current_session), "codex", codex=snapshot), herdr.StoppedConversation)
+
+
 def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, object], status: object,
-                         dispatch: object, *, live_runs_checked: bool) -> WorkerDispatchState:
-    if status == "canceled":
+                         dispatch: object, *, live_runs_checked: bool,
+                         codex: Callable[[], herdr.CodexConversations] | None) -> WorkerDispatchState:
+    # A stopped pass gets no DONE: result delivery refuses it, so a held reply would hold the worker for ever.
+    if status in ("canceled", "interrupted"):
         return ReleasedWorkerPass.ENDED
     delivery = pass_recorder.dispatch_delivery(passed)
     completion = progress_history.hook_completion(passed)
@@ -1569,7 +1686,10 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
             detached_results=PassDetachedResults(dispatch if isinstance(dispatch, str) else "",
                                                0 if started_at == float("-inf") else started_at, live_runs_checked))
         if isinstance(hold, Kept):
-            return DispatchHoldsWorker(hold.reason, parked=progress_history.parked_worker_pass(passed))
+            parked = progress_history.parked_worker_pass(passed)
+            if not parked and _worker_turn_ended(row, hold.reason, passed, codex=codex):
+                return ReleasedWorkerPass.WORKER_ENDED
+            return DispatchHoldsWorker(hold.reason, parked=parked)
         if active:
             return CompletedWorkerPass(dispatch if isinstance(dispatch, str) else "")
     if status == "completed":
@@ -1588,8 +1708,6 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
         return ReleasedWorkerPass.STALE_ACTIVE
     if status in ("", "error", "refused"):
         return ReleasedWorkerPass.NO_PROMPT_DELIVERED
-    if status in ("canceled", "interrupted"):
-        return ReleasedWorkerPass.ENDED
     return DispatchHoldsWorker("launcher has not recorded a completed pass")
 
 

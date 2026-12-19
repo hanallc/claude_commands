@@ -915,16 +915,19 @@ def _assignment_notices(title: str, producer_id: staff.StaffId, keeper: staff.St
         return (), "At least one assignment notice failed. The List item is saved."
     title = title if title.endswith((".", "?", "!")) else title + "."
     if producer_assigns:
-        return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it."),), ""
+        return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it.",
+                                                            producer_name=producer.name),), ""
     showrunner = producer_map.showrunner_of(member, members)
     if base_kind(showrunner.kind) == "showrunner":
         notices = (
-            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}."),
+            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}.",
+                                                    producer_name=producer.name),
             review_submissions.ListAssignmentNotice(showrunner.id, "showrunner", f"{title} "
                 + f"Send design questions on this item to {producer.name}.", producer_name=producer.name),
         )
         return notices, ""
-    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} The item has no assigned showrunner.")
+    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} The item has no assigned showrunner.",
+                                                       producer_name=producer.name)
     return (notice,), "At least one assignment notice failed. The List item is saved."
 
 
@@ -933,9 +936,10 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
     if notice.role == "producer":
         launcher = cast(str, getattr(the_list, "_LAUNCHER"))
         update = ", ".join(f"`{option}`" for option in the_list.PRODUCER_SCHEDULE_UPDATE_OPTIONS)
+        source = shlex.quote(notice.producer_name or notice.recipient)
         return (f"You are the producer of item {number}: {notice.text}\n"
                 + f"Run `{launcher} list --all --latest-status` to read it. "
-                + f"Run `{launcher} update --id {identity}` to update it. Use any of {update}.")
+                + f"Run `{launcher} update --id {identity} --source {source}` to update it. Use any of {update}.")
     if notice.producer_name:
         return f"{notice.producer_name} is the producer of item {number}: {notice.text}"
     return f"Item {number}: {notice.text}"
@@ -954,7 +958,7 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
                 notice.recipient, the_list.list_sender_name(members), message, key, notice.recipient, "--recipient-kind", notice.role)
         else:
             outcome, error = change_page.owned_words_outcome(owner, the_list.list_sender_name(members), message, key, "--recipient-kind", notice.role)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
+    except (OSError, subprocess.SubprocessError, UnicodeError, change_page.FinalSendFailure) as failure:
         error = str(failure)
     else:
         if isinstance(outcome, change_page.UnprovedDelivery):

@@ -35,21 +35,17 @@ from scripts.message import send
 from scripts.production import session_staff
 from scripts.lib.atomic_file import write_text_atomic
 
-def deliver(member, membership, text, **options):
-    path = session_staff.inbox_path(member.id)
+def deliver(options):
+    path = session_staff.inbox_path(options.to)
+    text = options.text
     previous = json.loads(path.read_text()) if path.exists() else {}
     messages = previous.get("messages", [])
     messages.append(text.split("\\n", 1)[1])
     write_text_atomic(path, json.dumps({"messages": messages}))
     return send.Result("queued", "private fixture")
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.main(["deliver", str(path)])
-
-# The folder finisher starts the delivery process from this script.
-with (patch.object(detached_runs, "__file__", __file__),
-      patch.object(send, "deliver_worker_text", side_effect=deliver),
-      patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result)):
+with (patch.object(send, "delivery_timeout", return_value=1.0),
+      patch.object(send, "send", side_effect=deliver)):
     raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
 
@@ -114,7 +110,7 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
             record = cast(dict[str, object], json.loads(path.read_text()))
             return record.get("status") == "finished" and bool(record.get("delivery"))
 
-        # The finisher saves the exit before the delivery process writes the inbox.
+        # The finisher saves the exit before it sends the message.
         wait_until(finished, path.parent, timeout=TEST_HANG_GUARD_SECS)
         return cast(detached_runs.RunRecord, json.loads(path.read_text()))
 

@@ -44,7 +44,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_avail
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, gate_spot_policy, read_settings
-from scripts.aws_target import machines
+from scripts.aws_target import launch_watch, machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
@@ -249,13 +249,19 @@ def killed_worker_main() -> int:
 
 class CloudGateHangGuard(unittest.TestCase):
     @cached_property
+    def launch_watch_starts(self) -> list[Path]:
+        return []
+
+    @cached_property
     def watchdog(self) -> CloudGateFixtureWatchdog:
         # The 600-second limit gives one test time to finish under load.
         return CloudGateFixtureWatchdog(self.id(), TEST_HANG_GUARD_SECS)
 
     @override
     def run(self, result: unittest.TestResult | None = None) -> unittest.TestResult | None:
-        with self.watchdog.watch(), mock.patch.object(cloud_gate, 'alert_gate_fault'):
+        # A real launch watch can write aws-launch-problems.json after the fixture removes its state folder.
+        with (self.watchdog.watch(), mock.patch.object(cloud_gate, 'alert_gate_fault'),
+              mock.patch.object(launch_watch, 'start', self.launch_watch_starts.append)):
             return super().run(result)
 
 
@@ -8249,6 +8255,7 @@ print('200', end='')
         return fixture
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
+                                  module_count: int = 24, stopped_boxes: Sequence[int] = (),
                                   initial_test_budget_s: float | None = None,
                                   longest_module_s: float | None = None, history_run_s: float = 700,
                                   interrupted_boxes: Sequence[int] = (), guest_error: str = '',
@@ -8266,7 +8273,7 @@ print('200', end='')
         deployment: dict[str, object] = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket',
                                          'revision': 'fixture-revision', 'regions': [regional]}
         cloud_gate.save(self.state / 'gate-deployment.json', deployment)
-        for number in range(1, 23):
+        for number in range(1, module_count - 1):
             _ = (self.repo / f'scripts/fixture/test_{number:02}.py').write_text('import unittest\n')
         _ = commit_repository(self.repo, 'Add more fixture modules')
         now = time.time()
@@ -8287,6 +8294,15 @@ print('200', end='')
             status = int(red_part == number)
             run = gate.GateRun(tuple(gate.GateJobResult('fixture', Path(module).name, status, 1, '')
                                      for module in modules), float(number), 1)
+            if number in stopped_boxes:
+                finished = 455 if len(modules) == 893 else len(modules) // 2
+                header = 'time limit: limit 1371.74 s; elapsed 1371.772 s; running modules: fixture/test_01.py'
+                report = header + '\n--- fixture/test_01.py stopped ---'
+                run = replace(run, time_limit_report=report, jobs=tuple(
+                    job if position < finished else
+                    replace(job, returncode=-15, killed_for=header) if position < finished + 16 else
+                    replace(job, returncode=124, seconds=0, killed_for=report)
+                    for position, job in enumerate(run.jobs)))
             fake = FakeGateAws()
             fake.launch_reply = {'Instances': [{'InstanceId': f'i-fixture-{number}'}]}
             lose_launch_reply = (timed_out_replacement is not None and bool(request.get('retry_launch'))
@@ -8357,6 +8373,7 @@ print('200', end='')
               mock.patch.object(cloud_gate, 'recorded_module_seconds', return_value=medians),
               mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
               mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured()),
+              mock.patch.object(cloud_gate, 'record_lifetime_stop'),
               redirect_stdout(StringIO()) as output):
             outcome = self._run_gate_for_resume(service)
             if repeat_after_error:
@@ -8400,8 +8417,43 @@ print('200', end='')
             record = ledger.mapping(cast(object, json.loads(stored)))
             self.assertEqual(record['selection'], 'full')
             self.assertEqual(record['status'], int(not outcome.run.passed))
-            self.assertEqual(len(ledger.rows(record, 'modules')), 24)
+            rows = ledger.rows(record, 'modules')
+            self.assertEqual(len(rows), len(outcome.run.executions or outcome.run.jobs))
+            self.assertEqual(len({(row['suite'], row['module'], row['attempt']) for row in rows}), len(rows))
+            self.assertEqual(len(outcome.run.jobs), module_count)
         return outcome, boxes, output.getvalue()
+
+    def test_time_limit_runs_only_the_438_unfinished_modules(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(10, module_count=893, stopped_boxes=(1,))
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        first, extra = boxes
+        self.assertEqual(len(first), 893)
+        self.assertCountEqual(extra, first[455:])
+        self.assertEqual(len(extra), 438)
+        self.assertCountEqual([job.module for job in outcome.run.jobs], first)
+        self.assertTrue(outcome.run.passed)
+
+    def test_time_limit_on_the_extra_box_fails_without_another_box(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(10, stopped_boxes=(1, 2))
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        self.assertEqual([len(box) for box in boxes], [24, 12])
+        self.assertTrue(outcome.run.time_limit_report)
+        self.assertFalse(outcome.run.passed)
+
+    def test_module_failure_does_not_start_an_extra_box(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(10, red_part=1)
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        self.assertEqual([len(box) for box in boxes], [24])
+        self.assertFalse(outcome.run.passed)
+
+    def test_each_split_part_can_finish_once_and_keeps_failures(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(900, stopped_boxes=(1, 3), red_part=1)
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        first, first_extra, second, second_extra = boxes
+        self.assertCountEqual(first_extra, first[6:])
+        self.assertCountEqual(second_extra, second[6:])
+        self.assertCountEqual([job.module for job in outcome.run.jobs if job.returncode], first[:6])
+        self.assertFalse(outcome.run.passed)
 
     def test_slow_box_estimate_that_fits_uses_one_box(self) -> None:
         outcome, boxes, _ = self.run_gate_with_slow_history(600)
@@ -9464,6 +9516,69 @@ print('200', end='')
         self.assertEqual(events, [('settle', old), ('run', new)])
         self.assertEqual(fake.terminated_instances, {'i-fixture'})
         self.assertTrue((old / 'request.json').is_file())
+
+    def test_import_saved_dry_run_writes_nothing(self) -> None:
+        folder = self._unimported_gate(status=1)
+        commit = ledger.text(cloud_gate.read(folder / 'request.json'), 'commit')
+        before = {file.name: file.read_bytes() for file in folder.iterdir() if file.is_file()}
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(cloud_gate_run.main(['--import-saved', '--dry-run', str(folder)]), 0)
+        self.assertEqual(output.getvalue(), f'would import {folder.name} gate fail {commit[:12]}\n')
+        self.assertEqual({file.name: file.read_bytes() for file in folder.iterdir() if file.is_file()}, before)
+        self.assertFalse((folder / 'imported.json').exists())
+        self.assertEqual(list(store.locked_rows(store.host_file('aws', 0))), [])
+
+    def test_import_saved_calls_the_writer_once_without_checking_head(self) -> None:
+        folder = self._unimported_gate()
+        arguments = ['--import-saved', str(folder)]
+        with (mock.patch.object(gate, 'checked_git', side_effect=AssertionError('No checkout check')),
+              mock.patch.object(cloud_gate_run, 'import_record', wraps=cloud_gate_run.import_record) as writer,
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(cloud_gate_run.main(arguments), 0)
+            marker = folder / 'imported.json'
+            stamp = marker.stat()
+            self.assertEqual(cloud_gate_run.main(arguments), 0)
+            self.assertEqual(marker.stat().st_mtime_ns, stamp.st_mtime_ns)
+        writer.assert_called_once()
+        self.assertEqual(output.getvalue(), f'imported {folder.name}\nskipped {folder.name} already imported\n')
+        self.assertEqual(cloud_gate.read(marker)['id'], 'gate-' + folder.name)
+        self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))], ['gate-' + folder.name])
+
+    def test_import_saved_skips_incomplete_and_missing_folders_then_continues(self) -> None:
+        folder = self._unimported_gate()
+        incomplete = self.root / 'incomplete'
+        incomplete.mkdir()
+        cloud_gate.save(incomplete / 'outcome.json', {'status': 'interrupted'})
+        with redirect_stderr(StringIO()) as errors, redirect_stdout(StringIO()) as output:
+            status = cloud_gate_run.main(['--import-saved', str(incomplete), str(self.root / 'missing'), str(folder)])
+        self.assertEqual(status, 1)
+        self.assertIn('skipped incomplete outcome is not complete', errors.getvalue())
+        self.assertIn('skipped missing', errors.getvalue())
+        self.assertFalse((incomplete / 'imported.json').exists())
+        self.assertEqual(output.getvalue(), f'imported {folder.name}\n')
+        self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))], ['gate-' + folder.name])
+
+    def test_import_saved_refuses_parts_plans_and_mismatched_results(self) -> None:
+        folder = self._unimported_gate()
+        request = cloud_gate.read(folder / 'request.json')
+        for change in ({'deadline_part': True}, {'split': True}, {'tree': 'wrong'}):
+            with self.subTest(change=change), redirect_stderr(StringIO()) as errors:
+                cloud_gate.save(folder / 'request.json', {**request, **change})
+                self.assertEqual(cloud_gate_run.main(['--import-saved', str(folder)]), 1)
+                self.assertIn(f'skipped {folder.name}', errors.getvalue())
+                self.assertFalse((folder / 'imported.json').exists())
+        self.assertEqual(list(store.locked_rows(store.host_file('aws', 0))), [])
+
+    def test_import_saved_guest_error_writes_only_the_marker(self) -> None:
+        folder = self._unimported_gate()
+        result = cloud_gate.read(folder / cloud_gate.RESULT_FILE)
+        result.update(verdict='error', error='guest failure')
+        cloud_gate.save(folder / cloud_gate.RESULT_FILE, result)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(cloud_gate_run.main(['--import-saved', str(folder)]), 0)
+        self.assertEqual(output.getvalue(), f'imported {folder.name}\n')
+        self.assertEqual(cloud_gate.read(folder / 'imported.json'), {'id': 'gate-' + folder.name})
+        self.assertEqual(list(store.locked_rows(store.host_file('aws', 0))), [])
 
     def test_shell_resume_uses_the_saved_selection_after_current_changes(self) -> None:
         folder = self._unimported_gate(status=1)
@@ -10562,6 +10677,37 @@ print('200', end='')
             self.assertEqual((reply.assignment, reply.reason, reply.retry),
                              (assignment, reason, placement.DoNotRetry(reason)))
 
+    def test_controller_outside_run_slice_ends_the_gate_once(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        target = aws_gate_assignment()
+        binding, sidecar = self.route_binding(target.assignment)
+        service = mock.Mock(side_effect=AssertionError('The service must not start'))
+
+        def run_command(_args: gate.GateArguments, _target: gate.GateTarget) -> int:
+            result = cloud_gate_run.route(self.repo, mode=gate.SuiteMode.GATE, full=True,
+                                          module_time_limit_s=1800, assignment=target.assignment)
+            return int(not result.passed)
+
+        with (mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: 'builds-detached-other.slice',
+                  'BUILDLOG_PLACEMENT_SIDECAR': str(sidecar), 'BUILDLOG_PLACEMENT_FILE': str(self.root / 'assignment')}),
+              mock.patch.object(process_stop, 'cgroup_path', return_value=Path('/builds.slice/fixture.scope')),
+              mock.patch.object(gate, 'checked_gate_target', return_value=target),
+              mock.patch.object(gate, 'run_gate_command', side_effect=run_command),
+              mock.patch.object(admission_client, 'consume_permission',
+                                return_value=wire.FirstAuthorization(target.assignment, binding.claim)),
+              mock.patch.object(admission_client, 'report_execution') as report,
+              mock.patch.object(cloud_gate_run, 'run', side_effect=partial(cloud_gate_run.run, service=service)),
+              redirect_stderr(StringIO()) as errors):
+            status = gate.main(['--tests-only', '--repo', str(self.repo)])
+
+        self.assertEqual(status, 1, errors.getvalue())
+        service.assert_not_called()
+        report.assert_called_once()
+        sent = cast(wire.ExecutionReport, report.call_args.args[0])
+        self.assertTrue(sent.aws_run_word_refused)
+        self.assertIsInstance(sent.outcome, placement.AttemptCancelled)
+        self.assertRegex(errors.getvalue(), r'\AREFUSED: cloud-gate-[^\n]+: the caller is outside its run slice\n\Z')
+
     def test_controller_exit_after_submission_can_retry(self) -> None:
         record = self.root / 'fixture.controller'
         command = ['systemd-run', f'--setenv={process_stop.GATE_CONTROLLER_ENV}={record}', '--worker']
@@ -10586,6 +10732,27 @@ print('200', end='')
                 self.assertEqual(errors.getvalue(), detail + '\n')
 
         self.assert_aws_fallback_report(*(reason for _kind in cases))
+
+    def test_busy_controller_allows_another_placement(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        assignment = aws_gate_assignment().assignment
+        binding, sidecar = self.route_binding(assignment)
+        busy = process_stop.GateControllerBusy('fixture: the controller submission is busy')
+        with (mock.patch.dict(os.environ, {'BUILDLOG_PLACEMENT_SIDECAR': str(sidecar)}),
+              mock.patch.object(admission_client, 'consume_permission',
+                                return_value=wire.FirstAuthorization(assignment, binding.claim)),
+              mock.patch.object(admission_client, 'report_execution') as report,
+              mock.patch.object(process_stop.GateController, 'register', side_effect=busy),
+              redirect_stderr(StringIO()), self.assertRaises(gate.AwsGateTookNoRun)):
+            _ = cloud_gate_run.route(self.repo, mode=gate.SuiteMode.GATE, full=True,
+                                     module_time_limit_s=1800, assignment=assignment)
+        report.assert_called_once()
+        sent = cast(wire.ExecutionReport, report.call_args.args[0])
+        self.assertFalse(sent.aws_run_word_refused)
+        refusal = sent.outcome
+        assert isinstance(refusal, placement.PrelaunchRefused), refusal
+        self.assertIsInstance(placement.retry_decision(assignment.destination, refusal.reason, 0, 0,
+                                                       refusal.decline_kind), placement.RetryAt)
 
     def test_controller_registration_write_error_uses_neutral_fallback_reason(self) -> None:
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
@@ -10830,6 +10997,7 @@ print('200', end='')
               self.assertRaisesRegex(gate.AwsGateTookNoRun, 'capacity')):
             _ = gate.run_gate_suites(self.repo, full=True, mode=gate.SuiteMode.TARGETED, target=target)
         self.assertTrue(fake.launches)
+        self.assertIn(self.state, self.launch_watch_starts)
         legacy.assert_not_called()
         local.assert_not_called()
         report.assert_called_once()

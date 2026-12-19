@@ -24,7 +24,7 @@ from scripts.production import gate
 from scripts.build_queue.step_estimator import read_measures
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
-from scripts.lib import build_folders, limit_stops, process_group, scratch
+from scripts.lib import build_folders, file_lock, limit_stops, process_group, scratch
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import discover_test_modules, test_module_name
 from scripts.production.gate_test_support import SUITE_MODULE, fixture_type_folders, gate_suites, install_test_runner
@@ -182,8 +182,11 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
               mock.patch.object(subprocess, "run", return_value=
                                 subprocess.CompletedProcess([], 0, "SENT: fixture owner", "")) as delivery,
               contextlib.redirect_stdout(io.StringIO())):
+            os.environ[file_lock.HELD_FDS_ENV] = "999999:/dev/null"
             gate.tell_memory_stop(self.checkout, job, 4, gate.SuiteMode.GATE, False)
+            self.assertEqual(os.environ[file_lock.HELD_FDS_ENV], "999999:/dev/null")
         delivery.assert_called_once()
+        self.assertNotIn(file_lock.HELD_FDS_ENV, cast(dict[str, str], delivery.call_args.kwargs["env"]))
         arguments = cast(list[str], delivery.call_args.args[0])
         missing = "No staff row holds gate-alerts; run agents duty move gate-alerts --to STAFF.\n"
         self.assertEqual(arguments[2:4], ["--to", f"staff:{identity}"])
@@ -326,13 +329,32 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         self.assertEqual(lines[3], "Failed: 1 modules: copies/test_red.py")
         self.assertEqual(lines[4], "Full report: /fixture/gate.log")
         self.assertLess(len(notice), 4096)
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell, \
-                mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"), \
-                contextlib.redirect_stdout(io.StringIO()) as printed:
+        from scripts.message import session_send
+        sender = self.root / "sender.py"
+        self.write(sender, f"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(Path(file_lock.__file__).resolve().parents[2])!r})
+from scripts.lib import file_lock
+
+with file_lock.exclusive(Path(__file__).with_suffix(".lock")):
+    Path(__file__).with_suffix(".txt").write_text(sys.stdin.read())
+    print("SENT: fixture")
+""")
+        with (mock.patch.dict(os.environ, {file_lock.HELD_FDS_ENV: "999999:/dev/null"}),
+              mock.patch.object(session_send, "SEND_SCRIPT", sender),
+              mock.patch.object(subprocess, "run", wraps=subprocess.run) as tell,
+              mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"),
+              contextlib.redirect_stdout(io.StringIO()) as printed):
+            parent = os.environ.copy()
             gate.tell_time_limit("fixture", self.checkout, run)
-        self.assertEqual(tell.call_args.kwargs["input"], notice)
+            self.assertEqual(os.environ.copy(), parent)
+        tell.assert_called_once()
+        self.assertNotIn(file_lock.HELD_FDS_ENV, cast(dict[str, str], tell.call_args.kwargs["env"]))
+        self.assertEqual(printed.getvalue().strip(), "Gate time limit notice: SENT: fixture")
+        self.assertEqual(sender.with_suffix(".txt").read_text(), notice)
         self.assertTrue(all(len(argument) < 4096 for argument in cast(list[str], tell.call_args.args[0])))
-        self.assertIn("Gate time limit notice: SENT: fixture", printed.getvalue())
 
     def test_modules_run_the_checkout_runner_and_import_from_the_checkout(self) -> None:
         runner = install_test_runner(self.checkout)

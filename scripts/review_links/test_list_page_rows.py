@@ -6,7 +6,6 @@ import re
 import shlex
 import shutil
 import threading
-import time
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
@@ -1086,6 +1085,19 @@ class ListPageTests(ListPageFixture):
         self.assertIn(f'data-go-card="{ask.ask_id}"', markup)
         self.assertIn("alpha-copy, a standalone session", re.sub(r"<[^>]+>", "", without_role_colors(markup)))
 
+    def test_failed_no_alerts_the_showrunner(self) -> None:
+        item = self.add("Push the branch")
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                               what="Push the branch.", why="The push needs approval.", config=False,
+                               requester=MORTY.id, source="morty", details=list_records.GoRequestDetails(OTHER.id, "Push."))
+        closed = the_list.close_go_no(MORTY.id, item.id, ask.ask_id, source="nate")
+        with (patch.object(change_page, "send_to_staff", side_effect=[OSError("offline"), change_page.DeliveryConfirmed()]) as sender,
+              redirect_stderr(io.StringIO())):
+            list_page.deliver_go_no(list_page.GoNo(MORTY.id, item, closed))
+        self.assertEqual([attempt.args[0] for attempt in sender.call_args_list], [OTHER.id, OWNER.id])
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertIn("Drop this step.", cast(str, sender.call_args.args[2]))
+
     def test_go_requests_show_in_the_studio_box_and_no_closes_one(self) -> None:
         # List 678: open Go requests show oldest first in a box above the filters. Needs me does not count them.
         newer = self.add("Merge the needsme unit", number=1)
@@ -1104,7 +1116,7 @@ class ListPageTests(ListPageFixture):
         root = self.root / "reviews"
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(root).decode()
-        box = markup[markup.index('<h2 id="go-box-heading"'):markup.index("<div data-record-filters>")]
+        box = markup[markup.index('<summary id="go-box-heading"'):markup.index("<div data-record-filters>")]
         text = " ".join(re.sub(r"<[^>]+>", " ", box).split())
         self.assertTrue(text.startswith("Waiting for your Go 2 oldest first · work stops until you answer Push the branch."), text)
         self.assertLess(text.index("Push the branch."), text.index("Merge needsme to main."))
@@ -1119,13 +1131,18 @@ class ListPageTests(ListPageFixture):
         self.assertIs(closed.ask.state, list_records.GoState.CLOSED_NO)
         with self.assertRaisesRegex(ValueError, "no longer open"):
             _ = list_page.save_go_no(root, body)
-        with patch.object(change_page, "send_to_staff") as delivery:
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")) as delivery,
+              patch.object(change_page, "alert_delivery_failures") as alert,
+              redirect_stderr(io.StringIO()) as errors):
             list_page.deliver_go_no(closed)
+        alert.assert_called_once()
+        delivery.assert_called_once()
+        self.assertIn("not sent to", errors.getvalue())
         self.assertEqual(delivery.call_args.args[0], OTHER.id)
         self.assertIn("Drop this step.", cast(str, delivery.call_args.args[2]))
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(root).decode()
-        box = markup[markup.index('<h2 id="go-box-heading"'):markup.index("<div data-record-filters>")]
+        box = markup[markup.index('<summary id="go-box-heading"'):markup.index("<div data-record-filters>")]
         self.assertEqual((box.count("data-go-card="), "Push the branch." in box), (1, False))
 
     def test_assigned_producer_receives_and_answers_a_legacy_list_question(self) -> None:
@@ -1968,16 +1985,15 @@ window.fetch=async(_path,options={})=>{
             if recipient == MORTY.id:
                 raise RuntimeError("fixture offline")
         with (patch.object(change_page, "send_to_staff", side_effect=fail_message) as send,
-              patch.object(time, "sleep"), redirect_stderr(io.StringIO())):
+              redirect_stderr(io.StringIO())):
             list_page.deliver(delivery)
-            tries = conf.read("review_links").whole("delivery_tries")
-            self.assertEqual(send.call_count, tries + 1)
+            self.assertEqual(send.call_count, 2)
             self.assertIn("List feedback needs attention", cast(str, send.call_args.args[2]))
             self.assertIn("nate closed item 1", cast(str, send.call_args.args[2]))
             self.assertEqual(send.call_args.args[0], OWNER.id)
             list_page.recover_pending(self.root / "reviews")
             list_page.deliver(delivery)
-            self.assertEqual(send.call_count, tries + 1)
+            self.assertEqual(send.call_count, 2)
             alerted = list_records.load(MORTY.id, item.id)
             latest = tuple(the_list.feedback_requests(alerted).values())[-1]
             self.assertEqual((latest.state, latest.alerted_to), ("alerted", "sdlc"))
@@ -1993,16 +2009,15 @@ window.fetch=async(_path,options={})=>{
         delivery = list_page.submit(root, urlencode(fields))
         pending = list_records.load(MORTY.id, item.id)
         with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError("all sends fail")) as send,
-              patch.object(time, "sleep"), redirect_stderr(io.StringIO())):
+              redirect_stderr(io.StringIO())):
             list_page.deliver(delivery)
-            tries = conf.read("review_links").whole("delivery_tries")
-            self.assertEqual(send.call_count, tries + 1)
+            self.assertEqual(send.call_count, 2)
             self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[fields["request"]].state, "pending")
             self.assertNotIn("not sent to morty; sdlc told", without_role_colors(self.render_card_fixture(root).decode()))
             list_page.deliver(list_page.submit(root, urlencode(fields)))
-            self.assertEqual(send.call_count, 2 * (tries + 1))
+            self.assertEqual(send.call_count, 4)
             list_page.recover_pending(self.root / "reviews")
-            self.assertEqual(send.call_count, 3 * (tries + 1))
+            self.assertEqual(send.call_count, 6)
             self.assertEqual(list_records.load(MORTY.id, item.id), pending)
         with patch.object(change_page, "send_to_staff") as send:
             list_page.deliver(list_page.submit(root, urlencode(fields)))

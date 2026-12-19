@@ -665,7 +665,7 @@ class StaffRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with routing_fixture_environment(root):
-                _ = write_config_fixture(root / "fixture-config/review_links.conf", "delivery_pause_seconds=0\n")
+                _ = write_config_fixture(root / "fixture-config/review_links.conf")
                 listing = root / "change-review - natedev.md"
                 _ = listing.write_text("## To review\n\n| # | Change | Production |\n| --- | --- | --- |\n| C1 | Known | natedev |\n")
                 checkout = root / "checkout"

@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import EllipsisType
 from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, registry_rows
@@ -27,6 +28,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
+SETTINGS_PATH = "settings.json"
 REGISTRY_PATH = "config/models.conf"
 ROLE_CONFIGURATION_PATHS = (REGISTRY_PATH, "config/cli.conf")
 ORDER_PATH = "config/settings-orders.json"
@@ -566,15 +568,116 @@ def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str,
             if any(isinstance(save, AcceptedSave) for save in keys.values())}
 
 
+type _SettingsValue = dict[str, _SettingsValue] | list[_SettingsValue] | str | int | float | None | EllipsisType
+
+
+class SettingsConflict(OSError):
+    def __init__(self, path: str, command: str) -> None:
+        self.path: str = path
+        self.command: str = command
+        super().__init__(
+            f"promotion refused: the live settings.json and the merge both change {path}. "
+            + "Make the live value equal to the merged value, or put the live edit on main. "
+            + "Then run the promotion again. The choice of the value is of nate. Run this only on his word. "
+            + f"To take the merged value, run:\n{command}"
+        )
+
+
+def replay_settings_json(checkout: Path, head: str, target: str) -> tuple[str, str, list[str]] | None:
+    """Merge shared settings in target order and keep the values that the clean filter omits."""
+    path = checkout / SETTINGS_PATH
+    if not all(index_entry(checkout, tree, SETTINGS_PATH).startswith("100644 ") for tree in (head, target)):
+        return None
+    if not path.is_file() or path.is_symlink() or path.stat().st_mode & stat.S_IXUSR:
+        return None
+    text = path.read_bytes().decode("utf-8")
+    incoming = show(checkout, target, SETTINGS_PATH)
+    # Run the configured clean filter without storing the live blob in the repository.
+    objects = git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
+    with tempfile.TemporaryDirectory(prefix="settings-clean-") as folder:
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
+        oid = git(checkout, "hash-object", "-w", "--path=" + SETTINGS_PATH, "--stdin",
+                  input_text=text, environment=env).strip()
+        clean = git(checkout, "cat-file", "blob", oid, environment=env)
+
+    missing: EllipsisType = ...
+    kept_paths: list[str] = []
+
+    def fields(value: _SettingsValue) -> dict[str, _SettingsValue]:
+        return value if isinstance(value, dict) else {}
+
+    def same(left: _SettingsValue, right: _SettingsValue) -> bool:
+        if left is missing or right is missing:
+            return left is right
+        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+    def merge(base: _SettingsValue, live: _SettingsValue, new: _SettingsValue,
+              keys: tuple[str, ...]) -> _SettingsValue:
+        if isinstance(new, dict) and isinstance(live, dict) and (isinstance(base, dict) or base is missing):
+            old = fields(base)
+            result: dict[str, _SettingsValue] = {}
+            for key in dict.fromkeys((*new, *live)):
+                value = merge(old.get(key, missing), live.get(key, missing), new.get(key, missing), (*keys, key))
+                if value is not missing:
+                    result[key] = value
+            return result
+        if same(live, base) or same(live, new):
+            return new
+        name = ".".join(key if key.isidentifier() else json.dumps(key) for key in keys)
+        if same(new, base):
+            kept_paths.append(name)
+            return live
+        # Read the live file first and the commit second. A missing key differs from JSON null.
+        edit = "delpaths([$p])" if new is missing else "setpath($p; $t | getpath($p))"
+        program = 'if length != 2 then error("missing settings") else .[1] as $t | .[0] | ' + edit + ' end'
+        command = (
+            f"(cd {shlex.quote(str(checkout.resolve()))} && tmp=$(mktemp settings.json.XXXXXXXX) && "
+            """trap 'rm -f "$tmp"' EXIT && """
+            f"git show {shlex.quote(target + ':' + SETTINGS_PATH)} | "
+            f"jq -s --argjson p {shlex.quote(json.dumps(keys))} {shlex.quote(program)} "
+            'settings.json - > "$tmp" && mv "$tmp" settings.json)'
+        )
+        raise SettingsConflict(name, command)
+
+    def keep_local(raw: _SettingsValue, shared: _SettingsValue, merged: _SettingsValue) -> _SettingsValue:
+        if shared is missing and merged is missing:
+            return raw
+        if same(raw, shared):
+            return merged
+        if isinstance(raw, dict) and (merged is missing or isinstance(merged, dict)):
+            result = fields(merged).copy()
+            for key, value in raw.items():
+                kept = keep_local(value, fields(shared).get(key, missing), result.get(key, missing))
+                if kept is not missing:
+                    result[key] = kept
+            return result if result else merged
+        if isinstance(raw, list) and (merged is missing or isinstance(merged, list)):
+            # The filter removes whole local hook groups from the shared array.
+            groups = shared if isinstance(shared, list) else []
+            extra = [item for item in raw if item not in groups]
+            return (merged if isinstance(merged, list) else []) + extra
+        return raw
+
+    versions = (show(checkout, head, SETTINGS_PATH), clean, incoming, text)
+    base, live, new, raw = (cast(_SettingsValue, json.loads(data)) for data in versions)
+    if not all(isinstance(value, dict) for value in (base, live, new, raw)):
+        raise OSError("settings.json must contain an object")
+    result = keep_local(raw, live, merge(base, live, new, ()))
+    after = incoming if same(result, new) else json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+    return text, after, kept_paths
+
+
 def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
          replace_registry: bool, replay_registry: RegistryReplay,
          configuration_pair: bool = False) -> MovePlan:
     """Plan writes for paths that Git must leave in place."""
     target = move.tip
-    changed = changed_paths(checkout, move.head, target, WAITING_PATHS)
+    changed = changed_paths(checkout, move.head, target, WAITING_PATHS, SETTINGS_PATH)
     managed = pending_files(checkout, pending)
     orders = published_orders(checkout, target)
     plan = MovePlan(source=move.head, target=target, before={}, after={})
+    if SETTINGS_PATH in changed and (settings := replay_settings_json(checkout, move.head, target)):
+        plan["before"][SETTINGS_PATH], plan["after"][SETTINGS_PATH], plan["kept_settings"] = settings
     forced = {REGISTRY_PATH} if replace_registry else set[str]()
     if configuration_pair:
         forced.update(ROLE_CONFIGURATION_PATHS)
@@ -723,6 +826,7 @@ class MovePlan(TypedDict):
     target: str
     before: dict[str, str | None]
     after: dict[str, str | None]
+    kept_settings: NotRequired[list[str]]
     before_index_write: NotRequired[Literal[True]]
     writes: NotRequired[MoveWrites]
 
@@ -789,6 +893,8 @@ def _recover_move(checkout: Path, head: str, marker: Path) -> None:
                                      or file_version(checkout / path) != writes["files_before"][path]):
                 raise worktree_edit(path)
         write_files(checkout, plan["after"])
+        if kept := plan.get("kept_settings"):
+            print("kept local settings edits: " + ", ".join(kept), flush=True)
     marker.unlink()
 
 

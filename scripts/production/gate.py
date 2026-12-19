@@ -90,7 +90,7 @@ from scripts.lib import build_folders, cancellation, conf, file_lock, git_files,
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.copy_record import CopyError
-from scripts.lib.waiting_rows import matching_worktree_entries
+from scripts.lib.waiting_rows import SETTINGS_PATH, SettingsConflict, matching_worktree_entries, replay_settings_json
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_local_only_flag,
@@ -601,6 +601,13 @@ MEMORY_STOP_ALERT = 61
 GATE_TIME_ALERT = 62
 
 
+def notice_environment() -> dict[str, str]:
+    """Omit lock descriptors that the sender does not inherit."""
+    environment = os.environ.copy()
+    _ = environment.pop(file_lock.HELD_FDS_ENV, None)
+    return environment
+
+
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
                      mode: SuiteMode, rerun: bool) -> None:
     """Report each memory stop without changing the gate result on delivery failure."""
@@ -619,7 +626,7 @@ def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
         recipient = duty_alert.recipient(staff.Duty.GATE_ALERTS)
         sent = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "gate", "--text", recipient.message(text), urgent=False),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              check=False, timeout=send_budget.seconds())
+                              check=False, env=notice_environment(), timeout=send_budget.seconds())
         if sent.returncode:
             raise ValueError(failure_detail(sent))
     except Exception as error:
@@ -3159,10 +3166,14 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
         conflicts = ((staged | files) & promoted) - kept
         different_index = (staged & paths(*diff, "--cached", target, "--")
                            if staged & conflicts else set[str]())
+        if SETTINGS_PATH in conflicts - different_index and replay_settings_json(repo, "HEAD", target):
+            conflicts.remove(SETTINGS_PATH)
         conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
                 json.dumps(path) for path in sorted(conflicts))
+    except SettingsConflict as error:
+        return str(error)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return "promotion refused: tracked edit check failed: " + str(error)
     return ""
@@ -3360,6 +3371,8 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
                         raise GateRefused(f"promotion receipt changed: {path}")
                 try:
                     approved.install(main_repo, head)
+                except SettingsConflict as error:
+                    raise GateRefused(str(error)) from error
                 except (OSError, UnicodeError) as error:
                     raise GateRefused(f"promotion refused: {' '.join(str(error).split())}") from error
 
@@ -5875,7 +5888,7 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
                               "--key", f"gate-time-limit:{repo}", urgent=False),
                               input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,
-                              check=False, timeout=send_budget.seconds())
+                              check=False, env=notice_environment(), timeout=send_budget.seconds())
         if sent.returncode:
             raise ValueError(failure_detail(sent))
         print(f"Gate time limit notice: {sent.stdout.strip()}", flush=True)

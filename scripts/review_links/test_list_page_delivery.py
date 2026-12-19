@@ -346,13 +346,11 @@ class ListPageDeliveryTests(ListPageFixture):
         item = self.studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         pending = threading.Event()
-        tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
         def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> change_page.DeliveryOutcome:
             keys.append(key)
-            if len(keys) == tries:
-                pending.set()
+            pending.set()
             return change_page.DeliveryUnconfirmed()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
@@ -760,9 +758,39 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIsNone(re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>',
                                             done_page))
 
+    def test_repair_alerts_only_the_failed_producer_when_the_owner_is_held(self) -> None:
+        self.check_failed_producer(OSError("The producer is unavailable."))
+
+    def test_exhausted_relay_records_one_stop_with_a_held_owner(self) -> None:
+        from scripts.message.send import RELAY_FAILED
+
+        self.check_failed_producer(change_page.FinalSendFailure(RELAY_FAILED))
+
+    def check_failed_producer(self, failure: Exception) -> None:
+        from scripts.review_links import delivery_stops
+
+        item = self.file_repaired_report("Check the menu")
+        fields = self.fields(item, "not works", words="The menu still hides choices.")
+        delivery = list_page.submit(self.root / "reviews", urlencode(fields))
+
+        def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            if recipient == DWIGHT.id:
+                raise failure
+            return change_page.DeliveryUnconfirmed(held=True)
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send) as sender,
+              patch.object(delivery_stops, "record") as stop,
+              patch.object(list_page, "alert_showrunners", return_value=(OTHER,)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            outcome = list_page.deliver_with_outcome(delivery)
+        self.assertCountEqual([attempt.args[0] for attempt in sender.call_args_list], [DWIGHT.id, OWNER.id])
+        stop.assert_called_once_with(1, mock.ANY, 1)
+        alert.assert_called_once()
+        self.assertEqual(alert.call_args.args[0], [change_page.DeliveryFailure(DWIGHT.id, str(failure))])
+        self.assertIsInstance(outcome, change_page.FailedDelivery)
+
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         words = "The menu still hides the last choice."
         for scenario in ("both pending", "owner pending", "owner failed", "owner failed and alerted"):
             with self.subTest(scenario=scenario):
@@ -879,7 +907,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             origin=list_records.PageNoticeOrigin.STUDIO))
         status = change_page.DeliveryStatus(self.root / "reviews")
         delivery = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, status)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(change_page, "studio_alert_targets", return_value=(OWNER.id,)),
               patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, change_page.DeliveryUnconfirmed()]) as send):
             self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
@@ -1447,6 +1474,61 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         with patch.object(the_list.ListQuestionStore, "set_answer", side_effect=check):
             _ = question_answers.answer(the_list.ListQuestionStore(MORTY.id), item.id, "Q1", "The gate.")
         self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
+
+    def test_answer_saved_during_question_send_gets_no_later_sends(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Answer during delivery")
+        fields = self.fields(item, "question", words="Which check passed?")
+        delivery = list_page.submit(root, urlencode(fields), status)
+        answer = "The layout check passed."
+        sending = threading.Event()
+        answering = threading.Event()
+        saved = threading.Event()
+        locks: list[file_lock.LockAvailability] = []
+        sends_after_save: list[bool] = []
+        order: list[str] = []
+        lock_path = question_record.lock_path
+
+        def answer_lock(source: Path, question_id: str) -> Path:
+            path = lock_path(source, question_id)
+            locks.append(file_lock.probe_existing_exclusive(path))
+            answering.set()
+            return path
+
+        def save_answer() -> None:
+            self.assertTrue(sending.wait(TEST_HANG_GUARD_SECS))
+            # The List command calls question_answers.answer with the caller's ListQuestionStore.
+            with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+                  patch.object(question_record, "lock_path", side_effect=answer_lock), redirect_stdout(io.StringIO())):
+                self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", answer]), 0)
+            saved.set()
+            order.append("answer saved")
+
+        def send(*_args: object) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            sends_after_save.append(saved.is_set())
+            sending.set()
+            if answering.wait(TEST_HANG_GUARD_SECS):
+                order.append("send finished")
+            return question_outcome()
+
+        with patch.object(change_page, "send_question", side_effect=send):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(save_answer)
+                list_page.deliver(delivery)
+                result.result(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(locks, [file_lock.LockAvailability.HELD])
+            self.assertEqual(order, ["send finished", "answer saved"])
+            list_page.deliver(delivery)
+            restarted = change_page.DeliveryStatus(root)
+            change_page.recover_review_messages(restarted)
+        self.assertEqual(len(sends_after_save), 1)
+        self.assertEqual(sum(sends_after_save), 0)
+        question, = the_list.ListQuestionStore(MORTY.id).questions(item.id)
+        assert question.answer is not None
+        self.assertEqual(question.answer.text, answer)
+        markup = self.render_card_fixture(root, include_counts=False, status=restarted).decode()
+        self.assertIn(answer, without_scripts(markup))
 
     def test_accepted_question_sends_once_when_job_cleanup_fails(self) -> None:
         root = self.root / "reviews"
@@ -2062,7 +2144,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         root = self.root / "reviews"
         words = "The menu shows the choice again."
         reason = "The owner is still offline."
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         # Reload the detail while the card retains its notice.
         script = (list_page.SCRIPT.removesuffix("})();")
                   + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard().item,activeListCard().view);\n})();")
@@ -2171,7 +2252,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_blank_actions_keep_the_original_delivery_rules(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for action in ("park", "unpark", "read", "tell", "remove"):
             for box in ("", " \n "):
                 for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
@@ -2191,8 +2271,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                            return_value=transport, side_effect=error) as send,
                               patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                             list_page.deliver(submission)
-                        count = 3 if error is not None else 1
-                        self.assertEqual(send.call_count, count)
+                        send.assert_called_once()
                         self.assertEqual(alert.call_count, int(error is not None))
                         saved = list_records.load(MORTY.id, item.id)
                         notice, = the_list.feedback_requests(saved).values()
@@ -2220,7 +2299,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_go_words_keep_the_original_delivery_rules(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for words in ("", " \n ", "Check the result."):
             for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
                                         ("offline", True), ("offline", False), ("uncertain", False)):
@@ -2243,7 +2321,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         _ = list_page.deliver_go(root, go_id)
                     recipients = (OWNER.id, MORTY.id)
                     self.assertEqual([attempt.args[0] for attempt in send.call_args_list],
-                                     list(recipients) * (1 if error is None else 3))
+                                     list(recipients))
                     self.assertEqual(alert.call_count, int(error is not None))
                     entry = go_ledger.read(root, go_id)
                     self.assertEqual(entry["sent"], dict.fromkeys(recipients, error is None))

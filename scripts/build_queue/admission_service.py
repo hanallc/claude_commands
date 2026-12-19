@@ -7628,7 +7628,10 @@ class AdmissionServer:
                 if isinstance(eligibility, placement.AllowedHost) and lane_status is mac_test.LaneClaimStatus.HELD:
                     eligibility = placement.TemporaryExclusion("busy")
                 if mac_test.run_is_kept(claim.record) or claim.record.get("cleanup_pending"):
-                    if isinstance(diagnostic, placement.NoProviderDiagnostic):
+                    # A kept claim names the busy cause only when it holds the lane; the next run takes over
+                    # a recoverable one, so it does not keep the Mac busy (L3116, the cargo-liner install).
+                    if (isinstance(diagnostic, placement.NoProviderDiagnostic)
+                            and lane_status is mac_test.LaneClaimStatus.HELD):
                         diagnostic = placement.BusyProviderDiagnostic(
                             destination.target, claim.record["what"] + " (kept for cleanup)", claim.record["since"])
                     continue
@@ -8266,12 +8269,20 @@ done
             and isinstance(attempt.provider, placement.ProviderClaimReference)
             and attempt.provider.provider == destination.provider and attempt.provider.target == destination.target
             and scopes_overlap(attempt.provider.scope, destination.scope, mac=destination.provider == "mac"))
-        taker_open = any(saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
-                         and same_remote_resource(saved.assignment.destination, destination)
-                         for saved in self.assignments.values())
+        open_steps = tuple(saved for saved in self.assignments.values()
+                           if saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
+                           and same_remote_resource(saved.assignment.destination, destination))
+
+        def taker_open(claim: placement.ProviderClaimReference) -> bool:
+            # The ended step that left the claim is not a taker when the probe shows no start for the claim (L3119).
+            # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
+            return any(scopes_overlap(saved.assignment.destination.scope, claim.scope, mac=destination.provider == "mac")
+                       and not (self._left_claim(saved, claim) and self._claim_not_started(evidence, claim))
+                       for saved in open_steps)
+
         if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
                 and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open
+                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open(claim.reference)
                           or self._observed_claim_process(evidence, claim.reference))
                      or any(claim.reference == item[0] for item in retained))
                 for claim in (*evidence.cleanup_claims, *evidence.claims)):
@@ -8279,6 +8290,16 @@ done
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
+
+    def _left_claim(self, saved: records.SavedPlacementAssignment, claim: placement.ProviderClaimReference) -> bool:
+        """True when the step held this claim, and its holder and its owner ended: the claim is left for cleanup."""
+        return (saved.provider == claim and self._ended_claim_holder(saved)
+                and not self._placement_owner_live(saved.assignment.owner))
+
+    @staticmethod
+    def _claim_not_started(evidence: placement.FreshHostEvidence, claim: placement.ProviderClaimReference) -> bool:
+        return any(reference == claim and isinstance(execution, execution_identity.ExecutionNotStarted)
+                   for reference, execution in evidence.executions)
 
     @staticmethod
     def _observed_claim_process(evidence: placement.FreshHostEvidence, claim: placement.ProviderClaimReference) -> bool:
@@ -10805,7 +10826,7 @@ done
         held = self._held_permission(role.member_id, placing)
         permission = held[1] if held is not None else None
         if unreadable and permission is None:
-            return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
+            return wire.Refused(named_machines.unreadable_refusal(unreadable, role) + self._untaken_permission(role.member_id, placing))
         if fact == target_config.StepFact.MACOS and (permission is None or permission.machine != target_config.MAC_TARGET):
             if not self._is_mac_berth_installer(placing, peer=peer):
                 unproved = self._unproved_macos(placing, role, peer)
@@ -10820,6 +10841,10 @@ done
             return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
+            if isinstance(permission.run, wire.NoRun) and not (
+                    isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned)):
+                # The first waiting run keeps the pin past the permission's end, until its assignment takes it.
+                self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
         return pinned
 
@@ -10989,13 +11014,34 @@ done
                     del self.machine_permissions[key]
                     changed = True
             elif now >= permission.until:
+                # A run that the permission pinned and that waits keeps it past the end (fusion 17:50 +07 Dec 18).
+                if isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned):
+                    if run == permission.pinned:
+                        return key, permission
+                    continue
                 del self.machine_permissions[key]
                 changed = True
+            elif run == permission.pinned:
+                # The pinned run keeps the permission, also when a new grant found it in line (L3116).
+                return key, permission
             elif unused is None and not self._in_line_at_grant(request, permission):
                 unused = key, permission
         if changed:
             self.persist()
         return unused
+
+    def _untaken_permission(self, member_id: str, request: wire.PlacementRequest) -> str:
+        """Why a permission of the caller's member does not cover this run, or empty when the member has none (L3116)."""
+        for permission in self.machine_permissions.values():
+            if not member_id or permission.member_id != member_id:
+                continue
+            if isinstance(permission.run, wire.RunIdentity):
+                return (f" Producer {permission.producer} gave {permission.member} a {permission.machine} permission, "
+                        + "and another run of it holds the permission.")
+            if self._in_line_at_grant(request, permission):
+                return (f" Producer {permission.producer} gave {permission.member} a {permission.machine} permission, "
+                        + "and this run was in line at the grant, so the permission goes to the next run.")
+        return ""
 
     def _in_line_at_grant(self, request: wire.PlacementRequest, permission: wire.MachinePermission) -> bool:
         """True when the request's run or step was in line when the producer gave the permission (L2602 part b)."""
@@ -11118,9 +11164,12 @@ done
         held = self.machine_permissions.get(key)
         if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
             return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
+        # A run that the old permission pinned and that waits keeps the pin under the new permission (L3116).
+        pinned = (held.pinned if held is not None and isinstance(held.pinned, wire.RunIdentity)
+                  and self._run_alive(held.pinned) else wire.NO_RUN)
         # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
         self.machine_permissions[key] = wire.MachinePermission(
-            holder, row.name, role.name, machine, words, request.until, older=self._in_line())
+            holder, row.name, role.name, machine, words, request.until, older=self._in_line(), pinned=pinned)
         print(f"memory admission: producer {role.name} pins the next run of {row.name} to {machine}: {words}",
               file=sys.stderr, flush=True)
         self.persist()

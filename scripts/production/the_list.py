@@ -10529,9 +10529,9 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     return changes
 
 
-def _review_cli_fields(identity: tuple[str, ...] | review.QuestionKey, changes: ItemChanges,
+def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges,
                        add_evidence: str = "") -> list[review.QuestionKey]:
-    """Check the fields before filing and retain the refused fields for retry."""
+    """Check every field before the first model refusal. Return the keys to clear after a save."""
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
         ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
@@ -10545,13 +10545,15 @@ def _review_cli_fields(identity: tuple[str, ...] | review.QuestionKey, changes: 
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
     console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
+    # Check once so a refusal in this call does not hide feedback for later fields.
+    if prior := console_text.draft_field_refusals(draft):
+        return prior
     keys: list[review.QuestionKey] = []
     reasons: list[str] = []
     for name, words in fields:
         if not words.strip():
             continue
-        key = (console_text.draft_key("list-field", *identity, name) if isinstance(identity, tuple)
-               else console_text.draft_field_key(identity, name))
+        key = console_text.draft_field_key(draft, name)
         keys.append(key)
         outcome = console_text.check(words, "list field", key=key)
         if reason := console_text.refusal_reason(outcome, "list field"):
@@ -10706,10 +10708,11 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
     item_text = f"item {item.number}: {item.title}"
     options = PRODUCER_SCHEDULE_UPDATE_OPTIONS if item.state is ItemState.SCHEDULED else _PRODUCER_UPDATE_OPTIONS
     update_options = ", ".join(f"`{option}`" for option in options)
+    source = shlex.quote(producer.name if producer is not None else item.producer)
     notices = (
         ("producer", item.producer, producer, f"You are the producer of {item_text}. {showrunner}\n"
          + f"Run `{_LAUNCHER} list --all --latest-status` to read it. "
-         + f"Run `{_LAUNCHER} update --id {item.id}` to update it. Use any of {update_options}."),
+         + f"Run `{_LAUNCHER} update --id {item.id} --source {source}` to update it. Use any of {update_options}."),
         ("showrunner", item.owner, owner, f"The saved assignment for {item_text} needs a new producer."
          if producer is None else f"{producer.name} is the producer of {item_text}. "
          + f"Send design questions on this item to {producer.name}."),
@@ -11069,7 +11072,7 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
     changes = _cli_changes(args, record, None)
-    review_keys = _review_cli_fields((keeper, identity), changes)
+    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity), changes)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
     for key in review_keys:
@@ -11191,7 +11194,6 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
                requested_by=changes.pop("requested_by", default_requester))
     for key in review_keys:
         console_text.clear_refusal(key)
-    console_text.clear_draft_field_refusals(draft)
     print(item.id)
     return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
 
@@ -11395,7 +11397,8 @@ def main(argv: list[str] | None = None) -> int:
                 require_title_limit(title)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
-            review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")
+            draft = console_text.draft_key("list-field", keeper, identity)
+            review_keys = _review_cli_fields(draft, changes, add_evidence or "")
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
             changed = _update(keeper, identity, changes, source=source or "",
                               add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),

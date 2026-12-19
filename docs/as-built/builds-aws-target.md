@@ -904,6 +904,8 @@ The publisher reads a version 1 or 2 ledger as one JSON document because it hold
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
+Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
+A nonempty SQLite write-ahead log prevents history reuse.
 It adds their charges in the version 2 order to preserve the same Decimal rounding.
 The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
@@ -1634,8 +1636,12 @@ Each part has its own request lifetime and checks its own launch budget.
 If the pass with headroom ends because no plan fits in time, the worker repeats placement without headroom.
 A capacity or API refusal in the first pass prevents the second pass.
 If neither plan fits without headroom, the worker logs the fallback and uses the previous admission check.
-The caller joins both results and reports each box and test time.
-One red part makes the joined result red.
+If the gate time limit stops a box, the caller runs only the stopped and unstarted test modules on one extra box.
+This rule applies once to an unsplit request or once per original part of a split request.
+The extra box uses the same lifetime and launch checks.
+A second time limit on that part fails the gate.
+The caller keeps completed results and reports each box and test time.
+A test failure still fails the gate. A test failure alone does not start another box.
 If a guest error ends a part, the caller marks the split plan complete and returns a red result.
 An identical request then starts a new plan and runs both parts again.
 The joined record keeps all module times and omits the vCPU count for single-box timing.

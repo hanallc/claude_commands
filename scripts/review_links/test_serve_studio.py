@@ -1649,7 +1649,6 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         snapshot = cache.get()
         owner = snapshot.records[row].owner
         body = case.card_body(snapshot, row, 'later', 'Keep the notes.') + '&later=2099-12-02T18%3A30'
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(self.server, "review_cache", cache),
               patch.object(change_page, "send_to_staff", side_effect=OSError("offline")) as failed):
@@ -1674,7 +1673,6 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         body = case.card_body(cache.get(), key, 'read', 'Keep the notes.')
-        _ = write_config_fixture(conf.path('review_links'), 'delivery_tries=1\ndelivery_pause_seconds=0\n')
 
         with (patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
               patch.object(self.server, 'review_cache', cache)):
@@ -2918,7 +2916,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         key, _, snapshot = self.answered_review_submission(case, cache, recipient=member)
         form = case.card_body(snapshot, key, "read", "Keep these words with the decision.")
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\ndelivery_pause_seconds=0\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         attempt = secrets.token_hex(16)
         headers = {send_hold.HOLD_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: attempt}
         fields = review_page.review_fields(form)
@@ -3903,8 +3901,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
         body = case.body(key, "later", "Wait for the desktop check.") + "&" + urlencode({
             "revision": shown[1].decode(), "later": until.isoformat()})
-        tries = conf.read("review_links").whole("delivery_tries")
-        with (patch.object(change_page, "send_to_staff", side_effect=[*([change_page.DeliveryUnconfirmed()] * tries), change_page.DeliveryConfirmed(True)]) as send,
+        with (patch.object(change_page, "send_to_staff", side_effect=[change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed(True)]) as send,
               patch.object(change_page, "studio_alert_targets", return_value=()) as route):
             status, reply = self.post(review_page.PAGE_PATH, body, headers={review_page.DELIVERY_RESULT_HEADER: "1"})
             self.assertEqual(status, 200, reply)
@@ -3916,7 +3913,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertFalse(case.status.has_deferred_alerts())
             self.server.retry_studio_notices()
             self.server.retry_studio_notices()
-        self.assertEqual(send.call_count, tries + 1)
+        self.assertEqual(send.call_count, 2)
         self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
         route.assert_not_called()
         self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id))[notice.request].state, "sent")
@@ -3982,7 +3979,6 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         body = case.body(key, "later", "Wait for the desktop check.") + "&" + urlencode({
             "revision": shown[1].decode(), "later": until.isoformat(), "request": request})
         headers = {review_page.DELIVERY_RESULT_HEADER: "1"}
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         failure = RuntimeError("The owner is offline.")
         team = fixture_member("showrunner", name="alert-team")
         with (patch.object(change_page, "send_to_staff", side_effect=[failure, None, failure, change_page.DeliveryConfirmed(True)]) as send,
@@ -4032,7 +4028,6 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         body = case.body(key, "answer", words) + "&" + urlencode({"revision": shown[1].decode()})
         delivery = review_page.submit(case.root, body, case.status, snapshot=snapshot).delivery
         assert isinstance(delivery, change_page.MessageDelivery)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(change_page, "studio_alert_targets", return_value=()),
               patch.object(change_page, "send_to_staff", side_effect=[change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed(True)]) as send):
             self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status),
@@ -4110,7 +4105,6 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         assert shown is not None
         words = "Use the wide layout."
         body = case.body(key, "answer", words) + "&" + urlencode({"revision": shown[1].decode()})
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with patch.object(change_page, "send_to_staff", side_effect=[change_page.DeliveryUnconfirmed(), None]) as send:
             with patch.object(case.status, "record_studio_failure_locked", side_effect=OSError("The team record failed.")):
                 status, reply = self.post(review_page.PAGE_PATH, body, headers={review_page.DELIVERY_RESULT_HEADER: "1"})

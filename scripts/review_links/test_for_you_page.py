@@ -26,6 +26,7 @@ from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
@@ -556,15 +557,9 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
             finally:
                 release.set()
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
-    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
-        unit, draft = self.refusal_draft()
-        _ = update_registration.file_refusal_question(unit, NOW, draft)
-        # Keep the automatic refresh outside the probe.
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+    def watch_answer_delivery(self) -> threading.Event:
         delivered = threading.Event()
         deliver = change_page.deliver_with_outcome
-        read_hold = send_hold.Holds.result
 
         def deliver_answer(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery,
                            status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
@@ -572,6 +567,18 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
             if isinstance(outcome, change_page.DeliveryConfirmed):
                 delivered.set()
             return outcome
+
+        _ = self.enterContext(patch.object(change_page, "deliver_with_outcome", deliver_answer))
+        return delivered
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        # Keep the automatic refresh outside the probe.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        delivered = self.watch_answer_delivery()
+        read_hold = send_hold.Holds.result
 
         def read_completed_hold(holds: send_hold.Holds, hold_id: str, *,
                                 wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
@@ -585,7 +592,6 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(change_page, "send_to_staff", return_value="sent") as send,
-              patch.object(change_page, "deliver_with_outcome", deliver_answer),
               patch.object(send_hold.Holds, "result", read_completed_hold),
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
@@ -648,7 +654,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
     def test_saved_answer_warning_stays_visible_until_delivery_retry_succeeds(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\npage_refresh_seconds=5\n")
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
@@ -764,6 +770,7 @@ return {
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)
+        delivered = self.watch_answer_delivery()
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
@@ -842,6 +849,8 @@ frame.contentWindow.fetch=async(url,options)=>{
 form.querySelector('[data-refusal-answer="Keep it"]').click();
 """
                 self.assertEqual(run(submit), 200)
+                # The server can confirm the save before it delivers the answer.
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
                 removed = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const observer=new MutationObserver(check);

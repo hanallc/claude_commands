@@ -80,13 +80,16 @@ The record must be in the `detached_runs` folder of that staff row's open run. A
 A failed read refuses only that request; the service keeps serving.
 A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
 The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
+The first run that the permission pins keeps the pin past `--until` while it waits, for example for a busy Mac. Its assignment then takes the permission.
 A run or step that is in line at the grant does not take the permission. Only a run that starts after the grant takes it (L2602 part b).
+When the queue cannot read a step's configuration and refuses it, the refusal also names a permission of the caller that does not cover the run, and the reason.
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
 The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker uses the permission of its unit.
 A holder keeps one permission for each machine, so a unit can hold a Mac permission and a natedev permission at one time.
 A second permission for the same holder and machine is refused while a live run holds the first.
+A second permission keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
 A run holds one permission. A new run takes the waiting permissions in grant order.
 The assignment of the next request of that holder that the rule lets through takes the permission. A refused request does not take it.
 Later steps of the same run keep the permission until the run ends.

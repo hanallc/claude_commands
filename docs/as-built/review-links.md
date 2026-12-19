@@ -521,6 +521,7 @@ The server reuses this snapshot for `staff_snapshot_seconds`.
 After a cache read fails, readers use direct staff reads for the same interval.
 The staff owner reads its local file directly.
 POST routes that can save answers, change staff, or send messages read staff directly.
+A Studio Go or No reads staff once from its authority, and every step of that save uses this read.
 These routes clear the snapshot when the action ends.
 Accounts preferences, News polls, and Disks polls keep the snapshot.
 Builds revalidates `memory.json` at its feed interval.
@@ -3224,7 +3225,10 @@ Closed items show no check text in the page or CLI.
 
 ##### The Studio Go box
 
-The box “Waiting for your Go <n>” shows each open Go request at the top of the Studio, above the filters (List 678).
+The box “Waiting for your Go <n>” is one closed line at the top of the Studio, above the filters (List 678).
+The filters follow the line, so the list needs no scroll past the requests.
+A click on the line opens the box. The line then says Hide; while closed it says Show.
+A page refresh keeps the box open or closed.
 It shows on every filter. It lists the requests oldest first. With no open request, the Studio shows no box.
 The note “oldest first · work stops until you answer” follows the heading.
 Each card shows:
@@ -3238,14 +3242,16 @@ Each card shows:
 7. The Go and No buttons, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
 
 Go sends a signed POST to `/console/list-go`, as the row Go did. The card changes to the “Go sent to” line.
+A press shows “Sending your Go…” (or “Sending your No…”) at once, until the server answers.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
-The server then tells the team (or the target when the request has no team) to drop the step.
+The server tells the team to drop the step. If the request has no team, the server tells the target.
+If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
 The card changes to “No sent to <agent>. The team drops this step.” The next refresh drops the card.
 The Show line says “Go requests are not counted here and do not show in this list.” while a request is open.
 The List projection keeps What and Why of an open Go request, so the box needs no full read of the record.
 The console menu has a **Go** entry with the open Go count on every console page. It hides at zero.
 `/console/for-you.json` returns the count as `go_count` (`the_list.go_request_count`).
-A click on the entry opens the Studio at the box. An open Studio keeps its filters and scrolls to the box.
+A click on the entry opens the Studio at the box and opens the box. An open Studio keeps its filters and scrolls to the box.
 
 ##### Row asks
 
@@ -4110,8 +4116,8 @@ Feedback changes Delivered to Working. Approval leaves Delivered for the produce
 The answer keeps the existing ETA.
 The server sends the answer to the item's saved producer and the picture owner.
 One staff id receives one message if it serves both roles.
-The server resolves each recipient to its current session at each try.
-The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
+The server resolves each recipient to its current session and calls `send.py` once.
+`send.py` does not retry an ordinary failure.
 An answer message gives the verdict and any feedback.
 **Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
 Words with **Approved** add a change line: if the words imply a change, the owner answers with a changed picture.
@@ -4665,6 +4671,7 @@ After a final failure, Change shows the question and the Ask form again. The leg
 In Review, the Change card moves from Waiting to Open. It shows the failure and only the Ask action.
 If the result write fails, Review saves the refusal in the question dispatch record.
 The card still shows the failure after a restart.
+Open limit for Review answers (List 3082). If both result writes fail, Review cannot retain the refusal across a restart.
 A successful new Ask returns the card to Waiting.
 A new Ask with the same words starts one send. A repeat of a saved List request ID starts no send.
 A fresh question after an answer gets a new ID.
@@ -4679,15 +4686,13 @@ The page shows the recorded verdict or the current state in the card.
 The shared question renderer shows “Question not delivered.” after a confirmed failure.
 The page has no Resend or Retry buttons.
 
-The server reads `config/review_links.conf` through `scripts/lib/conf.py` when delivery starts.
-Each page render reads `feedback_rows` once to set every feedback box's height.
-`delivery_tries` starts at 3; `delivery_pause_seconds` starts at 5.
-Tests use a zero pause.
-Each round sends once to every recipient that has not succeeded.
-The server pauses once between rounds.
-These retry settings exclude questions.
-A kept, queued, batch, in-flight or unknown result for a staff recipient is held and gets no second try.
-The showrunner receives its first attempt before any recipient receives a second attempt.
+Each page render reads `feedback_rows` once to set the height of the feedback boxes.
+Review calls `send.py` once per recipient for each delivery, including new questions, List feedback, Go decisions, and scheduled notices.
+`send.py` counts unconfirmed relay attempts up to the configured limit.
+It does not retry an ordinary failure.
+The `delivery_tries` limit in `config/review_links.conf` defaults to three attempts, including the first send.
+Later attempts check the receipt without another relay.
+Review does not use `delivery_pause_seconds`.
 Review uses the record and saved attempt to identify each message.
 Retries and recovery use the same key for each staff recipient.
 List feedback uses its saved request ID.
@@ -4701,7 +4706,7 @@ For a Review send, `PENDING` means the message may have arrived.
 Codex queue retries reuse the same client message ID.
 A timeout before the queue request reaches the socket is a definite failure.
 The server stops delivery for that recipient.
-After all tries fail, the server alerts the showrunner who owns the item's tab.
+After an ordinary failure or an exhausted relay, the server alerts the showrunner who owns the item's tab.
 For a Review producer tab without a showrunner, the server uses the configured routing alert duty.
 For a List question, the item owner determines the alert route.
 If the showrunner is the failed recipient, the server records the failure without sending an alert.
@@ -4991,6 +4996,9 @@ The server saves each pending alert before it sends the message outside the stat
 The Alert recovery thread retries pending alerts after a restart and without another failure report.
 After each unsuccessful send, the server waits `unrouted_alert_retry_seconds` from `review_links.conf` before it retries.
 The server keeps the time of the last unsuccessful send across restarts.
+Each message has a send key made from the page, the fault, and the message step. send.py sends each key once.
+A send that passes its time limit has no known result. The page shows the alert as pending.
+The retry uses the same key, so a late delivery and the retry give one copy.
 When alert 79 is off, the server discards the alert. It sends no copy when the switch returns to on.
 The first delivered alert starts the repeat interval.
 `save_fault.repeat_minutes` in `review_links.conf` sets this interval. The default is 1440 minutes.
@@ -5002,6 +5010,8 @@ Each key normally allows three messages in that interval.
 3. If the fault returns, the server sends “fails again” and “Do not make a second List item.”
 
 If the save succeeds before the server sends “fails again”, the server cancels that message.
+If the fault works again before its first message is delivered, the server sends one line with the failure time and the recovery time.
+The next failure is then a new first failure.
 If the save succeeds during delivery of “fails again”, the server confirms recovery with one more “works again” message.
 The server then sends no further messages for that key until the interval ends.
 The page keeps the name of the recipient who received the alert.
@@ -5229,9 +5239,11 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `snapshot_retention_seconds` controls snapshot age.
 `snapshot_sweep_seconds` and `tailscale_check_seconds` control the server checks.
 `snapshot_allocation_tries` limits folder allocation attempts.
-`delivery_tries` and `delivery_pause_seconds` control message attempts.
-When the last try leaves recipients, `review_links/delivery_stops.py` writes one line to the shared limit record (`limit_stops.py --since` shows it, List 1124).
-It names the send and counts the recipients not reached.
+`delivery_tries` limits relay attempts in `send.py`. Review makes one call per recipient.
+For each final failure in `send_once`, `review_links/delivery_stops.py` writes one line to the shared limit record (List 1124).
+Use `limit_stops.py --since` to read the record.
+The server records each failed scheduled notice separately. A queued notice is not a failure. A kept notice is a failure.
+The server tries each alert even if an earlier alert fails.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
 Each picture delete reads `undo_seconds.remove`. It accepts 1 to 60 seconds and starts at 5.

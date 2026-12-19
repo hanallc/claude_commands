@@ -1187,6 +1187,13 @@ class ScheduledNoticeTests(unittest.TestCase):
                 self.assertIn("--urgent", argv)
                 self.assertEqual(argv[argv.index("--recipient-kind") + 1], "producer")
 
+    def test_a_producer_notice_gives_an_update_command_with_the_producer_source(self) -> None:
+        for producer_name, source in (("bob", "bob"), ("", BOB.id)):
+            with self.subTest(producer_name=producer_name):
+                notice = review_submissions.ListAssignmentNotice(BOB.id, "producer", "Fix the page.", producer_name)
+                message = new_item._assignment_message(notice, "L7")  # pyright: ignore[reportPrivateUsage]
+                self.assertIn(f" update --id L7 --source {source}`", message)
+
 
 class NewItemServerTests(unittest.TestCase):
     @override
@@ -1870,7 +1877,6 @@ class NewItemServerTests(unittest.TestCase):
         case.setUp()
         keeper = MORTY
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         _ = conf.path("producer_map").write_text("# Use the List producer.\n", encoding="utf-8")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
@@ -1925,7 +1931,6 @@ class NewItemServerTests(unittest.TestCase):
         case = test_review_submissions.ReviewSubmissionTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
             saved = review_submissions.submit(request)
@@ -1971,7 +1976,6 @@ class NewItemServerTests(unittest.TestCase):
         case = test_review_submissions.ReviewSubmissionTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
             saved = review_submissions.submit(request)

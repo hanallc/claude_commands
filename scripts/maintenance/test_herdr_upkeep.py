@@ -155,7 +155,8 @@ class UpkeepTests(unittest.TestCase):
                                  for path in nightly.glob("*.json")), 26)
 
             lookup.return_value = showrunners.ShowrunnerDiscovery([
-                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])
+                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock",
+                                         address="session:quiet", zone="", doc="")])
             job.upkeep()
         self.assertEqual(lookup.call_args_list, [call(), call()])
         self.assertEqual(owner.call_count, 2)

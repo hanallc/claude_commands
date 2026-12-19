@@ -912,6 +912,59 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertNotIn("pinned", written)
         self.assertEqual(self.case.fixture.server.machine_permissions, {})
 
+    def test_a_pinned_run_that_waits_past_the_end_keeps_the_pin_until_its_assignment(self) -> None:
+        # fusion 17:50 +07 Dec 18: a busy Mac kept the pinned run in line past --until, and the resend lost the pin.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        # A busy Mac closes the attempt, and the queue forgets the episode's request (admission_service.py, ended episodes).
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        self.case.fixture.clock.advance(3600)
+        _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
+        self.assertNotIn("pinned", written, "another run of the member does not take the pin past the end")
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertIn(key, server.machine_permissions, "another run of the member leaves the waiting pin")
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run, "the assignment takes the permission")
+
+    def test_a_new_permission_keeps_the_pin_of_the_run_that_waits(self) -> None:
+        # L3116 (nate, dwight Dec 19 01:28 +07): a second permission replaced the first, and the waiting run lost the pin.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.machine_permissions[key].pinned, first.run)
+        _ = self.allow(words="a second window")
+        self.as_showrunner()
+        self.assertEqual(server.machine_permissions[key].pinned, first.run, "the new permission keeps the waiting pin")
+        # A busy Mac closes the attempt, and the run sends a new step (admission_service.py, ended episodes).
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run, "the assignment takes the new permission")
+
+    def test_an_unreadable_step_in_line_at_the_grant_names_the_permission(self) -> None:
+        # L3116: the refusal named only the repository path and hid that the permission went to the next run.
+        self.as_showrunner()
+        first, _ = self.step()
+        _ = self.allow()
+        self.as_showrunner()
+        request = replace(self.case.request(names=None), run=first.run)
+        unreadable = replace(request, constraints=replace(request.constraints, repository="."))
+        with redirect_stderr(io.StringIO()):
+            refusals = named_refusals(self.case.replies(unreadable))
+        self.assertEqual(refusals, [named_machines.unreadable_refusal(
+            "its repository path is not absolute", named_machines.NotProducer("the showrunner builds", str(self.showrunner.id)))
+            + " Producer bob gave builds a mac permission, and this run was in line at the grant,"
+            + " so the permission goes to the next run."])
+
     def test_natedev_is_the_local_route(self) -> None:
         permission = wire.MachinePermission("1", "builds", "bob", "natedev", "proof", 0.0)
         self.assertEqual(named_machines.permission_route(permission),

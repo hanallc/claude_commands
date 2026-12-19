@@ -713,6 +713,33 @@ print(finished_output.staff_home_output_use(path, root))
             ):
                 self.assertEqual(unit_move.move_processes_inside(self.owner, self.source, preserved_workers=[worker]), list(extra))
 
+    def test_move_processes_inside_skips_only_the_idle_shell_of_a_retained_worker_pane(self) -> None:
+        # List 777: the bare zsh of a stopped worker's pane blocked a postmaster rename.
+        shell = 998060
+        cases: tuple[tuple[str, bool, bool, list[int]], ...] = (("idle retained", True, False, []), ("busy retained", True, True, [shell]),
+                 ("idle other pane", False, False, [shell]))
+        for label, retained, children, expected in cases:
+            with (
+                self.subTest(label),
+                mock.patch.object(unit_move, "processes_inside", return_value=[shell]),
+                mock.patch.object(pane_record, "process_parent", return_value=1),
+                mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2:p1")),
+                mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
+                mock.patch.object(unit_move, "_has_children", return_value=children),
+                mock.patch.object(unit_move, "_retained_worker_panes",
+                                  return_value=frozenset({"w2:p1"} if retained else {"w2:p9"})),
+            ):
+                self.assertEqual(unit_move.move_processes_inside(self.owner, self.source), expected)
+
+    def test_running_work_names_the_pane_of_a_blocking_process(self) -> None:
+        runs = unit_move.FolderMoveRuns((), (), (), ())
+        record = staff.StaffSnapshot((self.owner,))
+        places = {998070: herdr.HerdrPlace("agents", "w2:p1"), 998071: pane_reader.NotInHerdr()}
+        with mock.patch.object(pane_reader, "herdr_place_of", side_effect=places.__getitem__):
+            self.assertEqual(unit_move.running_work(self.owner, record, self.source, runs, (998070, 998071)),
+                             ("process 998070 in pane w2:p1", "process 998071"))
+
     def test_managed_move_reuses_the_git_entry_after_a_partial_move(self) -> None:
         root = self.root / "worktrees"
         _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "build_folders.conf",

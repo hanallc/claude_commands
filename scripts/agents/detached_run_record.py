@@ -55,16 +55,10 @@ class RunRecord(StopFields):
     exit_code: NotRequired[int]
     finished_at: NotRequired[str]
     delivery: NotRequired[str]
-    delivered_at: NotRequired[float]
-    ended_pass_result_released: NotRequired[Literal[True]]
-    push_retries: NotRequired[int]
-    push_alert_attempted: NotRequired[Literal[True]]
     # Set when the run ended without its supervisor: "supervisor gone".
-    completion_pending: NotRequired[bool]
     ended: NotRequired[str]
     # An empty id records a worker run outside a pass. Older records omit the field.
     pane_dispatch_id: NotRequired[str | PaneDispatchUnavailable]
-    orphan_result_superseded: NotRequired[Literal[True]]
 
 
 def _is_hold_stop_requests(value: object) -> TypeGuard[list[str]]:
@@ -87,7 +81,7 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and not isinstance(raw["pid"], bool)
                     and all(isinstance(arg, str) for arg in cast(list[object], raw["command"]))
                     and all(key not in raw or type(raw[key]) is int
-                            for key in ("command_pid", "command_group", "exit_code", "push_retries"))
+                            for key in ("command_pid", "command_group", "exit_code"))
                     and all(key not in raw or isinstance(raw[key], str)
                             for key in ("supervisor_started", "command_started", "tree_key", "finished_at",
                                         "delivery", "ended", "stop_reason", "scope_error", "stop_notice_id"))
@@ -95,14 +89,11 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and ("pending_hold_stop_requests" not in raw or (
                         raw.get("stop_pass_requested") is True and "command_slice" in raw
                         and _is_hold_stop_requests(raw["pending_hold_stop_requests"])))
-                    and ("delivered_at" not in raw or type(raw["delivered_at"]) in (int, float))
-                    and ("completion_pending" not in raw or isinstance(raw["completion_pending"], bool))
                     and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
                     and all(key not in raw or raw[key] is True
-                            for key in ("stop_pass_requested", "self_stop", "orphan_result_superseded",
-                                        "push_alert_attempted",
+                            for key in ("stop_pass_requested", "self_stop",
                                         "slice_cleanup_pending", "slice_leftovers",
-                                        "completion_after_slice_cleanup", "ended_pass_result_released"))
+                                        "completion_after_slice_cleanup"))
                     and ("pane_dispatch_id" not in raw or isinstance(pane_dispatch, str)
                          or (isinstance(pane_dispatch, dict)
                              and isinstance(cast(dict[str, object], pane_dispatch).get("unavailable"), str))))
