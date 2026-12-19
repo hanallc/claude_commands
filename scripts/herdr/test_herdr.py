@@ -4707,23 +4707,44 @@ with open({str(published)!r}, 'w') as output:
         read = call("pane", "read", "worker", "--source", "recent-unwrapped", "--lines", "1", deadline=math.inf)
         clear = call("pane", "send-keys", "worker", "ctrl+g")
         launch = call("pane", "run", "worker", "claude --resume thread")
-        for screen, expected in (("fixture% echo 'open\n> \n", [read, clear, read, launch]),
+        retry = call("pane", "read", "worker", "--source", "recent-unwrapped", "--lines", "1",
+                     deadline=pane_reader.PROGRAM_TIMEOUT_SECONDS)
+        for screen, expected in (("fixture% echo 'open\n> \n", [read, clear, retry, launch]),
+                                 ("cmdsubst dquote> \n\n", [read, clear, retry, launch]),
                                  ("> \nfixture% ", [read, launch])):
             with (self.subTest(screen=screen), patch.object(herdr, "check_target", return_value=True),
+                  patch.object(time, "monotonic", return_value=0.0),
                   patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
-                  patch.object(client, "run", side_effect=[screen, "", "fixture% ", ""]) as run):
+                  patch.object(client, "run", side_effect=[screen, "", "nate@natedev ~ ", ""]) as run):
                 client.run_in_pane("worker", ["claude", "--resume", "thread"])
                 self.assertEqual(run.call_args_list, expected)
 
+    def test_launch_waits_for_zsh_to_redraw_after_ctrl_g(self) -> None:
+        client = herdr.Herdr("agents")
+        clock = StartupClock()
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(time, "monotonic", lambda: clock.elapsed),
+              patch.object(time, "sleep", side_effect=clock.advance),
+              patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run", side_effect=["quote> ", "", "quote> ", "nate@natedev ~ ", ""]) as run):
+            client.run_in_pane("worker", ["claude", "--resume", "thread"])
+        self.assertEqual(clock.elapsed, herdr.PANE_POLL_SECONDS)
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["read", "send-keys", "read", "read", "run"])
+
     def test_launch_requires_a_clean_prompt_after_ctrl_g(self) -> None:
         client = herdr.Herdr("agents")
-        for screen in ("> ", "quote>", "", "fixture% echo more"):
-            with (self.subTest(screen=screen), patch.object(herdr, "check_target", return_value=True),
-                  patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
-                  patch.object(client, "run", side_effect=["> ", "", screen]) as run):
-                with self.assertRaisesRegex(herdr_types.HerdrFailure, "agents:worker.*clean shell prompt"):
-                    client.run_in_pane("worker", herdr.AgentLaunchCommand([".", "/fixture/launch"]))
-                self.assertEqual([entry.args[1] for entry in run.call_args_list], ["read", "send-keys", "read"])
+        clock = StartupClock()
+        limit = 1.5 * herdr.PANE_POLL_SECONDS
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(time, "monotonic", lambda: clock.elapsed),
+              patch.object(time, "sleep", side_effect=clock.advance),
+              patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", limit),
+              patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run", side_effect=["> ", "", "bquote>", "for> "]) as run):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "agents:worker.*clean shell prompt"):
+                client.run_in_pane("worker", herdr.AgentLaunchCommand([".", "/fixture/launch"]))
+        self.assertEqual(clock.elapsed, limit)
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["read", "send-keys", "read", "read"])
 
     def test_an_agent_start_closes_its_worker_pane_in_the_background_after_the_agent_ends(self) -> None:
         client = herdr.Herdr("agents")

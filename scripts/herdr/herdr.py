@@ -1874,6 +1874,11 @@ def _agent_scope_helper(*arguments: str) -> list[str]:
     return [str(helper.with_name("py")), str(helper), *arguments]
 
 
+def _continuation_prompt(screen: str) -> bool:
+    line = screen.rstrip().rpartition("\n")[2].strip()
+    return re.fullmatch(r"(?:[a-z]+ )*[a-z]*>", line) is not None
+
+
 class Herdr(pane_reader.HerdrReader):
     def __init__(self, session: str) -> None:
         super().__init__(session)
@@ -1911,14 +1916,21 @@ class Herdr(pane_reader.HerdrReader):
         except HerdrFailure as error:
             print(f"herdr {self.session}:{pane}: cannot read the shell prompt: {error}", file=sys.stderr)
         else:
-            if screen.rstrip().rpartition("\n")[2].strip() in (">", "quote>", "dquote>"):
+            if _continuation_prompt(screen):
                 # Zsh accepts send-break even when the terminal disables signals.
                 try:
                     self._send_keys(pane, "ctrl+g")
-                    screen = self.read(pane, 1, joined=True, ansi=False)
+                    while time.monotonic() < deadline:
+                        screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
+                        if not _continuation_prompt(screen):
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(PANE_POLL_SECONDS, remaining))
                 except HerdrFailure as error:
                     raise HerdrFailure(f"{self.session}:{pane}: cannot clear the unfinished command: {error}") from error
-                if not screen.rstrip().endswith(("%", "$", "#", "❯")):
+                if _continuation_prompt(screen):
                     raise HerdrFailure(f"{self.session}:{pane}: no clean shell prompt after Ctrl-G")
         line = shlex.join(command)
         if exit_marker:
