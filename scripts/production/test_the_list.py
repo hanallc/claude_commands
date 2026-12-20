@@ -2946,7 +2946,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         command = ("update", "--source", "nate", "--id", item.id)
                     before = the_list.records(MORTY.id)
                     result = self.command(*command, "--" + option, over_limit)
-                    self.assertEqual(result, (1, "", f"the_list: --{option} limit is {limit} {unit}. "
+                    name = option.replace("-", "_")
+                    self.assertEqual(result, (1, "", f"the_list: {name}: --{option} limit is {limit} {unit}. "
                                                      + "write it for nate: two short sentences\n"))
                     self.assertEqual(the_list.records(MORTY.id), before)
                     code, output, error = self.command(*command, "--" + option, at_limit)
@@ -2988,19 +2989,66 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIn("done_when: Revise the list field draft.", errors)
             reader.side_effect = None
             reader.return_value = refused
+            # The item has its one refusal, so the fixed rule applies and the model gives no second review.
             code, _, errors = self.command(*command, "Read /tmp/proof.txt.")
             self.assertEqual(code, 1)
             self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertNotIn("Name the panel.", errors)
             self.assertEqual(list_records.load(MORTY.id, item.id), item)
-            # The call omits done_when, so its own field gets its one review.
-            code, _, errors = self.command(*command, "It opens on the left.")
-            self.assertEqual(code, 1)
-            self.assertIn("latest_status: Revise the list field draft.", errors)
-            self.assertEqual(reader.call_count, 3)
+            self.assertEqual(reader.call_count, 2)
             status = "It opens on the right."
             self.assertEqual(self.command(*command, status), (0, "", ""))
-            self.assertEqual(reader.call_count, 3)
+            self.assertEqual(reader.call_count, 2)
             self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
+
+    def test_one_refusal_covers_all_fields_of_an_item(self) -> None:
+        """List 2474: after one refusal of an update or an add, no field gets a second refusal."""
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words.startswith("Accepted"):
+                return review.QuestionAccepted(words)
+            return review.QuestionReviewFailed(words, ("Name the check.",))
+
+        item = self.add()
+        update = ("update", "--source", "nate", "--id", item.id)
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
+        for name, command in (("update", update), ("add", add)):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", side_effect=answer) as reader):
+                first = (*command, "--title", "Accepted title", "--latest-status", "Accepted status.",
+                         "--next-step", "Check it.")
+                code, _, errors = self.command(*first)
+                self.assertEqual(code, 1)
+                self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+                self.assertNotIn("latest_status:", errors)
+                calls = reader.call_count
+                # The field that passed changes, and the refused field changes: neither gets a second refusal.
+                second = (*command, "--title", "Fix the check", "--latest-status", "The check runs.",
+                          "--next-step", "Check the page.")
+                code, _, errors = self.command(*second)
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual(reader.call_count, calls)
+
+    def test_a_fixed_rule_refusal_is_the_one_refusal(self) -> None:
+        """List 2474: a sentence or length refusal also gives the review, and the next call that keeps the rules saves."""
+        limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+        four = "The fix is in. It is small. It merges today. You do nothing."
+        cases = (("sentences", four, "point-at-most-three-sentences"),
+                 ("length", "The fix is in. " + "x" * limit, "--latest-status limit is"))
+        refused = review.QuestionReviewFailed("", ("Name the fix.",))
+        for name, first, rule in cases:
+            with self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}):
+                item = self.add()
+                command = ("update", "--source", "nate", "--id", item.id, "--latest-status")
+                with patch.object(review, "review_question", return_value=refused) as reader:
+                    code, _, errors = self.command(*command, first)
+                    self.assertEqual(code, 1)
+                    self.assertIn(rule, errors)
+                    self.assertIn("Name the fix.", errors)
+                    self.assertEqual(list_records.load(MORTY.id, item.id), item)
+                    status = "The fix is in. It merges today. You do nothing."
+                    self.assertEqual(self.command(*command, status), (0, "", ""))
+                    reader.assert_called_once()
+                self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
 
     def test_a_save_of_another_field_keeps_the_one_refusal_of_a_field(self) -> None:
         """List 2474: an edited field is refused one time, also after a save of another field."""
@@ -3018,10 +3066,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
             code, _, errors = self.command(*arguments, "--next-step", "Check it.")
             self.assertEqual(code, 1)
             self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            # The item has its one refusal, so the status saves without a model review.
             self.assertEqual(self.command(*arguments, "--latest-status", status), (0, "", ""))
             step = "Check the page."
             self.assertEqual(self.command(*arguments, "--next-step", step), (0, "", ""))
-            self.assertEqual(reader.call_count, 2)
+            self.assertEqual(reader.call_count, 1)
             code, _, errors = self.command(*arguments, "--next-step", "Check the page again.")
             self.assertEqual(code, 1)
             self.assertIn("next_step: Revise the list field draft.", errors)
@@ -3144,12 +3193,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         refused = review.QuestionReviewFailed("", ("Name the source.",))
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               patch.object(review, "review_question", return_value=refused) as reader):
+            # The limit refusal is the one refusal, so it also gives the review.
             code, _, error = self.command(*command, too_long)
             self.assertEqual(code, 1)
             self.assertIn("A title has 201 characters. The limit is 200.", error)
-            reader.assert_not_called()
-            code, _, error = self.command(*command, "Review the source")
-            self.assertEqual(code, 1)
             self.assertIn("Name the source.", error)
             code, _, error = self.command(*command, too_long)
             self.assertEqual(code, 1)
@@ -3921,8 +3968,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (working, "--eta", "Paused", "Use --mark Paused."),
             (working, "--eta", "Delivered", "A Working item needs an owner and an ETA. Set --owner and --eta."),
             (working, "--latest-status", "x" * (limit + 1),
-             f"--latest-status limit is {limit} characters. write it for nate: two short sentences"),
-            (working, "--next-step", "Read /tmp/proof.txt.", "Revise the list field draft. omit-file-path: /tmp/proof.txt"),
+             f"latest_status: --latest-status limit is {limit} characters. write it for nate: two short sentences"),
+            (working, "--next-step", "Read /tmp/proof.txt.", "next_step: Revise the list field draft. omit-file-path: /tmp/proof.txt"),
             (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
         )
         with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):

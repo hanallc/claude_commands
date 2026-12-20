@@ -2456,7 +2456,7 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
         kept_event: str = "", require_saved: bool = False) -> None:
     entry: LogEntry = {"time": at.isoformat(), "machine": machine(), "from": message.sender, "to": result.receiver or message.to,
                        "key": message.key, "summary": message.text.strip().splitlines()[0] if message.text.strip()
-                       else "", "text": message.text, "outcome": result.outcome, "detail": result.detail}
+                       else message.summary, "text": message.text, "outcome": result.outcome, "detail": result.detail}
     if isinstance(result, MoveRelayQueued) or (result.outcome in ("failed", "pending") and isinstance(
             result, (UncertainRelayDelivery, WorkerMessageUnconfirmed, UnconfirmedPush))):
         entry["outcome"] = "unconfirmed"

@@ -936,17 +936,24 @@ def open_asks(item: ListItem) -> tuple[Ask, ...]:
     return tuple(ask for ask in item.asks if ask.is_open)
 
 
-def require_title_limit(title: str) -> None:
-    """Check a title supplied for a new or changed item."""
+def title_limit_failure(title: str) -> str:
+    """Return the refusal for a title over the limit, or an empty string."""
     settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
     try:
         limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
     except conf.Unusable as error:
         raise ListError(f"A title needs a valid max_chars.title in {settings.source}.") from error
-    if len(title) > limit:
-        raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
-                        + "A title states the work to do. A Bug title states the fix. "
-                        + "An Enhancement title states the new ability. Put results and details in the status.")
+    if len(title) <= limit:
+        return ""
+    return (f"A title has {len(title)} characters. The limit is {limit}. "
+            + "A title states the work to do. A Bug title states the fix. "
+            + "An Enhancement title states the new ability. Put results and details in the status.")
+
+
+def require_title_limit(title: str) -> None:
+    """Check a title supplied for a new or changed item."""
+    if failure := title_limit_failure(title):
+        raise ListError(failure)
 
 
 # Item 753 (nate, 12-01): each item with no type gets its most likely type from its own words.
@@ -10544,28 +10551,33 @@ def producer_id(members: staff.StaffSnapshot, reference: str) -> staff.StaffId:
     return matches[0].id
 
 
-def _check_cli_text_limits(changes: ItemChanges, add_evidence: str | None) -> None:
-    lengths: list[tuple[str, str, int]] = []
+def _cli_text_limit_failures(changes: ItemChanges, add_evidence: str, *, saved_title: str | None) -> dict[str, str]:
+    """Return the length refusal of each field over its limit. A title is checked only when it changes."""
+    failures: dict[str, str] = {}
+    if (title := changes.get("title")) is not None and title != saved_title and (failure := title_limit_failure(title)):
+        failures["title"] = failure
+    lengths: list[tuple[str, str, str, int]] = []
     for field, value in (("latest_status", changes.get("latest_status")), ("next_step", changes.get("next_step"))):
         if value is not None:
-            lengths.append((f"max_chars.{field}", "--" + field.replace("_", "-"), len(value)))
+            lengths.append((field, f"max_chars.{field}", "--" + field.replace("_", "-"), len(value)))
     if "description" in changes:
-        lengths.append(("max_chars.latest_status", "--description", len(changes["description"])))
+        lengths.append(("description", "max_chars.latest_status", "--description", len(changes["description"])))
     if "evidence" in changes:
         longest = max(map(len, changes["evidence"].splitlines()), default=0)
-        lengths.append(("max_chars.evidence_line", "--evidence", longest))
-    if add_evidence is not None:
-        lengths.append(("max_chars.evidence_line", "--add-evidence", len(add_evidence)))
+        lengths.append(("evidence", "max_chars.evidence_line", "--evidence", longest))
+    if add_evidence:
+        lengths.append(("add_evidence", "max_chars.evidence_line", "--add-evidence", len(add_evidence)))
     if not lengths:
-        return
+        return failures
     settings = conf.read("the_list")
-    for key, option, length in lengths:
+    for field, key, option, length in lengths:
         limit = settings.origin(key, conf.positive_whole)
         if not isinstance(limit, conf.UsableLiveValue):
             raise ListError(f"{option} needs a valid {key} in {settings.source}")
         if length > limit.value:
             unit = "characters per line" if key == "max_chars.evidence_line" else "characters"
-            raise ListError(f"{option} limit is {limit.value} {unit}. write it for nate: two short sentences")
+            failures[field] = f"{option} limit is {limit.value} {unit}. write it for nate: two short sentences"
+    return failures
 
 
 def _cli_state(value: str) -> str:
@@ -10625,7 +10637,7 @@ def _check_cli_description_size(keeper: staff.StaffId, identity: str, descriptio
         raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
 
 
-def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
+def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
     text_fields: tuple[Literal["title", "unit", "next_step", "latest_status", "evidence", "done_when",
@@ -10671,15 +10683,16 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
         changes["blocked_by"] = tuple(dependencies)
     if isinstance(related_to, list):
         changes["related_to"] = tuple(int(text.removeprefix("L").removeprefix("#")) for text in cast(list[str], related_to))
-    _check_cli_text_limits(changes, add_evidence)
     return changes
 
 
-def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges,
-                       add_evidence: str = "", *, new_item: bool = False) -> list[review.QuestionKey]:
-    """Check every field before the first model refusal. Return the keys to clear after a save.
+def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
+                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
+    """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
 
-    A call that sends a field with an earlier model refusal passes as a whole. A save clears the
+    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
+    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
+    A call that sends a field with an earlier refusal gets no model review. A save clears the
     refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
     A new item clears every refusal, because the next new item of the caller uses the same draft.
     """
@@ -10695,19 +10708,21 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges,
     if isinstance(next_check, CheckCondition):
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
-    console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
+    limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
     sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
     prior = console_text.draft_field_refusals(draft)
     refused = {key.text for key in prior}
     keys = [key for _, _, key in sent] + (prior if new_item else [])
-    # Check once so a refusal in this call does not hide feedback for later fields.
-    if any(key.text in refused for _, _, key in sent):
-        return keys
+    # One refusal for the item over all fields: after it, no field gets a model review.
+    spent = bool(refused)
     reasons: list[str] = []
+    # Check every field so a refusal in this call does not hide feedback for later fields.
     for name, words, key in sent:
-        outcome = console_text.check(words, "list field", key=key)
-        if reason := console_text.refusal_reason(outcome, "list field"):
-            reasons.append(f"{name}: {reason}")
+        limit = limits.get(name, "")
+        outcome = console_text.check(words, "list field", key=None if spent else key,
+                                     one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(limit))
+        if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field")))):
+            reasons.append(f"{name}: {found}")
     if reasons:
         raise ListError("\n".join(reasons))
     return keys
@@ -11221,7 +11236,7 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
-    changes = _cli_changes(args, record, None)
+    changes = _cli_changes(args, record)
     review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity), changes)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
@@ -11305,9 +11320,8 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     caller_id = filer.id if isinstance(filer, staff.StaffRow) else filer
     assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED
     keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError).id
-    changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
+    changes = _resolve_unit_change(_cli_changes(args, record), record)
     title = cast(str, args.title)
-    require_title_limit(title)
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
@@ -11542,13 +11556,12 @@ def main(argv: list[str] | None = None) -> int:
             mark_edit = _cli_mark_edit(args)
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
-            changes = _cli_changes(args, record, add_evidence)
-            if (title := changes.get("title")) is not None and title != list_records.load(keeper, identity).title:
-                require_title_limit(title)
+            changes = _cli_changes(args, record)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
             draft = console_text.draft_key("list-field", keeper, identity)
-            review_keys = _review_cli_fields(draft, changes, add_evidence or "")
+            saved_title = list_records.load(keeper, identity).title if "title" in changes else None
+            review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
             changed = _update(keeper, identity, changes, source=source or "",
                               add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),

@@ -2362,7 +2362,8 @@ window.fetch=(path,options)=>{
 """)
             for number, reveal in ((40, ""), (41, "&reveal=1")):
                 place = studio_page.PAGE_PATH + list_page.item_link(MORTY.id, number) + reveal
-                for address in (place, "/console/?" + urlencode({"page": "studio", "at.studio": place})):
+                for address in (place, place.replace("#", "?", 1),
+                                "/console/?" + urlencode({"page": "studio", "at.studio": place})):
                     with self.subTest(address=address):
                         self.chrome().navigate("about:blank")
                         self.chrome().navigate(origin + address)

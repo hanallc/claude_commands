@@ -197,6 +197,19 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 self.assertEqual(check.fast_check(f"Open {path}.", "reply"),
                                  (review.RuleFailure("omit-file-path", path),))
 
+    def test_a_quoted_screen_text_ends_no_sentence(self) -> None:
+        """List 2474: a question mark in a quoted screen text is not a sentence end."""
+        for quoted in ("'Do you trust the files in this folder?'", "‘Do you trust it? Yes.’",
+                       '"Trust this folder?"', "“Trust this folder?”", "`trust?`"):
+            with self.subTest(quoted=quoted):
+                point = f"The tab shows {quoted} and waits. You do nothing. The fix is due Dec 21."
+                self.assertEqual(check.fast_check(point, "reply"), ())
+                long_point = point + " Then it runs."
+                self.assertEqual(check.fast_check(long_point, "reply"),
+                                 (review.RuleFailure("point-at-most-three-sentences", long_point),))
+        ends = "The tab asks 'Trust this folder?' Nate says yes. It runs. It stops."
+        self.assertEqual(check.fast_check(ends, "reply"), (review.RuleFailure("point-at-most-three-sentences", ends),))
+
     def test_short_capitalized_token_does_not_end_a_sentence(self) -> None:
         point = "Ask Dr. Lane. The window opens. The test starts."
         self.assertEqual(check.fast_check(point, "reply"), ())
