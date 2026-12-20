@@ -1150,6 +1150,25 @@ class FirstStepTests(unittest.TestCase):
             self.assertEqual(sorted(holders), [f"held-{run}" for run in range(4)])
             self.assertEqual(fixture.server.reservations, {})
 
+    def test_an_adopted_local_grant_waits_for_close_when_the_service_does_not_answer(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            local = local_candidate(fixture)
+            assignment = placement.PlacementAssignment(request.episode, "attempt", local.destination,
+                request.constraints.source_key, request.owner, request.constraints.session, request.since)
+            grant = wire.LocalPlacementGranted(assignment, PROGRAM_GRANT)
+            held = first_step.HeldVerifyStep(request, CopyQueuePosition(request.episode, 5.0),
+                                             fixture.root / "assignment.json", first_step.StepGranted(grant))
+            held.adopted()
+            down = wire.AdmissionUnavailable("connect refused")
+            with (mock.patch.object(client, "placement_status", side_effect=down) as status,
+                  mock.patch.object(client, "finish_local") as finish):
+                held.returned()
+                self.assertEqual(held.state, first_step.StepAdopted(grant))
+                with self.assertRaises(wire.AdmissionUnavailable):
+                    held.close()
+            self.assertEqual((status.call_count, finish.call_count, held.state), (2, 0, first_step.StepHanded()))
+
     def test_a_held_verify_step_that_leaves_the_queue_is_refused(self) -> None:
         with PlacementFixture() as fixture:
             request = placement_request(fixture)

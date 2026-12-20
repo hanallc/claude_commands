@@ -300,23 +300,23 @@ class HeldVerifyStep:
         The reservation belongs to the held request, whose owner is the search process. A verify process that dies
         before its finish (a memory kill, SIGKILL, or a crash before it reads the grant) leaves the attempt current.
         The holder then ends it with status 1, so the memory does not stay reserved for the rest of the search.
+        When the queue service does not answer, the grant stays adopted and close tries again.
         """
         state = self.state
         if not isinstance(state, StepAdopted):
             return
-        self.state = StepHanded()
-        grant = state.grant
-        if not isinstance(grant, wire.LocalPlacementGranted):
+        try:
+            _end_left_grant(state.grant)
+        except wire.AdmissionUnavailable:
             return
-        status = client.placement_status(grant.assignment.episode, grant.assignment.attempt).status
-        if isinstance(status, KnownPlacementStatus) and isinstance(status.state, placement.CurrentAssignment):
-            _ = client.finish_local(grant, 1)
+        self.state = StepHanded()
 
     def close(self) -> None:
         """End a grant that no process took, or one that the adopting step left open."""
         state = self.state
         if isinstance(state, StepAdopted):
-            self.returned()
+            self.state = StepHanded()
+            _end_left_grant(state.grant)
             return
         if not isinstance(state, StepGranted):
             return
@@ -331,6 +331,15 @@ class HeldVerifyStep:
         except wire.AdmissionUnavailable as error:
             if error.reason != wire.PLACEMENT_REQUEST_MISSING_REASON:
                 raise
+
+
+def _end_left_grant(grant: wire.LocalPlacementGranted | wire.Assignment) -> None:
+    """End a local grant whose attempt is still current; raise AdmissionUnavailable when the service does not answer."""
+    if not isinstance(grant, wire.LocalPlacementGranted):
+        return
+    status = client.placement_status(grant.assignment.episode, grant.assignment.attempt).status
+    if isinstance(status, KnownPlacementStatus) and isinstance(status.state, placement.CurrentAssignment):
+        _ = client.finish_local(grant, 1)
 
 
 @contextmanager
