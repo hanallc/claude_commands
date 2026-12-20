@@ -108,8 +108,6 @@ class LintPreparationFailed(TypedDict):
 def target_identity(path: Path) -> tuple[int, int]:
     """Identify a real target directory by device and inode."""
     status = path.lstat()
-    if use_supervisor():
-        _ = supervise("target", path=str(path), directory=stat.S_ISDIR(status.st_mode))
-    elif not stat.S_ISDIR(status.st_mode):
+    if not stat.S_ISDIR(status.st_mode):
         raise Refusal(f"{path}: expected a real target directory")
     return status.st_dev, status.st_ino

@@ -1030,6 +1030,20 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                     _ = group.write_text("456")
                 self.compare_lint(read)
 
+    def test_lint_stop_with_a_broken_reader(self) -> None:
+        _ = (self.root / lint_dir.VERIFIER_FILE).write_text("456")
+        worker = StyleWorkerGroup(321, io.BytesIO())
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "reader_binary", side_effect=OSError("reader failed")) as reader,
+              mock.patch.object(select, "select", return_value=([], [], [])),
+              mock.patch.object(os, "waitid"),
+              mock.patch.object(StyleWorkerGroup, "send") as send,
+              mock.patch.object(lint_keeper, "stop_verifier_group") as stop):
+            lint_keeper.stop_lint_worker(worker, self.root, 1.0)
+        reader.assert_not_called()
+        self.assertEqual(send.call_args_list, [mock.call(signal.SIGTERM), mock.call(signal.SIGKILL)])
+        stop.assert_called_once_with(456, 1.0)
+
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_lint_stop_deadline_matches(self) -> None:
         _ = (self.root / lint_dir.VERIFIER_FILE).write_text("456")

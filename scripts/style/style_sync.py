@@ -259,17 +259,6 @@ def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
 
 def probe(send: Callable[[int, int], None], target: int) -> bool:
     """Signal 0 only checks; another user's process or an out-of-range id counts as running."""
-    if lint_dir.use_supervisor():
-        try:
-            send(target, 0)
-            outcome = "present"
-        except ProcessLookupError:
-            outcome = "missing"
-        except PermissionError:
-            outcome = "denied"
-        except OverflowError:
-            outcome = "overflow"
-        return lint_dir.supervise("probe", outcome=outcome)["running"] is True
     try:
         send(target, 0)
     except ProcessLookupError:
