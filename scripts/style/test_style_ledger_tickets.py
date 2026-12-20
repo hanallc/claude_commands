@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
-from scripts.style.ledger_test_support import PARENT, PARENT_FILE
+from scripts.style.ledger_test_support import MOVED_FILE, PARENT, PARENT_FILE
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 from typing import cast, final
 from unittest import mock
-from scripts.style import rules
+from scripts.style import approved_renames, rules
 from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.style import style_reader
@@ -82,14 +82,15 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             pages: list[str] = []
             for _ in range(2):
                 copy.waive_held(ids[0], actor)
-                for options in ((), ("--json",), ("--state", "waived", "--json"), ("--state", "filed")):
+                for options in ((), ("--json",), ("--state", "waived", "--json"), ("--state", "filed"),
+                                ("--state", "built"), ("--state", "unfiled"), ("--state", "withdrawn")):
                     output = io.StringIO()
                     arguments = ["style_ledger", "held", "list", "--repo", str(self.repo), *options]
                     with (mock.patch.object(sys, "argv", arguments), redirect_stdout(output),
                           mock.patch.object(style_ledger, "open_ledger", return_value=style_ledger.Ledger(self.repo, copy.database))):
                         style_ledger.main()
                     pages.append(output.getvalue())
-            self.assertEqual(pages[:4], pages[4:])
+            self.assertEqual(pages[:7], pages[7:])
             self.assertIn(ids[0], pages[2])
             self.assertNotIn(ids[1], pages[2])
             self.assertIn(ids[1], pages[3])
@@ -131,6 +132,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with mock.patch.object(style_ledger, "moves_into_test_file_destination", return_value=True):
                 self.assertEqual(len(copy.fold_test_files()), 1)
                 self.assertEqual(copy.fold_test_files(), ())
+            backup = copy.database.with_name(copy.database.stem + ".before-unfold-test-files.sqlite")
+            backup.mkdir()
+            before = self.ledger_contents(copy)
+            with self.assertRaises(sqlite3.OperationalError):
+                _ = copy.unfold_test_files()
+            self.assertEqual(self.ledger_contents(copy), before)
+            backup.rmdir()
             _ = copy.unfold_test_files()
             _ = copy.unfold_test_files()
             self.assertEqual(copy.named_held((original.finding_id,)), (original,))
@@ -151,6 +159,77 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(copy.moved_findings(source), dict.fromkeys(ids, decision))
 
         self.compare_ticket_writers(ledger, ("move-issue", "duplicate"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_recheck(self) -> None:
+        ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
+        self.assertEqual(ledger.ticket_merge("1"), ())
+        with closing(sqlite3.connect(ledger.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            block = style_ledger.OuterBindingBlocked("conflict", "new", 2, "let new = 1;")
+            copy.record_rename_block(ids[0], block)
+            copy.record_gate_rename_refusals("1", [(ids[0], "first"), (ids[1], "second")])
+            copy.record_gate_rename_refusals("1", [(ids[1], "changed")])
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute("SELECT * FROM rename_gate_refusals").fetchall(), [("1", ids[1], "changed")])
+            allowed = style_ledger.BuildAdmissionAllowed()
+            unchecked = approved_renames.NoAppliedCheck("rename")
+            missing = approved_renames.RenameNotApplied(PARENT_FILE)
+            for cause in (unchecked, block, missing):
+                with mock.patch.object(copy, "_built_check", return_value=style_ledger.BuiltEntryEvidence(cause, allowed)):
+                    failures = copy.recheck_merged_findings()
+                    self.assertEqual([failure.cause for failure in failures], [cause] * 2)
+                if cause == block:
+                    with closing(sqlite3.connect(copy.database)) as db, db:
+                        _ = db.execute("UPDATE held_findings SET build_ticket='1'")
+            self.assertEqual(copy.recheck_merged_findings(), ())
+
+        self.compare_ticket_writers(ledger, ("build-change",) * 6, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_unbuilt(self) -> None:
+        ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
+        self.assertEqual(ledger.ticket_merge("1"), ())
+        with closing(sqlite3.connect(ledger.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            actor = style_ledger.ReadByPerson("ana")
+            self.assertEqual(copy.mark_unbuilt(ids, actor), ids)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "no merged build ticket"):
+                _ = copy.mark_unbuilt(ids, actor)
+
+        self.compare_ticket_writers(ledger, ("build-change",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_move_and_remove(self) -> None:
+        ledger = self.ledger()
+        _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
+        _, (identity,) = self.judge_parent(ledger, ((2, "old: u32,"),))
+        moved = self.commit_tip(ledger, {PARENT_FILE: None, MOVED_FILE: PARENT})
+        removed = self.commit_tip(ledger, {MOVED_FILE: None})
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.set_tip(moved)
+            self.assertIsInstance(self.follow_approved(copy, [identity])[0], style_ledger.DeclarationMoved)
+            copy.set_tip(removed)
+            self.assertIsInstance(self.follow_approved(copy, [identity])[0], style_ledger.DeclarationRemoved)
+
+        self.compare_ticket_writers(ledger, ("follow", "follow"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_site(self) -> None:
+        ledger, finding, _, tip = self.site_with_comment_checkpoint()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self.assertIsInstance(copy.finding_site(finding, tip), style_ledger.UnchangedSite)
+            outcome, = self.follow_approved(copy, [finding.finding_id])
+            self.assertIsInstance(outcome, style_ledger.FindingSite)
+            self.assertEqual(copy.named_held((finding.finding_id,))[0].line, 2)
+
+        self.compare_ticket_writers(ledger, ("follow",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build(self) -> None:
