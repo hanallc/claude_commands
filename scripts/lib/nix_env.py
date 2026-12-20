@@ -39,7 +39,8 @@ class NoEnvrc(NamedTuple):
 class AgentExecGate(Protocol):
     def exec_prepared_agent(self, tool: Literal["claude", "codex"], program: str, arguments: list[str],
                             environment: dict[str, str], *,
-                            member: session_folder.Member | session_folder.FolderOwner = ...) -> int: ...
+                            member: session_folder.Member | session_folder.FolderOwner = ...,
+                            prepared_pane: bool = ...) -> int: ...
 
 
 class Refused(NamedTuple):
@@ -435,14 +436,19 @@ def _exec_in_environment(arguments: list[str]) -> int:
 
 
 def _exec_claude(options: list[str]) -> int:
+    from scripts.herdr.herdr_types import HerdrFailure
     from scripts.lib import session_folder
     from scripts.lib.agent_program import resolve_program
     from scripts.lib.operation_environment import agent_environment
 
     member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
+    trust_error: Path | None = None
     prepared = options[0] == "--prepared"
     if prepared:
         options = options[1:]
+        if len(options) >= 2 and options[0] == "--trust-error":
+            trust_error = Path(options[1])
+            options = options[2:]
         if len(options) >= 3 and options[0] == "--member":
             member = session_folder.Member(options[1], options[2])
             options = options[3:]
@@ -468,8 +474,16 @@ def _exec_claude(options: list[str]) -> int:
         environment = agent_environment(environment)
         if program == "claude":
             program = resolve_program(program, environment=environment)
-        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member)
+        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member,
+                                                     prepared_pane=prepared)
     except (OSError, ValueError) as error:
+        cause = error.__cause__
+        if trust_error is not None and isinstance(cause, HerdrFailure) and cause.code == "claude_trust":
+            try:
+                with trust_error.open("x") as report:
+                    _ = report.write(str(cause))
+            except OSError as write_error:
+                print(f"nix_env: cannot report the trust error: {write_error}", file=sys.stderr)
         detail = error.__cause__ if isinstance(error.__cause__, OSError) else error
         print("nix_env: " + last_line(str(detail), type(detail).__name__), file=sys.stderr)
         return 1

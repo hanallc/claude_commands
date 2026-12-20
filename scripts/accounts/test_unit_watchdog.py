@@ -1197,9 +1197,7 @@ class UnitWatchdogTests(unittest.TestCase):
                   patch.object(unit_lookup, "observed_session_labels", return_value=evidence),
                   patch.object(herdr.Herdr, "retitle", return_value=False) as retitle,
                   patch.object(staff, "initial_snapshot", return_value=record),
-                  patch.object(stop_resume, "_detach"),
-                  patch.object(herdr, "heal_claude_trust", return_value=herdr.Trusted(
-                      Path(cast(str, owner["cwd"])), config / ".claude.json", Path(cast(str, owner["cwd"]))))):
+                  patch.object(stop_resume, "_detach")):
                 result = self.shared_resume("alpha", why="maintenance complete")
                 row = record.by_current_session(owner["session_id"])
                 assert row is not None

@@ -908,7 +908,6 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 shell_setup = f"export {exports}"
             if kind == "claude":
                 accounts.check_claude_launch_credit(pending.home, datetime.now(timezone.utc))
-                herdr.trust_claude_launch(request.folder, pending.home)
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
@@ -1406,6 +1405,7 @@ class MoveBatch:
     initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
     recovering: set[str] = field(default_factory=set)
     alerted: set[str] = field(default_factory=set)
+    trust_failures: dict[Path, dict[str, str]] = field(default_factory=dict)
     launch_entries: Mapping[str, pane_record.PaneLaunch] = field(default_factory=dict[str, pane_record.PaneLaunch])
     source_accounts: dict[str, str] = field(default_factory=dict)
     saved_retries: dict[str, moves.SavedMoveRequestKey] = field(default_factory=dict)
@@ -2694,9 +2694,6 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
             elif not settings_environment.get("CLAUDE_CONFIG_DIR") and not isinstance(implicit, pane_launch.ImplicitClaudeHome):
                 settings_environment["CLAUDE_CONFIG_DIR"] = str(_launch_home(entry).path)
             code_mode.ensure_launch(settings_environment)
-        trust = (herdr.ClaudeTrustFile(implicit.settings_file) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
-                 else Path(environment.get("CLAUDE_CONFIG_DIR") or _launch_home(entry).path))
-        herdr.trust_claude_launch(Path(entry["cwd"]), trust)
     program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec", account]
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
@@ -2727,19 +2724,15 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         _ = environment.pop(key, None)
     implicit = pane_launch.implicit_claude_home(entry)
     if kind == "claude":
-        trust: Path | herdr.ClaudeTrustFile
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             _ = environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-            trust = herdr.ClaudeTrustFile(implicit.settings_file)
         else:
             prepared = accounts.prepare_claude_launch(account, resume=True)
             for key in prepared.remove:
                 _ = environment.pop(key, None)
             environment.update(prepared.variables)
-            trust = Path(environment.get("CLAUDE_CONFIG_DIR") or _launch_home(entry).path)
         environment = code_mode.launch_environment(mode, environment)
         code_mode.ensure_launch(environment)
-        herdr.trust_claude_launch(Path(entry["cwd"]), trust)
     else:
         environment = member_launch.codex_command(environment=environment,
             codex_home=environment.get("CODEX_HOME") or _launch_home(entry).path).environment
@@ -3316,18 +3309,6 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
     return result
 
 
-def heal_account_trust(
-    folder: Path, target: Path, source: Path, name: str,
-) -> herdr.Trusted | herdr.TrustCopied | herdr.Untrusted | herdr.UnreadableTrustFile:
-
-    trust = herdr.heal_claude_trust(folder, target / ".claude.json",
-        accounts.trust_sources(target, source), dry_run=False)
-    if isinstance(trust, (herdr.Untrusted, herdr.UnreadableTrustFile)):
-        reason = str(trust) if isinstance(trust, herdr.UnreadableTrustFile) else f"Claude has not trusted {folder}"
-        print(f"{name}: trust anomaly: {reason}", file=sys.stderr)
-    return trust
-
-
 def _unit_resume_owner(production: str, unit: StaffRow, record: StaffSnapshot) -> unit_lookup.UnitOwner:
     """Read the unit again while only non-agent holders block its pane."""
     from scripts.production import unit_lookup
@@ -3732,7 +3713,6 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                     else member_account.resume_account(kind, row if row is not None else SESSION_WITHOUT_STAFF_ROW, to=to or ""))
         implicit = member_account.implicit_claude_resume(
             row if row is not None else SESSION_WITHOUT_STAFF_ROW, entry, to or "")
-        copied_from = ""
         if isinstance(selected, accounts.CodexWorkersAccount):
             target_dir, label = selected.home, selected.label
             account_environment = member_launch.codex_command(codex_home=target_dir).environment
@@ -3841,15 +3821,15 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             _finish_saved_resume(original, completed, source_pane, client, tab, names)
         attempt_pane = ""
         if codex_notice:
-            running = ClaudeUp(identity, tab.pane_id, label, monotonic() - began, copied_from)
+            running = ClaudeUp(identity, tab.pane_id, label, monotonic() - began)
             return _submit_pause_move_prompt(client, running, codex_notice)
         if isinstance(_move_resume.get(), ResumeOutsideMove):
             _watch_resume(identity, tab.pane_id, label, started, requester, why)
         if isinstance(started, sessions.LiveSessionProcess):
             if isinstance(move := _move_resume.get(), MoveResume):
                 move.process = started
-            return ClaudeUp(identity, tab.pane_id, label, monotonic() - began, copied_from, pid=started.pid)
-        return ClaudeUp(identity, tab.pane_id, label, monotonic() - began, copied_from)
+            return ClaudeUp(identity, tab.pane_id, label, monotonic() - began, pid=started.pid)
+        return ClaudeUp(identity, tab.pane_id, label, monotonic() - began)
     except (OSError, ValueError, staff.StaffRefused, ProductionPathsError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         if original is not None and attempt_pane:
             try:
@@ -6294,6 +6274,43 @@ def _group_admission_preflight(batch: MoveBatch, plans: Mapping[str, MoveStopTar
     return fences, failures, checked
 
 
+def _trust_move_folders(batch: MoveBatch, record: StaffSnapshot, home: Path) -> dict[str, str]:
+    """Prepare all folders before the first Claude process can save its own account file."""
+    from scripts.production import session_staff
+    from scripts.worktree import worktrees
+
+    if home in batch.trust_failures:
+        return batch.trust_failures[home]
+    resolver = session_staff.RowResolver(record)
+    folders: dict[Path, list[str]] = {}
+    for session, member in batch.members.items():
+        if session in batch.results:
+            continue
+        row = member.staff_row(record) or record.by_current_session(member.reference)
+        try:
+            if row is not None:
+                _, folder = shutdown_record.launch_folder(row, record, resolver=resolver)
+            else:
+                entry = max((item for item in batch.launch_entries.values()
+                             if pane_launch.reference_id(item) == member.reference),
+                            key=lambda item: item["written_at"], default=None)
+                if entry is None:
+                    continue
+                folder = Path(pane_launch.current_launch(entry, record)["cwd"])
+        except ValueError:
+            # The normal resume path reports a missing launch folder.
+            continue
+        folders.setdefault(worktrees.moved_launch_folder(folder), []).append(session)
+    failures: dict[str, str] = {}
+    for folder, members in folders.items():
+        try:
+            herdr.trust_claude_launch(folder, home)
+        except herdr_types.HerdrFailure as error:
+            failures.update(dict.fromkeys(members, str(error)))
+    batch.trust_failures[home] = failures
+    return failures
+
+
 def _move_now(selected: list[str], target: str, *, why: str, requester: str,
               cause: moves.MoveCause, source_accounts: Mapping[str, str], plans: Mapping[str, MoveStopTarget],
               locks: Mapping[str, LockedMoveRow], admitted_record: StaffSnapshot, renewals: ExitStack,
@@ -6303,6 +6320,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
     began = monotonic()
     batch = _move_batch.get()
+    trust_failures: dict[str, str] = {}
     label = note_file.parse_account_label(target)
     if not isinstance(label, note_file.NumberedAccountLabel) or label.tool == "claude":
         checked = accounts.check_move_target(target, datetime.now(timezone.utc))
@@ -6310,6 +6328,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             for row in locks.values():
                 row.lock.close()
             return [StopFailed(plans[session].identity if session in plans else session, checked.reason) for session in selected]
+        trust_failures = _trust_move_folders(batch, admitted_record, checked.destination.dir)
     attempts: dict[str, MoveStopAttempt] = {}
     failures: dict[str, StopFailed] = {}
     worker_policies: dict[StaffId, worker_panes.CheckedRolePolicy] = {}
@@ -6496,6 +6515,13 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             batch.recovering.add(session)
 
     def start_stops(group: Mapping[str, MoveStopTarget], pool: ThreadPoolExecutor) -> None:
+        if trust_failures:
+            for session, plan in group.items():
+                if session in trust_failures:
+                    failures[session] = StopFailed(plan.identity, trust_failures[session])
+            group = {session: plan for session, plan in group.items() if session not in failures}
+            if not group:
+                return
         _record_launches([plan.member.reference for plan in group.values()])
         try:
             names = LaunchNames.read()
