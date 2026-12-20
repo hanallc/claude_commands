@@ -792,15 +792,17 @@ A build hold records the run as stopped after the same slice stop confirms the e
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
-A committed slice stop cancels the verified owning pass unless the worker parked for the result.
+A director stop cancels the verified owning pass even if the worker parked for the result.
 Parking saves confirmation in each pending run record after the pane closes.
 A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
 A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
 A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
 The stop reads this confirmation under the worker lock.
-A confirmed park keeps the pass active.
-The sender restores the pane for the result and keeps the park confirmation in the run record.
-The worker completes the pass with a DONE reply.
+The sender restores a confirmed parked pane and requests delivery before it closes the pass.
+The worker can still act on the stop message after the recorder closes the pass.
+If the worker starts a run before its next pass, the run record saves `after_stop`.
+The queue keeps that result for the director. Neither the worker nor the `pending` command receives it.
+At the existing retry deadline, the sender uses the director handoff even if another pass has started.
 A worker that stops its own command keeps its pass active.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.

@@ -406,6 +406,7 @@ KeyedMessage = TypedDict(
         "review_recipient": NotRequired[str],
         "reference": NotRequired[push_reference.PushReference],
         "kept_after_busy": NotRequired[bool],
+        "after_stop": NotRequired[bool],
         "delivered_unconfirmed": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
@@ -446,6 +447,7 @@ UnkeyedMessage = TypedDict(
         "review_recipient": NotRequired[str],
         "reference": NotRequired[push_reference.PushReference],
         "kept_after_busy": NotRequired[bool],
+        "after_stop": NotRequired[bool],
         "delivered_unconfirmed": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
@@ -1712,7 +1714,8 @@ def _queued_message(value: object) -> QueuedMessage | None:
     order = values.get("send_order")
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
-    if any(field in values and not isinstance(values[field], bool) for field in ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender")):
+    flags = ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender", "after_stop")
+    if any(field in values and not isinstance(values[field], bool) for field in flags):
         return None
     if "sender_native_id" in values:
         try:
@@ -1887,6 +1890,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION,
             director_group: bool = False,
             kept_after_busy: bool = False,
+            after_stop: bool = False,
             attempted: bool = False,
             initial_receipt: RelayTranscriptReceipt | None = None,
             retry_after_failure: bool = False,
@@ -1943,6 +1947,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["urgent"] = True
     if kept_after_busy:
         entry["kept_after_busy"] = True
+        if after_stop:
+            entry["after_stop"] = True
         if message.to.startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX)):
             members = membership if membership is not None else staff.snapshot()
             native = message.to.partition(":")[2]
@@ -5268,7 +5274,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     matches = bool(owner) and owner in stable_values
                 else:
                     matches = path in paths
-                if matches and (entry.get("delivered_unconfirmed") or director_queue_entry_blocked(entry)):
+                if matches and (entry.get("after_stop") or entry.get("delivered_unconfirmed") or director_queue_entry_blocked(entry)):
                     matches = False
                 kept_receipt = entry.get("kept_receipt")
                 if matches and entry.get("kept_after_busy"):
@@ -11198,7 +11204,7 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
     return "once_remote" not in state and "producer_receipts" not in state
 
 
-def queue_run_result(identity: staff.StaffId, run_id: str, text: str) -> None:
+def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False) -> None:
     """A repeated finish must not replace a queued result or reset its retry budget."""
     address = staff_queue_key(identity)
     message = Message(address, "detached-runs", "Run result", text, "detached-run:" + run_id, once_per_key=True)
@@ -11206,7 +11212,8 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str) -> None:
         membership = staff.snapshot()
     except staff.StaffUnreadable:
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
-    enqueue(message, RUN_RESULT, now(), recipient=StableRecipient(address), membership=membership, kept_after_busy=True)
+    enqueue(message, RUN_RESULT, now(), recipient=StableRecipient(address), membership=membership,
+            kept_after_busy=True, after_stop=after_stop)
     review_hold.mark_kept(identity)
 
 
@@ -11594,6 +11601,8 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
     if sends:
         heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
                    f"Check with {row.name} before you act; do not do the work twice.")
+    elif entry.get("after_stop"):
+        heading = f"{row.name} started this run after its pass stopped."
     elif entry["reason"] == RUN_RESULT:
         heading = f"The retry deadline for {row.name} passed without a confirmed run result."
     else:
@@ -11752,6 +11761,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             return EXIT["failed"]
         key = f"missing-recipient:{role}:" + (entry["key"] or "").removeprefix("missing-recipient:pending:")
         result = queue_reader_notice(reader, membership, key, target, entry["from"], entry["reason"], entry["text"])
+    elif entry.get("after_stop") and not worker_expired:
+        # A later pass cannot accept the result for the stopped pass.
+        return EXIT["failed"]
     elif worker_expired:
         result = Result("retry", "The worker prompt reached its retry deadline.")
     elif entry.get("socket_reply") and now() >= datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):

@@ -209,6 +209,7 @@ class DetachedRunKind(StrEnum):
 class RunRecord(CommandRunRecord, TypedDict, total=False):
     completion_pending: bool
     worker_park_confirmed: Literal[True]
+    after_stop: Literal[True]
     shell_waiter: Literal[True]
     finish_source_root: str
     waiter_pin: dict[str, str]
@@ -234,7 +235,7 @@ def _recorded_item(raw: object) -> ItemRecord:
 
 def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
     return (all(key not in fields or fields[key] is True
-                for key in ("worker_park_confirmed", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
+                for key in ("worker_park_confirmed", "after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
             and isinstance(fields.get("temp_folder", ""), str)
@@ -1517,7 +1518,8 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     from scripts.message import send
 
     _remove_command_temp(path, record)
-    send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
+    send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text,
+                          after_stop=record.get("after_stop", False))
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -2594,6 +2596,8 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = dispatch.instance_id
                 elif isinstance(dispatch, progress_history.NoActiveDispatch):
                     record["pane_dispatch_id"] = ""
+                    if dispatch.after_stop:
+                        record["after_stop"] = True
                 else:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
@@ -2631,8 +2635,9 @@ def command_start(args: argparse.Namespace) -> int:
                 print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {supervisor_log}",
                       file=sys.stderr)
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
-        print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
-              + "its result arrives as your next message", flush=True)
+        destination = ("the director receives the result at the retry deadline" if record.get("after_stop")
+                       else "its result arrives as your next message")
+        print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); {destination}", flush=True)
     finally:
         if cleanup_log is not None:
             with cleanup_log:

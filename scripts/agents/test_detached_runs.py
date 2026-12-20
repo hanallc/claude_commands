@@ -3588,9 +3588,9 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         path = self.record(["true"])
         queue = send.queue_run_result
 
-        def save(identity: staff.StaffId, run_id: str, text: str) -> None:
+        def save(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool) -> None:
             self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
-            queue(identity, run_id, text)
+            queue(identity, run_id, text, after_stop=after_stop)
             raise OSError("interrupted after the queue write")
 
         with patch.object(send, "queue_run_result", side_effect=save), contextlib.redirect_stderr(io.StringIO()):
@@ -4606,8 +4606,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         with patch.object(send, "now", return_value=deadline):
             send.release_kept(row.id, {})
             send.release_kept(row.id, {})
-        target, text = self.notices[0]
-        self.assertEqual(len(self.notices), 1)
+        (target, text), = self.notices
         self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
         self.assertIn(later.stem, text)
         self.assertIn("Result: PASS (exit 0)", text)

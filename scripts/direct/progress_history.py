@@ -819,6 +819,8 @@ class ActiveDispatch:
 class NoActiveDispatch:
     """The worker has no active pass."""
 
+    after_stop: bool = False
+
 
 @dataclass(frozen=True)
 class ActiveDispatchUnavailable:
@@ -853,7 +855,10 @@ def active_dispatch(worker_id: staff.StaffId, run: Path, *,
         recorder_state.require_current_shape(pass_recorder.state_path(run), state)
         matches = [item for item in pass_recorder.open_passes(state).values() if item.get("worker_id") == worker_id]
         if not matches:
-            return NoActiveDispatch()
+            previous = (item for item in pass_recorder.pass_slots(state).values() if item.get("worker_id") == worker_id)
+            latest = max(previous, key=lambda item: pass_recorder.number(item.get("started_at")), default={})
+            completion = pass_recorder.hook_completion(latest)
+            return NoActiveDispatch(after_stop=isinstance(completion, HookCompletion) and completion.outcome == "stopped")
         if len(matches) != 1:
             return ActiveDispatchUnavailable(f"worker {worker_id}: multiple active passes")
         instance = pass_recorder.string(matches[0].get("instance_id"))
