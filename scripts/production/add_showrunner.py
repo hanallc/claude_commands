@@ -35,10 +35,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from scripts.claude_to_codex.sync import normalize_skill_name
+from scripts.claude_to_codex.sync import command_for_family
 from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
 from scripts.lib import conf, models_registry
@@ -267,9 +267,7 @@ def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, h
 
 
 def opening_prompt(doc: Path, family: Literal["claude", "codex"], resuming: bool) -> str:
-    command = "/showrunner:produce"
-    if family == "codex":
-        command = "$" + normalize_skill_name(PurePosixPath("showrunner/produce.md"))
+    command = command_for_family("/showrunner:produce", family)
     return f"{command} {doc}" + (" resume" if resuming else "")
 
 
