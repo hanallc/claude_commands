@@ -6632,13 +6632,6 @@ class Ledger:
         for row in latest:
             if row.verdict == "removed" or row.commit == checkpoint:
                 continue
-            try:
-                if self._component_rule(row.rule).family != ticket["family"]:
-                    continue
-            except GitReadFailed:
-                raise
-            except LedgerError:
-                continue
             candidates.append({"id": row.judgment_id, "commit": row.commit,
                                "paths": (row.path, *row.reads.paths) if isinstance(row.reads, ReadFiles) else (row.path,),
                                "removals": boundaries.get((row.rule, row.path), [])})
@@ -6651,13 +6644,19 @@ class Ledger:
             return NoRestamps()
         latest = self.latest_ticket_judgments(ticket["id"])
         removals = self._removals(latest)
+        if self._ticket_writer is not None:
+            selected = self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
+            inputs = [{"id": row.judgment_id, "rule": row.rule, "path": row.path,
+                       "file": row.declared_scope == DeclaredInputScope.FILE,
+                       "reads": row.reads.paths if isinstance(row.reads, ReadFiles) else None}
+                      for row in latest if row.judgment_id in selected]
+            result = self._ticket_coverage(checkpoint={"commit": checkpoint, "family": ticket["family"], "judgments": inputs})
+            rows = cast(list[tuple[int, str, str]], result["carried"])
+            return CheckpointRestamps(latest, removals, tuple(CarriedVerdict(identity, CellInputScope(scope), digest)
+                                                             for identity, scope, digest in rows))
         self._catalog = self._load_rules()
         tip = self._tip(checkpoint)
-        # Commits inherited at the start or merged from another branch are not ours.
-        selected = (self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
-                    if self._ticket_writer is not None else None)
-        own_commits = set[str]() if selected is not None else set(_git(
-            self.repo, "rev-list", "--first-parent", checkpoint, "^" + ticket["base"]).splitlines())
+        own_commits = set(_git(self.repo, "rev-list", "--first-parent", checkpoint, "^" + ticket["base"]).splitlines())
         carried: list[CarriedVerdict] = []
         changes: dict[tuple[str, tuple[str, ...]], set[str]] = {}
         for judgment in latest:
@@ -6668,23 +6667,19 @@ class Ledger:
                 definition = self._component_rule(judgment.rule)
                 if definition.family != ticket["family"] or judgment.commit == checkpoint:
                     continue
-                if selected is not None:
-                    if judgment.judgment_id not in selected:
-                        continue
-                else:
-                    if not self._is_ancestor(judgment.commit, checkpoint):
-                        continue
-                    # A removal in the checkpoint by any ticket ends the cell, so a verdict before it does not carry.
-                    after = self._rows_after_removals(self._judgments(judgment.rule, judgment.path), checkpoint)
-                    if judgment.commit not in {row.commit for row in after if row.verdict != "removed"}:
-                        continue
-                    paths = (judgment.path, *judgment.reads.paths) if isinstance(judgment.reads, ReadFiles) else (judgment.path,)
-                    key = judgment.commit, paths
-                    if key not in changes:
-                        changes[key] = set(_git(self.repo, "rev-list", "--full-history", checkpoint,
-                                                "^" + judgment.commit, "--", *paths).splitlines())
-                    if not changes[key] <= own_commits:
-                        continue
+                if not self._is_ancestor(judgment.commit, checkpoint):
+                    continue
+                # A removal in the checkpoint by any ticket ends the cell, so a verdict before it does not carry.
+                after = self._rows_after_removals(self._judgments(judgment.rule, judgment.path), checkpoint)
+                if judgment.commit not in {row.commit for row in after if row.verdict != "removed"}:
+                    continue
+                paths = (judgment.path, *judgment.reads.paths) if isinstance(judgment.reads, ReadFiles) else (judgment.path,)
+                key = judgment.commit, paths
+                if key not in changes:
+                    changes[key] = set(_git(self.repo, "rev-list", "--full-history", checkpoint,
+                                            "^" + judgment.commit, "--", *paths).splitlines())
+                if not changes[key] <= own_commits:
+                    continue
                 scope = _comparison_scope(judgment.declared_scope, _cell_scope(definition, judgment.path, tip))
                 fingerprint = (_read_fingerprint(tip, judgment.path, judgment.reads) if isinstance(judgment.reads, ReadFiles)
                                else self._fingerprint(tip, scope, judgment.path))
