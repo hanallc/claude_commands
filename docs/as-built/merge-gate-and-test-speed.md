@@ -1374,6 +1374,7 @@ Run `take-bump` again to recover the arguments if dispatch stops.
 The queue stores pending claims by ID in `bump-claim.json`. It also reads the older single claim.
 Each merge unit recovers only claims for productions it serves or productions without a merge unit.
 A pending claim for another unit does not block a new claim.
+Bump recovery checks running commits only for the same destination.
 One worker holds the production's bump execution lock from input validation through completion.
 Workers also share `bump-execution.lock` during claims and execution.
 An older worker holds this lock exclusively, which prevents duplicate execution.
@@ -1629,7 +1630,9 @@ A fix for an open blocking item goes ahead of ordinary rows, after fixes already
 `take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
 `land_queue.py list` shows it as `red fix: next for take-bump`.
 `take-bump` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
-A green bump gate removes the matching item from the holds of every row.
+The bump gate records the merge destination separately from the staff parent.
+A green gate uses the destination and commit to remove the matching item from the holds of every row.
+For older gate records without a destination, the gate uses the staff parent's name.
 The gate also reads older entries that use only the commit as the key.
 The item stays open for its producer. A red or blocked gate keeps the holds (linus, Dec 13).
 If filing fails, hold the row and notify the merge unit.

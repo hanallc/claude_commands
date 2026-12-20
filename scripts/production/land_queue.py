@@ -1208,7 +1208,7 @@ def _take_bump(serves: Callable[[str], bool], retry_filing: RetryFiling | None) 
             destination = _target(pending["row"])[0]
             if not serves(destination):
                 continue
-            running = land_runs.running_lands()
+            running = land_runs.running_lands(destination=destination)
             if (file_lock.probe_existing_exclusive(_bump_execution_lock(destination)) is file_lock.LockAvailability.HELD
                     or any(land_runs.holds(running, commit) for commit in pending["row"]["commits"])):
                 return ""
@@ -1718,7 +1718,8 @@ def run_claim(group_id: str, *, inherited_merge_fd: int | None = None, daily_lim
                 raise Refusal(f"The destination branch of {group_id} changed.")
             with (merge_lock(production.checkout, production.name, inherited_fd=inherited_merge_fd),
                   land_runs.landing([request.commit for request in requests],
-                                    [f"{request.unit.name} {request.phase}" for request in requests], group_id=group_id)):
+                                    [f"{request.unit.name} {request.phase}" for request in requests],
+                                    group_id=group_id, destination=production.name)):
                 group = merge_group_record.load(group_id)
                 if (group.hold is not None and group.hold.reason is merge_group_record.HoldReason.SEARCH_LIMIT
                         and not _resume_requested(group)):

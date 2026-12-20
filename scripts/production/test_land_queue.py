@@ -876,6 +876,16 @@ class LandQueueTests(unittest.TestCase):
         if "row" not in saved:
             _ = path.write_text(json.dumps(saved[claim_id]))
 
+    def test_bump_recovery_checks_the_running_commits_of_its_destination_only(self) -> None:
+        self._private_list()
+        commit = "a" * 40
+        self._add_approved("urgent l1", commit, bump=True)
+        command = land_queue.take_bump()
+        self.assertTrue(command)
+        for destination in ("different", "example"):
+            with self.subTest(destination=destination), land_runs.landing([commit], destination=destination):
+                self.assertEqual(land_queue.take_bump(), command if destination == "different" else "")
+
     def test_old_worker_blocks_bump_recovery_and_execution(self) -> None:
         self._private_list()
         self._add_approved("urgent l1", "a" * 40, bump=True)

@@ -68,7 +68,7 @@ def run_gate(path: Path) -> int:
                     frozenset(record["flakes"]), frozenset(record["flaky_tests"]), Path(record["log"]),
                 )
         if complete_gate(path, record, "green", detail, tests_started=True):
-            release_red_fix_holds(record["name"], record["checkpoint"])
+            release_red_fix_holds(record.get("destination", record["name"]), record["checkpoint"])
         return 0
     except (Stop, copies.CopyError, OSError, ValueError, KeyError, TypeError) as error:
         detail = f"{error.step}: {error.detail}" if isinstance(error, Stop) else f"{FAILED_BEFORE_COMPLETION}{error}"
