@@ -32,7 +32,8 @@ from urllib.parse import quote
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.style import rules, style_config
+from scripts.style import rules, style_config, style_reader
+from scripts.style.style_reader import json_object, json_text
 from scripts.style import style_footprint
 from scripts.style import style_ledger
 from scripts.style import style_rules
@@ -52,6 +53,26 @@ from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
     from scripts.style.add_style import NoStyleProduction, StandingStyleProduction
+
+
+def _proposal_request(payload: object, *arguments: str) -> dict[str, object]:
+    try:
+        result = subprocess.run([str(style_reader.reader_binary()), *arguments], input=json.dumps(payload),
+                                text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise style_reader.ReaderError(result.stderr.strip() or f"{arguments[0]} exited {result.returncode}")
+        return json_object(cast(object, json.loads(result.stdout)))
+    except (ValueError, OSError, style_reader.ReaderError) as error:
+        raise style_ledger.LedgerError(f"cannot read proposal plan: {error}") from error
+
+
+def _ledger_plan(ledger: style_ledger.Ledger, payload: object, *arguments: str) -> dict[str, object]:
+    revision = ledger.selection_revision()
+    reply = _proposal_request(payload, *arguments)
+    expected = "absent" if revision is None else {"revision": revision}
+    if reply.get("ledger_revision") != expected or ledger.selection_revision() != revision:
+        raise style_ledger.ChangedBeforeLock("the ledger changed while Rust planned proposals")
+    return reply
 
 
 def proposal_command(*arguments: str) -> None:
@@ -875,6 +896,47 @@ def file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, *,
         return _file_proposals(ledger, proposals, parent, times)
 
 
+def _filing_keys(findings: tuple[style_ledger.HeldFinding, ...], waiting: set[str],
+                 definitions: Mapping[str, rules.Rule], directories: tuple[str, ...]) -> dict[str, DecisionKey]:
+    keys: dict[str, DecisionKey] = {}
+    if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
+        for finding in findings:
+            if finding.finding_id in waiting:
+                continue
+            if style_ledger.rule_changed_since_judged(finding, definitions):
+                print(f"skipped {finding.finding_id}: rule changed since judged")
+            else:
+                keys[finding.finding_id] = decision_key(finding, directories)
+        return keys
+    rows: list[dict[str, str]] = []
+    for finding in findings:
+        definition = definitions.get(style_ledger.base_rule(finding.rule))
+        rows.append({"id": finding.finding_id, "path": finding.path, "rule": finding.rule,
+                     "blob": finding.rule_blob, "current_identity": definition.judgment_identity if definition else "",
+                     "judged_identity": rules.historical_judgment_identity(finding.rule_blob, definition)
+                     if definition and finding.finding_id not in waiting else ""})
+    plan = _proposal_request({"operation": "filing", "directories": directories,
+                              "waiting": sorted(waiting), "findings": rows}, "ticket-work")
+    if plan.keys() != {finding.finding_id for finding in findings}:
+        raise style_ledger.LedgerError("filing plan differs from the requested findings")
+    for finding in findings:
+        identity = finding.finding_id
+        try:
+            choice = json_object(plan[identity])
+            match choice["status"]:
+                case "open_ticket" if identity in waiting:
+                    continue
+                case "changed_rule":
+                    print(f"skipped {identity}: rule changed since judged")
+                case "batch" if identity not in waiting:
+                    keys[identity] = DecisionKey(json_text(choice["rule"]), json_text(choice["member"]), json_text(choice["blob"]))
+                case _:
+                    raise style_ledger.LedgerError(f"{identity}: invalid filing plan")
+        except (KeyError, style_reader.ReaderError) as error:
+            raise style_ledger.LedgerError(f"{identity}: incomplete filing plan: {error}") from error
+    return keys
+
+
 def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, times: FilingTimes) -> FilingResult:
     from scripts.style.add_style import StandingStyleProduction
 
@@ -895,14 +957,10 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, t
         print(f"held for open ticket {ticket}: {count} findings")
     waiting_ids = {finding.finding_id for finding in waiting}
     batches: dict[DecisionKey, list[style_ledger.HeldFinding]] = defaultdict(list)
-    candidates: list[tuple[style_ledger.HeldFinding, rules.Family | None]] = []
-    for finding in ledger.held_findings(style_ledger.HeldFindingsInState("unfiled")):
-        if finding.finding_id in waiting_ids:
-            continue
-        if style_ledger.rule_changed_since_judged(finding, writer.definitions):
-            print(f"skipped {finding.finding_id}: rule changed since judged")
-        else:
-            candidates.append((finding, writer.definitions[finding.rule.removesuffix("#uncovered")].family))
+    unfiled = ledger.held_findings(style_ledger.HeldFindingsInState("unfiled"))
+    keys = _filing_keys(unfiled, waiting_ids, writer.definitions, directories)
+    candidates = [(finding, writer.definitions[key.rule].family) for finding in unfiled
+                  if (key := keys.get(finding.finding_id)) is not None]
     # The units and cells are read only when a finding of a family ranked below another can wait.
     scopes: Mapping[rules.Family, PilotScope] = {}
     work = RankedWork({})
@@ -927,7 +985,7 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, t
             if not judged_at_current_file(ledger, finding, tip):
                 print(f"waiting {finding.finding_id}: {finding.path} changed since it was judged")
                 continue
-        batches[decision_key(finding, directories)].append(finding)
+        batches[keys[finding.finding_id]].append(finding)
     for line in sorted(waits):
         print(line)
     written: list[Path] = []
@@ -1021,6 +1079,17 @@ class MovedSites:
         there and with it at tip. A finding with no judged commit, or whose text is still in its file, or went to no
         file or to several, is left out.
         """
+        if findings and style_config.ticket_source() is style_config.ReaderSource.RUST:
+            ids = [finding.finding_id for finding in findings]
+            reply = _ledger_plan(self.ledger, {"operation": "destinations", "repo": str(self.ledger.repo),
+                                 "ledger": str(self.ledger.database), "tip": self.tip, "ids": ids}, "ticket-work")
+            try:
+                moves = json_object(reply.get("moved"))
+                if not moves.keys() <= set(ids):
+                    raise style_ledger.LedgerError("destination plan includes unknown findings")
+                return {identity: json_text(path) for identity, path in moves.items()}
+            except style_reader.ReaderError as error:
+                raise style_ledger.LedgerError(f"invalid destination plan: {error}") from error
         moved: dict[str, str] = {}
         for finding in findings:
             text = finding.text.strip()

@@ -36,7 +36,7 @@ from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
 from scripts.style import style_finding, style_ledger, style_next_adapter
-from scripts.style import style_proposals
+from scripts.style import style_proposals, style_reader
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
 from scripts.style.ledger_test_support import assert_finding_proof_source, write_style_units
@@ -134,6 +134,31 @@ def measure_stored_filing(root: Path) -> int:
 
 @final
 class StyleProposalsTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_destinations_and_filing_match_on_the_same_tip(self) -> None:
+        with self.ledger() as ledger:
+            moved, _, tip = self.moved_parent(ledger)
+            ready = self.hold(ledger, record=False)
+            follow = style_proposals.FollowRun(style_ledger.DeclarationReading(tip, ()), (), ())
+            def read(source: style_config.ReaderSource) -> tuple[dict[str, str], tuple[Path, ...]]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      mock.patch.object(style_proposals, "run_follow", return_value=follow),
+                      mock.patch.object(style_proposals, "run_withdrawal", return_value=()),
+                      mock.patch.object(style_proposals, "file_decision", side_effect=record)):
+                    return style_proposals.MovedSites(ledger, tip).destinations((moved,)), self.file(ledger)
+
+            def record(writer: style_proposals.DecisionWriter, key: style_proposals.DecisionKey,
+                       items: tuple[style_ledger.HeldFinding, ...]) -> style_proposals.DecisionFiling:
+                self.assertEqual(items, (ready,))
+                return style_proposals.DecisionFiling(writer.proposals / style_proposals.batch_name(key),
+                                                      style_proposals.JoinOpenDecision())
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(expected[0], {moved.finding_id: "alpha/src/b.rs"})
+            self.assertEqual(len(expected[1]), 1)
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_filing_sites_match_on_one_snapshot(self) -> None:
         with self.ledger() as ledger:
