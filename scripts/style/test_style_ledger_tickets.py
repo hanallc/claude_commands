@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
-from scripts.style.ledger_test_support import MOVED_FILE, PARENT, PARENT_FILE
+from scripts.style.ledger_test_support import MOVED_FILE, PARENT, PARENT_FILE, TWIN, TWIN_FILE
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
@@ -263,20 +263,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("build-change",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    def test_ticket_writer_move_and_remove(self) -> None:
+    def test_ticket_writer_move(self) -> None:
         ledger = self.ledger()
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
         _, (identity,) = self.judge_parent(ledger, ((2, "old: u32,"),))
-        moved = self.commit_tip(ledger, {PARENT_FILE: None, MOVED_FILE: PARENT})
-        removed = self.commit_tip(ledger, {MOVED_FILE: None})
+        _ = self.commit_tip(ledger, {PARENT_FILE: None, MOVED_FILE: PARENT})
 
         def exercise(copy: style_ledger.Ledger) -> None:
-            copy.set_tip(moved)
             self.assertIsInstance(self.follow_approved(copy, [identity])[0], style_ledger.DeclarationMoved)
-            copy.set_tip(removed)
-            self.assertIsInstance(self.follow_approved(copy, [identity])[0], style_ledger.DeclarationRemoved)
+            self.assertEqual(copy.named_held((identity,))[0].path, MOVED_FILE)
 
-        self.compare_ticket_writers(ledger, ("follow", "follow"), exercise)
+        self.compare_ticket_writers(ledger, ("follow",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_remove(self) -> None:
+        ledger = self.ledger()
+        _ = self.commit_tip(ledger, {PARENT_FILE: PARENT, TWIN_FILE: TWIN})
+        _, (identity,) = self.judge_parent(ledger, ((2, "old: u32,"),))
+        _ = self.commit_tip(ledger, {PARENT_FILE: None})
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self.assertIsInstance(self.follow_approved(copy, [identity])[0], style_ledger.DeclarationRemoved)
+            self.assertIsInstance(copy.named_held((identity,))[0].state, style_ledger.Withdrawn)
+
+        self.compare_ticket_writers(ledger, ("follow",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_site(self) -> None:
