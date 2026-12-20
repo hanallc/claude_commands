@@ -1,16 +1,20 @@
-"""Copy a Hana scene without screen sources, cameras, Output tools and Screen assemblies."""
+"""Remove cameras and the entire outermost assembly that owns each camera.
+
+Keep other Screens, even those without Capture or Output members.
+Disconnect Screen Capture and Output members before switching them off and clearing their devices and targets.
+Remove Screen Capture and Output tools outside Screens with their descendants and cables.
+"""
 
 from dataclasses import dataclass
 from pathlib import Path
 import re
 import sys
 
-UNSAFE = {
-    "hana_mimesis.screen_source",
-    "hana_mimesis.camera",
-    "hana.output",
-    "hana.assembly.screen",
-}
+SCREEN = "hana.assembly.screen"
+CAPTURE = "hana_mimesis.screen_source"
+OUTPUT = "hana.output"
+CAMERA = "hana_mimesis.camera"
+SWITCH = '"hana_catalyst::switch::SwitchSlider"'
 
 # Each endpoint uses the same tool and port fields.
 ENDPOINT = (
@@ -88,7 +92,8 @@ def blocks(lines: list[str], start: int, end: int, indent: str) -> list[tuple[in
     return out
 
 
-def strip_jacks(scene: str, removed: set[int]) -> JackListEdit:
+def strip_jacks(scene: str, removed: set[int], disconnected: set[int]) -> JackListEdit:
+    unavailable = removed | disconnected
     jack_list = JACK_LIST.search(scene)
     if jack_list is None:
         raise ValueError("no input_jacks list")
@@ -112,7 +117,10 @@ def strip_jacks(scene: str, removed: set[int]) -> JackListEdit:
         source_text = jack["source"] or jack["override_source"]
         normal_text = jack["normal"] or jack["retained_normal"]
         source_removed = source_text is not None and int(source_text) in removed
-        normal_removed = normal_text is not None and int(normal_text) in removed
+        normal_removed = normal_text is not None and int(normal_text) in unavailable
+        if dest in disconnected or (source_text is not None and int(source_text) in disconnected):
+            parts.extend((scene[jack.start():jack.start("state")], "Bare", scene[jack.end("state"):pos]))
+            continue
         if not source_removed and not normal_removed:
             parts.append(scene[jack.start():pos])
             continue
@@ -131,6 +139,46 @@ def strip_jacks(scene: str, removed: set[int]) -> JackListEdit:
     return JackListEdit(jack_list.end(), body_end, "".join(parts))
 
 
+@dataclass(frozen=True)
+class SceneTool:
+    first: int
+    last: int
+    definition: str
+
+
+def descendants(roots: set[int], children: dict[int, list[int]]) -> set[int]:
+    found = roots.copy()
+    pending = list(roots)
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
+def switch_off(lines: list[str], definition: str, number: int) -> list[str]:
+    """Replace the complete setting, including nested device or target fields."""
+    capture = definition == CAPTURE
+    field = "device" if capture else "target"
+    value = "Unselected" if capture else "(\n              intent: Unbound,\n            )"
+    switch = f"        {SWITCH}: Off,"
+    for i, line in enumerate(lines):
+        if line.startswith(f"        {SWITCH}:"):
+            lines[i] = switch
+            break
+    else:
+        lines.insert(-2, switch)
+    for i, line in enumerate(lines):
+        if line.startswith(f"            {field}:"):
+            end = i + 1
+            while lines[end].startswith(("              ", "            )")):
+                end += 1
+            lines[i:end] = [f"            {field}: {value},"]
+            return lines
+    raise ValueError(f"tool {number}: missing {field} field")
+
+
 def strip_scene(scene: str) -> tuple[str, int]:
     lines = scene.split("\n")
     ent_start = next((i for i, line in enumerate(lines) if line == "  entities: {"), None)
@@ -140,38 +188,48 @@ def strip_scene(scene: str) -> tuple[str, int]:
     if ent_end is None:
         raise ValueError(f"line {ent_start + 1}: entities map has no closing brace")
     ents = blocks(lines, ent_start + 1, ent_end, "    ")
-    info: list[tuple[int, int, int | None, str | None, int | None]] = []
+    tools: dict[int, SceneTool] = {}
+    children: dict[int, list[int]] = {}
+    owners: dict[int, int] = {}
     for a, b in ents:
         text = "\n".join(lines[a : b + 1])
-        tid = re.search(r"Tool<[^>]*(?:<[^>]*>)?[^>]*>\": \(\n\s*id: \((\d+)\)", text)
+        tid = re.search(r'Tool<[^>]*(?:<[^>]*>)?[^>]*>": \(\n\s*id: \((\d+)\)', text)
+        if not tid:
+            continue
+        number = int(tid[1])
         dfn = re.search(r'definition: "([^"]*)"', text)
-        own = re.search(r"OwnedByAssembly\": \(\n\s*assembly: \((\d+)\)", text)
-        info.append(
-            (
-                a,
-                b,
-                int(tid.group(1)) if tid else None,
-                dfn.group(1) if dfn else None,
-                int(own.group(1)) if own else None,
-            )
-        )
-    removed = {t for _, _, t, d, _ in info if d in UNSAFE and t is not None}
-    changed = True
-    while changed:
-        changed = False
-        for _, _, t, _, o in info:
-            if o in removed and t is not None and t not in removed:
-                removed.add(t)
-                changed = True
-    drop_lines: set[int] = set()
-    for a, b, t, d, _ in info:
-        if t in removed:
-            drop_lines.update(range(a, b + 1))
-            print(f"drop tool {t} {d}")
-    jacks = strip_jacks(scene, removed)
+        tools[number] = SceneTool(a, b, dfn[1] if dfn else "")
+        if owner := re.search(r'OwnedByAssembly": \(\n\s*assembly: \((\d+)\)', text):
+            owners[number] = int(owner[1])
+            children.setdefault(owners[number], []).append(number)
+    screens = descendants({n for n, tool in tools.items() if tool.definition == SCREEN}, children)
+    devices = {n for n, tool in tools.items() if tool.definition in (CAPTURE, OUTPUT)}
+    # A camera invalidates every enclosing assembly, including its other branches.
+    camera_family = {n for n, tool in tools.items() if tool.definition == CAMERA}
+    pending = list(camera_family)
+    while pending:
+        number = pending.pop()
+        if number in owners and (parent := owners[number]) in tools and parent not in camera_family:
+            camera_family.add(parent)
+            pending.append(parent)
+    removed = descendants(camera_family | (devices - screens), children)
+    disconnected = (devices & screens) - removed
+    # A cable on the on port overrides the saved slider.
+    jacks = strip_jacks(scene, removed, disconnected)
     entity_start = sum(len(line) + 1 for line in lines[:ent_start + 1])
     entity_end = entity_start + sum(len(line) + 1 for line in lines[ent_start + 1:ent_end])
-    entities = "".join(f"{lines[i]}\n" for i in range(ent_start + 1, ent_end) if i not in drop_lines)
+    kept: list[str] = []
+    cursor = ent_start + 1
+    for number, tool in tools.items():
+        if number in removed or number in disconnected:
+            kept.extend(lines[cursor:tool.first])
+            cursor = tool.last + 1
+            if number in removed:
+                print(f"drop tool {number} {tool.definition}")
+            else:
+                kept.extend(switch_off(lines[tool.first:cursor], tool.definition, number))
+    kept.extend(lines[cursor:ent_end])
+    entities = "".join(f"{line}\n" for line in kept)
     parts: list[str] = []
     pos = 0
     for start, end, replacement in sorted((
