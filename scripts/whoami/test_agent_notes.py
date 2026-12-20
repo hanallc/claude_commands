@@ -33,7 +33,6 @@ from scripts.whoami import note_file
 from scripts.whoami import session_table
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
-from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
 from scripts.whoami import github_unlock
 from scripts.whoami import quota_alert
@@ -142,7 +141,6 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(agent_notes, "alert", side_effect=AssertionError("alert")),
               patch.object(agent_notes, "refresh", side_effect=AssertionError("alert refresh")),
               patch.object(five_hour, "watch", side_effect=AssertionError("five hour alert")),
-              patch.object(codex_pacer, "tick", side_effect=AssertionError("pacer")),
               patch.object(refusal_watch, "run", side_effect=AssertionError("routing"))):
             _ = agent_notes.main()
         publish.assert_called_once_with()
@@ -729,7 +727,6 @@ class AgentNotesTests(unittest.TestCase):
             with patch.object(sys, "argv", ["agent_notes.py", "refresh"]), \
                  patch.object(agent_notes, "refresh", return_value=[]), \
                  patch.object(agent_notes, "current_session", return_value=None), \
-                 patch.object(codex_pacer, "tick"), patch.object(agent_notes, "mark_tier"), \
                  redirect_stdout(io.StringIO()):
                 agent_notes.main()
         self.assertEqual(collect.call_count, 2)
@@ -745,7 +742,6 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(five_hour, "watch", return_value=[]),
               patch.object(sys, "argv", ["agent_notes.py"]),
               patch.object(agent_notes, "alert", return_value=[]),
-              patch.object(codex_pacer, "tick"), patch.object(agent_notes, "mark_tier"),
               patch.object(refusal_watch, "run", side_effect=refuse), redirect_stdout(io.StringIO())):
             agent_notes.main()
             self.assertEqual(collect.call_count, 1)
@@ -776,7 +772,6 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(five_hour, "watch", return_value=[]),
               patch.object(sys, "argv", ["agent_notes.py"]),
               patch.object(agent_notes, "alert", return_value=[]),
-              patch.object(codex_pacer, "tick"), patch.object(agent_notes, "mark_tier"),
               patch.object(refusal_watch, "run", side_effect=refuse),
               patch.object(usage_store, "save") as save, redirect_stdout(io.StringIO())):
             agent_notes.main()
@@ -1079,19 +1074,6 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual([(reading["account"], reading.get("remaining")) for reading in result.readings], [("codex2", 60)])
         self.assertFalse((self.root / "readings.jsonl").exists())
 
-    def test_mark_tier_clears_the_former_worker_after_the_role_moves(self) -> None:
-        """F002: a worker account swap must not leave the former account marked fast."""
-        former = self.note("codex1.md", "former@example.invalid", "role: []\ntier: fast\n")
-        selected = self.note("codex2.md", "worker@example.invalid", "role:\n  - worker\ntier: null\n")
-        with patch.object(codex_pacer, "registry_tier", return_value="default"), \
-             patch.object(os, "replace", wraps=os.replace) as replace:
-            agent_notes.mark_tier(cast(codex_pacer.Plan, cast(object, {"tier": "default"})))
-        former_after, selected_after = read_note(former.path), read_note(selected.path)
-        assert isinstance(former_after, Note) and isinstance(selected_after, Note)
-        self.assertEqual(former_after.get("tier"), "null")
-        self.assertEqual(selected_after.get("tier"), "regular")
-        self.assertEqual([event.args[1] for event in replace.call_args_list], [former.path, selected.path])
-
     def test_notes_pass_shares_process_scan_without_changing_outputs_or_decisions(self) -> None:
         from scripts.accounts import unit_watchdog
         from scripts.herdr import pane_reader, herdr
@@ -1124,8 +1106,6 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(five_hour, "watch", return_value=[]),
               patch.object(session_table, "live_sessions", side_effect=sessions),
               patch.object(agent_notes, "alert", side_effect=alerted),
-              patch.object(codex_pacer, "tick", return_value={"tier": "default"}) as paced,
-              patch.object(agent_notes, "mark_tier") as marked,
               patch.object(refusal_watch, "run", side_effect=watched),
               patch.object(unit_watchdog, "run", return_value=["fixture watchdog decision"]) as watchdog):
             # Seed the stored reading, then compare the same reused pass with and without a scope.
@@ -1148,11 +1128,9 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(note.path.read_bytes(), before_note)
         self.assertEqual((self.root / "readings.jsonl").read_bytes(), before_readings)
         self.assertEqual(reports.call_count, 1)
-        self.assertEqual(paced.call_count, 2)
-        self.assertEqual(marked.call_args_list, [call({"tier": "default"})] * 2)
         self.assertEqual(watchdog.call_count, 2)
 
-    def test_argument_free_notes_update_runs_watcher_after_notes_alert_and_pacer(self) -> None:
+    def test_argument_free_notes_update_runs_watcher_after_notes_and_alert(self) -> None:
         events: list[str] = []
         update = agent_notes.update_alert_pass
         def updated(selection: agent_accounts.ClaudeAccountsInUse, home: Path, *, force_usage: bool = False) -> agent_notes.UpdatedAgentNotes:
@@ -1161,8 +1139,6 @@ class AgentNotesTests(unittest.TestCase):
         def alerted(*_args: object, **_kwargs: object) -> list[str]:
             events.append("alert")
             return []
-        def paced(*_args: object, **_kwargs: object) -> None:
-            events.append("pacer")
         def watched(*_args: object, **_kwargs: object) -> list[str]:
             events.append("watcher")
             return ["fixture watcher decision"]
@@ -1171,11 +1147,9 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(five_hour, "watch", return_value=[]),
               patch.object(agent_notes, "update_alert_pass", side_effect=updated),
               patch.object(agent_notes, "alert", side_effect=alerted),
-              patch.object(codex_pacer, "tick", side_effect=paced),
-              patch.object(agent_notes, "mark_tier"),
               patch.object(refusal_watch, "run", side_effect=watched), redirect_stdout(io.StringIO()) as output):
             agent_notes.main()
-        self.assertEqual(events, ["notes", "alert", "pacer", "watcher"])
+        self.assertEqual(events, ["notes", "alert", "watcher"])
         self.assertIn("fixture watcher decision", output.getvalue())
 
     def test_watcher_failure_prints_one_stderr_line_without_failing_notes_update(self) -> None:
@@ -1183,7 +1157,6 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(agent_notes, "live_reports", return_value=[]),
               patch.object(five_hour, "watch", return_value=[]),
               patch.object(agent_notes, "alert", return_value=[]),
-              patch.object(codex_pacer, "tick"), patch.object(agent_notes, "mark_tier"),
               patch.object(refusal_watch, "run", side_effect=OSError("watch fixture unavailable")),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error):
             agent_notes.main()
@@ -1196,7 +1169,6 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(five_hour, "watch", return_value=[]),
               patch.object(agent_notes, "refresh", return_value=[]),
               patch.object(agent_notes, "current_session", return_value=None),
-              patch.object(codex_pacer, "tick"), patch.object(agent_notes, "mark_tier"),
               patch.object(refusal_watch, "run") as watcher, redirect_stdout(io.StringIO())):
             agent_notes.main()
         watcher.assert_not_called()
@@ -1848,7 +1820,6 @@ class AgentNotesTests(unittest.TestCase):
             patch.object(agent_notes, "live_reports", return_value=reports) as collect,
             patch.object(five_hour, "watch", return_value=[]),
             patch.object(agent_notes, "alert", return_value=[]) as alert,
-            patch.object(codex_pacer, "tick", side_effect=ValueError("fixture")),
             patch.object(sys, "argv", ["agent_notes.py"]),
             redirect_stdout(io.StringIO()),
         ):
@@ -2309,14 +2280,11 @@ class ResetTimeTests(unittest.TestCase):
         self.assertFalse(agent_notes.still_ahead("2000-01-01T00:00:00-07:00"))
         self.assertTrue(note_file.ahead("2099-01-01T00:00:00+09:00", now=self.now))
         self.assertFalse(note_file.ahead("2000-01-01T00:00:00+09:00", now=self.now))
-        self.assertEqual(codex_pacer.parse_local("2026-10-13T03:00:00-07:00"),
-                         note_file.KnownReset(datetime(2026, 10, 13, 10, tzinfo=timezone.utc).astimezone().replace(tzinfo=None)))
 
     def test_a_reset_written_before_the_offset_is_read_in_the_machines_zone(self) -> None:
         self.assertEqual(note_file.reset_time("2026-10-13T03:00:00"), note_file.KnownReset(datetime(2026, 10, 13, 3).astimezone()))
         self.assertTrue(agent_notes.still_ahead("2099-01-01T00:00:00"))
         self.assertFalse(note_file.ahead("2000-01-01T00:00:00", now=self.now))
-        self.assertEqual(codex_pacer.parse_local("2026-10-13T03:00:00"), note_file.KnownReset(datetime(2026, 10, 13, 3)))
 
     def test_an_absent_or_unreadable_reset_names_the_reason(self) -> None:
         for value in (None, "", "null", "soon"):

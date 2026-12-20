@@ -23,7 +23,6 @@ MODELS_CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODEX_CONFIG_FILE="${CODEX_CONFIG_FILE:-$HOME/.codex/config.toml}"
 CODEX_MODELS_CACHE_FILE="${CODEX_MODELS_CACHE_FILE:-$HOME/.codex/models_cache.json}"
 CODEX_CATALOG_SYNC_STATE_FILE="${CODEX_CATALOG_SYNC_STATE_FILE:-$HOME/.local/state/codex-agent-catalog-sync/last_success}"
-CODEX_PACER_TIER_FILE="${CODEX_PACER_TIER_FILE:-$HOME/.local/state/codex-pacer/tier}"
 
 _agents_program() {
     "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/agent_program.py" "$1"
@@ -805,33 +804,16 @@ _agents_resolve_service_tier_from_table() {
     local task="$1" family="$2" function tier
 
     AGENT_SERVICE_TIER=""
-    AGENT_SERVICE_TIER_PACED=""
     [[ "$family" == "codex" ]] || return 0
     function="${task%%.*}"
     tier="$(_agents_stored_service_tier "$function" "${task#*.}" "${3:-}")" || return 1
     case "$tier" in
         ''|fast|flex|default) AGENT_SERVICE_TIER="$tier" ;;
-        pace)
-            AGENT_SERVICE_TIER="$(_agents_pace_tier)"
-            AGENT_SERVICE_TIER_PACED="yes"
-            ;;
         *)
             echo "ERROR: [$task] service tier '$tier' is invalid." >&2
-            echo "       Allowed values: fast, flex, default, pace" >&2
+            echo "       Allowed values: fast, flex, default" >&2
             return 1
             ;;
-    esac
-}
-
-# The pacer's current decision, fast or default; default when it is stale or absent.
-_agents_pace_tier() {
-    local tier=""
-    if [[ -n "$(find "$CODEX_PACER_TIER_FILE" -mmin -10 2>/dev/null)" ]]; then
-        read -r tier < "$CODEX_PACER_TIER_FILE" || true
-    fi
-    case "$tier" in
-        fast) printf 'fast' ;;
-        *) printf 'default' ;;
     esac
 }
 
@@ -864,14 +846,12 @@ _agents_turn_service_tier_from_table() {
 }
 
 # A row's tier as /default_models shows it: `-` for claude, which never takes one; the
-# registry tier for codex, `pace(<its current decision>)`, or
+# registry tier for Codex, or
 # `inherit(<config.toml tier>)` when there is none.
 _agents_tier_display() {
     local family="$1" tier="$2"
     if [[ "$family" != "codex" ]]; then
         printf '%s' '-'
-    elif [[ "$tier" == "pace" ]]; then
-        printf 'pace(%s)' "$(_agents_pace_tier)"
     elif [[ -n "$tier" ]]; then
         printf '%s' "$tier"
     else
@@ -889,7 +869,6 @@ _agents_print_resolved_from_table() {
     if _models_registry_has_key "$AGENT_FAMILY.families" "$AGENT_WORD"; then
         word_field=" word=$AGENT_WORD"
     fi
-    [[ -n "${AGENT_SERVICE_TIER_PACED:-}" ]] && tier="pace"
     printf 'task=%s family=%s agent=%s effort=%s%s tier=%s%s\n' \
         "$1" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "${active:+ active=$active}" \
         "$(_agents_tier_display "$AGENT_FAMILY" "$tier")" "$word_field"
@@ -1167,7 +1146,7 @@ _agents_set_service_tier() {
     local tier="$1" scope="${2:-}" value="" action=set tasks="" task role_edits candidate
     local -a cli_changes=()
     case "$tier" in
-        fast|flex|default|pace) value="$tier" ;;
+        fast|flex|default) value="$tier" ;;
         inherit) action=inherit ;;
         *)
             printf "ERROR: '%s' is not a Codex service tier.

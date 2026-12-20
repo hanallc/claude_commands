@@ -352,7 +352,7 @@ This step runs at most once in each `parts.refusals.interval_seconds`, the caden
 It reads a completion plan that the natedev refusal pass writes, and it completes only the groups in that plan.
 It does nothing when the plan is unreadable or older than three refusal intervals.
 It never changes a group selection.
-The refresher writes no notes, sends no quota alerts, and runs neither the Codex pacer nor refusal moves.
+The refresher writes no notes, sends no quota alerts, and runs no refusal moves.
 Natedev owns those actions.
 Install the scripts before activating `modules/darwin/account-usage.nix`.
 
@@ -364,11 +364,11 @@ unavailable until a logged-in desktop refresh can read it.
 A readable credential entry without a token requires a session or manual login.
 
 Natedev's `agent-notes` job runs `scripts/maintenance/agent_notes_job.py`.
-Notes, quota warnings, the Codex pacer, refusal moves, crash recovery, phase-note
+Notes, quota warnings, refusal moves, crash recovery, phase-note
 pruning, login renewal reminders and the vault commit each run in a separate process.
 The job reads each interval and time limit from `config/agent_notes.conf` on every run.
 The other parts continue when one part runs slowly or fails.
-Quota warnings and the pacer read after the notes part exits.
+The quota check reads the notes after the notes process exits.
 The vault commit runs after the writers exit.
 A rerun skips completed parts until their next interval and retries failed parts.
 A failed or timed-out part fails the job.
