@@ -6192,6 +6192,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
         question = self.review_fixture(changes=1).question()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
@@ -6204,7 +6205,7 @@ addEventListener('DOMContentLoaded', async () => {
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True, "expression": r"""
 (async () => {
  const until = async (test, message) => {
-  for (let count = 0; count < 300; count++) {
+  for (const end = performance.now() + __GUARD_MS__; performance.now() < end;) {
    const value = test();
    if (value) return value;
    await new Promise(resolve => requestAnimationFrame(resolve));
@@ -6239,58 +6240,36 @@ addEventListener('DOMContentLoaded', async () => {
  producer().click();
  dialog.querySelector('[name="kind"][value="scheduled"]').click();
  const words = dialog.querySelector('[name="words"]');
- words.value = 'Check the Scheduled item. Start 2099-11-30T09:00Z.';
- words.dispatchEvent(new InputEvent('input', {bubbles:true}));
  const send = dialog.querySelector('[type="submit"]');
- if (send.disabled) throw new Error('The dialog disabled Scheduled Send.');
- const form = send.form;
- const finished = new Promise(resolve => {
-  const observer = new MutationObserver(() => {
-   if (form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
-  });
-  observer.observe(form, {attributes:true, attributeFilter:['aria-busy']});
- });
- send.click();
- await finished;
- const confirmation = dialog.querySelector('[data-saved-confirmation]');
- if (confirmation.hidden || !confirmation.textContent.includes('Saved List item 1.'))
-  throw new Error(dialog.querySelector('.new-item-error').textContent || confirmation.textContent);
- const receipt = confirmation.querySelector('a');
- const link = new URL(receipt.href);
- const place = new URL(link.searchParams.get('at.studio'), link);
- for (const host of [studio.ownerDocument, document]) {
-  // The confirmation lives in the frame. Shared receipt toasts live in the console.
-  const anchor = host === document ? host.body.appendChild(receipt.cloneNode(true)) : receipt;
-  let leavesConsole = false;
-  host.addEventListener('click', event => {
-   if (!event.defaultPrevented) { leavesConsole = true; event.preventDefault(); }
-  }, {once:true});
-  anchor.click();
-  if (anchor !== receipt) anchor.remove();
-  if (leavesConsole || !nav.isConnected || location.pathname !== '/console/')
-   throw new Error('The receipt leaves the console.');
-  if (place.pathname !== '/console/studio.html' ||
-      new URLSearchParams(place.hash.slice(1)).get('item') !== __ITEM__)
-   throw new Error('The receipt must open the saved Studio item.');
-  await until(() => {
-   const doc = frame('studio').contentDocument;
-   const row = doc?.querySelector('[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]');
-   return row && !row.hidden && row.querySelector('.list-toggle[aria-expanded="true"]') &&
-    row.querySelector('[data-detail]:not([hidden]) .list-panel');
-  }, 'The Studio frame did not show the saved item.');
-  if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
-      draft.value !== 'Keep this unsent Review draft.')
-   throw new Error('The receipt lost the Review draft.');
-  if (host === studio.ownerDocument) document.querySelector('[data-page="review"]').click();
+ function submit(text) {
+  words.value = text;
+  words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+  if (send.disabled) throw new Error('The dialog disabled Scheduled Send.');
+  send.click();
+  if (dialog.open) throw new Error('Send did not close the dialog.');
  }
- return link.pathname + link.search + link.hash;
+ const past = 'Check the Scheduled item. Start 2000-11-30T09:00Z.';
+ submit(past);
+ await until(() => dialog.open || document.querySelector('[data-send-undo]'), 'No response to the past start.');
+ if (!dialog.open || words.value !== past || dialog.querySelector('.new-item-error').textContent !== 'The start must be in the future.')
+  throw new Error('The past start needs an immediate refusal with the original words.');
+ submit('Check the Scheduled item. Start 2099-11-30T09:00Z.');
+ await until(() => document.querySelector('[data-send-undo] button'), 'The Undo button did not appear.');
+ const toast = await until(() => document.querySelector('[data-report-receipt]'), 'The receipt did not appear.');
+ if (dialog.open || toast.querySelector('button') || !toast.textContent.includes('List item 1.\nStarts: ') ||
+     !toast.textContent.includes('\nDoes not repeat')) throw new Error(toast.textContent);
+ if (toast.querySelector('a')) throw new Error('The Scheduled receipt must use plain text.');
+ await until(() => frame('studio').contentDocument?.querySelector(
+  '[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]'), 'Studio did not show the saved item.');
+ if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
+     draft.value !== 'Keep this unsent Review draft.')
+  throw new Error('The receipt lost the Review draft.');
 })();
 """.replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1")).replace(
-                "__QUESTION__", json.dumps(question))}, browser.session)
+                "__QUESTION__", json.dumps(question)).replace(
+                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000))}, browser.session)
             self.finish_new_item_posts()
         self.assertNotIn("exceptionDetails", result, result)
-        url = cast(str, cast(dict[str, object], result["result"])["value"])
-        self.assert_studio_receipt_opens_item(browser, url, f"{keeper.id}/L1")
         item, = the_list.records(keeper.id)
         self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
         self.assertIsNotNone(item.schedule)
@@ -6298,6 +6277,33 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(draft, review_submissions.NewItemDraft)
         filed = self.new_item_http(query=f"?request_id={draft.id.value}", headers={"X-New-Item-Route": "producer"})
         self.assertEqual((filed.status, json.loads(filed.body)), (200, {"filed": True}))
+
+    def test_scheduled_hold_checks_start_and_repeat_and_recovers_a_filed_draft(self) -> None:
+        _ = self.review_fixture()
+        keeper = self.configure_list_keeper()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
+                   "page_recipient": "producer", "recipient_id": keeper.id, "request_id": "s1-" + uuid4().hex}
+        headers = {send_hold.HOLD_HEADER: "1"}
+        for words in ("Check. Start 2000-01-01T12:00Z.", "Check. Start 2099-01-01T12:00Z. Repeat hourly."):
+            body = json.dumps({**request, "words": words}).encode()
+            direct = self.new_item_http(body, finished=True)
+            self.assertEqual(direct.status, 400, direct.body)
+            for path in (review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH):
+                status, _, fields = self.held_http("POST", path, body, headers=headers)
+                self.assertEqual((status, fields), (400, {"reason": json.loads(direct.body)["error"]}))
+        self.assertEqual(self.hold_states(), [])
+        body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
+        saved = self.new_item_http(body, finished=True)
+        self.assertEqual(saved.status, 200, saved.body)
+        with patch.object(the_list, "now", return_value=datetime(2100, 1, 1, tzinfo=timezone.utc)):
+            status, _, fields = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
+            self.assertEqual(status, 202, fields)
+            hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+            self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
+            status, _, replay = self.held_http("GET", hold)
+            self.assertEqual((status, replay), (200, json.loads(saved.body)))
+        self.assertEqual(len(the_list.records(keeper.id)), 1)
 
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()
@@ -6317,6 +6323,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             item = list_records.load(morty.id, saved["id"])
+            self.assertTrue(saved["receipt"].endswith(f" Producer: dwight. List item {item.number}."), saved["receipt"])
             self.assertEqual((item.producer, item.owner, item.unit), (producer.id, case.fixture.unit.id, case.fixture.unit.name))
             repeated = cast(dict[str, str], json.loads(self.new_item_http(body, finished=True).body))
             self.assertEqual(repeated["id"], saved["id"])

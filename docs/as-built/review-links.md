@@ -258,7 +258,14 @@ Select the owner in **To**.
 Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
 The dialog shows an example for the start and repeat.
 The dialog hides page details and attachment controls for Scheduled.
-The saved confirmation shows the List number, start, repeat, and any assignment notice warning.
+**Send** closes the dialog immediately.
+The server checks the start and repeat before the Undo time starts.
+An invalid schedule reopens the dialog with the original words and the reason.
+After the save, the toast shows the Scheduled receipt as plain text.
+The first line names the recipient, the producer when different, and the List item number.
+The receipt omits the source when it repeats the producer.
+The next two lines show the start and repeat.
+An assignment notice warning appears on the last line.
 If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
 A retry of a filed Scheduled draft returns the same List number.
 
@@ -1342,7 +1349,7 @@ The browser keeps the assignee choice in the submitted draft for recovery and Re
 The user can work on the page while the **Undo** toast shows.
 The toast fades during the Undo time for every send.
 If the reply includes a List number, the same toast shows the number and any owner and producer names.
-The receipt starts a new fade at full opacity.
+The receipt starts a new fade at full opacity. Each line adds three seconds to the fade.
 The server sends the notice even if it cannot read the receipt.
 **Undo** reopens the dialog with the same type, recipient, words, images and page capture.
 A failed send reopens the draft and shows the error.
@@ -3500,7 +3507,8 @@ Staff commands still read and write the native records.
 
 The Studio dialog and the New item command use `/console/studio/new-item`.
 The Studio also uses this route when its page is unavailable.
-When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
+Scheduled receipts show the List number as plain text.
+Other verified List receipts link to the item in Studio and keep the other console frames.
 New filings save the Studio card URL as evidence.
 The URL opens the matching item or the original card inside the console.
 Details uses the same URL form for saved Review links in Notes and other fields.
@@ -5010,7 +5018,7 @@ The following actions wait so the user can undo them.
 1. Review items hold all answers, Later, and Validate.
 2. The Studio holds Tell, Ask question, both Park choices, Unpark, Mark read, and Close.
 3. Mockups holds Approved, Send Feedback, and Ask question.
-4. The New item dialog waits on each console page.
+4. New item holds every type, including Scheduled, on each console page.
 5. The change browser holds each answer and the question Skip action.
 
 The browser marks the send with `X-Undo-Hold: 1` and sets `X-Undo-Request` to a new request ID.
@@ -5029,7 +5037,11 @@ A result read waits at most half of `page_request_timeout_seconds` (and at most 
 A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 Nothing is saved and nothing is sent before the time ends.
-When `undo_seconds` is zero, the server does not hold the send and handles it at once.
+When `undo_seconds` is zero, the server handles the send at once.
+New item shows the receipt after the save even when Undo is off.
+The receipt preserves line breaks and fades for three seconds per line.
+A successful Scheduled send keeps the dialog closed and refreshes the List.
+Only an attachment warning or a missing List row requires a click after a save.
 
 The toast says `Sent to <name>.` and shows an **Undo** button and a bar.
 If the page has no receiver name, the toast says "Sending."
