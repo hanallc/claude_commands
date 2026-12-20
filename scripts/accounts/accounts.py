@@ -3092,6 +3092,31 @@ def stop_group_move(group: ClaudeGroup) -> str:
     return "\n".join(lines)
 
 
+def codex_helper_home() -> Path:
+    """Use the test account for helpers that a test session starts."""
+    from scripts.production import development_roles, staff
+
+    session = staff.caller_identity()
+    if not session:
+        return agent_accounts.workers_home()
+    try:
+        caller = staff.by_current_session(session)
+    except staff.StaffAbsent:
+        caller = None
+    except staff.StaffUnreachable:
+        try:
+            caller = staff.local_by_current_session(session)
+        except staff.StaffAbsent:
+            caller = None
+    if caller is None or not development_roles.is_test_kind(caller.kind):
+        return agent_accounts.workers_home()
+    label = read_authoritative_role_map().test.account("codex").label
+    selected = agent_accounts.codex_account_home(label)
+    if not isinstance(selected, agent_accounts.CodexHomeHoldingLogin):
+        raise AccountsError(f"accounts: no signed-in home for the Codex test account {label}")
+    return selected.home
+
+
 def _workers_home() -> Path:
     """Convert an unreadable workers role into the account tool's error."""
     try:

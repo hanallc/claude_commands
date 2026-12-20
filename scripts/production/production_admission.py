@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Literal, cast
 
 from scripts.agents import remote
+from scripts.lib import git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder
 from scripts.lib.file_lock import exclusive
 from scripts.lib.git_exclude import ExcludeRefused, require_untracked_ignored
-from scripts.production import session_staff, staff
+from scripts.production import development_roles, session_staff, staff, unit_names
 from scripts.production.production_doc import (
-    LegacyProduction, Production, ProductionDocument, Refusal, read_new_production,
+    LegacyProduction, Production, ProductionDocument, Refusal, read_new_production, read_production,
 )
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.record_store import state_root
@@ -308,6 +309,42 @@ def require_document_receipt(identity: staff.StaffId) -> None:
     _ = _parse_receipt(cast(object, json.loads(_read_required_receipt(path))), path)
 
 
+def unit_git_dir(production: Production) -> Path:
+    try:
+        return git_files.at(production.checkout).git_dir
+    except git_files.NotACheckout:
+        return production.checkout / ".git"
+    except git_files.UnreadableGitFiles as error:
+        raise Refusal(f"invalid Git directory: {error}") from error
+
+
+def pilot_intent_locator(parent: staff.StaffId, unit: str) -> Path:
+    return staff.record_path().with_name("pilot-launch-intents") / parent / f"{unit}.json"
+
+
+def _preserve_pilot_intents(parent: staff.StaffRow) -> None:
+    """Keep older pilot intents reachable when the production document moves."""
+    if not development_roles.is_test_kind(parent.kind):
+        return
+    folder = unit_git_dir(read_production(parent)) / "add-unit-intents" / parent.id
+    try:
+        paths = list(folder.iterdir())
+    except FileNotFoundError:
+        return
+    for path in paths:
+        if path.suffix != ".json" or not unit_names.NAME.fullmatch(path.stem):
+            continue
+        try:
+            fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+        if "pilot_publication" not in fields:
+            continue
+        locator = pilot_intent_locator(parent.id, path.stem)
+        locator.parent.mkdir(parents=True, exist_ok=True)
+        _ = create_text_atomic(locator, str(path) + "\n")
+
+
 def prepare_document_rebind(row: staff.StaffRow, destination: DocumentBinding) -> None:
     """Record the change before moving the document.
 
@@ -332,6 +369,7 @@ def prepare_document_rebind(row: staff.StaffRow, destination: DocumentBinding) -
                 if canonical_document_path(source.path) != pending.source_path:
                     raise staff.StaffRefused(f"{source.path}: the source path changed during the move")
                 _require_regular_document(pending.source_path)
+                _preserve_pilot_intents(row)
             else:
                 _require_moved_file(pending)
             return
@@ -344,6 +382,7 @@ def prepare_document_rebind(row: staff.StaffRow, destination: DocumentBinding) -
             return
         if destination.path != source_path and os.path.lexists(destination.path):
             raise staff.StaffRefused(f"{destination.path}: the destination already exists")
+        _preserve_pilot_intents(row)
         pending = PendingDocumentRebind(source, source_path, destination)
         _write_receipt(path, saved, replace(receipt, pending=pending))
 
