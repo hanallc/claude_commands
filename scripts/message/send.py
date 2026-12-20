@@ -407,6 +407,7 @@ KeyedMessage = TypedDict(
         "kept_notice_at": NotRequired[float],
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
+        "result_director_accepted": NotRequired[bool],
     },
 )
 UnkeyedMessage = TypedDict(
@@ -448,6 +449,7 @@ UnkeyedMessage = TypedDict(
         "kept_notice_at": NotRequired[float],
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
+        "result_director_accepted": NotRequired[bool],
     },
 )
 
@@ -1699,7 +1701,9 @@ def _queued_message(value: object) -> QueuedMessage | None:
     order = values.get("send_order")
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
-    if any(field in values and not isinstance(values[field], bool) for field in ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender", "result_escalated")):
+    flags = ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender",
+             "result_escalated", "result_director_accepted")
+    if any(field in values and not isinstance(values[field], bool) for field in flags):
         return None
     if "sender_native_id" in values:
         try:
@@ -11142,7 +11146,8 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             if entry["reason"] != RUN_RESULT or _saved_mailbox_key(entry) != owner:
                 continue
             linked = entry.get("result_pass")
-            if linked and (linked == closed or instance and linked != instance) and not active_kept(entry):
+            if (linked and entry.get("result_director_accepted") and not active_kept(entry)
+                    and (linked == closed or instance and linked != instance)):
                 if receipt := entry.get("kept_receipt"):
                     receipts.append(receipt)
                 if "kept_id" in entry:
@@ -11927,6 +11932,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     _ = row.message.pop("kept_after_busy", None)
                     if worker_result:
                         row.message["kept_receipt"] = receipt
+                        if event == "handoff":
+                            row.message["result_director_accepted"] = True
                     else:
                         _ = row.message.pop("kept_receipt", None)
                     _ = row.message.pop("kept_notice_at", None)

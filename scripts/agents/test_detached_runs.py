@@ -4065,7 +4065,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertCountEqual([item.args[0] for item in read.call_args_list], queues)
 
     def test_pass_end_releases_parked_results_for_pruning(self) -> None:
-        for action in ("complete", "cancel", "replace"):
+        for action in ("complete", "cancel", "replace", "failed", "resume"):
             with self.subTest(action=action):
                 row = self.fixture.worker(action, family="codex")
                 dispatch, _ = self.begin_pane_pass(row)
@@ -4077,12 +4077,34 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 queue = send.queue_path(send.staff_queue_key(row.id))
                 entry, = send.read_queue(queue)
                 deadline = datetime.fromtimestamp(entry.get("kept_notice_at", 0), timezone.utc)
-                with patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()):
+                handoff = send.DirectorHandoff.RETRY if action == "failed" else send.DirectorHandoff.ACCEPTED
+                with (patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()),
+                      patch.object(send, "hand_off_kept", return_value=handoff), patch.object(send, "keep_for_reader")):
                     send.release_kept(row.id, {})
                 parked, = send.read_queue(queue)
                 self.assertFalse(send.active_kept(parked))
                 self.assertNotIn(action, detached_runs.prune_finished(path.parent))
-                if action == "complete":
+                if action == "failed":
+                    progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
+                    self.assertEqual(send.read_queue(queue), [parked])
+                    self.assertNotIn(action, detached_runs.prune_finished(path.parent))
+                    continue
+                if action == "resume":
+                    def close_during_delivery(*_args: object) -> send.Result:
+                        progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
+                        active, = send.read_queue(queue)
+                        self.assertTrue(send.active_kept(active))
+                        return send.Result("retry", "The worker closed.")
+
+                    with patch.object(send, "send_worker_result", side_effect=close_during_delivery) as attempt:
+                        send.resume_run_results(row.id)
+                        attempt.assert_called_once()
+                    resumed, = send.read_queue(queue)
+                    limit = datetime.fromtimestamp(resumed.get("kept_notice_at", 0), timezone.utc)
+                    with patch.object(send, "now", return_value=limit), patch.object(send, "hand_off_kept") as second:
+                        send.release_kept(row.id, {})
+                        second.assert_not_called()
+                elif action == "complete":
                     progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
                 elif action == "cancel":
                     self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
