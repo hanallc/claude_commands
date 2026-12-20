@@ -1633,6 +1633,20 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             _ = copy.finding_sites((finding,), tip)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_reader_start_failure(self) -> None:
+        seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_config, "reader_protocol", return_value=1),
+              closing(style_ledger.Ledger(self.repo, seed.database)) as copy):
+            before = self.ledger_contents(copy)
+            with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "absent-reader"),
+                  copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed) as failure):
+                copy.check_ticket_pipeline("1002")
+            self.assertEqual(failure.exception.command[-1], "ticket-work")
+            self.assertEqual(failure.exception.status, -1)
+            self.assertEqual(self.ledger_contents(copy), before)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_missing_history(self) -> None:
         seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
         rule = seed.ticket_get("1001")["rules"][0]
