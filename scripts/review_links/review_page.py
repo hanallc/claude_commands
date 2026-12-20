@@ -4391,6 +4391,7 @@ function bindReviewForm(form,{zone,settings,send}){
   if(!editor.hidden) words.focus();
  });
  choices.forEach(choice=>choice.addEventListener('change',()=>{words.value=choice.value;update();words.focus();}));
+ later?.addEventListener('input',event=>{if(event.detail?.edited!==false) editedReviewLater.add(form);});
  [words,later,assignee].filter(Boolean).forEach(field=>{
   field.addEventListener('input',update);field.addEventListener('change',update);
  });
@@ -4407,12 +4408,14 @@ function bindReviewForm(form,{zone,settings,send}){
  if(later) bindDateTimePicker(form,{zone,settings,summaryPrefix:'Hides until '});
  return send;
 }
+// The Later picker writes its default time when it opens. Only a time that the user sets is part of a draft.
+const editedReviewLater=new WeakSet();
 function readReviewDraft(form){
  if(!form?.elements.feedback) return null;
  const choices=[...reviewFormScope(form).querySelectorAll('input[name=choice]')];
  const assignee=form.elements.assignee?.selectedOptions[0];
  const feedback=form.elements.feedback.value;
- return {feedback:blankReviewWords.test(feedback) ? '' : feedback,later:form.elements.later?.value ?? '',
+ return {feedback:blankReviewWords.test(feedback) ? '' : feedback,later:editedReviewLater.has(form) ? form.elements.later.value : '',
   assignee:assignee?.value ?? '',assigneeName:assignee?.dataset.assigneeName ?? assignee?.textContent ?? '',
   choice:choices.find(choice=>choice.checked)?.value || ''};
 }
@@ -4470,7 +4473,10 @@ function reviewDraftHeld(key){
 }
 function restoreReviewDraft(form,draft){
  if(form.elements.feedback.type==='textarea') form.elements.feedback.value=draft.feedback;
- if(form.elements.later) form.elements.later.value=draft.later;
+ if(form.elements.later){
+  form.elements.later.value=draft.later;
+  if(draft.later) editedReviewLater.add(form);
+ }
  const assignee=form.elements.assignee;
  if(assignee){
   if(draft.assignee && ![...assignee.options].some(option=>option.value===draft.assignee)){

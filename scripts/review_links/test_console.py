@@ -912,7 +912,7 @@ addEventListener('load',async()=>{
   dateWords.value='';
   dateWords.dispatchEvent(new Event('input',{bubbles:true}));
   laterField(dateFrame).value=laterDate;
-  laterField(dateFrame).dispatchEvent(new Event('change',{bubbles:true}));
+  laterField(dateFrame).dispatchEvent(new dateFrame.contentWindow.CustomEvent('input',{bubbles:true,detail:{edited:true}}));
   await followConsoleLink(0);
   if(!dateFrame.isConnected) await until(()=>dialogItem(2262),'The Console link did not load item 2262.');
   check(!dateFrame.isConnected,'L2306: The Console link replaces the Review card that holds only a date.');
