@@ -8876,7 +8876,8 @@ class Ledger:
     def _indexed_files_naming(self, domain: SearchDomain, commit: str, name: str,
                               pathspecs: tuple[str, ...]) -> tuple[str, ...]:
         """Share each search inventory and query word matches together."""
-        if self._reader_source == style_config.ReaderSource.RUST or self._ticket_writer is not None:
+        # The refill reader owns the stored word index. Ticket reads must preserve its rows.
+        if self._reader_source == style_config.ReaderSource.RUST:
             return self._rust_files_naming(domain, commit, name, pathspecs)
         results = self._finding_results()
         key = (commit, name, pathspecs)
