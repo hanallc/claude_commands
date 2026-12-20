@@ -2289,6 +2289,9 @@ class ListPageTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
+        owner = replace(OWNER, doc=staff.LiveDoc("natedev", self.root / "sdlc.md"))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
         self.file_answered_studio_question()
         members = staff.snapshot()
         exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/width.md", "initial",
@@ -2329,7 +2332,13 @@ class ListPageTests(ListPageFixture):
                                         owner=OWNER.id, members=members)
         _ = the_list.update(unready.keeper, f"L{unready.number}", {"related_to": (destination.number,)}, source="fixture")
         _ = the_list.add_tag(destination.keeper, "L3", list_records.Tag("layout"), source="fixture")
-        with self.studio_review_server() as origin:
+        task = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/margin", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which margin fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use 16 pixels.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(task.source_key) as source:
+            _ = the_list.file_exchanges(source, (task,), task.question, linked=the_list.NextNumber.AVAILABLE,
+                                        owner=OWNER.id, members=members)
+        with patch.object(change_page, "send_once", return_value=[]) as send, self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
@@ -2340,7 +2349,7 @@ class ListPageTests(ListPageFixture):
  toggle.click();await paint();
  check(!choices.hidden && toggle.getAttribute('aria-expanded')==='true','The button opens the menu.');
  check([...choices.querySelectorAll('[role=menuitem] b')].map(kind=>kind.textContent).join()===
-  'Bug,Enhancement,Investigation,Proposal,Efficiency','The menu lists the five kinds.');
+  'Bug,Enhancement,Investigation,Proposal,Efficiency,Task','The menu lists the six kinds.');
  check(choices.querySelector('p').textContent==='Item 1 keeps its number and your words.','The menu names the item.');
  toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await paint();
  check(choices.hidden && toggle.getAttribute('aria-expanded')==='false' && !recordDetails(item).hidden,
@@ -2366,6 +2375,7 @@ class ListPageTests(ListPageFixture):
   ['Closed',1,'[data-work-item-toggle]','investigation','investigation','Which width?',['investigation']],
   ['Needs me',2,'[data-work-item-toggle]','proposal','proposal','Which width fits?',['proposal']],
   ['Working',4,'[data-work-item-toggle]','bug','bug','Bug: Which layout fits?',[]],
+  ['Answered',6,'[data-work-item-toggle]','task','task','Which margin fits?',[]],
   ['Delivered',3,'[data-work-item-toggle]','efficiency','proposal','Which width fits?',['layout','efficiency']]
  ];
  for(const [view,number,selector,choice,type,title,tags] of cases){
@@ -2407,8 +2417,59 @@ class ListPageTests(ListPageFixture):
    check(visible && corners.every(([x,y])=>option.contains(document.elementFromPoint(x,y))),
     view+' shows '+option.querySelector('b').textContent+' in full.');
   }
+  let repeatTask;
+  if(choice==='task'){
+   const panel=button.nextElementSibling;
+   panel.querySelector('[data-task-choice]').click();
+   const change=panel.querySelector('[data-route-change]');
+   const who=()=>panel.querySelector('[data-route-assignee]').textContent;
+   check(who()==='sdlc' && panel.querySelector('[data-route-assigned]').textContent==='does it' &&
+    current().dataset.itemType==='question','Task starts with the question owner and keeps the question.');
+   change.click();
+   document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+   check(panel.matches(':popover-open') && document.activeElement===change && panel.querySelector('[data-assignees]').hidden,
+    'Escape closes only the assignee choices.');
+   change.click();
+   panel.querySelector('[data-other-assignees]').click();
+   [...panel.querySelectorAll('[data-assignee-personnel] button')].find(chip=>chip.textContent==='dwight').click();
+   check(who()==='dwight','Change selects the Task assignee.');
+   const send=panel.querySelector('[value="work-item-task"]');
+   const fetch=window.fetch;
+   let refuse;
+   window.fetch=(path,options)=>options?.body?.get?.('action')==='work-item-task'
+    ? new Promise(resolve=>{refuse=()=>resolve(new Response(JSON.stringify({reason:'Disk full.'}),{status:400}));})
+    : fetch(path,options);
+   send.click();
+   check(!panel.matches(':popover-open') && current().dataset.state==='Working' &&
+    current().querySelector('[data-label="Item"] [data-item-type]').dataset.itemType==='task',
+    'The row shows the Task before the reply.');
+   window.fetch=fetch;
+   refuse();
+   await until(()=>current().getClientRects().length && current().textContent.includes('Disk full.'));
+   check(current().dataset.itemType==='question' && current().dataset.state==='Answered' &&
+    current().querySelector('[data-label="Item"] [data-item-type]').dataset.itemType==='question',
+    'The question returns after the failed save.');
+   button.click();
+   panel.querySelector('[data-task-choice]').click();
+   check(who()==='dwight','The retry keeps the assignee.');
+   window.fetch=(path,options)=>{
+    if(options?.body?.get?.('action')==='work-item-task'){
+     window.fetch=fetch;
+     const body=new URLSearchParams(options.body);
+     repeatTask=()=>fetch(path,{method:'POST',body});
+    }
+    return fetch(path,options);
+   };
+  }
   button.nextElementSibling.querySelector('[value="work-item-'+choice+'"]').click();
   await until(()=>current()?.dataset.state==='Working' && current().dataset.itemType===type);
+  if(choice==='task'){
+   check(current().querySelector('[data-label="Owner"]').textContent==='dwight','The row shows the assignee.');
+   check(current().querySelector('[data-label="Producer"]').textContent==='morty','The row keeps its producer.');
+   const repeated=await repeatTask();
+   check(repeated.status===400 && (await repeated.json()).reason==='Only a question item can become a work item.',
+    'The same request cannot convert the Task again.');
+  }
   const rowTitle=current().querySelector('[data-label="Item"]');
   check(rowTitle.querySelector('[data-item-type]')?.dataset.itemType===type,view+' shows the new type icon.');
   check(rowTitle.querySelector('strong').textContent===title,view+' shows the new title.');
@@ -2419,16 +2480,25 @@ class ListPageTests(ListPageFixture):
   check(saved && (!linked || dialog.open),view+' keeps the saved detail available.');
  }
 """)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], (DWIGHT.id,))
+        self.assertEqual(send.call_args.args[2], new_item_dialog.append_feedback(
+            "New Task List item 6. You are the assignee.", "Which margin fits?\n\nUse 16 pixels."))
         for identity, kind, title, tags in (
             ("L1", list_records.ItemType.INVESTIGATION, "Which width?", {"investigation"}),
             ("L2", list_records.ItemType.PROPOSAL, "Which width fits?", {"proposal"}),
             ("L3", list_records.ItemType.PROPOSAL, "Which width fits?", {"layout", "efficiency"}),
             ("L4", list_records.ItemType.BUG, "Bug: Which layout fits?", set[str]()),
+            ("L6", list_records.ItemType.TASK, "Which margin fits?", set[str]()),
         ):
             with self.subTest(item=identity):
                 saved = list_records.load(MORTY.id, identity)
                 self.assertIs(saved.state, list_records.ItemState.WORKING)
                 self.assertIs(saved.item_type, kind)
+                if kind is list_records.ItemType.TASK:
+                    self.assertEqual((saved.owner, saved.producer, saved.unit), (DWIGHT.id, MORTY.id, ""))
+                    notice, = the_list.feedback_requests(saved).values()
+                    self.assertEqual(notice.recipient, DWIGHT.id)
                 self.assertEqual(saved.title, title)
                 self.assertEqual({tag.text for tag in saved.tags}, tags)
 

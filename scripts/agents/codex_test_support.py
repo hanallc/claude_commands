@@ -299,12 +299,11 @@ def setUpModule() -> None:
             unittest.addModuleCleanup(discovery_path.stop)
     restore_notes = set_environment("AGENT_NOTES_DIR", home.name)
     unittest.addModuleCleanup(set_environment("MODELS_CONFIG_PUBLISH", "0"))
-    # Tier tests never read the caller's registry, config, or pacer choice.
+    # Tier tests never read the caller's registry or config.
     tier_files = {
         "CODEX_CATALOG_SYNC_STATE_FILE": str(Path(home.name) / "catalog-sync"),
         "CODEX_CONFIG_FILE": str(Path(home.name) / "codex.toml"),
         "CODEX_MODELS_CACHE_FILE": str(Path(home.name) / "models_cache.json"),
-        "CODEX_PACER_TIER_FILE": str(Path(home.name) / "pacer-tier"),
     }
     for path in tier_files.values():
         _ = Path(path).write_text("", encoding="utf-8")
@@ -601,7 +600,7 @@ class FixtureModelDefaults:
         self.resolve: Callable[[argparse.Namespace, models_registry.LaunchModelConfiguration], tuple[str, str]] = resolve
         self.environment: dict[str, str] = self.resolver_environment()
         paths = (models_registry.registry_path(), *(Path(os.environ[key]) for key in
-                 ("CODEX_CONFIG_FILE", "CODEX_PACER_TIER_FILE", "CODEX_CATALOG_SYNC_STATE_FILE")))
+                 ("CODEX_CONFIG_FILE", "CODEX_CATALOG_SYNC_STATE_FILE")))
         self.files: dict[Path, tuple[int, bytes]] = {
             path: (path.stat().st_mtime_ns, path.read_bytes()) for path in paths
         }

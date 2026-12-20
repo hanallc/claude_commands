@@ -75,7 +75,7 @@ merge_branch.family=codex
 # agent: codex
 merge_branch.codex.model=gpt-test:medium
 
-# one of: default, fast, flex, pace
+# one of: default, fast, flex
 merge_branch.codex.service_tier=fast
 """
 
