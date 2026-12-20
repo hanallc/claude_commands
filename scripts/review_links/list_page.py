@@ -10922,6 +10922,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
+ const timing=response.headers?.get("''' + studio_page.RENDER_HEADER + r'''");
+ const [seconds,renderMedian,renderCount]=timing?.split(',') ?? [];
+ const requestFacts=timing ? {renderSeconds:Number(seconds),renderMedian,renderCount} : {};
  const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
@@ -10980,7 +10983,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(closedRowsFailed) loadClosedRowsWhenShown();
   if(content.querySelector('[data-list-review-version]')) void loadListCounts();
   activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
-  return {...shown.facts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
+  return {...shown.facts,...requestFacts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
  }
  if(!fresh) throw new Error('The page has no list.');
  const open=tableView.openItem;
@@ -11014,7 +11017,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(beforeApply) await beforeApply;
   if(!current() || held()) return newer;
  }
- const facts=pageRefreshFacts(page);
+ const facts={...pageRefreshFacts(page),...requestFacts};
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));

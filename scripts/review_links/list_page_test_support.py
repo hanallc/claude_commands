@@ -438,6 +438,9 @@ class ListPageFixture(unittest.TestCase):
    await paint();
    check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
     step+' receives a delta from the displayed ETag.');
+   const timing=document.querySelector('[data-status-render]');
+   check(timing.textContent==='render 0.07 s' && timing.title==='Median 5.15 s of the last 6 renders.',
+    step+' uses the delta header time and build history.');
    if(step==='remove') check(change?.removed.length===1 && change.removed[0].endsWith('/L'+number) && change.rows==='',
     'The removed row is the only change.');
    else check(change?.rows.match(/<tbody data-list-item/g)?.length===1 && change.rows.includes('data-number="'+number+'"'),
@@ -506,17 +509,20 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
+                                *, conditional: bool, seen: str) -> None:
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, conditional=conditional, seen=seen)
+                super().studio_response(page, delivery, request_started, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if content_type == studio_page.DELTA_MEDIA:
+                    headers[studio_page.RENDER_HEADER] = "0.07,5.15,6"
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
                         and self.is_page_load()):
                     content = content.replace(b'</body>', probe + b'</body>')

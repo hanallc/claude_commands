@@ -17,6 +17,7 @@ PAGE_PATH = page_frame.STUDIO_PAGE_PATH
 TITLE = "The Studio"
 LIST_TABLE_START = '<table aria-label="The List">'
 LIST_END = '<!-- studio-list-end -->'
+RENDER_HEADER = "X-Studio-Render"
 DELTA_HEADER = "X-Studio-Delta"
 DELTA_MEDIA = "application/vnd.studio-delta+json"
 AVATAR_PATH = f"/{change_page.CONSOLE_FOLDER}/studio/avatars"
