@@ -20,7 +20,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Iterator
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from functools import cached_property
@@ -881,7 +881,8 @@ class ProcessUseTests(TmpSweepCase):
             result = self.sweep()
         self.assertTrue(idle.is_file())
         self.assertEqual(result.review, [])
-        self.assertIn(str(self.tmp / "idle"), result.kept[tmp_sweep.NO_PROC])
+        reason, = (reason for reason, paths in result.kept.items() if str(self.tmp / "idle") in paths)
+        self.assertTrue(reason.startswith("cannot run lsof: "), reason)
 
 
     def test_with_no_proc_an_lsof_scan_shows_which_processes_use_an_entry(self) -> None:
@@ -1187,13 +1188,15 @@ class ProcessUseTests(TmpSweepCase):
 
         with (mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)), mock.patch.object(sys, "platform", "linux"),
               mock.patch.object(os, "readlink", side_effect=denied)):
-            self.assertEqual(tmp_sweep.process_scan_failure(tmp_sweep.process_paths(str(self.proc), str(self.tmp))),
-                             tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+            self.assertIn(f"pid {system}: ",
+                          tmp_sweep.process_scan_failure(tmp_sweep.process_paths(str(self.proc), str(self.tmp))))
             uses = tmp_sweep.removal_process_paths(str(self.tmp / "folder"))
+            sweep_uses = tmp_sweep.process_uses_with_lsof(str(self.proc), str(self.tmp / "folder"))
         self.assertEqual(uses, tmp_sweep.ProcessUsesKnown(
             [], unreadable_cwd_pids=(capable,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(capable, "fixture-capable"),)))
-        self.assertEqual(tmp_sweep.removal_process_scan_failure(uses), "")
-        self.assertEqual(tmp_sweep.removal_process_scan_failure(
+        self.assertEqual(sweep_uses, uses)
+        self.assertEqual(tmp_sweep.process_scan_failure(uses), "")
+        self.assertEqual(tmp_sweep.process_scan_failure(
             tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))),
             f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {user}: its working directory cannot be read")
 
@@ -1250,7 +1253,7 @@ class ProcessUseTests(TmpSweepCase):
             17: "pid 17: a file descriptor could not be read",
             18: "pid 18 (fixture-reader): a file descriptor could not be read",
         })
-        self.assertEqual(tmp_sweep.removal_process_scan_failure(used),
+        self.assertEqual(tmp_sweep.process_scan_failure(used),
                          "process use scan is incomplete: pid 17: a file descriptor could not be read")
 
     def test_a_descriptor_number_that_opens_again_during_the_read_is_read_again(self) -> None:
@@ -1294,7 +1297,7 @@ class ProcessUseTests(TmpSweepCase):
             used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), user_processes_only=True,
                                            classify_fd_access=False)
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown([]))
-        self.assertEqual(tmp_sweep.removal_process_scan_failure(used), "")
+        self.assertEqual(tmp_sweep.process_scan_failure(used), "")
 
     def test_a_descriptor_that_closes_during_the_scan_keeps_the_scan_complete(self) -> None:
         fake_caller_capabilities(self.proc)
@@ -1358,20 +1361,72 @@ class ProcessUseTests(TmpSweepCase):
         with (mock.patch.object(tmp_sweep, "process_paths", return_value=incomplete),
               mock.patch.object(tmp_sweep, "lsof_paths", side_effect=AssertionError("unexpected fallback"))):
             unavailable = self.sweep()
-        self.assertIn(str(idle.parent), unavailable.kept[tmp_sweep.NO_PROC])
-        self.assertIn(str(used.parent), unavailable.kept[tmp_sweep.NO_PROC])
+        self.assertIn(str(idle.parent), unavailable.kept[tmp_sweep.PROCESS_SCAN_INCOMPLETE])
+        self.assertIn(str(used.parent), unavailable.kept[tmp_sweep.PROCESS_SCAN_INCOMPLETE])
         self.proc.rmdir()
         with mock.patch.object(tmp_sweep, "LSOF", ("sh", "-c", "printf 'p42\\nfcwd\\nn/elsewhere\\n'; exit 1")):
             partial = self.sweep()
-        self.assertIn(str(idle.parent), partial.kept[tmp_sweep.NO_PROC])
-        self.assertIn(str(used.parent), partial.kept[tmp_sweep.NO_PROC])
+        self.assertIn(str(idle.parent), partial.kept["lsof exited 1"])
+        self.assertIn(str(used.parent), partial.kept["lsof exited 1"])
+
+    def hidden_processes(self, *pids: int) -> AbstractContextManager[object]:
+        """Refuse each link of these processes, as the kernel does."""
+        read_link = os.readlink
+        hidden = tuple(os.fsencode(self.proc / str(pid)) + b"/" for pid in pids)
+
+        def denied(path: AnyStr) -> AnyStr:
+            if os.fsencode(path).startswith(hidden):
+                raise PermissionError(EACCES, "denied")
+            return read_link(path)
+
+        return mock.patch.object(os, "readlink", side_effect=denied)
+
+    def test_sweep_lists_an_idle_entry_beside_system_and_capable_processes(self) -> None:
+        self.now = time.time() + 8 * DAY
+        idle = write(self.tmp / "idle" / "a").parent
+        used = write(self.tmp / "used" / "a")
+        fake_caller_capabilities(self.proc, 0b1010)
+        system, capable, user = 17, 18, 19
+        fake_process(self.proc, system)
+        other = os.geteuid() + 1
+        _ = (self.proc / str(system) / "status").write_text(
+            f"State:\tS\nUid:\t{other}\t{other}\t{other}\t{other}\nCapPrm:\t0\nThreads:\t1\n")
+        fake_process(self.proc, capable)
+        fake_process_status(self.proc / str(capable), "S", capabilities=0b0011)
+        _ = (self.proc / str(capable) / "comm").write_text("fixture-capable\n")
+        fake_process(self.proc, user, fds=(str(used),))
+        with self.hidden_processes(system, capable):
+            result = self.sweep()
+        self.assert_reviewed(idle)
+        self.assertNotIn(used.parent, self.plan.rows)
+        self.assertTrue(any(path.startswith(str(used.parent)) for path in result.kept[tmp_sweep.IN_USE]), result.kept)
+
+    def test_an_incomplete_scan_repeats_once(self) -> None:
+        unread = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17,))
+        complete = tmp_sweep.ProcessUsesKnown([])
+        for scans, expected in (([complete], complete), ([unread, complete], complete), ([unread, unread], unread)):
+            with self.subTest(scans=scans), mock.patch.object(tmp_sweep, "process_paths", side_effect=scans) as read:
+                self.assertIs(tmp_sweep.process_uses_with_lsof(str(self.proc), "/tmp/"), expected)
+            self.assertEqual(read.call_count, len(scans))
+
+    def test_sweep_keeps_every_entry_when_a_process_of_this_user_is_unreadable(self) -> None:
+        self.now = time.time() + 8 * DAY
+        idle = write(self.tmp / "idle" / "a").parent
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        with self.hidden_processes(17):
+            result = self.sweep()
+        self.assertEqual(self.plan.rows, {})
+        reason, = (reason for reason, paths in result.kept.items() if str(idle) in paths)
+        self.assertTrue(reason.startswith(f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid 17"), reason)
 
     def test_sweep_keeps_an_idle_entry_when_a_process_path_is_ambiguous(self) -> None:
         self.now = time.time() + 8 * DAY
         idle = write(self.tmp / "idle" / "a").parent
         fake_process(self.proc, 17, fds=(str(self.tmp / (r"\012name" * 5)),))
         result = self.sweep()
-        self.assertIn(str(idle), result.kept["process use scan is incomplete"])
+        self.assertIn(str(idle), result.kept[
+            f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid 17: a process path has too many newline escapes"])
         self.assertNotIn(idle, self.plan.rows)
 
     def test_live_entry_use_reports_an_incomplete_scan_of_process_paths(self) -> None:
@@ -2399,6 +2454,25 @@ class RetiredRunTests(RunDataCase):
 
     def test_retired_run_removal_in_bubblewrap(self) -> None:
         self.check_bubblewrap("test_retired_run_removal_requires_proof_and_approval")
+
+
+class NoApprovalTests(RunDataCase):
+    def test_remove_mode_only_lists_each_kind_with_no_approval(self) -> None:
+        live = self.unit / "live"
+        _ = self.run_owner(live, LIVE_SESSION)
+        bulk = write(live / "phases/closed/bulk/trace").parent
+        retired = self.unit / "retired"
+        _ = write(retired / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: fixture_runtime_id("retired")}))
+        scratch_entry = write(live / "tmp/scratch")
+        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=remove\n")
+        with (mock.patch.object(removal_proof.RemovalProof, "proved", return_value=True),
+              mock.patch.object(build_folders, "remove_build_folder", side_effect=AssertionError("removal with no approval"))):
+            result = self.sweep()
+        self.assertEqual({path: sweep.row_kind(row) for path, row in self.plan.rows.items()}, {
+            bulk: removal_approval.RemovalKind.ENDED_PHASE_DATA, retired: removal_approval.RemovalKind.RETIRED_UNIT_RUN,
+            scratch_entry: removal_approval.RemovalKind.SCRATCH})
+        self.assertEqual(result.failed, [])
+        self.assertTrue(all(path.exists() for path in (bulk, retired, scratch_entry)))
 
 
 class ScratchListTests(TmpSweepCase):

@@ -1155,15 +1155,21 @@ def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_
 
 
 def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
-    """Use lsof only when the proc table is absent."""
-    uses = process_paths(proc, prefix)
+    """Read this user's processes. Use lsof only when the proc table is absent.
+
+    The proc table hides the paths of system processes, so a scan of all users is never complete.
+    A process that ends during the scan can refuse a read, so an incomplete scan repeats once.
+    """
+    uses = process_paths(proc, prefix, user_processes_only=True)
+    if isinstance(uses, ProcessUsesKnown) and process_scan_failure(uses):
+        uses = process_paths(proc, prefix, user_processes_only=True)
     if type(uses) is ProcessUsesUnavailable:
         return lsof_paths(prefix, require_complete=True)
     return uses
 
 
-def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
-    """Explain why the process scan cannot verify build folder use.
+def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
+    """Explain why the process scan cannot show which processes use a folder.
 
     A process with more capabilities than the caller does not count, as in worktree migration.
     Desktop services such as systemd and kwin are always such processes.
@@ -1178,22 +1184,10 @@ def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable
     return ""
 
 
-def _first_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable, hidden: Collection[int] = ()) -> str:
+def _first_scan_failure(uses: ProcessUsesKnown, hidden: Collection[int]) -> str:
     """Name the first process that the scan could not read, and the failed read."""
-    if not isinstance(uses, ProcessUsesKnown):
-        return ""
-    failed = (*uses.unreadable_process_pids, *(pid for pid in uses.unreadable_cwd_pids if pid not in hidden))
-    if not failed:
-        return ""
-    return uses.incomplete_reasons.get(failed[0], f"pid {failed[0]}: its working directory cannot be read")
-
-
-def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
-    if isinstance(uses, ProcessUsesUnavailable):
-        return NO_PROC
-    if uses.unreadable_cwd_pids or uses.unreadable_process_pids or uses.kernel_hidden:
-        return PROCESS_SCAN_INCOMPLETE
-    return ""
+    pid = (*uses.unreadable_process_pids, *(pid for pid in uses.unreadable_cwd_pids if pid not in hidden))[0]
+    return uses.incomplete_reasons.get(pid, f"pid {pid}: its working directory cannot be read")
 
 
 def parse_lsof(text: str, prefix: str | tuple[str, ...], *,
@@ -2000,7 +1994,7 @@ def live_entry_use(path: Path) -> str:
     root = str(path.resolve())
     paths = process_uses_with_lsof(PROC_DIR, (root,))
     if failure := process_scan_failure(paths):
-        return f"{failure}: {detail}" if (detail := _first_scan_failure(paths)) else failure
+        return failure
     assert isinstance(paths, ProcessUsesKnown)
     return next((f"pid {pid} {how} {name}" for name, pid, how in paths.paths
                  if Path(name).is_relative_to(root) and (pid != os.getpid() or how == WORKS_IN)), "")

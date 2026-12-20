@@ -1297,7 +1297,7 @@ def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.Pro
 
     if ignore_unreadable and sys.platform == "linux" and isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return ""
-    failure = tmp_sweep.removal_process_scan_failure(uses)
+    failure = tmp_sweep.process_scan_failure(uses)
     if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return failure
     unreadable = {
