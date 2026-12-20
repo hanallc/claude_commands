@@ -4910,7 +4910,7 @@ class Ledger:
 
     def _ticket_read(self, operation: str, *, locked: bool = False, **inputs: object) -> dict[str, object]:
         """Only pass locked immediately after BEGIN IMMEDIATE, before any writes."""
-        if self._connection.in_transaction and not locked:
+        if self._connection.in_transaction and not locked and operation != "fold_members":
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
@@ -8423,12 +8423,25 @@ class Ledger:
         return UnfoldPlan(tuple(restored), tuple(withdrawn),
                           tuple(UnfoldedRule(rule, *count) for rule, count in sorted(counts.items())))
 
+    def _read_unfold(self, *, locked: bool = False) -> UnfoldPlan:
+        if self._ticket_writer is None:
+            return self._unfold_plan()
+        reply = self._ticket_read("unfold", locked=locked)
+        if reply["revision"] != {"revision": self.revision()}:
+            raise LedgerError("the ledger changed during the unfold check")
+        counts = tuple(UnfoldedRule(text(row["rule"]), number(row["restored_unfiled"]),
+                                   number(row["restored_filed"]), number(row["folds_kept"]),
+                                   number(row["folds_withdrawn"]))
+                       for row in map(json_object, json_list(reply["rules"])))
+        return UnfoldPlan(tuple(self._held(text(identity)) for identity in json_list(reply["restored"])),
+                          tuple(map(text, json_list(reply["withdrawn"]))), counts)
+
     def unfold_test_files(self) -> UnfoldedTestFiles:
         """Return wrongly folded item findings to their decisions; copy the ledger first and verify after the writes."""
         backup = self.database.with_name(self.database.stem + ".before-unfold-test-files" + self.database.suffix)
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            plan = self._unfold_plan()
+            plan = self._read_unfold(locked=True)
             if not plan.restored and not plan.withdrawn:
                 return UnfoldedTestFiles(plan.rules, NoUnfoldBackup())
             # A second reader copies the committed ledger; this connection holds the write lock and has not written.
@@ -8452,7 +8465,7 @@ class Ledger:
                                                  [(now, fold_id) for fold_id in plan.withdrawn])
                 _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
                                                  [(fold_id, now) for fold_id in plan.withdrawn])
-        after = self._unfold_plan()
+        after = self._read_unfold()
         returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
         if (after.restored or after.withdrawn
                 or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
@@ -8478,9 +8491,30 @@ class Ledger:
                     groups.setdefault((finding.rule, finding.path), []).append(finding)
             return tuple(result for findings in groups.values() for result in self._fold_test_file_group(tuple(findings)))
 
-    def _fold_test_file_findings(self, finding: HeldFinding) -> tuple[FoldedTestFile, ...]:
+    def _fold_test_file_findings(self, finding: HeldFinding, *, locked: bool = False) -> tuple[FoldedTestFile, ...]:
         """Select and fold the unclaimed group for one sibling test file finding."""
         if finding.path.endswith("_tests.rs") and isinstance(finding.build_ticket, NoBuildTicket):
+            if self._ticket_writer is not None and not self._rule_checkouts:
+                if locked:
+                    reply = self._ticket_read("fold", id=finding.finding_id, locked=True)
+                    if reply["revision"] != {"revision": self.revision()}:
+                        raise LedgerError("the ledger changed during the fold check")
+                else:
+                    # Only this connection sees the new finding. The child reads Git and the catalog only.
+                    members = _decision(self._ticket_writer, "fold-members", finding.finding_id)
+                    reply = self._ticket_read("fold_members", members=members)
+                folds = json_list(reply["folds"])
+                if not folds:
+                    return ()
+                row = json_object(folds[0])
+                identity = text(row["identity"])
+                if not locked and not _decision(self._ticket_writer, "fold-available", identity):
+                    return ()
+                move = WHOLE_TEST_FILE_MOVE.fullmatch(text(row["text"]))
+                if move is None:
+                    raise LedgerError(f"{identity}: invalid whole file move")
+                self._apply_rust_ticket("fold", {**row, "revision": self.revision(), "recorded_at": _now()})
+                return (FoldedTestFile(finding.rule, finding.path, identity, len(json_list(row["members"])), move.group(1)),)
             definitions = {rule.rule_id: rule for rule in self._load_rules()}
             definition = definitions.get(base_rule(finding.rule))
             if definition is not None and definition.family == "modules":
@@ -8501,7 +8535,7 @@ class Ledger:
                 if retained.text.startswith("Move the whole file "):
                     finding = retained
                     finding_id = finding.finding_id
-            folded = self._fold_test_file_findings(finding)
+            folded = self._fold_test_file_findings(finding, locked=True)
             if folded:
                 finding_id = folded[0].finding_id
                 finding = self._held(finding_id)
@@ -8673,17 +8707,45 @@ class Ledger:
         Workers judge outside this transaction. Their hold/record writes check pins and ticket state under
         their own write locks, so cancellation cannot race an old-body finding back into the ledger.
         """
+        def read(*, locked: bool = False) -> tuple[Withdrawal, tuple[TicketRecord, ...], tuple[RuleGenerationChange, ...]]:
+            if (self._ticket_writer is None or self._rule_checkouts
+                    or definitions != {rule.rule_id: rule for rule in self._load_rules()}):
+                plan = self._superseded(definitions)
+                return plan, self._obsolete_tickets(definitions, plan), self._rule_generation_changes(definitions)
+            reply = self._ticket_read("withdrawal", locked=locked)
+            if json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}:
+                raise ChangedBeforeLock("the ledger changed during withdrawal")
+
+            def reason(row: dict[str, object]) -> RuleBodyChanged | SupersedingJudgment:
+                evidence = json_object(row["reason"])
+                blob = text(evidence["rule_blob"])
+                if evidence["kind"] == "rule_body_changed":
+                    return RuleBodyChanged(blob)
+                if evidence["kind"] != "superseding_judgment":
+                    raise LedgerError("unknown withdrawal reason")
+                return SupersedingJudgment(number(evidence["judgment_id"]), cast(Verdict, text(evidence["verdict"])), blob)
+
+            withdrawn = tuple(WithdrawnFinding(self._held(text(row["finding_id"])), reason(row))
+                              for row in map(json_object, json_list(reply["withdrawn"])))
+            kept = tuple(KeptForBuild(self._held(text(row["finding_id"])), reason(row), text(row["ticket"]))
+                         for row in map(json_object, json_list(reply["kept"])))
+            cancelled = tuple(self._ticket(text(identity)) for identity in json_list(reply["cancelled"]))
+            changes: list[RuleGenerationChange] = []
+            for row in map(json_object, json_list(reply["generations"])):
+                rule = text(row["rule"])
+                previous, = cast(tuple[str], self._connection.execute(
+                    "SELECT rule_blob FROM rule_generations WHERE rule=?", (rule,)).fetchone())
+                changes.append(RuleGenerationChange(rule, previous, number(row["generation"]), text(row["current_blob"]),
+                                                    tuple(map(number, json_list(row["fresh_judgments"])))))
+            return Withdrawal(withdrawn, kept), cancelled, tuple(changes)
+
         def attempt() -> Withdrawal:
-            plan = self._superseded(definitions)
-            cancelled = self._obsolete_tickets(definitions, plan)
-            generations = self._rule_generation_changes(definitions)
+            plan, cancelled, generations = read()
             if not plan.withdrawn and not cancelled and not generations:
                 return plan
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if (self._superseded(definitions) != plan
-                        or self._obsolete_tickets(definitions, plan) != cancelled
-                        or self._rule_generation_changes(definitions) != generations):
+                if read(locked=True) != (plan, cancelled, generations):
                     raise ChangedBeforeLock("the findings or tickets changed while they were withdrawn; rerun")
                 now = _now()
                 for ticket in cancelled:

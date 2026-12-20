@@ -982,6 +982,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("follow",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_hold_fold(self) -> None:
+        rule = self.rule("fold", "tier: D\nfamily: modules\ninput_scope: file\n")
+        path = "crates/alpha/src/widget_tests.rs"
+        self.write(self.sources[0], "#[cfg(test)] mod widget_tests;\n")
+        self.write(path, "fn sample() {}\n")
+        _ = self.commit("Declare the sibling module")
+        proposal = self.root / "decision.md"
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def hold() -> style_ledger.HeldFinding:
+                return copy.hold(rule, path, 1, "fn sample() {}", "restructure", "Separate item.",
+                                 f"Move sample into {self.sources[0]}.", self.blob(rule), "outside")
+
+            self._check_writer_rollback(copy, "UPDATE ON held_findings", hold)
+            original = hold()
+            self.assertIsInstance(original.state, style_ledger.Withdrawn)
+            copy.file_held(original.finding_id, proposal)
+            copy.file_held(original.finding_id, proposal)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot file finding in state filed"):
+                copy.file_held(original.finding_id, self.root / "other.md")
+
+        self.compare_ticket_writers(self.ledger(), ("hold", "fold", "hold", "fold", "file-held"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_fold(self) -> None:
         rule = self.rule("fold", "tier: D\nfamily: modules\ninput_scope: file\n")
         path = "crates/alpha/src/widget_tests.rs"
