@@ -1165,6 +1165,59 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         copy = self.standing_target().parent
         return original + f"\n\nworktree {copy}\nHEAD {self.tip}\ndetached"
 
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_cleanup_decisions_match(self) -> None:
+        def run() -> object:
+            directory = self.stale_dir("trial", 321, registered=True)
+            checkout = directory / "checkout"
+            marker = checkout / ".git"
+            original = marker.read_bytes()
+            registration = Path(marker.read_text().removeprefix("gitdir:").strip())
+            extra = registration.with_name("extra")
+            if case == "modified":
+                _ = (checkout / "src/lib.rs").write_text("keep this work")
+            elif case == "wrong marker":
+                _ = marker.write_text("gitdir: wrong")
+            elif case == "duplicate":
+                extra.mkdir()
+                _ = (extra / "gitdir").write_text(str(marker))
+            elif case == "missing":
+                (registration / "gitdir").rename(registration / "saved")
+            delete = build_folders.CheckedRemovalTree.remove
+
+            def interrupt(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+                delete(tree, repair_access=repair_access)
+                if case == "interrupted" and tree.source == checkout:
+                    raise OSError("interrupted")
+
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(build_folders.CheckedRemovalTree, "remove", interrupt):
+                removed = style_sync.remove_lint_dir(self.repo, directory)
+            self.assertEqual(removed, case == "normal", out.getvalue())
+            files = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*")
+                     if path.is_file() and not path.name.endswith(".lock") and path.parent == checkout}
+            first = removed, out.getvalue(), files, registration.exists(), scratch.removal_mark(checkout).exists()
+            if case == "duplicate":
+                (extra / "gitdir").unlink()
+                extra.rmdir()
+            elif case == "missing":
+                (registration / "saved").rename(registration / "gitdir")
+            elif case == "wrong marker":
+                _ = marker.write_bytes(original)
+            elif case == "modified":
+                _ = (checkout / "src/lib.rs").write_text(INITIAL_FILES["src/lib.rs"])
+            with redirect_stdout(out):
+                if removed:
+                    style_sync.remove_if_stale(directory)
+                else:
+                    self.assertTrue(style_sync.remove_lint_dir(self.repo, directory), out.getvalue())
+            self.assertFalse(directory.exists())
+            return first, out.getvalue(), registration.exists()
+
+        for case in ("normal", "modified", "duplicate", "missing", "wrong marker", "interrupted"):
+            with self.subTest(case=case):
+                self.compare_lint(run)
+
     def test_lint_removal_clears_git_registration_and_keeps_a_held_child(self) -> None:
         directory = self.stale_dir("held-child", 0, registered=True)
         snapshot = directory / "checkout"
