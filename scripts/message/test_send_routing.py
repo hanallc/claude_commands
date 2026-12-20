@@ -4149,6 +4149,23 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertFalse(send.read_queue(send.queue_path(director)))
         self.assertNotIn(worker.id, retries)
 
+    def test_run_result_waits_if_status_becomes_unknown_before_submission(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        owner = send.staff_queue_key(worker.id)
+        send.queue_run_result(worker.id, "changed-status", "Result: PASS")
+        retries: dict[staff.StaffId, float] = {}
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(self.fixture.world, "readiness", return_value={"agent_status": herdr.AgentStatus.UNKNOWN}) as check,
+              redirect_stderr(io.StringIO())):
+            send.release_kept(worker.id, retries)
+        check.assert_called_with(pane)
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(self.fixture.parent.id))))
+        entry, = send.read_queue(send.queue_path(owner))
+        self.assertEqual(send.delivery_copies([send.kept_attempt_key(entry)], owner), 0)
+        self.assertIn(worker.id, retries)
+
     def test_expired_run_result_logs_director_handoff_without_worker_delivery(self) -> None:
         worker, pane, observed = self.live_codex_worker()
         world = self.fixture.world

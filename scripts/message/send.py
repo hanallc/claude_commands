@@ -9363,13 +9363,13 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
     if not reason:
         state = next((item for item in worker_panes.observe(holder.id, membership) if item.row.id == worker.id), None)
         if isinstance(state, worker_panes.OpenWorker):
-            if retry_unknown and state.status is herdr.AgentStatus.UNKNOWN:
-                return Result("retry", "worker is unknown")
+            status = state.status
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
             # The prompt still checks the worker's native identity when the status is unknown.
             open_with_unknown_status = announcement and state.status is herdr.AgentStatus.UNKNOWN
 
             def check_message_status() -> None:
+                nonlocal status
                 if not open_with_unknown_status:
                     status = prompt_client.readiness(state.pane)["agent_status"]
                     if status not in ordinary_states:
@@ -9417,6 +9417,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                             + "The message may already have arrived. Do not resend it.")
             else:
                 reason = f"worker is {state.status.value}"
+            if retry_unknown and status is herdr.AgentStatus.UNKNOWN:
+                return Result("retry", reason)
         elif state is None:
             reason = "worker observation is unavailable"
         elif isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
