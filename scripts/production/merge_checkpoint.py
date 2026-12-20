@@ -5076,7 +5076,7 @@ def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merg
         steps = {command: step._replace(folder=folder / command.cwd) for command, step in selected.steps.items()}
         if held is not None:
             _ = stack.enter_context(checkpoint_gate.first_step_handoff(
-                checkpoint_gate.FirstStepHandoff(held.handoff(), held.adopted)))
+                checkpoint_gate.FirstStepHandoff(held.handoff(), held)))
         return _run_group_steps(_tree_production(folder, log), _SelectedSteps(selected.tree, steps),
                                 merged.tip, log, None)
 

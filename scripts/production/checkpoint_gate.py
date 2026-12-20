@@ -21,7 +21,7 @@ from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
+from typing import Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.build_queue import placement
@@ -364,24 +364,33 @@ class HandoffState(Enum):
     TAKEN = "taken"
 
 
+class FirstStepHolder(Protocol):
+    """The holder of a first-step grant; it alone records what happened to its grant."""
+
+    def adopted(self) -> None: ...
+
+    def returned(self) -> None: ...
+
+
 @dataclass
 class FirstStepHandoff:
-    """The environment that lets the first verify command of a run adopt a grant that its caller holds (List 2714).
-
-    take tells the grant holder through adopted, so the holder alone records that a process owns its grant.
-    """
+    """The environment that lets the first verify command of a run adopt a grant that its caller holds (List 2714)."""
 
     environment: Mapping[str, str]
-    adopted: Callable[[], None]
+    holder: FirstStepHolder
     state: HandoffState = HandoffState.OPEN
 
-    def take(self) -> Mapping[str, str] | None:
-        """Give the environment once; later callers get None."""
+    def run(self, launch: Callable[[Mapping[str, str]], subprocess.CompletedProcess[str]]
+            ) -> subprocess.CompletedProcess[str] | None:
+        """Launch the first caller with the environment and tell the holder when it returned; later callers get None."""
         if self.state is HandoffState.TAKEN:
             return None
         self.state = HandoffState.TAKEN
-        self.adopted()
-        return self.environment
+        self.holder.adopted()
+        try:
+            return launch(self.environment)
+        finally:
+            self.holder.returned()
 
 
 _FIRST_STEP_HANDOFF = ContextVar[FirstStepHandoff | None]("checkpoint_first_step_handoff", default=None)
@@ -512,9 +521,10 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                                   env={**supervisor_environment(os.environ), **merge_test})
         handoff = _FIRST_STEP_HANDOFF.get()
         if (handoff is not None and not use_copy and not isinstance(verify_command(command), OtherCommand)
-                and (adopted := handoff.take()) is not None):
-            return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
-                                  env={**os.environ, **merge_test, **adopted})
+                and (completed := handoff.run(lambda adopted: subprocess.run(
+                    submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                    env={**os.environ, **merge_test, **adopted}))) is not None):
+            return completed
         if os.environ.get("BUILDLOG_FIRST_STEP_ASSIGNMENT") and not isinstance(verify_command(command), OtherCommand):
             # Give the prepared assignment to one Verify process. Later commands request their own placement.
             environment = {**os.environ, **merge_test}

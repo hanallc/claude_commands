@@ -220,11 +220,18 @@ class StepGranted:
 
 
 @dataclass(frozen=True)
+class StepAdopted:
+    """A verify process took the grant; its first command has not returned yet."""
+
+    grant: wire.LocalPlacementGranted | wire.Assignment
+
+
+@dataclass(frozen=True)
 class StepHanded:
-    """A verify process got the grant, or the local grant ended at the handoff."""
+    """The grant has no further use for the holder: its command returned, or the holder ended it."""
 
 
-HeldStepState = StepWaiting | StepGranted | StepHanded
+HeldStepState = StepWaiting | StepGranted | StepAdopted | StepHanded
 
 
 @dataclass
@@ -257,7 +264,7 @@ class HeldVerifyStep:
 
         A local grant keeps its reservation, so no other run takes the memory before the step starts. Verify reads the
         shell grant and runs the step in the sidecar of the held request, where the queue looks for its build scope.
-        Call adopted when a process took the environment; a grant that no process adopted ends at close.
+        Call adopted when a process took the environment and returned when that process ended.
         """
         state = self.state
         if not isinstance(state, StepGranted):
@@ -272,13 +279,8 @@ class HeldVerifyStep:
                                                                destination.host, str(destination.slot),
                                                                grant.assignment.episode, grant.assignment.attempt))}
         if isinstance(grant, wire.LocalPlacementGranted):
-            from scripts.build_queue import step_unit
-            from scripts.build_targets import target_config
-
             shell_grant = self.assignment_file.with_name('grant.sh')
-            unit = (step_unit.unit_name(grant.assignment)
-                    if target_config.command_is_lint(list(self.request.constraints.command)) else '')
-            client.write_shell_grant(shell_grant, grant.grant, 0, unit)
+            client.write_local_shell_grant(shell_grant, grant, self.request.constraints.command, 0)
             environment['BUILDLOG_FIRST_STEP_GRANT'] = str(shell_grant)
             local = self.request.local
             if isinstance(local, wire.LocalAdmissionContext) and local.sidecar:
@@ -286,12 +288,36 @@ class HeldVerifyStep:
         return environment
 
     def adopted(self) -> None:
-        """Record that a verify process took the handed environment and now owns the grant."""
+        """Record that a verify process took the handed environment."""
+        state = self.state
+        if not isinstance(state, StepGranted):
+            raise FirstStepRefused('the first step has no grant to adopt')
+        self.state = StepAdopted(state.grant)
+
+    def returned(self) -> None:
+        """End a local grant that the adopting step left open.
+
+        The reservation belongs to the held request, whose owner is the search process. A verify process that dies
+        before its finish (a memory kill, SIGKILL, or a crash before it reads the grant) leaves the attempt current.
+        The holder then ends it with status 1, so the memory does not stay reserved for the rest of the search.
+        """
+        state = self.state
+        if not isinstance(state, StepAdopted):
+            return
         self.state = StepHanded()
+        grant = state.grant
+        if not isinstance(grant, wire.LocalPlacementGranted):
+            return
+        status = client.placement_status(grant.assignment.episode, grant.assignment.attempt).status
+        if isinstance(status, KnownPlacementStatus) and isinstance(status.state, placement.CurrentAssignment):
+            _ = client.finish_local(grant, 1)
 
     def close(self) -> None:
-        """End a grant that no process took."""
+        """End a grant that no process took, or one that the adopting step left open."""
         state = self.state
+        if isinstance(state, StepAdopted):
+            self.returned()
+            return
         if not isinstance(state, StepGranted):
             return
         self.state = StepHanded()

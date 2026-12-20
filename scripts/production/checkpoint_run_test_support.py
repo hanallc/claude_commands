@@ -461,6 +461,9 @@ class AdmittedVerifyStep:
     def adopted(self) -> None:
         pass
 
+    def returned(self) -> None:
+        pass
+
 
 @contextmanager
 def admitted_verify_step(command: Sequence[str], source: Path,

@@ -1079,7 +1079,8 @@ class FirstStepTests(unittest.TestCase):
 
     def test_held_local_steps_of_one_owner_take_no_more_folders_than_steps_that_run_at_once(self) -> None:
         # List 2714: a search run takes its numbered folder at the grant of its held first step. The verify step
-        # adopts the handed environment; without one it asks the queue again with a new time.
+        # adopts the handed environment; without one it asks the queue again with a new time. The verify step of
+        # run 1 dies before its finish, so only the holder can end its grant.
         with PlacementFixture() as fixture:
             fixture.free(12 * GIB)
             write_pressure_reading(fixture.root / "pressure")
@@ -1104,6 +1105,7 @@ class FirstStepTests(unittest.TestCase):
             waiting = dict(held)
             runs: dict[str, int] = {}
             running: list[wire.LocalPlacementGranted] = []
+            holders: dict[str, first_step.HeldVerifyStep] = {}
             folders: set[int] = set()
             highest = 0
             with (mock.patch.object(client, "_query", side_effect=service),
@@ -1127,18 +1129,26 @@ class FirstStepTests(unittest.TestCase):
                         client.write_assignment(step.assignment_file, reply)
                         if step.handoff().get("BUILDLOG_FIRST_STEP_ASSIGNMENT"):
                             step.adopted()
+                            holders[request.episode] = step
                             running.append(reply)
                         else:
                             verify = fixture.proc.spawn()
                             waiting[local_request(f"step-{run}", fixture.clock.now(), placement.SubmittingOwner(
                                 fixture.server.host, verify.pid, verify.start_time))] = run
                     for reply in running:
-                        _ = client.finish_local(reply, 0)
-                        folders.discard(runs[reply.assignment.episode])
+                        run = runs[reply.assignment.episode]
+                        if run != 1:
+                            _ = client.finish_local(reply, 0)
+                        if (holder := holders.get(reply.assignment.episode)) is not None:
+                            holder.returned()
+                            self.assertEqual(holder.state, first_step.StepHanded())
+                        folders.discard(run)
                     running.clear()
                     if not waiting:
                         break
             self.assertEqual(([request.episode for request in waiting], folders, highest), ([], set(), 1))
+            self.assertEqual(sorted(holders), [f"held-{run}" for run in range(4)])
+            self.assertEqual(fixture.server.reservations, {})
 
     def test_a_held_verify_step_that_leaves_the_queue_is_refused(self) -> None:
         with PlacementFixture() as fixture:
