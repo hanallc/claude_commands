@@ -144,6 +144,24 @@ class AppliedCheckTests(unittest.TestCase):
         self.assertEqual(proof.checks, {pair: AppliedInCode() for pair in pairs})
         self.assertEqual(approved_renames.binding_admission_check(source, pairs, proof, current=edited), proof)
 
+    def test_lint_run_refuses_unapproved_shorthand_edits(self) -> None:
+        pair = BindingRename(1, LINT_RUN.splitlines()[0], "status", "lint_run_status")
+        for field, reason in (
+            ("status:        other_status,", "finding text is absent"),
+            ("lint_run_status,", "current rename's own edits cannot be identified exactly"),
+        ):
+            with self.subTest(field=field):
+                edited = RENAMED_LINT_RUN.replace("status:        lint_run_status,", field)
+                proof = binding_rename_check("usage.rs", LINT_RUN, edited, (pair,))
+                self.assertNotIsInstance(proof.checks[pair], AppliedInCode)
+                self.assertFalse(proof.explained)
+                result = approved_renames.current_rename_admission(edited, pair, LINT_RUN)
+                self.assertIsInstance(result, approved_renames.OuterBindingUnproved)
+                assert isinstance(result, approved_renames.OuterBindingUnproved)
+                self.assertEqual(result.reason, reason)
+                admitted = approved_renames.binding_admission_check(LINT_RUN, (pair,), proof, current=edited)
+                self.assertNotIsInstance(admitted.checks[pair], AppliedInCode)
+
     def test_shorthand_pattern_maps_to_the_binding(self) -> None:
         source = "fn f() {\n    let Foo { old } = input;\n    consume(old);\n}\n"
         edited = source.replace("{ old }", "{ old: fresh }").replace("consume(old)", "consume(fresh)")
