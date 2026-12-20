@@ -2798,7 +2798,7 @@ def matching_finished_result(worker: staff.StaffRow, run: Path, passed: dict[str
     return record
 
 
-def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, object]) -> bool:
+def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, object], *, run_id: str = "") -> bool:
     from scripts.direct import progress_history
     from scripts.message import send
 
@@ -2809,6 +2809,7 @@ def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, o
     for entry in send.read_queue(send.queue_path(owner)):
         key = entry["key"] or ""
         if (entry["reason"] == send.RUN_RESULT and entry["to"] == owner and key.startswith("detached-run:")
+                and (not run_id or key == f"detached-run:{run_id}")
                 and ("result_pass" not in entry or entry["result_pass"] == passed.get("instance_id"))
                 and matching_finished_result(worker, run, passed, key.removeprefix("detached-run:")) is not None):
             return True
@@ -2899,7 +2900,7 @@ class ResultWake(Enum):
 
 
 def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, membership: staff.StaffSnapshot,
-                         locks: contextlib.ExitStack) -> str | ResultWake:
+                         locks: contextlib.ExitStack, *, retry: bool) -> str | ResultWake:
     """Resume only a worker that parked for this pass."""
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
@@ -2911,13 +2912,15 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
     if not _cancels_pass(record) and not progress_history.parked_worker_pass(
             worker_panes.worker_pass(member, run, record=membership)):
         return ""
-    hold = locks.enter_context(worker_panes.worker_lock(parent.id, staff.WorkerName.parse(member.name),
-                                                        blocking=_cancels_pass(record)))
+    # The park guard only tries the transport lock. It releases it before the turn hook releases the worker lock.
+    hold = locks.enter_context(worker_panes.worker_lock(parent.id, staff.WorkerName.parse(member.name), blocking=True))
     if isinstance(hold, worker_panes.Kept):
         return "the worker lock is busy"
     passed = worker_panes.worker_pass(member, run)
     if not progress_history.parked_worker_pass(passed) or (_cancels_pass(record)
             and not _read_record(path).get("worker_park_confirmed")):
+        return ""
+    if retry and not waiting_worker_result(member, run, passed, run_id=record["run_id"]):
         return ""
     stage = result_submission_pass(passed)
     if (not isinstance(stage, ResultSubmissionPass)
@@ -2952,7 +2955,7 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
     return f"Detached run: {record['run_id']}\n" + result_message(record, result)
 
 
-def _send_result(path: Path, record: RunRecord) -> None:
+def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     from scripts.message import review_hold
 
     wake_after_unlock = False
@@ -2963,13 +2966,15 @@ def _send_result(path: Path, record: RunRecord) -> None:
                 membership = staff.snapshot()
                 member = membership.by_id(staff.StaffId(record["staff_id"]))
                 if member is not None and base_kind(member.kind) == "worker":
-                    reason = _restore_result_pane(path, record, member, membership, locks)
+                    reason = _restore_result_pane(path, record, member, membership, locks, retry=retry)
                     if reason is ResultWake.AFTER_UNLOCK:
                         wake_after_unlock = True
                     elif reason:
                         print(f"detached_runs: {path.stem}: {reason}", file=sys.stderr)
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
+    if retry:
+        return
     if not wake_after_unlock:
         try:
             review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
@@ -3232,15 +3237,19 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
         record = _read_record(path)
         if record["status"] == "running" and _has_saved_cgroup(record) and not _command_has_ended(record, record["pid"]):
             return FINISH_RETRY
-        if record["status"] == "finished":
-            return 0
-        text = _worker_result_message(record, command_result(record))
-        try:
-            record = _finish_record_locked(path, record, text)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
-            return FINISH_RETRY
-    _send_result(path, record)
+        retry = record["status"] == "finished"
+        if not retry:
+            text = _worker_result_message(record, command_result(record))
+            try:
+                record = _finish_record_locked(path, record, text)
+            except (OSError, ValueError, staff.StaffRefused) as error:
+                print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
+                return FINISH_RETRY
+    # A previous finisher can exit after the queue and record writes but before the pane opens.
+    if not retry:
+        _send_result(path, record)
+    elif record.get("pane_dispatch_id") and not _cancels_pass(record):
+        _send_result(path, record, retry=True)
     return 0
 
 

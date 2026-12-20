@@ -707,7 +707,11 @@ The launcher waits for the waiter to exit and starts `finish` from the saved sou
 The command cleans the slice and puts the result in the queue before it marks the run finished.
 The reaper uses the same queue when it finishes a running orphan.
 The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
-The sender restores the pane if the worker parked for this run.
+The park guard tries the delivery and transport locks without waiting. It holds both through the pane close.
+The finisher takes the transport lock after it releases the run record lock.
+If the worker parked for this run, the finisher waits for the worker lock and checks the pass again.
+It restores the pane and clears the park marker before it requests delivery at unlock.
+A repeated finish can restore a still parked pass for the same queued result. It adds no second queue entry.
 A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
 The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
 At the deadline, the director receives a separate notice. The log records the handoff as `kept`.
