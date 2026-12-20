@@ -2035,7 +2035,7 @@ def go_box(cards: Sequence[GoCard], secret: str, names: staff_names.StaffNames, 
     ordered = sorted(cards, key=lambda card: card.ask.opened)
     return ('<details class="go-box" id="go-requests" data-go-box>'
             + f'<summary id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
-            + '<small>oldest first · work stops until you answer</small><span class="go-toggle" aria-hidden="true"></span></summary>'
+            + '<small>oldest first</small><span class="go-toggle" aria-hidden="true"></span></summary>'
             + '<ol>' + ''.join(go_card_html(card, secret, names, today, requesters) for card in ordered) + '</ol></details>')
 
 

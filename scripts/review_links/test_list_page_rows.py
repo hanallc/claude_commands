@@ -1649,7 +1649,7 @@ class ListPageTests(ListPageFixture):
             markup = self.render_card_fixture(root).decode()
         box = markup[markup.index('<summary id="go-box-heading"'):markup.index("<div data-record-filters>")]
         text = " ".join(re.sub(r"<[^>]+>", " ", box).split())
-        self.assertTrue(text.startswith("Waiting for your Go 2 oldest first · work stops until you answer Push the branch."), text)
+        self.assertTrue(text.startswith("Waiting for your Go 2 oldest first Push the branch."), text)
         self.assertLess(text.index("Push the branch."), text.index("Merge needsme to main."))
         for words in ("Stops One test speed change.", "waits 0 min", "Item 2 · Push the test branch"):
             self.assertIn(words, text)
