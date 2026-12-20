@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import warnings
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -103,7 +104,13 @@ class _ClaimProcesses:
         stderr = self.case.enterContext(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
         with open(0, encoding="utf-8", closefd=False) as stdin, admission.loop_turn():
             streams = GroupStreams(stdin, stdout, stderr, cast(tuple[int, ...], options.get("pass_fds", ())))
-            leader = forked_main(mac_test.main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
+            # The admission loop pauses between turns. Keep the parent fork warning out of the command output.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", r"This process \(pid=\d+\) is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.$",
+                    DeprecationWarning, module=r"scripts\.lib\.fork_test_support$",
+                )
+                leader = forked_main(mac_test.main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
         child = _ClaimChild(leader, stdout, stderr, options.get("text") is True)
         self.case.addCleanup(child.close)
         return child
