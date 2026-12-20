@@ -6144,8 +6144,6 @@ class Ledger:
     def _ticket_arrived(self, ticket: TicketRecord, target: TicketState, commit: str = "", branch: str = "",
                         reservation: tuple[str, str] = ("", "")) -> bool:
         """Check state, repeats and predecessor order from ledger rows, before any Git proof."""
-        if target == "checkpointed" and self._ticket_writer is not None:
-            return cast(bool, _decision(self._ticket_writer, "checkpoint", {"arrived": (ticket["id"], commit, reservation)}))
         if self._ticket_writer is not None:
             result = _decision(self._ticket_writer, "pipeline-state", ticket["id"], target, commit, branch, reservation)
             if ticket["state"] == target or result:
