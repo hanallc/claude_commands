@@ -17,6 +17,7 @@ PAGE_PATH = page_frame.STUDIO_PAGE_PATH
 TITLE = "The Studio"
 LIST_TABLE_START = '<table aria-label="The List">'
 LIST_END = '<!-- studio-list-end -->'
+RENDER_HEADER = "X-Studio-Render"
 DELTA_HEADER = "X-Studio-Delta"
 DELTA_MEDIA = "application/vnd.studio-delta+json"
 AVATAR_PATH = f"/{change_page.CONSOLE_FOLDER}/studio/avatars"
@@ -159,6 +160,8 @@ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .studio-view button{height:26px;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
 color:var(--ink-2)}
 .studio-view button[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink,var(--ink));font-weight:600}
+/* Use the full page as the sticky header's containing block in the Org chart. */
+body[data-studio-active-view=org-chart] [data-list]{display:contents}
 body[data-studio-active-view=org-chart] :is([data-list]>:not(.page-top),[data-page-top-controls]){display:none}
 [data-org-view]{margin-top:16px}
 @media(width > 640px){
@@ -370,6 +373,7 @@ if(orgSwitch && orgView){{
    for(const name of ['src','srcset']) next?.setAttribute(name,picture.getAttribute(name));
   }}
   orgView.replaceChildren(template.content);
+  if(listSearchQuery) markOrgSearch(orgView);
   orgError(orgFailure);
   showChartError();
   if(focus) orgView.querySelector(focus)?.focus();

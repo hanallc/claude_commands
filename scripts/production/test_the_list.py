@@ -30,7 +30,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.review_links import console_paths
+from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -39,7 +39,7 @@ from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_de
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import list_records, unrouted_alert
+from scripts.production import list_records, producer_map, unrouted_alert
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
@@ -327,6 +327,35 @@ class TheListTests(unittest.TestCase):
         row, = scan.rows
         self.assertEqual(row.summary.title, "New title")
         decode.assert_called_once()
+
+        def render(_query: str) -> bytes:
+            scan = the_list.list_projections(source_stamps=studio_cache.source_stamps())
+            return ",".join(row.summary.title for row in scan.rows).encode()
+
+        inputs = studio_cache.StudioInputs(staff.snapshot(), user_zone(), "", settings_page.SystemTheme())
+        cache = studio_cache.StudioPageCache(render, lambda: inputs)
+        original = path.read_bytes()
+        path.unlink()
+        _ = path.write_bytes(original)
+        restored = cache.read("")
+        with self.subTest(change="same bytes restored before validation"):
+            self.assertEqual(restored.body, b"New title")
+            self.assertTrue(cache.current(restored))
+            self.assertIs(cache.read(""), restored)
+        with self.subTest(change="new title"):
+            _ = path.write_bytes(original.replace(b"New title", b"Next title"))
+            self.assertFalse(cache.current(restored))
+            pending = cache.read("")
+            _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"Next title")
+        with self.subTest(change="validator rejects the revision"):
+            _ = path.write_bytes(b"invalid")
+            pending = cache.read("")
+            with redirect_stderr(io.StringIO()):
+                _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"")
 
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()
@@ -3098,6 +3127,38 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(reader.call_count, 2)
         self.assertEqual(list_records.load(MORTY.id, item.id).next_step, step)
 
+    def test_two_new_items_of_one_caller_keep_their_own_refusal(self) -> None:
+        """List 2474: the refusal of one new item does not spend or clear the one refusal of another."""
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words.startswith("Refused"):
+                return review.QuestionReviewFailed(words, ("Name the check.",))
+            return review.QuestionAccepted(words)
+
+        first = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id,
+                 "--latest-status", "The page is slow.", "--next-step", "You do nothing.")
+        second = ("add", "--item-type", "Enhancement", "--source", "nate", "--owner", RUNNER.id,
+                  "--latest-status", "The row shows a token.", "--next-step", "Refused step.")
+        four = "The row is gone. The alert is gone. The token stays. The page is fast."
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", side_effect=answer) as reader):
+            code, _, errors = self.command(*first, "--title", "Refused title")
+            self.assertEqual(code, 1)
+            self.assertIn("title: Revise the list field draft. Name the check.", errors)
+            # The other item gets its own model review, so one refusal names the model and fixed-rule findings.
+            code, _, errors = self.command(*second, "--title", "Remove the token row", "--done-when", four)
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            self.assertIn("done_when: Revise the list field draft. point-at-most-three-sentences", errors)
+            calls = reader.call_count
+            code, out, errors = self.command(*first, "--title", "Make the page fast")
+            self.assertEqual((code, errors), (0, ""))
+            # The filed item clears only its own refusal, so the edit of the other item passes.
+            three = "The row is gone. The alert is gone. The token stays."
+            code, out, errors = self.command(*second, "--title", "Remove the token row", "--done-when", three)
+            self.assertEqual((code, errors), (0, ""))
+            self.assertEqual(reader.call_count, calls)
+            self.assertEqual(list_records.load(MORTY.id, out.strip()).next_step, "Refused step.")
+
     def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
         """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
         rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")
@@ -4689,6 +4750,44 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                     source=list_records.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
                 self.assertEqual(the_list.original_question_link(list_records.load(MORTY.id, item.id)), key)
 
+    def test_link_finds_old_proposals_by_number_and_key(self) -> None:
+        from scripts.production import proposal_issue
+
+        folder = self.root / "rust/hanadocs/issues"
+        folder.mkdir(parents=True)
+        for status in ("open", "closed"):
+            for option in ("--review", "--review-key"):
+                with self.subTest(status=status, option=option):
+                    code, output, error = self.command("add", "--title", "Old proposal", "--item-type", "Proposal",
+                                                       "--owner", MORTY.id, "--source", "morty")
+                    self.assertEqual((code, error), (0, ""))
+                    identity = output.strip()
+                    number = "P" + identity[1:]
+                    path = folder / f"old proposal {number}.md"
+                    _ = path.write_text(f'---\nproposal_id: "{number}"\nstatus: open\ntags: [issue]\n---\n')
+                    key = f"proposal/{path}"
+                    if status == "closed":
+                        reason = "nate, Dec 20: closed and stored"
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(proposal_issue.main(["close", str(path), "--reason", reason]), 0)
+                        self.assertEqual(record_store.read_header(path)["reason"], [reason])
+                        self.assertEqual(self.command("close", "--id", identity, "--words", reason,
+                                                      "--source", "morty"), (0, "", ""))
+                    before = list_records.load(MORTY.id, identity)
+                    value = number if option == "--review" else key
+                    self.assertEqual(self.command("link", identity, option, value, "--source", "morty"), (0, "", ""))
+                    linked = list_records.load(MORTY.id, identity)
+                    self.assertEqual(linked.reviews, (key,))
+                    self.assertIs(linked.state, before.state)
+                    self.assertEqual(linked.closing_words, before.closing_words)
+
+    def test_link_refuses_an_unknown_proposal_key(self) -> None:
+        item = self.add()
+        key = f"proposal/{self.root}/rust/hanadocs/issues/missing.md"
+        self.assertEqual(self.command("link", item.id, "--review-key", key, "--source", "morty"),
+                         (1, "", f"the_list: unknown review key: {key}\n"))
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+
     def test_link_keeps_a_closed_item_read_and_in_place(self) -> None:
         review = investigation.write_record(OWNER.id, "Old review", "Read the result.",
                                             waiting_why="The owner must complete the investigation.")
@@ -6225,6 +6324,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(list_records.item_type(stored), list_records.ItemType.ENHANCEMENT)
         expected = {list_records.ReportKind.BUG: list_records.ItemType.BUG, list_records.ReportKind.CHANGE: list_records.ItemType.BUG,
                     list_records.ReportKind.ENHANCEMENT: list_records.ItemType.ENHANCEMENT,
+                    list_records.ReportKind.FEATURE: list_records.ItemType.FEATURE,
                     list_records.ReportKind.INVESTIGATION: list_records.ItemType.INVESTIGATION,
                     list_records.ReportKind.VALIDATION: list_records.ItemType.TASK,
                     list_records.ReportKind.QUESTION: list_records.ItemType.QUESTION,
@@ -6240,7 +6340,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_title_type_reads_a_type_word_before_a_colon(self) -> None:
         cases = {"Bug: the page is slow": list_records.ItemType.BUG, "enhancement : a wider box": list_records.ItemType.ENHANCEMENT,
-                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.NoItemType.ABSENT,
+                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.ItemType.FEATURE,
+                 "Goal: a new page": list_records.NoItemType.ABSENT,
                  "Bug fix without a colon": list_records.NoItemType.ABSENT, "List: Bug: two words": list_records.NoItemType.ABSENT}
         for title, expected in cases.items():
             with self.subTest(title=title):
@@ -6257,15 +6358,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
         old = self.old_record("No type yet")
         self.assertIs(old.item_type, list_records.NoItemType.ABSENT)
         self.assertNotIn("\nitem_type:", (list_records.folder(MORTY.id) / f"{old.id}.md").read_text())
-        for kind, expected in (
-            (the_list.WorkItemKind.BUG, list_records.ItemType.BUG),
-            (the_list.WorkItemKind.ENHANCEMENT, list_records.ItemType.ENHANCEMENT),
-            (the_list.WorkItemKind.INVESTIGATION, list_records.ItemType.INVESTIGATION),
-            (the_list.WorkItemKind.PROPOSAL, list_records.ItemType.PROPOSAL),
-            (the_list.WorkItemKind.EFFICIENCY, list_records.ItemType.PROPOSAL),
+        for kind, expected, owner, unit in (
+            (the_list.WorkItemKind.BUG, list_records.ItemType.BUG, RUNNER, ""),
+            (the_list.WorkItemKind.ENHANCEMENT, list_records.ItemType.ENHANCEMENT, RUNNER, ""),
+            (the_list.WorkItemKind.INVESTIGATION, list_records.ItemType.INVESTIGATION, RUNNER, ""),
+            (the_list.WorkItemKind.PROPOSAL, list_records.ItemType.PROPOSAL, RUNNER, ""),
+            (the_list.WorkItemKind.EFFICIENCY, list_records.ItemType.PROPOSAL, RUNNER, ""),
+            (the_list.WorkItemKind.TASK, list_records.ItemType.TASK, BOB, ""),
+            (the_list.WorkItemKind.TASK, list_records.ItemType.TASK, OWNER, OWNER.name),
         ):
-            with self.subTest(conversion=kind):
-                key = f"submission/question/convert-{kind.value.lower()}"
+            with self.subTest(conversion=kind, owner=owner.name):
+                key = f"submission/question/convert-{kind.value.lower()}-{owner.name}"
                 exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
                     list_exchange.Direction.ANSWER_TO_NATE, "Which width?", START, list_exchange.Nate.USER, RUNNER.id,
                     list_exchange.ExchangeAnswer("Use 800 pixels.", START, list_exchange.AnswerRead.UNREAD))
@@ -6275,8 +6378,28 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 identity = f"L{row.number}"
                 question = the_list.mark_read(row.keeper, identity, source="nate")
                 self.assertIs(question.state, list_records.ItemState.CLOSED)
-                _ = the_list.make_work_item(row.keeper, identity, kind, source="nate")
+                if kind is the_list.WorkItemKind.TASK:
+                    retiring = replace(staff.snapshot(), pending_retire=(BOB.id,))
+                    for unavailable in (staff.StaffId("unknown"), BOB.id):
+                        with (patch.object(staff, "snapshot", return_value=retiring),
+                              self.assertRaisesRegex(list_records.ListError, "The assignee is unavailable")):
+                            _ = the_list.make_work_item(row.keeper, identity, kind, source=list_records.PAGE_SOURCE,
+                                                        assignment=the_list.TaskAssignment(unavailable, "missing"))
+                        self.assertEqual(list_records.load(row.keeper, identity), question)
+                    self.assertEqual(question.producer, MORTY.id)
+                    mapping = producer_map.ProducerMapSnapshot({OWNER.id: BOB.id})
+                    with patch.object(producer_map, "read_rows", return_value=mapping):
+                        _ = the_list.make_work_item(row.keeper, identity, kind, source=list_records.PAGE_SOURCE,
+                                                    assignment=the_list.TaskAssignment(owner.id, "assign"))
+                else:
+                    _ = the_list.make_work_item(row.keeper, identity, kind, source="nate")
                 converted = list_records.load(row.keeper, identity)
+                if kind is the_list.WorkItemKind.TASK:
+                    self.assertEqual((converted.owner, converted.producer, converted.unit), (owner.id, question.producer, unit))
+                    notice = the_list.feedback_requests(converted)["assign"]
+                    self.assertEqual(notice.recipient, owner.id)
+                    self.assertIn("You are the assignee.", notice.words)
+                    self.assertIn("Use 800 pixels.", notice.words)
                 self.assertEqual((converted.item_type, converted.state), (expected, list_records.ItemState.WORKING))
                 self.assertIs(converted.closed, list_records.NoTimestamp.UNSET)
                 self.assertEqual(converted.filed_exchanges, question.filed_exchanges)

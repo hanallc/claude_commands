@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -2497,8 +2497,9 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     caller = records.request_owner(estimate.profile.worktree or os.getcwd())
     refuse_unowned(caller)
     verify = verify_call()
-    run_kind = (placement.MERGE_TEST_RUN if isinstance(verify, records.VerifyCall)
-                and os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1" else placement.STANDARD_RUN)
+    # A merge test marks each step that it queues: a verify step and a plain cargo step alike (List 2714).
+    run_kind = (placement.MERGE_TEST_RUN if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
+                else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
                        verify=verify, item=recorded_item, run_kind=run_kind)
     if isinstance(estimate.profile, records.ProgramProfile):
@@ -2521,6 +2522,16 @@ def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, el
             BUILDLOG_MEM_WAVE_PATH=grant.wave_path, BUILDLOG_MEM_SAMPLING_CONTEXT=wire.encode_record(grant.sampling_context),
             BUILDLOG_MEM_CLEANUP_TIMING=wire.encode_record(grant.cleanup_timing))
     _ = path.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items()))
+
+
+def write_local_shell_grant(path: Path, granted: wire.LocalPlacementGranted, command: Sequence[str],
+                            elapsed: int) -> None:
+    """Write the shell grant of a local placement; a lint command runs as its own transient unit (List 2681)."""
+    # Inside the function, as before this function existed: only a local grant needs the unit name.
+    from scripts.build_queue import step_unit
+
+    unit = step_unit.unit_name(granted.assignment) if target_config.command_is_lint(command) else ""
+    write_shell_grant(path, granted.grant, elapsed, unit)
 
 
 # The Queue service down row on the Alerts page (scripts/alerts/registry.py).
@@ -2888,10 +2899,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             return 2
         write_assignment(args.assignment_file, answer)
         if isinstance(answer, wire.LocalPlacementGranted) and args.shell_state is not None:
-            from scripts.build_queue import step_unit
-
-            unit = (step_unit.unit_name(answer.assignment) if target_config.command_is_lint(placement_argv) else "")
-            write_shell_grant(args.shell_state, answer.grant, finished_elapsed, unit)
+            write_local_shell_grant(args.shell_state, answer, placement_argv, finished_elapsed)
         if finished_elapsed and args.wait_events and not wait_result:
             output.on_event(f"memory-seconds {finished_elapsed}")
         output.finished(left=isinstance(answer, wire.Assignment), placement_events=args.wait_events)

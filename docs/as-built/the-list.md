@@ -39,7 +39,9 @@ A refusal by a length limit, a fixed text rule or the model counts as that refus
 That refusal names the findings of all sent fields. Each finding starts with its field name.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
-A successful `add` clears all refusals of the caller's `add` draft, because the caller's next `add` uses the same draft.
+Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
+So the refusal of one new item does not spend or clear the refusal of another.
+A successful `add` clears all refusals of its draft.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
@@ -82,7 +84,7 @@ Each changed record keeps its request receipt for a retry.
 If an unlink write fails, the List tries to restore every record it tried to write before it releases the lock.
 The error names each record the List could not restore.
 
-Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
+Bug, Enhancement, Feature, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
 The details keep the user's words and the source evidence.
 The item shows when it entered its current state.

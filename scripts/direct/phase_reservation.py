@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record a phase's berth reservation as `Active` once a first touch has acquired it.
 
-Each open phase of a unit has its own directory, `${SESSION_DIR}/phases/<phase>/`, holding its
+Each open phase of a unit has its own directory (`scripts/direct/phase_paths.py`), holding its
 reservation state, its baselines and its `files` list, so a later phase running beside the
 current one keeps its own state. A unit director persists `enrolled_awaiting_first_touch` in
 the phase's `delegated_phase_reservation_state.json` before dispatch, and the first edit that
@@ -92,6 +92,9 @@ from scripts.direct.phase_paths import (
     WORKTREE_FILE as WORKTREE_FILE,
     phase_directory as phase_directory,
     phase_directory_name as phase_directory_name,
+    phase_name as phase_name,
+    run_directory as run_directory,
+    work_directories as work_directories,
 )
 
 REPAIRS_FILE = "reservation_repairs.log"
@@ -299,11 +302,11 @@ def _own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPhase], s
             return _UnownedAcquisition.SIBLING
         if not sibling.worktree.root.is_dir() and not work_name.read_work_name(sibling.directory):
             continue
-        mapped = session_reservation(root, phase_berth_session(sibling.directory.parent.parent, session_id, sibling.phase))
+        mapped = session_reservation(root, phase_berth_session(run_directory(sibling.directory), session_id, sibling.phase))
         if mapped is not None and mapped[0] == acquisition.reservation_id:
             return _UnownedAcquisition.SIBLING
     expected = (acquisition.reservation_id, acquisition.coordination_run_id)
-    run = phase.directory.parent.parent
+    run = run_directory(phase.directory)
     if (session_reservation(root, phase_berth_session(run, session_id, phase.phase)) == expected
             or session_reservation(root, phase_berth_session(run, session_id)) == expected):
         return acquisition
@@ -339,7 +342,7 @@ def log_style_claim_error(root: Path, detail: str) -> None:
 
 def _record_style_phase_claim(root: Path, phase: OpenPhase, acquisition: Acquisition) -> None:
     """Use the ticket ID that the style planner passes as the phase title."""
-    run = phase.directory.parent.parent
+    run = run_directory(phase.directory)
     try:
         title = next((_string(entry.get("title")) for entry in recorder_state.read_open_phases(run)
                       if entry.get("id") == phase.phase), "")
@@ -358,7 +361,7 @@ def _record_style_phase_claim(root: Path, phase: OpenPhase, acquisition: Acquisi
 def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list[OpenPhase], session_id: str,
                                    phase: OpenPhase) -> Acquisition | _UnownedAcquisition | None:
     """Take the run lock after the phase lock for `left_unmapped` answers."""
-    session_dir = phase.directory.parent.parent
+    session_dir = run_directory(phase.directory)
     with ((session_dir / "phase_reservation.lock").open("a")
           if answer.session_mapping == LEFT_UNMAPPED else nullcontext()) as lock:
         if lock is not None:
@@ -422,7 +425,7 @@ def _held_reservation(root: Path, phase: OpenPhase, phase_session: str) -> tuple
 def phase_check(root: Path, scopes: list[str], session_id: str, phase: OpenPhase | None, *,
                 exact: bool = False) -> CheckAnswer:
     """Check the edited paths under the stored work name."""
-    berth_session = _require_work_name(phase.directory.parent.parent, session_id, phase.phase) if phase is not None else session_id
+    berth_session = _require_work_name(run_directory(phase.directory), session_id, phase.phase) if phase is not None else session_id
     reservation = _held_reservation(root, phase, berth_session) if phase is not None else None
     held = reservation[0] if reservation is not None else None
     if phase is not None and os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
@@ -458,7 +461,7 @@ def check_phase_edit(root: Path, scopes: list[str], session_id: str,
             raise StateRefused(f"Phase {phase.phase} now uses {current}. Retry the edit in that checkout.")
         state = read_state(phase.directory)
         if state.get("kind") == AWAITING_FIRST_TOUCH:
-            key = _require_work_name(phase.directory.parent.parent, session_id, phase.phase)
+            key = _require_work_name(run_directory(phase.directory), session_id, phase.phase)
             if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1" and key != os.environ.get(SESSION_ENVIRONMENT):
                 key = _start_work_name(phase, owner=owner, session_id=session_id)
             if _uses_explicit_claim(phase, key, owner) and _held_acquisition(root, phase, key) is None:
@@ -561,9 +564,8 @@ def _open_phase_instances(run: Path) -> dict[str, str]:
 
 
 def _handoff_phases(run: Path, instances: dict[str, str]) -> list[Path]:
-    paths = run / PHASES_DIR
-    directories: set[Path] = {path for path in paths.iterdir() if (path / STATE_FILE).is_file()} if paths.is_dir() else set()
-    directories.update(paths / name for name in instances)
+    directories = {path for path in work_directories(run) if (path / STATE_FILE).is_file()}
+    directories.update(phase_directory(run, name) for name in instances)
     if (run / STATE_FILE).is_file():
         phase = _state_phase(_object(_read_release_state(run / STATE_FILE)))
         if not phase_directory_name(phase):
@@ -590,7 +592,7 @@ def _read_handoff_phase(directory: Path, home: Path, base_key: str, *, only_phas
     state_dir, state = _read_located_phase_state(directory)
     if (state_dir / STATE_FILE).is_file():
         state = _object(_read_release_state(state_dir / STATE_FILE))
-        if phase_directory_name(_state_phase(state)) != directory.name:
+        if phase_directory_name(_state_phase(state)) != phase_name(directory):
             raise StateRefused(f"{directory}: the reservation record names a different phase")
     kind = _string(state.get("kind"))
     if kind not in ("", AWAITING_FIRST_TOUCH, NOT_ENROLLED, ACTIVE, PENDING):
@@ -658,7 +660,7 @@ def _read_handoff_phase(directory: Path, home: Path, base_key: str, *, only_phas
         if not repository or not baseline:
             raise StateRefused(f"{directory}: the held reservation has no repository or baseline")
         baseline = commit_id(root, baseline)
-    return RetainedPhaseReservation(directory=directory.name, checkout=str(root), repository=repository, key=key,
+    return RetainedPhaseReservation(directory=phase_name(directory), checkout=str(root), repository=repository, key=key,
         reservation=reservation, coordination_run=run, baseline=baseline, state=kind, lifecycle=status,
         checkpoint=checkpoint)
 
@@ -673,9 +675,10 @@ def _phase_handoff(row: staff.StaffRow, run: Path, home: Path, base_key: str,
     saved: dict[str, RetainedPhaseReservation] = {}
     has_recorder = (run / recorder_state.STATE_FILENAME).is_file()
     for path in directories:
-        instance = instances.get(path.name, prior_instances.get(path.name, path.name))
-        required = (not has_recorder or path.name in instances or instance in phases
-                    or path.name.startswith(EDIT_WORK_PREFIX))
+        name = phase_name(path)
+        instance = instances.get(name, prior_instances.get(name, name))
+        required = (not has_recorder or name in instances or instance in phases
+                    or name.startswith(EDIT_WORK_PREFIX))
         retained = _read_handoff_phase(path, home, base_key, only_phase=len(directories) == 1, required=required)
         if retained is None:
             continue
@@ -773,7 +776,7 @@ def checkpoint_has_berth_record(owner: staff.StaffRow, work: CheckpointWork) -> 
         legacy = _object(_read_release_state(work.run / STATE_FILE))
     except FileNotFoundError:
         return False
-    return phase_directory_name(_state_phase(legacy)) == directory.name
+    return phase_directory_name(_state_phase(legacy)) == phase_name(directory)
 
 
 def _instance_name_directory(directory: Path, instance: str) -> Path:
@@ -792,12 +795,12 @@ def _save_instance_name(directory: Path, instance: str, key: str) -> None:
 
 def _last_phase_instance(directory: Path) -> str:
     try:
-        state = recorder_state.read_state(directory.parent.parent / recorder_state.STATE_FILENAME)
+        state = recorder_state.read_state(run_directory(directory) / recorder_state.STATE_FILENAME)
     except FileNotFoundError:
         return ""
     previous = _object(state.get("phase"))
     return (_string(previous.get("instance_id"))
-            if phase_directory_name(_string(previous.get("id"))) == directory.name else "")
+            if phase_directory_name(_string(previous.get("id"))) == phase_name(directory) else "")
 
 
 def phase_session_for_owner(row: staff.StaffRow, run: Path, phase: str, *, instance: str = "") -> str:
@@ -819,7 +822,7 @@ def _checked_work_name(run: Path, phase: str, work: PhaseHandoff | None, *,
     from scripts.berth import work_name
 
     directory = phase_directory(run, phase)
-    current = _open_phase_instances(run).get(directory.name) if work is not None or instance else None
+    current = _open_phase_instances(run).get(phase_name(directory)) if work is not None or instance else None
     instance_key = instance or current
     if work is None:
         saved = None
@@ -827,7 +830,7 @@ def _checked_work_name(run: Path, phase: str, work: PhaseHandoff | None, *,
         saved = work["phases"].get(instance_key)
     else:
         saved = _bound_phase(work, phase)
-    if saved is not None and saved["directory"] != directory.name:
+    if saved is not None and saved["directory"] != phase_name(directory):
         raise StateRefused(f"{directory}: the bound phase instance names a different phase")
     archived = work_name.read_work_name(_instance_name_directory(directory, instance_key)) if instance_key else ""
     if instance and instance != current and archived:
@@ -882,7 +885,7 @@ def _require_work_name(run: Path, session_id: str, phase: str) -> str:
     if key := phase_berth_session(run, session_id, phase):
         return key
     directory = phase_directory(run, phase)
-    return read_phase_work_name(directory, session_id, preferred=work_name.legacy_work_name(session_id, directory.name))
+    return read_phase_work_name(directory, session_id, preferred=work_name.legacy_work_name(session_id, phase_name(directory)))
 
 
 def read_phase_work_name(directory: Path, base: str, *, root: Path | None = None, preferred: str = "") -> str:
@@ -891,7 +894,7 @@ def read_phase_work_name(directory: Path, base: str, *, root: Path | None = None
 
     if name := work_name.read_work_name(directory):
         return name
-    legacy = preferred or work_name.legacy_work_name(base, directory.name)
+    legacy = preferred or work_name.legacy_work_name(base, phase_name(directory))
     _, state = _read_located_phase_state(directory)
     kind = _string(state.get("kind"))
     if kind not in HOLDS_RESERVATION:
@@ -936,9 +939,9 @@ def _read_located_phase_state(directory: Path) -> _LocatedPhaseState:
     state = read_state(directory)
     if state or (directory / STATE_FILE).exists():
         return _LocatedPhaseState(directory, state)
-    session_dir = directory.parent.parent
+    session_dir = run_directory(directory)
     legacy = read_state(session_dir)
-    if phase_directory_name(_state_phase(legacy)) == directory.name:
+    if phase_directory_name(_state_phase(legacy)) == phase_name(directory):
         return _LocatedPhaseState(session_dir, legacy)
     return _LocatedPhaseState(directory, state)
 
@@ -950,7 +953,7 @@ class _PhaseRunHome(NamedTuple):
 
 def _phase_run_home(directory: Path) -> _PhaseRunHome:
     record = staff.snapshot()
-    row = _run_unit(directory.parent.parent, record)
+    row = _run_unit(run_directory(directory), record)
     if (retained := retained_phase_home(row)) is not None:
         return _PhaseRunHome(row.name, retained)
     if isinstance(row.worktree, staff.WorktreeUnfilled):
@@ -1061,7 +1064,7 @@ def read_baseline_file(path: Path) -> str | None:
 def _validate_retained_baseline(directory: Path, root: Path) -> bool:
     """Return True if the retained baseline exists and names a commit in the checkout."""
     baseline = directory / BASELINE_FILE
-    legacy_baseline = directory.parent.parent / BASELINE_FILE
+    legacy_baseline = run_directory(directory) / BASELINE_FILE
     if legacy_baseline.is_file() and _read_located_phase_state(directory).directory == legacy_baseline.parent:
         baseline = legacy_baseline
     recorded = read_baseline_file(baseline)
@@ -1089,7 +1092,7 @@ def _write_fresh_baselines(directory: Path, root: Path) -> None:
 def _has_recorded_checkout(directory: Path) -> bool:
     if (directory / WORKTREE_FILE).is_file() or (directory / BASELINE_FILE).is_file():
         return True
-    session_dir = directory.parent.parent
+    session_dir = run_directory(directory)
     return (session_dir / BASELINE_FILE).is_file() and _read_located_phase_state(directory).directory == session_dir
 
 
@@ -1106,11 +1109,11 @@ def _require_checkout_move(directory: Path) -> None:
         action = "Release the phase reservation, then claim again."
     elif kind in BOARD_STATES.values():
         command = shlex.join(["python3", str(Path(__file__).resolve()), "clear",
-                              "--session-dir", str(directory.parent.parent), "--phase", directory.name])
+                              "--session-dir", str(run_directory(directory)), "--phase", phase_name(directory)])
         action = f"Run {command}, then claim again."
     else:
         action = "Check the phase reservation state, then claim again."
-    raise StateRefused(f"{state_file}: phase {directory.name} has reservation state {kind!r}. {action}")
+    raise StateRefused(f"{state_file}: phase {phase_name(directory)} has reservation state {kind!r}. {action}")
 
 
 class _NoRecordedCheckout(NamedTuple):
@@ -1175,18 +1178,17 @@ def open_phases(session_dir: Path) -> list[OpenPhase]:
     if not (session_dir / recorder_state.STATE_FILENAME).is_file():
         return held_phases(session_dir)
     names = {phase_directory_name(phase) for phase in recorder_state.read_open_phase_ids(session_dir)}
-    names.update(path.name for path in (session_dir / PHASES_DIR).glob(f"{EDIT_WORK_PREFIX}*")
-                 if (path / STATE_FILE).is_file())
-    return [OpenPhase(name, session_dir / PHASES_DIR / name,
-                      phase_worktree(session_dir / PHASES_DIR / name))
-            for name in sorted(names - {""}) if not (session_dir / PHASES_DIR / name / RELEASED_FILE).is_file()]
+    names.update(name for path in work_directories(session_dir)
+                 if (name := phase_name(path)).startswith(EDIT_WORK_PREFIX) and (path / STATE_FILE).is_file())
+    directories = {name: phase_directory(session_dir, name) for name in sorted(names - {""})}
+    return [OpenPhase(name, path, phase_worktree(path))
+            for name, path in directories.items() if not (path / RELEASED_FILE).is_file()]
 
 
 def held_phases(session_dir: Path) -> list[OpenPhase]:
     """Every phase whose directory still holds a state file, in phase-name order: a run with no recorder list."""
-    phases = session_dir / PHASES_DIR
-    found = sorted(phases.iterdir()) if phases.is_dir() else []
-    return [OpenPhase(path.name, path, phase_worktree(path)) for path in found if (path / STATE_FILE).is_file()]
+    return [OpenPhase(phase_name(path), path, phase_worktree(path))
+            for path in work_directories(session_dir) if (path / STATE_FILE).is_file()]
 
 
 def enrolled_phases(phases: list[OpenPhase], root: Path, session_id: str) -> list[OpenPhase]:
@@ -1201,10 +1203,10 @@ def enrolled_phases(phases: list[OpenPhase], root: Path, session_id: str) -> lis
         if (phase.directory / STATE_FILE).is_file():
             enrolled.append(phase)
             continue
-        key = phase_berth_session(phase.directory.parent.parent, session_id, phase.phase)
+        key = phase_berth_session(run_directory(phase.directory), session_id, phase.phase)
         # Detect a lost legacy record before migration. Only a stored name can authorize an edit.
         if not key:
-            key = work_name.legacy_work_name(session_id, phase.directory.name)
+            key = work_name.legacy_work_name(session_id, phase_name(phase.directory))
         if session_reservation(root, key) is not None:
             enrolled.append(phase)
     return enrolled
@@ -1290,6 +1292,10 @@ def _write_state(phase_dir: Path, state: dict[str, object]) -> None:
 
 class StateRefused(ValueError):
     """A state change the phase's current state does not allow."""
+
+
+class _AmbiguousLegacyMapping(StateRefused):
+    """Several ledger keys identify the same reservation."""
 
 
 class RepairTargetMappedWithoutConfirmation(RuntimeError):
@@ -1410,8 +1416,8 @@ def _write_pending_checkpoint(directory: Path, state: dict[str, object], checkpo
 
 
 def _phase_state_command(directory: Path, repo: Path, verb: str, *options: str) -> str:
-    return shlex.join(["python3", str(Path(__file__).resolve()), verb, "--session-dir", str(directory.parent.parent),
-                       "--phase", directory.name, "--repo", str(repo), *options])
+    return shlex.join(["python3", str(Path(__file__).resolve()), verb, "--session-dir", str(run_directory(directory)),
+                       "--phase", phase_name(directory), "--repo", str(repo), *options])
 
 
 def _missing_home_repository(root: Path) -> Path | None:
@@ -1435,7 +1441,7 @@ def _missing_home_repository(root: Path) -> Path | None:
 
 def _missing_phase_checkout(directory: Path, root: Path, state: dict[str, object], *,
                             home: Path | None = None) -> StateRefused:
-    detail = f"Phase {directory.name} cannot read its checkout because {root} is missing."
+    detail = f"Phase {phase_name(directory)} cannot read its checkout because {root} is missing."
     if home is None:
         try:
             home = home_worktree(directory)
@@ -1454,6 +1460,12 @@ def _missing_phase_checkout(directory: Path, root: Path, state: dict[str, object
     options = ("--released", checkpoint) if checkpoint else ()
     command = _phase_state_command(directory, repo or WORKING_DIRECTORY, "clear", *options)
     return StateRefused(f"{detail} After Berth confirms release, run `{command}`.")
+
+
+def holds_claim(phase_dir: Path) -> bool:
+    """Check whether the phase record holds a file claim. Refuse an unreadable record."""
+    path = phase_dir / STATE_FILE
+    return path.exists() and _object(_read_release_state(path)).get("kind") in HOLDS_RESERVATION
 
 
 def holds_ticket_claim(phase_dir: Path, ticket: str, reservation: str) -> bool:
@@ -1478,13 +1490,13 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim.
     Pass `dropped_claim` after Berth confirms release for a dropped ticket. Its phase can still have an active record.
     For checkout removal, verify the active claim ID and the Berth release under the phase lock."""
-    if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
+    if not (phase_dir / STATE_FILE).is_file() and not (run_directory(phase_dir) / STATE_FILE).is_file():
         return False
     with phase_lock(phase_dir):
         location, state = _read_located_phase_state(phase_dir)
         kind = _string(state.get("kind"))
         if dropped_claim is not None:
-            if phase_dir.name in _open_phase_instances(phase_dir.parent.parent):
+            if phase_name(phase_dir) in _open_phase_instances(run_directory(phase_dir)):
                 raise StateRefused(f"{phase_dir}: the phase is still open")
             if kind == ACTIVE:
                 if _recorded(state) != dropped_claim[1]:
@@ -1628,7 +1640,7 @@ def _released_active_recovery(directory: Path, root: Path, reservation: str) -> 
         command = _phase_state_command(directory, root, "committed", "--commit", tip)
     else:
         return ""
-    return f"Phase {directory.name} still records Active. Berth reports {status} for reservation {reservation}. Run `{command}`."
+    return f"Phase {phase_name(directory)} still records Active. Berth reports {status} for reservation {reservation}. Run `{command}`."
 
 
 def _missing_checkout_release(directory: Path, repo: Path | None, reservation: str, board: dict[str, object]) -> str:
@@ -1658,15 +1670,15 @@ def _finished_checkpoints(directory: Path, phase: str) -> list[str] | None:
     """Return None unless history and the open phase list confirm that the phase finished."""
     from scripts.direct import plan_history
 
-    run = directory.parent.parent
+    run = run_directory(directory)
     history = plan_history.read_run_history(plan_history.run_events_path(run))
-    if phase_directory_name(phase) != directory.name or not isinstance(history, plan_history.CompleteRunHistory):
+    if phase_directory_name(phase) != phase_name(directory) or not isinstance(history, plan_history.CompleteRunHistory):
         return None
     events = [event for event in history.events if event.get("phase_id") == phase]
     last = next((event for event in reversed(events) if event.get("event_type") in ("phase_started", "phase_finished")), None)
     if (last is None or last.get("event_type") != "phase_finished"
             or not (instance := _string(last.get("phase_instance_id")))
-            or directory.name in _open_phase_instances(run)):
+            or phase_name(directory) in _open_phase_instances(run)):
         return None
     return [commit for event in events
             if event.get("event_type") == "checkpoint" and event.get("phase_instance_id") == instance
@@ -1695,7 +1707,7 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
         if status in (ACTIVE, "outstanding") and root is not None and not root.is_dir():
             detail += f" {_missing_checkout_release(directory, repo, reservation, board)}"
         raise StateRefused(detail)
-    if directory.name.startswith(EDIT_WORK_PREFIX) and _state_phase(state) == directory.name:
+    if phase_name(directory).startswith(EDIT_WORK_PREFIX) and _state_phase(state) == phase_name(directory):
         return _adhoc_release_checkpoint(repo, found, reservation, released)
 
     phase = _state_phase(state)
@@ -2030,11 +2042,11 @@ def phase_claim_holders(repo: Path, checked: set[Path], unit: str, reported: set
         return {run.resolve(strict=True) for run in unit_runs.run_folders(strict=True)}
 
     listed_runs = read_runs()
-    named_runs = {directory.parent.parent.resolve(strict=True) for directory in checked}
+    named_runs = {run_directory(directory).resolve(strict=True) for directory in checked}
     own_runs = {run for run, owner in open_runs.items() if owner.id == unit}
     protected_runs = named_runs | own_runs
     runs = listed_runs | open_runs.keys() | named_runs
-    directories = {run: unit_runs.directory_children(run / PHASES_DIR) for run in sorted(runs)}
+    directories = {run: work_directories(run) for run in sorted(runs)}
     claims: dict[str, Path] = {}
     for run, phases in directories.items():
         for directory in (run, *phases):
@@ -2045,7 +2057,7 @@ def phase_claim_holders(repo: Path, checked: set[Path], unit: str, reported: set
                 if claims.setdefault(claim, checkout) != checkout:
                     raise StateRefused(f"{directory}: phase records disagree about the holder of {claim}")
     for run, phases in directories.items():
-        if unit_runs.directory_children(run / PHASES_DIR) != phases:
+        if work_directories(run) != phases:
             raise StateRefused(f"{run}: the phase directory list changed during the release check")
     if read_runs() != listed_runs:
         raise StateRefused("the run directory list changed during the release check")
@@ -2082,7 +2094,7 @@ def finish_completed(directory: Path) -> None:
         else:
             reservation = _string(_object(state.get(PENDING_FIELD)).get("reservation_id"))
             reason = "the checkpoint release is pending"
-        print(f"Phase {directory.name} reservation {reservation} stays held because {reason}.", file=sys.stderr)
+        print(f"Phase {phase_name(directory)} reservation {reservation} stays held because {reason}.", file=sys.stderr)
 
 
 def release_stopped(directory: Path) -> None:
@@ -2095,7 +2107,7 @@ def release_stopped(directory: Path) -> None:
         pending = _object(state.get(PENDING_FIELD))
         reservation = _recorded(state) or _string(pending.get("reservation_id"))
         _ = berth_claim_id(reservation, directory)
-        if directory.name in _open_phase_instances(directory.parent.parent):
+        if phase_name(directory) in _open_phase_instances(run_directory(directory)):
             raise StateRefused("the phase is still open")
         checkout = _string(pending.get(WORKTREE))
         root = Path(checkout) if checkout else phase_worktree(directory).root
@@ -2108,7 +2120,7 @@ def release_stopped(directory: Path) -> None:
                 raise
         _ = clear(directory, repo=root, dropped_claim=(_string(pending.get(HELD_FOR_TICKET)), reservation))
     except (OSError, subprocess.TimeoutExpired, ValueError, staff.StaffRefused, recorder_state.OldRecorderState) as error:
-        print(f"Phase {directory.name} reservation {reservation}: {' '.join(str(error).split())}", file=sys.stderr)
+        print(f"Phase {phase_name(directory)} reservation {reservation}: {' '.join(str(error).split())}", file=sys.stderr)
 
 
 def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
@@ -2142,7 +2154,7 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
         if head != checkpoint:
             raise StateRefused(f"{worktree} is at {head[:SHORT_COMMIT] or 'no commit'}, not checkpoint "
                                + f"{checkpoint[:SHORT_COMMIT]}; reservation {reservation} stays held")
-        key = _require_work_name(phase_dir.parent.parent, staff.caller_identity(), phase_dir.name)
+        key = _require_work_name(run_directory(phase_dir), staff.caller_identity(), phase_name(phase_dir))
         answer = _berth(worktree, "release", reservation, session_key=key)
         if not _checkpoint_matches(worktree, _lifecycle(worktree, reservation), checkpoint, merged_commit):
             raise StateRefused(f"berth did not release reservation {reservation} at checkpoint {checkpoint[:SHORT_COMMIT]}: "
@@ -2196,7 +2208,7 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         return ""
     with phase_lock(directory):
         if work.instance:
-            active = _open_phase_instances(work.run).get(directory.name) or _last_phase_instance(directory)
+            active = _open_phase_instances(work.run).get(phase_name(directory)) or _last_phase_instance(directory)
             if active and active != work.instance:
                 # A phase can restart only after release of the previous instance.
                 _ = phase_session_for_owner(owner, work.run, work.phase, instance=work.instance)
@@ -2462,7 +2474,7 @@ def _record_repair_checkout(directory: Path, root: Path, move: _RepairMove) -> N
 
 def _repair_to_reservation(session_dir: Path, directory: Path, root: Path, target: str) -> int:
     """Validate the named Active reservation and replace the record under the phase lock."""
-    phase = directory.name
+    phase = phase_name(directory)
     if (directory / RELEASED_FILE).is_file():
         raise StateRefused(f"phase {phase} checkpoint released its reservation")
     if phase not in {phase_directory_name(each) for each in recorder_state.read_open_phase_ids(session_dir)}:
@@ -2760,6 +2772,17 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     return 0
 
 
+type ClaimOrder = dict[str, Literal["--before", "--after"]]
+
+
+def _skip_claim(order: ClaimOrder, reason: str) -> int:
+    if order:
+        print(f"phase reservation: the order was not recorded because {reason}", file=sys.stderr)
+        return 1
+    print(f"phase reservation: {reason}")
+    return 0
+
+
 def _claim_command(args: argparse.Namespace) -> int:
     """Choose the checkout and claim the phase's listed files before dispatch.
 
@@ -2768,6 +2791,13 @@ def _claim_command(args: argparse.Namespace) -> int:
     """
     from scripts.berth import work_name
 
+    before = cast(list[str], args.before)
+    after = cast(list[str], args.after)
+    if conflicts := set(before).intersection(after):
+        print(f"phase reservation: both --before and --after name {', '.join(sorted(conflicts))}", file=sys.stderr)
+        return 2
+    order: ClaimOrder = {holder: "--before" for holder in before}
+    order.update({holder: "--after" for holder in after})
     session_dir = Path(cast(str, args.session_dir))
     directory = phase_directory(session_dir, cast(str, args.phase))
     repo_argument = cast(str | None, args.repo)
@@ -2785,7 +2815,7 @@ def _claim_command(args: argparse.Namespace) -> int:
                 root = _record_claim_checkout(directory, requested.resolve() if requested is not None else None, home,
                                               repo_argument=repo_argument, launch=launch_cwd is not None)
                 if root is not None:
-                    return _claim_files_locked(session_dir, directory, root)
+                    return _claim_files_locked(session_dir, directory, root, order)
         if start.resolve().is_relative_to(copy_record.worktree_root()):
             raise StateRefused(f"{start}: Git cannot read this path inside the worktree model")
         if repo_argument is not None:
@@ -2795,8 +2825,7 @@ def _claim_command(args: argparse.Namespace) -> int:
     except (ValueError, OSError) as refused:
         print(f"phase_reservation: {refused}", file=sys.stderr)
         return 2
-    print("phase reservation: no repository or no files to claim; still awaiting first touch")
-    return 0
+    return _skip_claim(order, "no repository or no files to claim; still awaiting first touch")
 
 
 def _work_name_history_directory() -> Path:
@@ -2828,7 +2857,7 @@ def _forget_released_work_name(directory: Path, owner: staff.StaffRow | None = N
     if not name or not _work_name_history_directory().is_dir():
         return
     if owner is None:
-        run = directory.parent.parent
+        run = run_directory(directory)
         try:
             record = staff.snapshot()
         except staff.StaffUnreadable:
@@ -2859,7 +2888,7 @@ def _open_legacy_session(phase: OpenPhase, unit: staff.StaffRow, instances: dict
     """Read the old work group in this run and checkout."""
     from scripts.berth import work_name
 
-    run = phase.directory.parent.parent
+    run = run_directory(phase.directory)
     root = phase.worktree.root.resolve()
     binding = _phase_owner_binding(unit, run)
     base = binding["work"]["base_key"] if binding is not None else unit.current_session
@@ -2872,12 +2901,15 @@ def _open_legacy_session(phase: OpenPhase, unit: staff.StaffRow, instances: dict
             continue
         _, state = _read_located_phase_state(sibling)
         holds_reservation = _string(state.get("kind")) in HOLDS_RESERVATION
-        if has_recorder and sibling.name not in instances and not holds_reservation:
+        if has_recorder and phase_name(sibling) not in instances and not holds_reservation:
             continue
         checkout = phase_worktree_override(sibling) or home
         if checkout is None or checkout.resolve() != root:
             continue
-        name = read_phase_work_name(sibling, base, root=root)
+        try:
+            name = read_phase_work_name(sibling, base, root=root)
+        except _AmbiguousLegacyMapping:
+            continue
         if not (session := work_name.legacy_session_id(name)):
             continue
         if holds_reservation or (state and work_name.read_work_name(sibling)) or session_reservation(root, name) is not None:
@@ -2890,7 +2922,7 @@ def _start_work_name(phase: OpenPhase, *, owner: staff.StaffRow | None = None, s
     from scripts.berth import work_name
 
     directory = phase.directory
-    run = directory.parent.parent
+    run = run_directory(directory)
     if saved := work_name.read_work_name(directory):
         return saved
     identity = session_id or staff.caller_identity()
@@ -2898,7 +2930,7 @@ def _start_work_name(phase: OpenPhase, *, owner: staff.StaffRow | None = None, s
         return read_phase_work_name(directory, identity, root=phase.worktree.root)
     unit = owner if owner is not None else _run_unit(run, staff.snapshot())
     instances = _open_phase_instances(run)
-    instance = instances.get(directory.name)
+    instance = instances.get(phase_name(directory))
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     if bound:
         _ = phase_berth_session(run, identity)
@@ -2906,7 +2938,7 @@ def _start_work_name(phase: OpenPhase, *, owner: staff.StaffRow | None = None, s
         write_text_atomic(directory / work_name.WORK_NAME_FILE, saved + "\n")
         return saved
     if bound:
-        _ = phase_berth_session(run, identity, directory.name)
+        _ = phase_berth_session(run, identity, phase_name(directory))
     elif (legacy := read_phase_work_name(directory, identity)) and session_reservation(phase.worktree.root, legacy):
         return legacy
     elif held := _worktree_work_name(phase):
@@ -2945,7 +2977,7 @@ def _uses_explicit_claim(phase: OpenPhase, key: str, owner: staff.StaffRow | Non
     session = work_name.legacy_session_id(key)
     if not session or session == key or work_name.read_work_name(phase.directory) != key:
         return False
-    unit = owner if owner is not None else _run_unit(phase.directory.parent.parent, staff.snapshot())
+    unit = owner if owner is not None else _run_unit(run_directory(phase.directory), staff.snapshot())
     return key in _allocated_work_names(_unit_work_names(unit))
 
 
@@ -2970,24 +3002,61 @@ def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot)
     return []
 
 
+def _order_arguments(unit: str, phase: str, order: ClaimOrder) -> list[str]:
+    flags = [argument for holder, flag in order.items() for argument in (flag, holder)]
+    first = [holder for holder, flag in order.items() if flag == "--before"]
+    last = [holder for holder, flag in order.items() if flag == "--after"]
+    clauses = [f"before {', '.join(first)}"] if first else []
+    if last:
+        clauses.append(f"after {', '.join(last)}")
+    why = f"{unit} phase {phase} integrates {' and '.join(clauses)}."
+    return [*flags, "--overlap-why", why]
+
+
+def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) -> str:
+    if not reservation:
+        return ""
+    unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
+    entries = _phase_files(phase)
+    files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
+    command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
+                          *_order_arguments(unit.name, phase.phase, order), *(files or ["PATH"])])
+    hint = ""
+    if not files:
+        hint = " Replace PATH with the overlapping file."
+    elif any(entry.endswith("/") for entry in entries):
+        hint = " Add the overlapping file if the command does not name it."
+    return (f".\nRun this command in the phase worker's session from the phase checkout at {phase.worktree.root}."
+            + f" The director session gets session_worktree_mismatch.{hint}\n{command}")
+
+
 def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
-                owner: staff.StaffRow | None = None) -> CheckAnswer:
+                owner: staff.StaffRow | None = None, order: ClaimOrder | None = None) -> CheckAnswer:
     root = phase.worktree.root
-    run = phase.directory.parent.parent
+    run = run_directory(phase.directory)
     key = _require_work_name(run, session_id, phase.phase)
     if held := _held_acquisition(root, phase, key):
+        if order:
+            return CheckAnswer("claim_refused", "the order was not recorded because the phase already holds its reservation"
+                               + _active_order_help(phase, held.reservation_id, order), None)
         return CheckAnswer(CLEAR, "the phase already holds its reservation", held)
     if not _uses_explicit_claim(phase, key, owner):
+        if order:
+            return CheckAnswer("claim_refused", "the order was not recorded because the phase uses a legacy check", None)
         return check(root, scopes, key)
     baseline = read_baseline_file(phase.directory / BASELINE_FILE)
     if not baseline:
+        if order:
+            return CheckAnswer("claim_refused", "the order was not recorded because the phase has no baseline", None)
         return _check_berth(root, _file_arguments(scopes), key)
     record = staff.snapshot()
     unit = owner if owner is not None else _run_unit(run, record)
     target = _claim_target(root, unit, record)
     command = ["cargo-berth", "claim", *target, "--head", baseline, *_file_arguments(scopes), "--json"]
     answer, data = _run_claim(root, key, baseline, command)
-    if answer.status != "answered" or not data:
+    if order and answer.acquisition is not None:
+        print("phase reservation: no holder overlaps, so no order was recorded")
+    if answer.status != "answered" and not (order and answer.status == "blocked_by_overlap"):
         return answer
     blockers = data.get("blockers")
     if not isinstance(blockers, list) or not blockers:
@@ -2996,10 +3065,15 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
         holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
     except StateRefused as error:
         return CheckAnswer("malformed", str(error), None)
-    order = [argument for holder in holders for argument in ("--after", holder)]
-    why = f"{unit.name} phase {phase.phase} integrates after {', '.join(holders)}."
-    retry = [*command[:-1], *order, "--overlap-why", why, "--json"]
+    requested: ClaimOrder = order or {}
+    if missing := set(requested).difference(holders):
+        return CheckAnswer("claim_refused", f"The order names nonholders {', '.join(sorted(missing))}. "
+                           + f"Overlapping holders are {', '.join(holders)}.", None)
+    resolved: ClaimOrder = {holder: requested[holder] if holder in requested else "--after" for holder in holders}
+    retry = [*command[:-1], *_order_arguments(unit.name, phase.phase, resolved), "--json"]
     answer, refused = _run_claim(root, key, baseline, retry)
+    if order and answer.status in FAILS_OPEN:
+        return answer
     if answer.acquisition is not None:
         return answer
     recovery = _claim_retry_recovery(root, key, retry, answer.status, refused, _string(data.get("reservation_id")))
@@ -3076,6 +3150,9 @@ def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple
     status, message = _string(envelope.get("status")), _string(envelope.get("message"))
     payload = _object(envelope.get("payload"))
     data = _object(payload.get("data")) if payload.get("kind") == "claim" else {}
+    if status == "blocked_by_overlap" and data.get("status") == "blocked":
+        # Only an answered claim lists the holders in the claim payload's blockers field.
+        data["blockers"] = envelope.get("blocked_by")
     if status != "claimed" or result.returncode:
         if status == "answered" and (result.returncode or not data):
             return CheckAnswer("malformed", message or "cargo-berth claim did not report its answer", None), {}
@@ -3234,27 +3311,31 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
         return reservation
 
 
-def _claim_files_locked(session_dir: Path, directory: Path, root: Path) -> int:
+def _claim_files_locked(session_dir: Path, directory: Path, root: Path, order: ClaimOrder) -> int:
     """Check the phase's listed files while the checkout is locked."""
     phases = open_phases(session_dir)
     phase = next((open_phase for open_phase in phases if open_phase.directory == directory), None)
     state = read_state(phase.directory) if phase is not None else {}
-    if phase is not None and _string(state.get("kind")) in HOLDS_RESERVATION:
+    kind = _string(state.get("kind"))
+    if order and kind != AWAITING_FIRST_TOUCH:
+        reason = f"the phase has state {kind or 'unknown'}"
+        if kind == ACTIVE and phase is not None:
+            reason += _active_order_help(phase, _recorded(state), order)
+        return _skip_claim(order, reason)
+    if phase is not None and kind in HOLDS_RESERVATION:
         _ = _require_work_name(session_dir, staff.caller_identity(), phase.phase)
-    if phase is not None and _string(state.get("kind")) not in HOLDS_RESERVATION:
+    if phase is not None and kind not in HOLDS_RESERVATION:
         _ = _start_work_name(phase)
-    if phase is None or _string(state.get("kind")) != AWAITING_FIRST_TOUCH:
-        print(f"phase reservation: {_string(state.get('kind')) or 'no state'}; nothing to claim")
+    if phase is None or kind != AWAITING_FIRST_TOUCH:
+        print(f"phase reservation: {kind or 'no state'}; nothing to claim")
         return 0
     scopes = [entry for entry in _phase_files(phase) if not entry.endswith("/")]
     if not scopes:
-        print("phase reservation: no repository or no files to claim; still awaiting first touch")
-        return 0
+        return _skip_claim(order, "no repository or no files to claim; still awaiting first touch")
     session_id = staff.caller_identity()
-    answer = _claim_work(phase, scopes, session_id)
+    answer = _claim_work(phase, scopes, session_id, order=order)
     if answer.status in FAILS_OPEN:
-        print(f"phase reservation: cargo-berth claim answered {answer.status}; still awaiting first touch")
-        return 0
+        return _skip_claim(order, f"cargo-berth claim answered {answer.status}; still awaiting first touch")
     if answer.status != CLEAR:
         print(f"phase reservation: cargo-berth claim answered {answer.status}: {answer.message}", file=sys.stderr)
         return 1
@@ -3295,7 +3376,7 @@ def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str, *,
     if base in matches:
         return base
     if matches:
-        raise StateRefused(f"{mapping}: several keys name reservation {pair[0]}")
+        raise _AmbiguousLegacyMapping(f"{mapping}: several keys name reservation {pair[0]}")
     return preferred
 
 
@@ -3325,12 +3406,12 @@ def _migrate_checkout_names(root: Path, directories: list[Path], run: Path, base
                 if stored == base:
                     bare_phases.add(directory)
                 continue
-            previous = _bound_phase(handoff, directory.name) if handoff is not None else None
+            previous = _bound_phase(handoff, phase_name(directory)) if handoff is not None else None
             key = previous["key"] if previous is not None else ""
             verified = bool(key)
             _, state = _read_located_phase_state(directory)
             if not verified:
-                key = _legacy_mapped_name(root, state, work_name.legacy_work_name(base, directory.name), base=base)
+                key = _legacy_mapped_name(root, state, work_name.legacy_work_name(base, phase_name(directory)), base=base)
             if key == base:
                 bare_phases.add(directory)
             unnamed.append((directory, key, state, verified))
@@ -3356,8 +3437,8 @@ def _migrate_checkout_names(root: Path, directories: list[Path], run: Path, base
                 with phase_lock(directory):
                     if work_name.read_work_name(directory) or (directory / RELEASED_FILE).is_file():
                         continue
-                    if instance := instances.get(directory.name):
-                        if _open_phase_instances(run).get(directory.name) != instance:
+                    if instance := instances.get(phase_name(directory)):
+                        if _open_phase_instances(run).get(phase_name(directory)) != instance:
                             raise StateRefused("the phase instance changed during migration")
                         _save_instance_name(directory, instance, key)
                     write_text_atomic(directory / work_name.WORK_NAME_FILE, key + "\n")
@@ -3434,7 +3515,7 @@ def _checkpoint_berth(args: argparse.Namespace, verb: str) -> int:
 
 def _prepare_checkpoint_release(directory: Path, location: Path, state: dict[str, object], root: Path,
                                 reservation: str) -> None:
-    if _recorded(state) != reservation or not reservation or phase_directory_name(_state_phase(state)) != directory.name:
+    if _recorded(state) != reservation or not reservation or phase_directory_name(_state_phase(state)) != phase_name(directory):
         return
     try:
         _validate_acquisition_fields(location / STATE_FILE, _object(state.get("active_phase_reservation")))
@@ -3453,8 +3534,8 @@ def _recorded_open_checkpoint(directory: Path) -> str:
 def _recorded_checkpoint(directory: Path, *, include_finished: bool) -> str:
     from scripts.direct import plan_history
 
-    run = directory.parent.parent
-    instance = _open_phase_instances(run).get(directory.name)
+    run = run_directory(directory)
+    instance = _open_phase_instances(run).get(phase_name(directory))
     if not instance and not include_finished:
         return ""
     history = plan_history.read_run_history(plan_history.run_events_path(run))
@@ -3463,12 +3544,12 @@ def _recorded_checkpoint(directory: Path, *, include_finished: bool) -> str:
     if not instance:
         instance = next((_string(event.get("phase_instance_id")) for event in reversed(history.events)
                          if event.get("event_type") in ("phase_started", "phase_finished")
-                         and phase_directory_name(_string(event.get("phase_id"))) == directory.name), "")
+                         and phase_directory_name(_string(event.get("phase_id"))) == phase_name(directory)), "")
         if not instance:
             return ""
     return next((_string(event.get("checkpoint_commit")) for event in reversed(history.events)
                  if event.get("event_type") == "checkpoint" and event.get("phase_instance_id") == instance
-                 and phase_directory_name(_string(event.get("phase_id"))) == directory.name), "")
+                 and phase_directory_name(_string(event.get("phase_id"))) == phase_name(directory)), "")
 
 
 def main(argv: list[str]) -> int:
@@ -3481,6 +3562,8 @@ def main(argv: list[str]) -> int:
     claim = commands.add_parser("claim", help="acquire a phase's reservation over its files before its workers open")
     _ = claim.add_argument("--session-dir", required=True)
     _ = claim.add_argument("--phase", required=True)
+    _ = claim.add_argument("--before", action="append", default=[], metavar="RESERVATION_ID")
+    _ = claim.add_argument("--after", action="append", default=[], metavar="RESERVATION_ID")
     checkout = claim.add_mutually_exclusive_group()
     _ = checkout.add_argument("--repo")
     _ = checkout.add_argument("--launch-cwd", help="use this checkout for the first launch")

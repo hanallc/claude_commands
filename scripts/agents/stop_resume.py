@@ -1201,6 +1201,7 @@ class MoveStopAttempt:
     names: LaunchNames | None = None
     opening: Callable[[], moves.MoveResumeMessage] | None = None
     resume_command: str = ""
+    late_resume: moves.LateResume | None = None
     retry_command: str = ""
     launch_pane: str = ""
     command_at: datetime | None = None
@@ -2863,6 +2864,10 @@ def _resume_liveness(identity: str, *, deadline: float = math.inf,
         live = observed
 
 
+def complete_late_resumes() -> None:
+    moves.complete_late_resumes(_deliver_move_prompt)
+
+
 def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage:
     """Send the resume message once through the relay when Herdr cannot confirm submission."""
     from scripts.message import send
@@ -2977,6 +2982,10 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     else:
         limit_stops.record(limit_stops.ConfigLimit("shutdown", "start_seconds"), start_seconds,
                            f"resume of session {entry['session_id']}: never started")
+        if message and isinstance(move, MoveResume) and move.attempt is not None:
+            request = move.attempt.request
+            if isinstance(request, PreparedMoveRequest):
+                move.attempt.late_resume = moves.LateResume(entry["session_id"], request.journal["move_id"], message)
         raise herdr_types.HerdrFailure("never started")
     if isinstance(live, sessions.SessionLivenessUnknown):
         raise herdr_types.HerdrFailure(live.reason)
@@ -4410,9 +4419,7 @@ def _record_move_outcome(request: moves.RequestedMove, result: ClaudeUp | StopFa
     try:
         entry: moves.ConfirmedMove | moves.FailedMove
         if isinstance(result, ClaudeUp):
-            entry = moves.ConfirmedMove(kind="confirmed", at=datetime.now(timezone.utc).isoformat(),
-                move_id=request["move_id"], tool=request["tool"], subject=request["subject"],
-                worker=request["subject"].split(": ", 1)[-1])
+            entry = moves.confirmed_session_move(request)
         else:
             reason = f"{result.name}: session not found" if isinstance(result, SessionNotFound) else result.reason
             entry = moves.FailedMove(kind="failed", at=datetime.now(timezone.utc).isoformat(),
@@ -5135,14 +5142,15 @@ class MemberStopConfirmed:
 def _write_move_progress(batch: MoveBatch, session: str,
                          result: MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed, *,
                          confirmed_stopped: bool = False,
-                         resume_command: str = "") -> None:
+                         resume_command: str = "", late_resume: moves.LateResume | None = None) -> None:
     with batch.progress_lock:
-        _update_move_progress(batch, session, result, confirmed_stopped=confirmed_stopped, resume_command=resume_command)
+        _update_move_progress(batch, session, result, confirmed_stopped=confirmed_stopped,
+                              resume_command=resume_command, late_resume=late_resume)
 
 
 def _update_move_progress(batch: MoveBatch, session: str,
                           result: MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed, *,
-                          confirmed_stopped: bool, resume_command: str) -> None:
+                          confirmed_stopped: bool, resume_command: str, late_resume: moves.LateResume | None) -> None:
     writer = batch.progress
     if (not isinstance(writer, MoveBatchProgress)
             or isinstance(result, MoveHandedOff) and not isinstance(result, moves.MoveInProgress)):
@@ -5202,6 +5210,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
     target = moves.move_destination(batch.target)
     updated = replace(progress, target=target if isinstance(target, str) else progress.target,
                       members=tuple(replace(item, state=state, resume_command=resume_command,
+                                            late_resume=late_resume if isinstance(result, ResumePending) else None,
                                             waited_for=state.holder if isinstance(state, moves.MemberWaiting) else item.waited_for,
                                             resume_message=moves.MoveResumeMessage.PENDING if resume_command else None,
                                             source_account=batch.source_accounts.get(session, item.source_account))
@@ -6431,7 +6440,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                     return
                 _write_move_progress(batch, session, outcome,
                                      confirmed_stopped=isinstance(stopped, Stopped) and attempt.launched is None,
-                                     resume_command=attempt.resume_command)
+                                     resume_command=attempt.resume_command, late_resume=attempt.late_resume)
             finally:
                 locks[session].lock.close()
                 attempt.claim_renewals.close()
@@ -6503,7 +6512,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
         _write_move_progress(batch, session, outcome,
                              confirmed_stopped=(isinstance(outcome, ResumePending) and isinstance(stopped, Stopped)
                                                 and attempt.launched is None),
-                             resume_command=attempt.resume_command)
+                             resume_command=attempt.resume_command, late_resume=attempt.late_resume)
         locked.lock.close()
         if isinstance(outcome, (ClaudeUp, MoveTargetNotReached)) and locked.identity in batch.queued:
             _leave_hand_queue(batch, locked.identity)

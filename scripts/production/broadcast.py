@@ -38,8 +38,12 @@ from uuid import uuid4
 MESSAGE = Path(__file__).resolve().parent.parent / "message"
 from scripts.message import roster  # noqa: E402
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, file_lock, names as display_names, peer_reach  # noqa: E402
+from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa: E402
 from scripts.message import send_result, session_send, sessions, unit_labels
+from scripts.message.broadcast_notices import (
+    PEER_NOTICE as PEER_NOTICE, completed_peer_notices as completed_peer_notices,
+    peer_proof_path as _peer_proof_path, save_peer_notices as save_peer_notices,
+)
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import investigation, staff
 from scripts.production.development_roles import TEST_KINDS, is_test_kind
@@ -48,7 +52,6 @@ SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
 AGENTS = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
 UNPAUSE_WHY = "nate announced an unpause"
 RETRY_LINE = "Retry with: "
-PEER_NOTICE = "BROADCAST_NOTICE="
 PEER_REPORT_END = "BROADCAST_REPORT_END="
 PEER_RETRY_PROOF = "BROADCAST_RETRYABLE="
 USAGE = ("usage: broadcast.py [--here] [--announcement [--unpause]] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
@@ -464,41 +467,6 @@ class PeerBroadcastProof:
     recipients: dict[str, str]
     legacy: tuple[str, ...]
     request: str
-
-
-def _peer_proof_path(delivery_id: str, *, origin: bool = False) -> Path:
-    if not re.fullmatch(r"[0-9a-f]{32}", delivery_id):
-        raise ValueError("invalid broadcast delivery ID")
-    folder = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "broadcast-deliveries"
-    return folder / (f"{delivery_id}.origin.json" if origin else f"{delivery_id}.json")
-
-
-def completed_peer_notices(identifier: str) -> list[str]:
-    path = _peer_proof_path(identifier).with_suffix(".notices.complete.json")
-    lines = cast(list[str], json.loads(path.read_text()))
-    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
-        raise ValueError("Invalid peer report.")
-    return lines
-
-
-def save_peer_notices(identifier: str, lines: list[str], *, complete: bool = False) -> list[str]:
-    """Keep each failed send available to the origin even if the peer stops."""
-    path = _peer_proof_path(identifier).with_suffix(".notices.json")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with file_lock.exclusive(path.with_suffix(".lock")):
-        try:
-            saved = cast(list[str], json.loads(path.read_text()))
-        except FileNotFoundError:
-            saved = []
-        if not isinstance(saved, list) or not all(isinstance(line, str) for line in saved):
-            raise ValueError("Invalid peer report.")
-        combined = list(dict.fromkeys([*saved, *lines]))
-        # The final snapshot is its own completion marker, even for an empty report.
-        if complete:
-            atomic_file.write_text_atomic(path.with_suffix(".complete.json"), json.dumps(combined))
-        elif combined != saved or not path.exists():
-            atomic_file.write_text_atomic(path, json.dumps(combined))
-        return combined
 
 
 def _peer_request(sender: str, texts: Mapping[BroadcastGroup, str], kind: SessionMessageKind) -> str:

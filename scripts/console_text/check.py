@@ -20,7 +20,7 @@ from scripts.notify import review
 
 Kind = Literal["question", "reply", "change", "proposal", "investigation answer",
                "efficiency candidate", "list field", "image caption", "bug",
-               "investigation", "efficiency", "enhancement", "task", "scheduled"]
+               "investigation", "efficiency", "enhancement", "feature", "task", "scheduled"]
 
 _FAST_ONLY = frozenset(("efficiency candidate", "list field"))
 

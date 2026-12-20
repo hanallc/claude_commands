@@ -120,7 +120,7 @@ Before the first assign for that order, open its phase:
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py start-phase \
   --session-dir "$SESSION_DIR" --phase-id "$ORDER_ID" \
-  --phase-title "$ORDER_TITLE" --work-order-file "$OP/prompt.md"
+  --phase-title "$ORDER_TITLE" --kind merge --work-order-file "$OP/prompt.md"
 ```
 
 Use the retained worker's short name from `worker.py list`:

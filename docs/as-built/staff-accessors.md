@@ -457,7 +457,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/change_review.py` | read | snapshot |
 | `scripts/production/change_review_test_support.py` | write | fixture_member calls ensure for the List producer |
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
-| `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Mac Claude process's session to protect it during a move. |
+| `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
 | `scripts/production/delegate.py` | read | `snapshot` and `by_current_session` identify the producer and target. `qualified_name` and `worktree_host` check the name and machine. |
 | `scripts/production/delivery_state.py` | read | staff.json path |
@@ -501,6 +501,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/next_item.py` | read | snapshot |
 | `scripts/production/obsolete_records.py` | read | `StaffId` types the List keeper and the owner of each Closed import item. |
 | `scripts/production/old_changes.py` | read | StaffId type for the List producer whose finished items get old changes; `snapshot` for `producer_names.producer_names`, whose names mark a close note |
+| `scripts/production/admission_test_support.py` | read | The admission fixture reads the document of a showrunner through `snapshot` and writes a legacy receipt. |
 | `scripts/production/production_admission.py` | write | record_path, snapshot, authority_snapshot, set_doc; checks and records a change to the document binding |
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
 | `scripts/production/production_lifecycle.py` | write | defer_retire, operation, retire_pending, retire_unit, set_doc, snapshot |
@@ -633,11 +634,10 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/unit_files.py` | read | snapshot |
 | `scripts/test_times/show.py` | read | snapshot and MemberSources.member select the showrunner document for module rankings. |
 | `scripts/usage/agents_log.py` | read | local_snapshot, OpenRun |
-| `scripts/usage/collect.py` | read | local_snapshot, RecordedOwnership and worktree_host identify test sessions and dated test producer receipts. StaffAbsent and StaffUnreadable identify an unavailable snapshot. |
+| `scripts/usage/collect.py` | read | The collector uses `local_snapshot` to identify test sessions and dated producer receipts. It reads no Mac files. |
 | `scripts/usage/outcomes.py` | read | snapshot |
 | `scripts/usage/transcript_retention.py` | read | local_snapshot |
 | `scripts/usage/usage_report.py` | read | snapshot |
-| `scripts/usage/waste_watch.py` | read | snapshot |
 | `scripts/whoami/five_hour.py` | read | snapshot |
 | `scripts/whoami/quota_alert.py` | read | snapshot, local_snapshot, CodexBackend; send.staff_named |
 | `scripts/whoami/quota_alert_test_support.py` | read | PresentWorktree, backend, ClaudeBackend, CodexBackend (fixture) |

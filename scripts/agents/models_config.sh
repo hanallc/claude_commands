@@ -23,20 +23,19 @@ MODELS_CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODEX_CONFIG_FILE="${CODEX_CONFIG_FILE:-$HOME/.codex/config.toml}"
 CODEX_MODELS_CACHE_FILE="${CODEX_MODELS_CACHE_FILE:-$HOME/.codex/models_cache.json}"
 CODEX_CATALOG_SYNC_STATE_FILE="${CODEX_CATALOG_SYNC_STATE_FILE:-$HOME/.local/state/codex-agent-catalog-sync/last_success}"
-CODEX_PACER_TIER_FILE="${CODEX_PACER_TIER_FILE:-$HOME/.local/state/codex-pacer/tier}"
 
 _agents_program() {
     "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/agent_program.py" "$1"
 }
 
-# Resolve the signed-in workers account rather than an inherited CODEX_HOME.
+# Select the signed-in account for the caller's staff kind.
 agents_workers_home() {
     "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../.." <<'PY'
 import sys
 with open(sys.argv[1] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
-from scripts.whoami.agent_accounts import workers_home
+from scripts.accounts.accounts import codex_helper_home
 try:
-    print(workers_home())
+    print(codex_helper_home())
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 PY
@@ -244,9 +243,10 @@ agents_set_role_profile() {
     _models_table_load "$assignments"
 }
 
-# Rewrite the candidate before the existing registry writer saves it.
+# Copy the registry before applying edits, including for a CLI-only change.
 _models_apply_role_edits() {
     local candidate="$1" edits="$2" section="${3:-roles}"
+    models_registry_text > "$candidate" || { rm -f "$candidate"; return 1; }
     [[ -n "$edits" ]] || return 0
     if ! "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../lib/package_root.py" "$candidate" "$edits" "$section" <<'PYTHON'
 import sys
@@ -747,6 +747,8 @@ _agents_resolve_claude_account() {
     _models_registry_read _agents_resolve_claude_account_from_table "$@"
 }
 
+# agent_exec.sh reads AGENT_CLAUDE_ACCOUNT.
+# shellcheck disable=SC2034
 _agents_resolve_claude_account_from_table() {
     local task="$1" family="$2" function account
 
@@ -805,33 +807,16 @@ _agents_resolve_service_tier_from_table() {
     local task="$1" family="$2" function tier
 
     AGENT_SERVICE_TIER=""
-    AGENT_SERVICE_TIER_PACED=""
     [[ "$family" == "codex" ]] || return 0
     function="${task%%.*}"
     tier="$(_agents_stored_service_tier "$function" "${task#*.}" "${3:-}")" || return 1
     case "$tier" in
         ''|fast|flex|default) AGENT_SERVICE_TIER="$tier" ;;
-        pace)
-            AGENT_SERVICE_TIER="$(_agents_pace_tier)"
-            AGENT_SERVICE_TIER_PACED="yes"
-            ;;
         *)
             echo "ERROR: [$task] service tier '$tier' is invalid." >&2
-            echo "       Allowed values: fast, flex, default, pace" >&2
+            echo "       Allowed values: fast, flex, default" >&2
             return 1
             ;;
-    esac
-}
-
-# The pacer's current decision, fast or default; default when it is stale or absent.
-_agents_pace_tier() {
-    local tier=""
-    if [[ -n "$(find "$CODEX_PACER_TIER_FILE" -mmin -10 2>/dev/null)" ]]; then
-        read -r tier < "$CODEX_PACER_TIER_FILE" || true
-    fi
-    case "$tier" in
-        fast) printf 'fast' ;;
-        *) printf 'default' ;;
     esac
 }
 
@@ -864,14 +849,12 @@ _agents_turn_service_tier_from_table() {
 }
 
 # A row's tier as /default_models shows it: `-` for claude, which never takes one; the
-# registry tier for codex, `pace(<its current decision>)`, or
+# registry tier for Codex, or
 # `inherit(<config.toml tier>)` when there is none.
 _agents_tier_display() {
     local family="$1" tier="$2"
     if [[ "$family" != "codex" ]]; then
         printf '%s' '-'
-    elif [[ "$tier" == "pace" ]]; then
-        printf 'pace(%s)' "$(_agents_pace_tier)"
     elif [[ -n "$tier" ]]; then
         printf '%s' "$tier"
     else
@@ -889,7 +872,6 @@ _agents_print_resolved_from_table() {
     if _models_registry_has_key "$AGENT_FAMILY.families" "$AGENT_WORD"; then
         word_field=" word=$AGENT_WORD"
     fi
-    [[ -n "${AGENT_SERVICE_TIER_PACED:-}" ]] && tier="pace"
     printf 'task=%s family=%s agent=%s effort=%s%s tier=%s%s\n' \
         "$1" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "${active:+ active=$active}" \
         "$(_agents_tier_display "$AGENT_FAMILY" "$tier")" "$word_field"
@@ -1034,7 +1016,6 @@ _agents_set_worker_default_family() {
     _agents_validate_pair direct.impl "$family" "${_role_profile_pair%:}" || return 1
     [[ "$_role_profile_pair" == *:* ]] || _role_profile_pair+=:
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "worker.model=$family:$_role_profile_pair" || return $?
     models_registry_store "$candidate" "set direct assignment to $family"
 }
@@ -1074,7 +1055,6 @@ _agents_save_role_edits() {
         return 1
     fi
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "$edits" || return $?
     models_registry_store "$candidate" "$reason"
 }
@@ -1093,6 +1073,8 @@ _agents_set_model() {
     fi
     _agents_role_profile_edits "$family" "$function" "$agent" role_edits || return 1
     _agents_save_role_edits "$role_edits" "/default_models ${function:+$function }$agent" || return $?
+    # default_models.sh reads the selected family.
+    # shellcheck disable=SC2034
     AGENT_SWEEP_FAMILY="$family"
 }
 
@@ -1100,6 +1082,8 @@ agents_set_row() {
     models_registry_edit _agents_set_row "$@"
 }
 
+# default_models.sh reads the AGENT_ROW_* results.
+# shellcheck disable=SC2034
 _agents_set_row() {
     local task="$1" pair="$2" function="${1%%.*}" subtask="${1#*.}" family active key reason
     family="$(_agents_agent_families_inline "${pair%%:*}")"
@@ -1167,7 +1151,7 @@ _agents_set_service_tier() {
     local tier="$1" scope="${2:-}" value="" action=set tasks="" task role_edits candidate
     local -a cli_changes=()
     case "$tier" in
-        fast|flex|default|pace) value="$tier" ;;
+        fast|flex|default) value="$tier" ;;
         inherit) action=inherit ;;
         *)
             printf "ERROR: '%s' is not a Codex service tier.
@@ -1191,7 +1175,6 @@ _agents_set_service_tier() {
         return 1
     fi
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "$role_edits" service_tiers || return $?
     _models_registry_store_with_cli "$candidate" "/default_models ${scope:+$scope }$tier" "$action" "${cli_changes[@]}"
 }

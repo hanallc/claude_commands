@@ -208,7 +208,7 @@ class NewItemTests(ServerFixture):
         self.assertEqual(code, new_item.Outcome.USAGE)
         self.assertEqual(output.splitlines(), [
             "/new_item <type> <assignee> <description> [extra, such as a time]",
-            "Types: bug, question, investigation, proposal, efficiency, enhancement, task, scheduled",
+            "Types: bug, question, investigation, proposal, efficiency, enhancement, feature, task, scheduled",
             "Assignee: a producer, a showrunner or a unit",
             "/new_item scheduled natedev Set the time zone back to Eastern time. Start Fri Nov 27 13:00.",
             "Resend a reply command: new_item.py resend-reply <item-id>",
@@ -217,7 +217,8 @@ class NewItemTests(ServerFixture):
 
     def test_six_review_types_file_as_server_kinds(self) -> None:
         self.assertEqual([*new_item.ItemType, new_item_dialog.SCHEDULED_KIND],
-                         ["bug", "question", "investigation", "proposal", "efficiency", "enhancement", "task", "scheduled"])
+                         ["bug", "question", "investigation", "proposal", "efficiency", "enhancement", "feature", "task",
+                          "scheduled"])
         investigation = new_item_dialog.SubmissionKind.INVESTIGATION
         self.assertEqual(new_item.FILED_KINDS[new_item.ItemType.EFFICIENCY], investigation)
         for kind in new_item_dialog.SubmissionKind:
@@ -1311,7 +1312,7 @@ class NewItemServerTests(unittest.TestCase):
                         self.assertEqual(added.schedule.words, words)
                     else:
                         expected = f"Efficiency: {words}" if item_type == new_item.ItemType.EFFICIENCY else words
-                        if item_type in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT):
+                        if item_type in new_item.DESCRIPTION_KINDS:
                             expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
                         self.assertEqual(the_list.item_description(added), expected)
 

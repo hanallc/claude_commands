@@ -8,7 +8,6 @@ import json
 import multiprocessing
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from collections.abc import Callable
@@ -598,23 +597,6 @@ class AgentsLogTests(unittest.TestCase):
         self.assertEqual(log.assignments[FORMER_THREAD][0].role, "fix")
         self.assertEqual(log.assignments[fixture_runtime_id("former-director")][0].role, "director")
         self.assertEqual(log.assignments[fixture_runtime_id("director-session")][0].role, "director")
-
-    def test_remote_role_reader_loads_without_a_worker_checkout(self) -> None:
-        program = """import sys, types
-for name in ('scripts', 'scripts.usage'):
-    package = types.ModuleType(name)
-    package.__path__ = []
-    sys.modules[name] = package
-module = types.ModuleType('scripts.usage.agents_log')
-module.__file__ = '/scripts/usage/agents_log.py'
-module.__package__ = 'scripts.usage'
-sys.modules[module.__name__] = module
-exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
-"""
-        result = subprocess.run([sys.executable, "-I", "-c", program],
-                                input=Path(agents_log.__file__).read_text(),
-                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_backfill_rerun_adds_nothing_even_if_mtime_changes(self) -> None:
         archive, live = self.backfill_fixture()

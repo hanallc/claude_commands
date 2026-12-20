@@ -177,6 +177,9 @@ def _read_cgroup_file(directory: int, name: str) -> bytes:
 
 
 DETACHED_SLICE_ENV = "DETACHED_RUN_SLICE"
+# The TMPDIR of the caller of a detached run. A process that outlives the run's command takes it back,
+# because the run removes its own TMPDIR when the command ends. An empty value means no TMPDIR.
+DETACHED_OUTER_TEMP_ENV = "DETACHED_RUN_OUTER_TMPDIR"
 RUN_SLICE_RECORD_SUFFIX = ".run-slice"
 GATE_CONTROLLER_ENV = "AWS_GATE_CONTROLLER_RECORD"
 _GATE_UNIT = re.compile(r"cloud-(?:gate|paired-trial)-[0-9a-f]{32}")

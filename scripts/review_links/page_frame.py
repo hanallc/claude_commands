@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -455,7 +456,7 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 
 
 # Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
-ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"), "feature": ("zap", "#78b8fa"),
                     "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
                     "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
 
@@ -549,6 +550,11 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
 def typing_quiet_seconds() -> float:
     return conf.read_or_repository("review_links").value(
         "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+
+
+def recent_render_times() -> deque[float]:
+    """Keep the last ten successful build times for the status line."""
+    return deque(maxlen=10)
 
 
 def rendered(content: bytes, started: float, read_at: float, *, sequence: int = 0) -> bytes:

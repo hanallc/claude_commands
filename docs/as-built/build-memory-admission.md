@@ -552,7 +552,7 @@ The sweep also reads old six-character shell suffixes until 2026-12-03.
 `inherited_temporary_parent()` exposes that same rule to callers that retain their own folder creation.
 `ExplicitBuildParent` retains an explicit parent.
 `SystemTemporaryParent` uses the short system parent for socket and index folders.
-`UnitRunParent` reads the current root from `unit_runs.run_roots()`.
+`UnitRunParent` uses the run root in the director's session folder, from `unit_runs.new_run_root()`.
 The gate checks the checkout’s `test-runs` parent before admission.
 
 Shell callers use these forms:
@@ -1518,6 +1518,10 @@ The service freezes `TestPhaseNeed` and its margin when it writes a nextest rese
 A width update selects history again at the recorded width.
 `test_phase_need` uses the existing history selector through `store.locked_rows`.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
+When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
+It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
+The need record then carries `"history_filters": "any_filter_set"`. A record without the field means `same_filter_set`: the exact filter set has history.
+With no row of the repository, scope and package, the run keeps the full step estimate.
 `test_phase_margin=1.2` has range `1..`. Missing or invalid values use `TEST_PHASE_MARGIN_FALLBACK`, which is 1.2.
 The config reader resolves the margin once. Each reservation retains its selected margin.
 `record.read_test_phase` supplies the observed test window and test peak.
