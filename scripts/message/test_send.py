@@ -2170,6 +2170,8 @@ class SendTests(SendFixture):
                   mock.patch.object(send, "send_delay_notice", side_effect=notify)):
                 send.release_kept(identity, {})
             self.assertEqual(len(self.relayed), 2)
+            queued, = send.read_queue(send.queue_for("session:writer"))
+            self.assertTrue((queued["key"] or "").startswith("group-delay:"))
             self.outcome = send.Result("sent", "accepted")
             for _ in range(2):
                 send.release_kept(identity, {}, ready=True)
@@ -2224,6 +2226,7 @@ class SendTests(SendFixture):
         # The old worker requires all six strings before it can claim a row.
         self.assertFalse(all(isinstance(raw.get(k), str) for k in ("time", "from", "to", "summary", "text", "reason")))
         with (mock.patch.object(send, "relay_transcript_received", return_value=False),
+              mock.patch.object(send, "delivery_copies", return_value=send.delivery_copy_limit()),
               mock.patch.object(send, "hand_off_kept", return_value=send.DirectorHandoff.ACCEPTED) as handoff,
               redirect_stderr(io.StringIO())):
             _ = send.deliver_kept(identity)
@@ -2284,6 +2287,11 @@ class SendTests(SendFixture):
                 self.assertFalse(watch.exists())
                 self.assertEqual(self.log()[-1]["outcome"], "kept")
                 self.assertIn(fault, send.pending("staff:id-1"))
+                for path in root.glob("*/*.json"):
+                    os.utime(path, (clock.time() - 601, clock.time() - 601))
+                postmaster._collect(root)
+                for folder in ("claimed", "results"):
+                    self.assertFalse((root / folder / (watch.stem + ".json")).exists())
 
     def test_missing_receipt_retries_once_and_tells_the_sender(self) -> None:
         self.session("recipient", "Recipient")
