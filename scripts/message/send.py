@@ -2932,7 +2932,8 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
                               wait: HandoffWait | None = None, resume_key: str = "",
                              held: Iterable[review_hold.PauseHeldMessage] = ()) -> None:
     keyed = tuple(entry for entry in entries if (key := entry["key"])
-                  and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")))
+                  and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")
+                       or (resume_key and key.startswith("producer-batch:"))))
     if not keyed:
         return
     states = read_key_states(require_readable=True)
