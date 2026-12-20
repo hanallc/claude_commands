@@ -2551,7 +2551,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.log()[0]["outcome"], "failed")
 
     def test_auto_mode_refusal_opens_its_case_and_sends_no_push(self) -> None:
-        # List 659: a refused command sends no phone notice. A stopped session asks for a Go with session.needs_go.
+        # List 659: a refused command sends no phone notice. List 5663: a stopped session tells its showrunner, not nate.
         _ = (self.root / "sessions/123.json").write_text(json.dumps({"sessionId": "writer-id", "name": "cargo-liner-style"}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_PID": "123"})))
         options = local_options(self.auto_mode_arguments(waits="its build waits", rule="Bash(git push:*)"))
@@ -2564,7 +2564,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(send, "user", side_effect=AssertionError("pushed"))):
             result = send.send(options)
         self.assertEqual(result, send.Result("skipped", send.AUTO_MODE_RECORDED))
-        self.assertIn("session.needs_go", result.detail)
+        self.assertIn("send the block to your showrunner with send.py --urgent", result.detail)
+        self.assertNotIn(send.NEEDS_GO_CALL, result.detail)
         # The case names the stopped session, not the sender, and each command in full. No alert went out, so it has no key.
         self.assertEqual(self.cases, [rca.Report("modules", "natedev", "auto_mode", ("assign.sh --role implement --to modules-impl", "review.sh --to modules-test"),
                                                  waits="Its build waits", source="cargo-liner-style")])
@@ -2686,12 +2687,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertIsInstance(options.action, NoActionRequired)
                 self.assertEqual(send.wrong_template(options, f"{title}\n{body}"), send.AUTO_MODE_HELD)
 
-    def test_help_lists_the_auto_mode_record_and_when_to_ask_for_a_go(self) -> None:
+    def test_help_lists_the_auto_mode_record_and_the_showrunner_step(self) -> None:
         with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
             _ = send.parse(["--help"])
         self.assertIn("auto_mode.refused: auto mode refused a command. send.py opens its root cause case and sends no push: "
                       + "a session that continues its work sends the user nothing.", output.getvalue())
-        self.assertIn("If the refused step stops work, ask for a Go. Open the ask first with", output.getvalue())
+        self.assertIn("If the refused step stops work, send the block to your showrunner with send.py --urgent. "
+                      + "A refusal sends no push, and no session.needs_go.", output.getvalue())
         self.assertIn("quota.paid_credits: an account now spends paid credits; a script with no Claude session names itself with --from.", output.getvalue())
         self.assertIn("quota.paid_credits_queued: an account now spends paid credits and the user queued a workers move;", output.getvalue())
         self.assertIn("session.needs_go: a session waits for a Go on a List item.", output.getvalue())
