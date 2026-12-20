@@ -10784,16 +10784,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot) -> Item
     return changes
 
 
-def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
-                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
-    """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
-
-    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
-    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
-    A call that sends a field with an earlier refusal gets no model review. A save clears the
-    refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
-    A new item clears every refusal, because the next new item of the caller uses the same draft.
-    """
+def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str, str]]:
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
         ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
@@ -10806,6 +10797,65 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     if isinstance(next_check, CheckCondition):
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
+    return fields
+
+
+@dataclass(frozen=True)
+class NewItemDraft:
+    """The refusal draft of one new item, and the file that lets the next call of its caller find it."""
+    key: review.QuestionKey
+    record: Path
+    marks: frozenset[str]
+
+    def keep(self) -> None:
+        """Keep the draft after a refusal, so that the edited call uses its one refusal."""
+        try:
+            kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
+            self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+        except OSError as error:
+            print(f"Could not keep the List add draft. {error}", file=sys.stderr)
+
+    def forget(self) -> None:
+        with suppress(OSError):
+            self.record.unlink(missing_ok=True)
+
+
+def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
+                    add_evidence: str) -> NewItemDraft:
+    """Find the refused draft that this add edits, or start a new draft (List 2474).
+
+    An edit keeps at least one text of its draft, or all its settings. So two new items of one caller
+    do not share one refusal.
+    """
+    from scripts.notify import review
+
+    settings = tuple(str(changes.get(name, "")) for name in ("owner", "item_type", "requested_by", "related_to"))
+    marks = frozenset({review.question_part_digest(("settings", *settings))}
+                      | {review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence)
+                         if field[1].strip()})
+    folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
+    for record in sorted(folder.glob("*")):
+        try:
+            if marks & set(record.read_text(encoding="utf-8").split()):
+                return NewItemDraft(console_text.draft_key("list-field", keeper, "new", caller, record.name), record, marks)
+        except OSError:
+            continue
+    identity = review.question_part_digest(sorted(marks))
+    return NewItemDraft(console_text.draft_key("list-field", keeper, "new", caller, identity), folder / identity, marks)
+
+
+def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
+                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
+    """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
+
+    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
+    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
+    A call that sends a field with an earlier refusal gets no model review. A save clears the
+    refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
+    A new item clears every refusal of its draft.
+    """
+    fields = _cli_review_texts(changes, add_evidence)
     limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
     sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
     prior = console_text.draft_field_refusals(draft)
@@ -11435,8 +11485,12 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     owner = changes.get("owner")
     if owner is None:
         raise ListError(OWNER_REFUSAL)
-    draft = console_text.draft_key("list-field", keeper, "new", caller_id)
-    review_keys = _review_cli_fields(draft, changes, add_evidence or "", new_item=True)
+    draft = _new_item_draft(keeper, caller_id, changes, add_evidence or "")
+    try:
+        review_keys = _review_cli_fields(draft.key, changes, add_evidence or "", new_item=True)
+    except ListError:
+        draft.keep()
+        raise
     if add_evidence is not None:
         changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
     schedule_edits = _cli_schedule_edits(args)
@@ -11457,6 +11511,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
                requested_by=changes.pop("requested_by", default_requester))
     for key in review_keys:
         console_text.clear_refusal(key)
+    draft.forget()
     print(item.id)
     return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
 
