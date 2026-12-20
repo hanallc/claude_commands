@@ -292,6 +292,25 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("candidate",) * 4 + ("drop-candidates",) * 3 + ("candidate",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_refill_facts(self) -> None:
+        rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
+        seed = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def refresh() -> None:
+                copy.set_tip(self.initial_tip, "main")
+
+            self._check_writer_rollback(copy, "INSERT ON refill_candidates", refresh)
+            refresh()
+            sites = copy.listed_sites(rule)
+            self.assertIn(self.sources[0], {site.path for site in sites})
+            with closing(style_ledger.Ledger(self.repo, copy.database)) as reopened:
+                reopened.set_tip(self.initial_tip, "main")
+                self.assertEqual(reopened.listed_sites(rule), sites)
+
+        self.compare_ticket_writers(seed, ("listed-sites", "set-tip") * 2, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_listing(self) -> None:
         rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
         ledger = self.ledger()

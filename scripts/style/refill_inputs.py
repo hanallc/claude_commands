@@ -38,6 +38,7 @@ class ImmutableCandidateFacts(Protocol):
     failed_reads: int
     failed_blobs: set[str]
 
+    def _missing_sources(self, blobs: tuple[str, ...]) -> tuple[str, ...]: ...
     def fact(self, object_id: str, kind: str, key: str = "") -> str | UnstoredFact: ...
     def store_fact(self, object_id: str, kind: str, key: str, value: str) -> None: ...
     def tree(self, object_id: str) -> dict[str, TreeEntry] | UnstoredTree: ...
@@ -219,8 +220,7 @@ class RefillInputs:
 
     def prepare_text(self, paths: tuple[str, ...]) -> None:
         unique = {self.blobs[path]: path for path in paths}
-        unread = tuple(path for blob, path in unique.items()
-                       if isinstance(self.facts.fact(blob, "source_text"), UnstoredFact))
+        unread = tuple(unique[blob] for blob in self.facts._missing_sources(tuple(unique)))
         for path, content in self.sources(unread):
             try:
                 text = source_text(content)

@@ -3804,7 +3804,8 @@ class Ledger:
         status = objects.stat()
         store = input_identity((str(common), status.st_dev, status.st_ino))
         writes = self._refill_write_batches[-1] if self._refill_write_batches else ImmediateRefillWrites()
-        return RefillFacts(self._connection, store, "", on_derived_write=self._note_refill_changes, writes=writes)
+        return RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None,
+                           on_derived_write=self._note_refill_changes, writes=writes)
 
     def _note_refill_changes(self, changes: int) -> None:
         self._refill_changes += changes
@@ -11340,7 +11341,8 @@ class Ledger:
         """Enumerate every listing rule's sites at `tip` in Python; the fact cache it fills is committed."""
         # Pre-filter rules share the Rust and generator path universe.
         sites: set[ListedSite] = set()
-        facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog)
+        facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog,
+                            rust=self._ticket_writer is not None)
         with self._connection:
             inputs = RefillInputs(self.repo, tip.tree, facts, reader_source=self.reader_source)
             ignored: list[str] = []
