@@ -1450,22 +1450,76 @@ def update_ticket_index(repo: Path, publication: PendingPublication) -> None:
         raise style_ledger.LedgerError(result.stderr.strip())
 
 
+class _ReservationRecovery(Enum):
+    ACTIVE = "active"
+    PENDING = "pending"
+    RELEASED = "released"
+
+
+@dataclass(frozen=True)
+class _ResumePublication:
+    move_head: bool
+    reservation: _ReservationRecovery
+
+
+def _publication_plan(head: str, publication: PendingPublication, reservation: _ReservationRecovery) -> _ResumePublication:
+    refusal = "publication recovery requires its parent or checkpoint at HEAD"
+    if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
+        if head not in (publication.parent, publication.commit):
+            raise style_ledger.LedgerError(refusal)
+        return _ResumePublication(head == publication.parent, reservation)
+
+    reply = _ticket_work("recover", head=head, parent=publication.parent, commit=publication.commit,
+                         reservation=reservation.value)
+    if reply.get("next") == "refuse":
+        raise style_ledger.LedgerError(refusal)
+    invalid = "ticket-work recover: invalid publication plan"
+    if reply.get("next") != "resume":
+        raise style_ledger.CheckCouldNotRun(invalid)
+    try:
+        operations = style_reader.json_list(reply.get("operations"))
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(invalid) from error
+    move = operations[:1] == ["move_head"]
+    if head != (publication.parent if move else publication.commit):
+        raise style_ledger.CheckCouldNotRun(invalid)
+    if operations[-2:] != ["delete_publication_ref", "finish"]:
+        raise style_ledger.CheckCouldNotRun(invalid)
+    match operations[int(move):-2]:
+        case ["update_index", "mark_committed", "checkpoint", "release", "require_released"]:
+            action = _ReservationRecovery.ACTIVE
+        case ["update_index", "checkpoint", "release", "require_released"]:
+            action = _ReservationRecovery.PENDING
+        case ["update_index", "checkpoint"]:
+            action = _ReservationRecovery.RELEASED
+        case _:
+            raise style_ledger.CheckCouldNotRun(invalid)
+    if action is not reservation:
+        raise style_ledger.CheckCouldNotRun(invalid)
+    return _ResumePublication(move, action)
+
+
 def complete_publication(repo: Path, ledger: style_ledger.Ledger, publication: PendingPublication) -> str:
     """Recover the publication before another publication can move HEAD."""
     from scripts.direct import phase_reservation
 
     head = git(repo, "rev-parse", "HEAD").strip()
-    if head == publication.parent:
-        _ = git(repo, "update-ref", publication.branch, publication.commit, publication.parent)
-    elif head != publication.commit:
-        raise style_ledger.LedgerError("publication recovery requires its parent or checkpoint at HEAD")
-    update_ticket_index(repo, publication)
     directory = phase_reservation.phase_directory(Path(publication.session_dir), publication.phase)
-    state = phase_reservation.read_state(directory)
-    if state.get("kind") == phase_reservation.ACTIVE:
+    kind = phase_reservation.read_state(directory).get("kind")
+    if kind == phase_reservation.ACTIVE:
+        reservation = _ReservationRecovery.ACTIVE
+    elif kind == phase_reservation.PENDING:
+        reservation = _ReservationRecovery.PENDING
+    else:
+        reservation = _ReservationRecovery.RELEASED
+    plan = _publication_plan(head, publication, reservation)
+    if plan.move_head:
+        _ = git(repo, "update-ref", publication.branch, publication.commit, publication.parent)
+    update_ticket_index(repo, publication)
+    if plan.reservation is _ReservationRecovery.ACTIVE:
         phase_reservation.committed(directory, publication.commit, publication.ticket, repo)
     ledger.ticket_checkpoint(publication.ticket, publication.commit, publication.session_dir, publication.phase)
-    if state.get("kind") in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+    if plan.reservation is not _ReservationRecovery.RELEASED:
         _ = phase_reservation.release_held(directory, publication.ticket, publication.commit)
         if phase_reservation.read_state(directory).get("kind") in (phase_reservation.ACTIVE, phase_reservation.PENDING):
             raise style_ledger.LedgerError(f"{publication.ticket}: publication reservation is still held")

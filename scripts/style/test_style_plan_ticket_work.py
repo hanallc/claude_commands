@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from typing import final
 from unittest import mock
 
+from scripts.direct import phase_reservation
 from scripts.style import style_config, style_ledger, style_plan
 from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
 
@@ -70,3 +71,47 @@ class TicketWorkTests(StylePlanFixture):
                     expected = (1, f"review: files outside approved findings: {path} "
                                 + "(change is not an approved rename reference)\n") if extra else (0, "approved proposal\n")
                     self.assertEqual(self.reference_gate(ticket), expected)
+
+    def test_recovery_resumes_from_parent_or_checkpoint_and_refuses_another_head(self) -> None:
+        require_installed_selector()
+        publication = style_ledger.PendingPublication("1", "refs/heads/main", "base", "saved",
+                                                      (self.sources[0],), str(self.root), "17")
+        with self.ledger() as ledger:
+            for source in style_config.ReaderSource:
+                for head in ("base", "saved", "other"):
+                    for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING, ""):
+                        with (self.subTest(source=source, head=head, kind=kind),
+                              mock.patch.object(style_config, "ticket_source", return_value=source),
+                              mock.patch.object(style_plan, "git", return_value=head) as git,
+                              mock.patch.object(style_plan, "update_ticket_index") as index,
+                              mock.patch.object(phase_reservation, "read_state", side_effect=[{"kind": kind}, {}]),
+                              mock.patch.object(phase_reservation, "committed") as mark,
+                              mock.patch.object(phase_reservation, "release_held") as release,
+                              mock.patch.object(ledger, "ticket_checkpoint") as checkpoint,
+                              mock.patch.object(ledger, "finish_publication") as finish):
+                            if head == "other":
+                                with self.assertRaisesRegex(style_ledger.LedgerError, "parent or checkpoint"):
+                                    _ = style_plan.complete_publication(self.repo, ledger, publication)
+                                self.assertEqual(git.call_count, 1)
+                                index.assert_not_called()
+                                checkpoint.assert_not_called()
+                                finish.assert_not_called()
+                                continue
+                            self.assertEqual(style_plan.complete_publication(self.repo, ledger, publication), "saved")
+                            self.assertEqual(git.call_count, 3 if head == "base" else 2)
+                            index.assert_called_once_with(self.repo, publication)
+                            self.assertEqual(mark.call_count, int(kind == phase_reservation.ACTIVE))
+                            checkpoint.assert_called_once_with("1", "saved", str(self.root), "17")
+                            self.assertEqual(release.call_count, int(bool(kind)))
+                            finish.assert_called_once_with(publication)
+
+    def test_incomplete_recovery_cannot_move_the_branch(self) -> None:
+        publication = style_ledger.PendingPublication("1", "refs/heads/main", "base", "saved",
+                                                      (self.sources[0],), str(self.root), "17")
+        with (self.ledger() as ledger,
+              mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_plan, "git", return_value="base") as git,
+              mock.patch.object(style_plan, "_ticket_work", return_value={"next": "resume", "operations": ["move_head"]})):
+            with self.assertRaisesRegex(style_ledger.CheckCouldNotRun, "invalid publication plan"):
+                _ = style_plan.complete_publication(self.repo, ledger, publication)
+            git.assert_called_once_with(self.repo, "rev-parse", "HEAD")
