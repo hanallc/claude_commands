@@ -4002,7 +4002,6 @@ class NightlyRedResult:
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
     delivery: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted = (
         NightlyPushSuppressed())
-    alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
     origin: NightlyResultOrigin = NightlyResultOrigin.UNRECORDED
 
 
@@ -4105,7 +4104,7 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
         raise GateRefused(f"{path}: invalid nightly result origin")
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
         record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
-        receipt, record.assignment(saved), push, record.alert(saved.get("alerted", {})), origin=origin)
+        receipt, record.assignment(saved), push, origin=origin)
 
 
 def _read_main_nightly_red(path: Path) -> NightlyRedResult | None:
