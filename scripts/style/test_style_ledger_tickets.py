@@ -49,11 +49,14 @@ def _has_ticket_extension() -> bool:
 
 @final
 class StyleLedgerTicketsTests(LedgerTestCase):
+    def _use_reader_protocol(self) -> None:
+        # The fixture changes numeric settings. The reader uses the repository protocol.
+        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
+
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
                                exercise: Callable[[style_ledger.Ledger], None]) -> None:
         """Run the same operations on two copies. Only the random revision differs."""
-        # The fixture shifts numeric settings. Check the binary against the repository protocol.
-        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
+        self._use_reader_protocol()
         snapshots: list[list[str]] = []
         write = style_reader.TicketWriter.write
         recorded_at = datetime.now(timezone.utc).isoformat()
@@ -438,8 +441,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_cell_reads(self) -> None:
-        # Use the repository protocol because the fixture shifts numeric settings.
-        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
+        self._use_reader_protocol()
         seed = self.ledger()
         results: list[list[tuple[refill_cells.CellState, str]]] = []
         for rust in (False, True):
@@ -931,6 +933,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema_errors(self) -> None:
+        self._use_reader_protocol()
         for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
             path = self.root / f"error-{source.value}.sqlite"
             with mock.patch.object(style_config, "ticket_source", return_value=source):
@@ -966,6 +969,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_legacy_rows(self) -> None:
+        self._use_reader_protocol()
         snapshots: list[tuple[str, ...]] = []
         for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
             path = self.root / f"legacy-{source.value}.sqlite"
@@ -991,6 +995,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema(self) -> None:
+        self._use_reader_protocol()
         for version in (0, 51, 53):
             snapshots: list[tuple[tuple[object, ...], ...]] = []
             for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
