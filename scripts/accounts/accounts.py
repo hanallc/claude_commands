@@ -4214,9 +4214,9 @@ ACQUIRE_GROUP_SELECTION_CLAIM = AcquireGroupSelectionClaim()
 
 @contextmanager
 def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
-                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None
-                          ) -> Generator[GroupSelectionClaim]:
-    with moves.group_move_lock(group, holder, wait) as claim:
+                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None, *,
+                          automatic_selection: str = "") -> Generator[GroupSelectionClaim]:
+    with moves.group_move_lock(group, holder, wait, automatic_selection=automatic_selection) as claim:
         if claim is file_lock.LockResult.BUSY:
             raise GroupMoveBusy()
         yield GroupSelectionClaim(group)
@@ -4281,6 +4281,12 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
         if keep_claim is not None:
             _ = keep_claim.enter_context(selection.pop_all())
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
+
+
+def stage_group_completion(startup: moves.HandMoveWait, transition: GroupTransition, scope: ExitStack) -> None:
+    """Publish the owner before the watcher releases the selection lock."""
+    _stage_group_startup(startup, transition.move_id, move_origin_fields(transition.origin)["cause"])
+    _ = scope.push(partial(_finish_group_startup, startup))
 
 
 def _stage_group_startup(startup: moves.HandMoveWait, selection_id: str, cause: moves.MoveCause) -> None:

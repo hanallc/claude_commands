@@ -208,7 +208,9 @@ class ObservedGroupSelectionChanged(Exception):
 @contextmanager
 def _write_for_selection(group: accounts.ClaudeGroup, expected: GroupSelection, *,
                          completion: bool = False) -> Generator[accounts.GroupSelectionClaim]:
-    with accounts.claim_group_selection(group) as claim:
+    selection = expected.move_id
+    automatic = selection if isinstance(selection, str) and not completion else ""
+    with accounts.claim_group_selection(group, automatic_selection=automatic) as claim:
         if _read_group_selection(group) != expected or completion and accounts.group_completion_paused(group):
             raise ObservedGroupSelectionChanged()
         yield replace(claim, completion=True) if completion else claim
@@ -1647,6 +1649,14 @@ def _completion_why(group_name: accounts.ClaudeGroup, target: str, transition: a
     return f"complete {group_name} move to {target}"
 
 
+def _completion_owned(group: accounts.ClaudeGroup, selection: str, lines: list[str]) -> bool:
+    batch = moves.running_group_batch(group, selection)
+    if batch is None:
+        return False
+    lines.append(f"{group}: move {batch.progress.batch_id} (pid {batch.owner.pid}) is completing this selection")
+    return True
+
+
 def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.GroupAccounts,
                      skipped: frozenset[accounts.ClaudeGroup], state: WatchState,
                      refusals_of: Callable[[list[str]], SessionRefusals], stale_after: timedelta) -> list[str]:
@@ -1697,18 +1707,21 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 preparation = moves.MovePreparation(trigger_started, {
                     moves.MoveStep.MEMBER_DISCOVERY: discovery_seconds})
                 with ExitStack() as startup_scope:
-                    initial_batch = ""
                     try:
                         with _write_for_selection(group_name, GroupSelection(target, transition), completion=True) as claim:
+                            if isinstance(transition, accounts.GroupTransition) and _completion_owned(
+                                    group_name, transition.move_id, lines):
+                                continue
                             if target_refused:
                                 lines.append(f"{group_name}: move refused: {target} holds an unresolved refusal")
                                 continue
+                            startup = moves.HandMoveWait(group_name, target, moves.MoveInitiator.AUTOMATIC)
                             if isinstance(transition, accounts.NoGroupTransition):
-                                startup = moves.HandMoveWait(group_name, target, moves.MoveInitiator.AUTOMATIC)
                                 transition = accounts.set_group_account(group_name, target,
                                     why=f"complete {group_name} move to {target}", now=now, held_claim=claim,
                                     move_id=startup.batch_id, hand_wait=startup, keep_claim=startup_scope)
-                                initial_batch = startup.batch_id
+                            else:
+                                accounts.stage_group_completion(startup, transition, startup_scope)
                             preparation = preparation.admitted()
                     except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged, moves.GroupAdmissionClosed):
                         continue
@@ -1716,7 +1729,7 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                         outcomes = accounts.move_sessions(tuple(session.session_id for session in members), target,
                             why=_completion_why(group_name, target, transition),
                             cause=accounts.move_origin_fields(transition.origin)["cause"],
-                            intent=moves.SelectedGroupMove(group_name, transition.move_id, initial_batch))
+                            intent=moves.SelectedGroupMove(group_name, transition.move_id, startup.batch_id))
                     lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
     return lines
 
@@ -1860,6 +1873,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
                 members = [session for session in members if not _newer_by_hand_move(
                     latest_requests.get(session.session_id), planned.target, planned.selected_at)]
                 if not members:
+                    continue
+                if _completion_owned(group_name, planned.selection_id, lines):
                     continue
                 with moves.use_move_preparation(preparation):
                     outcomes = accounts.move_sessions(tuple(session.session_id for session in members), planned.target,
