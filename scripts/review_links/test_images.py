@@ -1356,6 +1356,36 @@ class ImagesTests(ImagesFixture):
                 _ = the_list.save_feedback(keeper.id, item.id, replace(feedback, words="Check the report again."))
             self.assertEqual(the_list.save_feedback(keeper.id, item.id, replace(feedback, words=cleaned)), retried)
 
+    def test_a_page_read_waits_for_the_index_of_a_new_answer(self) -> None:
+        # L477: a page read between the answer write and its index write lost the sent mark of a draft.
+        record = self.register()
+        directory = images.images_root(self.root)
+        saved = image_store.new_answers(record)
+        image_store.write_answers(directory, saved)
+        index, = directory.glob(f"*{record['id']}.index")
+        behind = index.read_bytes()
+        saved["attempts"]["review:held"] = {"message": "Held.", "answered": [], "recipients": [], "confirmed": []}
+        results: list[image_store.MockupsFeedback | ValueError] = []
+
+        def read() -> None:
+            try:
+                results.append(image_store.read_page_answers(directory, record["id"]))
+            except ValueError as error:
+                results.append(error)
+
+        with file_lock.exclusive(directory / image_store.LOCK):
+            image_store.write_answers(directory, saved)
+            current = index.read_bytes()
+            atomic_file.write_bytes_atomic(index, behind, mode=0o600)
+            reader = threading.Thread(target=read)
+            reader.start()
+            reader.join(0.2)
+            atomic_file.write_bytes_atomic(index, current, mode=0o600)
+        reader.join(TEST_HANG_GUARD_SECS)
+        result, = results
+        assert not isinstance(result, ValueError), result
+        self.assertEqual(list(result["attempts"]), ["review:held"])
+
     def test_a_new_copy_replaces_only_an_older_unanswered_copy(self) -> None:
         # List 823: two copies of one picture looked like an answered card that came back.
         older = self.register("Cards")
