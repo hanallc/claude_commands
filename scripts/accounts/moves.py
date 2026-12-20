@@ -1651,6 +1651,7 @@ class MoveMemberKind(Enum):
 
 
 class MoveResumeMessage(Enum):
+    DELIVERED = "delivered"
     PENDING = "pending"
     SENT = "sent"
     QUEUED = "queued"
@@ -1744,6 +1745,14 @@ class StoppedGroupMove:
 
 
 @dataclass(frozen=True)
+class MoveCardSelection:
+    """A later result can hide the last active member of an earlier batch."""
+
+    live: bool
+    member_batches: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class MoveProgress:
     batch_id: str
     group: str
@@ -1764,9 +1773,12 @@ class MoveProgress:
     ended_at: datetime | None = field(default=None, kw_only=True, compare=False)
     writer_dead: bool = field(default=False, kw_only=True, compare=False)
     retry_of: str = field(default="", kw_only=True)
+    card_selection: MoveCardSelection | None = field(default=None, kw_only=True)
 
     @property
     def active(self) -> bool:
+        if self.card_selection is not None:
+            return self.card_selection.live
         return any(isinstance(row.state, (MoveQueued, MemberWaiting, MemberMoving)) for row in self.members)
 
     @property
@@ -2854,6 +2866,33 @@ def encode_move_progress(record: TrackedMove) -> str:
     return json.dumps(fields)
 
 
+def record_resume_delivery(session: str, prompt: str) -> None:
+    """Record receipt of the saved resume text in the destination session."""
+    directory = _progress_folder()
+    plain = re.sub(r"\nSender native id: [^\n]*\nShown sender: shutdown\nSent: [^\n]*", "", prompt)
+    address = f"session:{session}"
+    for path in directory.glob("*.json"):
+        try:
+            if address.encode() not in path.read_bytes():
+                continue
+            with file_lock.exclusive(directory / ".lock"):
+                record = read_tracked_move(path.stem)
+                progress = record.progress
+                for row in progress.members:
+                    if not row.resume_command or not isinstance(row.state, MemberMoved):
+                        continue
+                    args = shlex.split(row.resume_command)
+                    text = args[args.index("--text") + 1]
+                    if args[args.index("--to") + 1] != address or not text or text not in plain:
+                        continue
+                    delivered = replace(row, resume_message=MoveResumeMessage.DELIVERED, resume_command="")
+                    members = tuple(delivered if member is row else member for member in progress.members)
+                    _write_move_progress(replace(record, progress=replace(progress, members=members)), path)
+                    return
+        except (FileNotFoundError, ValueError, IndexError):
+            continue
+
+
 def _write_move_progress(record: TrackedMove, path: Path) -> None:
     write_text_atomic(path, encode_move_progress(record), new_file_mode=0o600)
 
@@ -2862,6 +2901,15 @@ def write_move_progress(record: TrackedMove) -> None:
     path = _progress_path(record.progress.batch_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path.parent / ".lock"):
+        # The receiver can confirm delivery while the batch still writes other members.
+        progress = record.progress
+        if any(row.resume_command for row in progress.members) and path.exists():
+            saved = read_tracked_move(progress.batch_id).progress
+            delivered = {row.member.reference for row in saved.members if row.resume_message is MoveResumeMessage.DELIVERED}
+            if delivered:
+                members = tuple(replace(row, resume_message=MoveResumeMessage.DELIVERED, resume_command="")
+                                if row.member.reference in delivered else row for row in progress.members)
+                record = replace(record, progress=replace(progress, members=members))
         _write_move_progress(record, path)
 
 

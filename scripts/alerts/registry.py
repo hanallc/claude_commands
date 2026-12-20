@@ -282,9 +282,6 @@ SECTIONS: tuple[Section, ...] = (
         Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
               "unrouted-alerts duty", _fixed("Once per set of processes"), "A person ends them",
               "scripts/mac_test/leftover_alert.py"),
-        Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
-              Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
-                      "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
     )),
     Section("Disk", (
         Alert(DISKS_REPORT_ALERT, "Disks size report missing", "The configured report is missing or unreadable",

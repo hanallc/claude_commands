@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Select staff workers and dispatch work through their native conversations."""
+"""Select staff workers and dispatch work through their native conversations.
+
+The text list includes units that still wait for retirement, even with no worker rows.
+"""
 from __future__ import annotations
 
 try:
@@ -1444,6 +1447,11 @@ class CompletionNotices(Protocol):
 
     def retry_completed_notice(self, worker_name: str, parent: staff.StaffRow, run: Path,
                                passed: dict[str, object]) -> Callable[[], None]: ...
+
+    def resume_stage_two(self, row: staff.StaffRow, parent: staff.StaffRow, run: Path,
+                         hold: worker_panes.WorkerLockHold, state: worker_panes.OpenWorker, *,
+                         on_submission: Callable[[], object],
+                         ) -> DispatchSubmission | DispatchEvidenceUnknown: ...
 
 
 def _completion_notices() -> CompletionNotices:
@@ -3341,6 +3349,28 @@ NO_LAUNCH_CLEANUP = NoLaunchCleanup()
 
 
 @dataclass(frozen=True)
+class PendingStageTwo:
+    """The review finished Stage 1, and its final diff waits for Stage 2."""
+
+    run: Path
+
+
+def _stage_two_pending(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, run: Path) -> bool:
+    """Check for a ready final diff that the reviewer did not receive."""
+    passed = worker_panes.worker_pass(row, run)
+    delivery = pass_recorder.dispatch_delivery(passed)
+    if passed.get("instance_id") != dispatch.instance_id or not delivery.early_ready:
+        return False
+    if is_stage_one_review(delivery, dispatch.instance_id):
+        return (Path(delivery.early_ready).exists()
+                and isinstance(dispatch_receipt(row, delivery.line, delivery.completion_id, run=run,
+                                                require_transcript=True), DispatchComplete))
+    return (not progress_history.dispatch_submission_confirmed(run, dispatch.instance_id, delivery.completion_id)
+            and isinstance(dispatch_receipt(row, delivery.line, delivery.completion_id, run=run,
+                                            require_transcript=True), DispatchNotSubmitted))
+
+
+@dataclass(frozen=True)
 class WorkerResume:
     step: BusyPass | UnsubmittedAssignment | NoOwnPass
     detached: str = ""
@@ -3399,7 +3429,7 @@ def _detached_resume_context(row: staff.StaffRow, directories: Iterable[Path]) -
 
 def _resume_needed(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
                    directories: Iterable[Path], record: staff.StaffSnapshot,
-                   ) -> WorkerResume | DispatchEvidenceUnknown | None:
+                   ) -> WorkerResume | PendingStageTwo | DispatchEvidenceUnknown | None:
     """Decide from the recorded dispatches, transcript, pane and live runs."""
     directories = tuple(dict.fromkeys(directories))
     detached = _detached_resume_context(state.row, directories)
@@ -3420,10 +3450,14 @@ def _resume_needed(state: worker_panes.OpenWorker | worker_panes.StoppedWorker |
         step = NO_OWN_PASS
     if isinstance(step, DispatchEvidenceUnknown):
         return step
-    if detached or isinstance(step, UnsubmittedAssignment):
-        return WorkerResume(step, detached)
     already_working = (isinstance(state, worker_panes.OpenWorker)
                        and state.status in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING))
+    if active and isinstance(step, NoOwnPass) and not already_working:
+        run, dispatch = next(iter(active.values()))
+        if _stage_two_pending(state.row, dispatch, run):
+            return PendingStageTwo(run)
+    if detached or isinstance(step, UnsubmittedAssignment):
+        return WorkerResume(step, detached)
     return WorkerResume(step) if isinstance(step, BusyPass) and not already_working else None
 
 
@@ -3962,7 +3996,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     if (workers_held and not isinstance(state, worker_panes.OpenWorker)
                             and isinstance(staff.backend(state.row), staff.CodexBackend)):
-                        if plan.detached:
+                        if isinstance(plan, WorkerResume) and plan.detached:
                             failed(state.row, "No-worker mode keeps this worker stopped",
                                    notice=f"{name}: not resumed: no-worker mode")
                         elif isinstance(report, RestoreReport):
@@ -3997,14 +4031,19 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         state = result
                     row = state.row
                     resumed_record = staff.authority_snapshot() if row != current else current_record
-                    with staff.supplied_snapshot(resumed_record):
-                        resumed = resume(state, plan)
+                    if isinstance(plan, PendingStageTwo):
+                        resumed = completion_notices.resume_stage_two(row, current_holder, plan.run, hold, state,
+                                                                      on_submission=cleanup.pop_all)
+                    else:
+                        with staff.supplied_snapshot(resumed_record):
+                            resumed = resume(state, plan)
                     if isinstance(resumed, DispatchEvidenceUnknown):
                         failed(row, resumed.reason, notice=f"anomaly: {name}: {resumed.reason}")
                         continue
                     resume_sent = True
                     _ = cleanup.pop_all()
-                    if (mode is RestoreMode.DIRECT and isinstance(plan.step, UnsubmittedAssignment)
+                    if (mode is RestoreMode.DIRECT and isinstance(plan, WorkerResume)
+                            and isinstance(plan.step, UnsubmittedAssignment)
                             and isinstance(report, RestoreReport)):
                         dispatch_id = plan.step.dispatch_id
                         assignments = (worker_panes.worker_pass(row, directory, record=resumed_record)
@@ -4457,7 +4496,8 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
     return listing
 
 
-def _print_workers(listing: list[dict[str, object]], as_json: bool, record: staff.StaffSnapshot) -> ExitCode:
+def _print_workers(listing: list[dict[str, object]], as_json: bool, record: staff.StaffSnapshot,
+                   owner: staff.StaffRow | None = None) -> ExitCode:
     if as_json:
         print(json.dumps(listing))
     else:
@@ -4487,6 +4527,11 @@ def _print_workers(listing: list[dict[str, object]], as_json: bool, record: staf
         for row in rows:
             print("  ".join(cell.rjust(widths[column]) if column == 0 else cell.ljust(widths[column])
                             for column, cell in enumerate(row)).rstrip())
+        for identity in record.pending_retire:
+            unit = record.by_id(identity)
+            if unit is not None and base_kind(unit.kind) == "unit" and (
+                    owner is None or unit.id == owner.id or unit.reports_to(owner.id)):
+                print(f"{unit.name} ({unit.id}) still waits for retirement.")
     return ExitCode.OK
 
 
@@ -4613,7 +4658,8 @@ def main(arguments: list[str] | None = None) -> int:
         if named is not None:
             args.name = named.name  # A staff id names the same worker as its name, under the same lock (List 354).
         if args.command == "list":
-            return _print_workers(list_workers(owner.id, record, as_json=args.json, selection=args.selection), args.json, record)
+            return _print_workers(list_workers(owner.id, record, as_json=args.json, selection=args.selection),
+                                  args.json, record, owner)
         if args.command == "check":
             observed = _read_workers(owner, record)
             with progress_history.dispatch_reads(record, observed.runs):

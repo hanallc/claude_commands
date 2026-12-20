@@ -4718,6 +4718,44 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                     source=list_records.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
                 self.assertEqual(the_list.original_question_link(list_records.load(MORTY.id, item.id)), key)
 
+    def test_link_finds_old_proposals_by_number_and_key(self) -> None:
+        from scripts.production import proposal_issue
+
+        folder = self.root / "rust/hanadocs/issues"
+        folder.mkdir(parents=True)
+        for status in ("open", "closed"):
+            for option in ("--review", "--review-key"):
+                with self.subTest(status=status, option=option):
+                    code, output, error = self.command("add", "--title", "Old proposal", "--item-type", "Proposal",
+                                                       "--owner", MORTY.id, "--source", "morty")
+                    self.assertEqual((code, error), (0, ""))
+                    identity = output.strip()
+                    number = "P" + identity[1:]
+                    path = folder / f"old proposal {number}.md"
+                    _ = path.write_text(f'---\nproposal_id: "{number}"\nstatus: open\ntags: [issue]\n---\n')
+                    key = f"proposal/{path}"
+                    if status == "closed":
+                        reason = "nate, Dec 20: closed and stored"
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(proposal_issue.main(["close", str(path), "--reason", reason]), 0)
+                        self.assertEqual(record_store.read_header(path)["reason"], [reason])
+                        self.assertEqual(self.command("close", "--id", identity, "--words", reason,
+                                                      "--source", "morty"), (0, "", ""))
+                    before = list_records.load(MORTY.id, identity)
+                    value = number if option == "--review" else key
+                    self.assertEqual(self.command("link", identity, option, value, "--source", "morty"), (0, "", ""))
+                    linked = list_records.load(MORTY.id, identity)
+                    self.assertEqual(linked.reviews, (key,))
+                    self.assertIs(linked.state, before.state)
+                    self.assertEqual(linked.closing_words, before.closing_words)
+
+    def test_link_refuses_an_unknown_proposal_key(self) -> None:
+        item = self.add()
+        key = f"proposal/{self.root}/rust/hanadocs/issues/missing.md"
+        self.assertEqual(self.command("link", item.id, "--review-key", key, "--source", "morty"),
+                         (1, "", f"the_list: unknown review key: {key}\n"))
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+
     def test_link_keeps_a_closed_item_read_and_in_place(self) -> None:
         review = investigation.write_record(OWNER.id, "Old review", "Read the result.",
                                             waiting_why="The owner must complete the investigation.")

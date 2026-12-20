@@ -2143,6 +2143,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                        if include_done else snapshot.body(key))
                         except LookupError as error:
                             status = 404
+                            if view is review_page.ReviewBodyView.CARD and key.startswith("proposal/"):
+                                if saved_link:
+                                    # Plain HTTP uses the top window script to open the saved item.
+                                    status = 200
+                                elif "Sec-Fetch-Dest" not in self.headers and "Sec-Fetch-Mode" not in self.headers:
+                                    location = snapshot.saved_item_url(key)
                             message = str(error)
                             content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
                                        if view is not review_page.ReviewBodyView.TABLE else html.escape(message).encode())
