@@ -166,7 +166,8 @@ The Settings page refreshes the dates as soon as the save succeeds.
 It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
-The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.
+The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Feature, Task, and Scheduled.
+Enhancement changes an existing thing. Feature adds a new thing.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -2321,7 +2322,7 @@ A second click reverses that order.
 
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show filters.
 The rows go in this order: the Filter line with Owner and Tag, then Type, then Show.
-The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Feature, Investigation, Proposal, Question and Task.
 The last chip, No type, has no icon and counts the items with no type. It shows only while an item has no type (item 753); a saved No type place then reads as All.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.

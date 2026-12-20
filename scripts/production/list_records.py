@@ -68,6 +68,7 @@ class LegacyWaitState(StrEnum):
 class ReportKind(StrEnum):
     BUG = "Bug"
     ENHANCEMENT = "Enhancement"
+    FEATURE = "Feature"
     INVESTIGATION = "Investigation"
     CHANGE = "Change"
     VALIDATION = "Validation"
@@ -82,6 +83,7 @@ class ItemType(StrEnum):
 
     BUG = "Bug"
     ENHANCEMENT = "Enhancement"
+    FEATURE = "Feature"
     INVESTIGATION = "Investigation"
     PROPOSAL = "Proposal"
     QUESTION = "Question"
@@ -96,6 +98,7 @@ class NoItemType(Enum):
 
 # A failed change is a Bug and a validation is a Task (the List producer, item 941).
 TYPE_BY_REPORT = {ReportKind.BUG: ItemType.BUG, ReportKind.ENHANCEMENT: ItemType.ENHANCEMENT,
+                  ReportKind.FEATURE: ItemType.FEATURE,
                   ReportKind.INVESTIGATION: ItemType.INVESTIGATION, ReportKind.CHANGE: ItemType.BUG,
                   ReportKind.VALIDATION: ItemType.TASK, ReportKind.QUESTION: ItemType.QUESTION,
                   ReportKind.PROPOSAL: ItemType.PROPOSAL, ReportKind.EFFICIENCY: ItemType.PROPOSAL,
