@@ -132,7 +132,7 @@ class Chrome(Browser):
         self.last_method: str = "none"
         self.last_started: float = time.monotonic()
         self.blank: bool = True
-        self.session_written: bool = False
+        self.session_storage_written: bool = False
         self.page_scripts: set[str] = set()
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
@@ -183,37 +183,28 @@ class Chrome(Browser):
         if self.closed:
             return
         with self.stop_on_error():
-            tabs = self.tabs()
-            if self.session_written or self.page_scripts or any(
-                urlsplit(origin).scheme in {"http", "https"} for origin in self.origins
-            ) or any(urlsplit(tab["url"]).scheme in {"http", "https"} for tab in tabs):
-                previous = self.context
-                self.context = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
-                # Keep Chrome open while it closes the old tabs and their connections.
+            for opened in self.tabs():
+                if opened["targetId"] != self.target:
+                    self.close_tab(opened["targetId"])
+            if not self.blank:
+                self.navigate("about:blank")
+            if self.session_storage_written or self.page_scripts:
+                # The new tab has no session storage or page scripts.
+                old_target = self.target
                 self.open_fixture_tab()
-                _ = self.command("Target.disposeBrowserContext", {"browserContextId": previous})
-                self.session_written = False
-                self.page_scripts.clear()
-            else:
-                self.reset_local_pages(tabs)
+                self.close_tab(old_target)
+            _ = self.command("Page.resetNavigationHistory", {}, self.session)
+            _ = self.command("Emulation.clearDeviceMetricsOverride", {}, self.session)
+            _ = self.command("Emulation.setEmulatedMedia", {"media": "", "features": []}, self.session)
+            _ = self.command("Network.clearBrowserCookies", {}, self.session)
+            _ = self.command("Network.clearBrowserCache", {}, self.session)
+            for origin in sorted(self.origins):
+                _ = self.command("Storage.clearDataForOrigin",
+                                 {"origin": origin, "storageTypes": "all"}, self.session)
             self.origins.clear()
             self.loaded.clear()
-
-    def reset_local_pages(self, tabs: list[dict[str, str]]) -> None:
-        """Reuse the fixture tab after a local page removes its scripts."""
-        for opened in tabs:
-            if opened["targetId"] != self.target:
-                self.close_tab(opened["targetId"])
-        if not self.blank:
-            self.navigate("about:blank")
-        _ = self.command("Page.resetNavigationHistory", {}, self.session)
-        _ = self.command("Emulation.clearDeviceMetricsOverride", {}, self.session)
-        _ = self.command("Emulation.setEmulatedMedia", {"media": "", "features": []}, self.session)
-        _ = self.command("Network.clearBrowserCookies", {}, self.session)
-        _ = self.command("Network.clearBrowserCache", {}, self.session)
-        for origin in sorted(self.origins):
-            _ = self.command("Storage.clearDataForOrigin",
-                             {"origin": origin, "storageTypes": "all"}, self.session)
+            self.session_storage_written = False
+            self.page_scripts.clear()
 
     def stall_text(self) -> str:
         message = chrome_stall_text(self.process, self.last_method, self.last_started)
@@ -250,7 +241,7 @@ class Chrome(Browser):
                 elif method in {"DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemUpdated"}:
                     storage = cast(dict[str, dict[str, bool]], reply["params"])
                     if not storage["storageId"]["isLocalStorage"]:
-                        self.session_written = True
+                        self.session_storage_written = True
                 if time.monotonic() >= deadline:
                     raise TimeoutError(self.stall_text())
                 return reply

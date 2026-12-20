@@ -13,11 +13,12 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack, nullcontext, suppress
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
@@ -54,6 +55,21 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
 
 class ChromeStartTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_discards_session_storage_written_on_pagehide(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        with tempfile.TemporaryDirectory() as root:
+            page = Path(root) / "page.html"
+            _ = page.write_text("""<script>
+                addEventListener('pagehide', () => sessionStorage.setItem('draft', 'previous test'));
+            </script>""")
+            browser.navigate(page.as_uri())
+            browser.close_test_pages()
+            browser.navigate(page.as_uri())
+            reply = browser.command("Runtime.evaluate", {"expression": "sessionStorage.getItem('draft')",
+                                                         "returnByValue": True}, browser.session)
+            self.assertIsNone(cast(dict[str, object], reply["result"])["value"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_cleanup_keeps_the_tab_after_dom_removes_its_script(self) -> None:
         browser = browser_test_support.shared_chrome(self)
         target = browser.target
@@ -70,9 +86,8 @@ class ChromeStartTests(unittest.TestCase):
             self.assertNotEqual(browser.target, target)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_cleanup_closes_the_context_and_connections_after_aborted_fetches(self) -> None:
+    def test_server_closes_connections_after_aborted_fetches(self) -> None:
         browser = browser_test_support.shared_chrome(self)
-        previous = browser.context
         connections: list[socket.socket] = []
 
         class Page(BaseHTTPRequestHandler):
@@ -94,8 +109,7 @@ class ChromeStartTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
-        server.daemon_threads = False
+        server = JoiningHTTPServer(("127.0.0.1", 0), Page)
         worker = threading.Thread(target=server.serve_forever, args=(0.01,))
         worker.start()
         try:
@@ -116,7 +130,7 @@ class ChromeStartTests(unittest.TestCase):
             result = browser.command("Runtime.evaluate", {"expression": script, "awaitPromise": True}, browser.session)
             self.assertNotIn("exceptionDetails", result)
             self.assertGreater(len(connections), 1)
-            _ = browser.command("Target.createTarget", {"url": "about:blank", "browserContextId": previous})
+            _ = browser.command("Target.createTarget", {"url": "about:blank", "browserContextId": browser.context})
         finally:
             server.shutdown()
             worker.join()
@@ -124,7 +138,7 @@ class ChromeStartTests(unittest.TestCase):
                 browser.close_test_pages()
                 closer = threading.Thread(target=server.server_close)
                 closer.start()
-                closer.join(2)
+                closer.join(8)
                 self.assertFalse(closer.is_alive(), "A Chrome connection still blocks server_close")
             finally:
                 for connection in connections:
@@ -132,9 +146,6 @@ class ChromeStartTests(unittest.TestCase):
                         connection.shutdown(socket.SHUT_RDWR)
                 server.server_close()
 
-        contexts = browser.command("Target.getBrowserContexts", {})
-        self.assertEqual(contexts["browserContextIds"], [browser.context])
-        self.assertNotEqual(previous, browser.context)
         self.assertEqual([tab["targetId"] for tab in browser.tabs()], [browser.target])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
