@@ -70,6 +70,67 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_retry(self) -> None:
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        rule = self.rule("read")
+        path = self.sources[0]
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+        ledger.ticket_assign("1", "main")
+        self.record(rule, path, self.initial_tip, "fixed", ticket="1")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            read = copy.checkpoint_restamps
+            bases: list[str] = []
+            with closing(style_ledger.Ledger(self.repo, copy.database)) as peer:
+                def change_base(ticket: style_ledger.TicketRecord, checkpoint: str) -> style_ledger.CheckpointRestamps | style_ledger.NoRestamps:
+                    evidence = read(ticket, checkpoint)
+                    bases.append(ticket["base"])
+                    if len(bases) == 1:
+                        self.assertEqual(peer.ticket_base("1"), self.initial_tip)
+                    return evidence
+
+                with mock.patch.object(copy, "checkpoint_restamps", side_effect=change_base):
+                    copy.ticket_checkpoint("1", self.initial_tip)
+                self.assertEqual(bases, ["", self.initial_tip])
+                peer.ticket_checkpoint("1", self.initial_tip)
+                self.assertEqual(peer.ticket_get("1"), copy.ticket_get("1"))
+
+        self.compare_ticket_writers(ledger, ("base", "reservation", "checkpoint"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_interrupted_restore(self) -> None:
+        ledger, _, _, _, _ = self.withdrawn_checkpointed_ticket()
+        # Exit after the writer restores the rows and before the caller commits.
+        program = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from scripts.style import style_config, style_ledger, style_reader
+with (patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource(sys.argv[4])),
+      patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_READER_BINARY"])),
+      style_ledger.Ledger(Path(sys.argv[2]), Path(sys.argv[3])) as ledger):
+    def stop(unit):
+        assert ledger.ticket_get("1")["state"] == "checkpointed"
+        os._exit(73)
+    with patch.object(ledger, "_check_ticket_pipelines", side_effect=stop):
+        ledger.ticket_restore_checkpoint("1")
+"""
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            before = self.ledger_contents(copy)
+            child = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(Path(__file__).resolve().parents[2]),
+                                    str(self.repo), str(copy.database), style_config.ticket_source().value],
+                                   capture_output=True, text=True, timeout=30)
+            self.assertEqual(child.returncode, 73, child.stderr)
+            self.assertEqual(self.ledger_contents(copy), before)
+            copy.ticket_restore_checkpoint("1")
+            self.assertEqual(copy.ticket_get("1")["state"], "checkpointed")
+
+        self.compare_ticket_writers(ledger, ("restore-checkpoint",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_merge(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
 
