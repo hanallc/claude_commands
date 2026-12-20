@@ -820,7 +820,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     if completion == TurnOutcome.WAITING_ON_REAP:
         return worker.CompletionRecovery.WAITING_ON_REAP
     if completion == TurnOutcome.WAITING_ON_REPLY:
-        return worker.CompletionRecovery.WAITING_ON_REPLY
+        return worker.reply_wait(row, run, passed, lambda: worker_panes.observe_worker(parent.id, row, record))
     if isinstance(completion, (worker.DispatchWaitingForRuns, worker.DispatchAwaitingReply)):
         waiting = worker.waiting_recovery(completion)
         before_done = (isinstance(completion, worker.DispatchWaitingForRuns)
