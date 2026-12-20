@@ -368,6 +368,7 @@ class SavedRelayProcess(TypedDict):
 
 class RelayTranscriptReceipt(TypedDict):
     offsets: NotRequired[dict[str, int]]
+    wait_for_resume: NotRequired[bool]
     session: str
     text: str
     body_sha256: NotRequired[str]
@@ -1707,6 +1708,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     if "initial_receipt" in values:
         receipt = as_dict(values["initial_receipt"])
         if (not all(isinstance(receipt.get(field), str) for field in ("session", "text", "sent_at", "body_sha256"))
+                or not isinstance(receipt.get("wait_for_resume", False), bool)
                 or not isinstance(receipt.get("offsets"), dict)
                 or any(type(size) is not int or size < 0 for size in as_dict(receipt["offsets"]).values())):
             return None
@@ -11607,7 +11609,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     initial = entry.get("initial_receipt")
     if initial is not None and relay_transcript_received(initial):
         result = Result("sent", "The recipient transcript confirms the original relay message.")
-    elif initial is not None and copies == 1 and now().timestamp() < (
+    elif initial is not None and initial.get("wait_for_resume") and copies == 1 and now().timestamp() < (
             datetime.fromisoformat(entry["time"]).timestamp()
             + conf.read("send").value("receipt_scan_max_seconds", conf.positive_whole, default=300)):
         # The release timer checks again. A large session can take minutes to resume.
@@ -11881,7 +11883,8 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
                 continue
             address = queued_reader(entry, membership)
             if not address and "initial_receipt" in entry:
-                address = reader_address(entry.get("sender_native_id", ""), membership)
+                native = entry.get("sender_native_id", "")
+                address = native if native.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
                 if not address:
                     address = staff_queue_key(notice_reader(membership, entry["to"])[0].id)
             if not address:
@@ -13229,6 +13232,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     session = conversation_recipient(queue_recipient).conversation
                     initial = relay_body_receipt(delivery_message, session, sent_at)
                     initial["offsets"] = offsets
+                    if isinstance(relayed_result, MoveRelayQueued):
+                        initial["wait_for_resume"] = True
                 return delivery_message, queue_claude(delivery_message, relayed_result, queue_recipient, order,
                                                       attempted=submitted, initial_receipt=initial)
 

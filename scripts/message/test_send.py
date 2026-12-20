@@ -2029,7 +2029,9 @@ class SendTests(SendFixture):
         self.assertEqual(self.log()[-1]["key"], "report")
 
     def test_move_retries_stop_after_three_submitted_copies(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("recipient", "Recipient")
+        self.session("writer", "Writer")
         options = local_options(["--to", "session:recipient", "--from", "session:writer", "--text", "Resume."])
         self.outcome = send.UncertainRelayDelivery("failed", "socket timeout")
         identity = staff.StaffId("session:recipient")
@@ -2044,7 +2046,8 @@ class SendTests(SendFixture):
                     _ = send.deliver_kept(identity)
         self.assertEqual(sum(item.text == "Resume." for item in self.relayed), 3)
         notices = [item for item in self.relayed if item.to != self.relayed[0].to]
-        self.assertLessEqual(len(notices), 1)
+        self.assertEqual(len(notices), 1)
+        self.assertTrue(notices[0].to.endswith("writer.sock"))
         self.assertIn("Resume.", send.pending("staff:id-1"))
 
     def test_socket_timeout_keeps_the_approved_message_until_release(self) -> None:
@@ -2199,7 +2202,9 @@ class SendTests(SendFixture):
                     clock.after_sleep()
                 receipt = self.root / "postmaster" / "results" / claims[0].name
                 self.assertEqual(send.as_dict(send.loads(receipt.read_text()))["outcome"], "abandoned" if abandoned else "delivered")
-                self.assertEqual((self.log()[-1]["via"], self.log()[-1]["postmaster"]), ("postmaster", "claimed-no-result"))
+                attempt, saved = self.log()[-2:]
+                self.assertEqual((attempt["via"], attempt["postmaster"]), ("postmaster", "claimed-no-result"))
+                self.assertEqual((saved["kept_event"], saved["outcome"]), ("reader", "kept"))
 
     def test_unconfirmed_postmaster_key_blocks_a_second_transport_without_a_repeat_window(self) -> None:
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
@@ -3402,7 +3407,9 @@ class SendTests(SendFixture):
                   membership: staff.StaffSnapshot | None = None,
                   mailbox: send.ClaudeMailbox | send.NoRelayReplyMailbox = send.NO_RELAY_REPLY_MAILBOX,
                   generation: session_staff.ProvedProcessGeneration | send.NoQueuedProcessGeneration = send.NO_QUEUED_PROCESS_GENERATION,
-                  kept_after_busy: bool = False, attempted: bool = False) -> None:
+                  kept_after_busy: bool = False, attempted: bool = False,
+                  initial_receipt: send.RelayTranscriptReceipt | None = None) -> None:
+            self.assertIsNone(initial_receipt)
             self.assertEqual(message.to, "session:recipient")
             (self.root / "sessions/recipient.json").unlink()
             enqueue(message, reason, at, recipient=recipient, order=order, membership=membership, mailbox=mailbox,
@@ -5517,6 +5524,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.kept_entries(member), [])
 
     def test_release_request_retries_a_timeout_with_the_same_live_recipient(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "send_delay_notice"))
         _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("fixture")))
         self.session("recipient", "Recipient")
         folder = review_hold.release_inbox()

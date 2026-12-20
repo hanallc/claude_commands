@@ -492,8 +492,9 @@ This includes account move prompts and messages without keys.
 The receipt records the conversation, the start time, the encoded body hash and the transcript offsets before the write.
 The release worker checks each receipt separately. A matching later user entry confirms delivery.
 The worker logs a `sent` event and removes the copy.
-A missing receipt leaves the message on the existing retry timer for `receipt_scan_max_seconds`.
-After that interval, the worker sends one delay notice and retries through the same queue.
+For a move, the retry timer allows `receipt_scan_max_seconds` for the session to resume.
+Other sends keep their normal retry schedule.
+If the receipt is missing, the worker sends one delay notice and retries through the same queue.
 The first write counts toward `delivery_copy_limit` (default three).
 If the sender has no address, the notice goes to the duty holder.
 At the limit, the director or the recovery reader takes the message.
