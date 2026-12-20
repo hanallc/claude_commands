@@ -6841,6 +6841,9 @@ class Ledger:
         ticket = self._ticket(id)
         if self._ticket_arrived(ticket, "merged"):
             # Merge clears the build ticket of a rename that is not applied, so a finding that keeps it has no check.
+            if self._ticket_writer is not None:
+                pending = cast(list[tuple[str, FindingKind]], _decision(self._ticket_writer, "merge-pending", id))
+                return tuple(FindingNotBuilt(identity, NoAppliedCheck(kind)) for identity, kind in pending)
             return tuple(FindingNotBuilt(finding.finding_id, NoAppliedCheck(finding.kind)) for finding in self.filed_build_findings(id))
         return self._ticket_transition(id, "merged")
 
@@ -6857,7 +6860,7 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             ticket = self._ticket(id)
             self._check_restorable_checkpoint(ticket)
-            if self._connection.execute("SELECT 1 FROM tickets WHERE unit=? AND state IN ('queued','assigned','checkpointed') LIMIT 1",
+            if self._ticket_writer is None and self._connection.execute("SELECT 1 FROM tickets WHERE unit=? AND state IN ('queued','assigned','checkpointed') LIMIT 1",
                                         (ticket["unit"],)).fetchone():
                 raise LedgerError(f"{id}: cannot restore while its unit has open tickets")
             self._check_reservation_overlap(ticket, self.open_ticket_reservation(ticket))
@@ -6875,6 +6878,9 @@ class Ledger:
     def _check_restorable_checkpoint(self, ticket: TicketRecord) -> None:
         """Check the retained ticket and its rule withdrawal evidence."""
         id = ticket["id"]
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "restore", id)
+            return
         if ticket["state"] != "dropped":
             raise LedgerError(f"{id}: restore requires a dropped ticket")
         if not ticket["checkpoint"]:
@@ -6906,8 +6912,11 @@ class Ledger:
 
     def _style_branch_tip(self) -> tuple[str, str]:
         """The style branch the ledger syncs with and the full id of its tip; both empty when it names none."""
-        rows = cast(list[tuple[str]], self._connection.execute("SELECT style_branch FROM sync WHERE id=1").fetchall())
-        branch = rows[0][0] if rows else ""
+        if self._ticket_writer is not None:
+            branch = text(_decision(self._ticket_writer, "style-branch"))
+        else:
+            rows = cast(list[tuple[str]], self._connection.execute("SELECT style_branch FROM sync WHERE id=1").fetchall())
+            branch = rows[0][0] if rows else ""
         return branch, _git(self.repo, "rev-parse", "--verify", f"{branch}^{{commit}}") if branch else ""
 
     def pending_publication(self, branch: str) -> PendingPublication | NoPendingPublication:
@@ -11771,13 +11780,22 @@ class Ledger:
     def summary_of(self, repository_counts: tuple[RuleCounts, ...]) -> StyleLedgerSummary:
         progress = tuple(rule for rule in repository_counts if rule.tier in ("A", "B", "C", "D"))
         total = sum(rule.total for rule in repository_counts)
-        waiting_rows = self.pending_handoffs()
-        waiting = PendingHandoffs(len(waiting_rows), datetime.fromisoformat(waiting_rows[0]["created_at"])) if waiting_rows else NoPendingHandoffs()
-        proposals = cast(tuple[int], self._connection.execute("SELECT COUNT(DISTINCT proposal) FROM held_findings WHERE state='filed'").fetchone())[0]
+        if self._ticket_writer is not None:
+            proposals, count, oldest, stamp, tip = cast(tuple[int, int, str | None, str, str],
+                                                        _decision(self._ticket_writer, "summary"))
+            waiting = PendingHandoffs(count, datetime.fromisoformat(oldest)) if oldest is not None else NoPendingHandoffs()
+            synced_at = datetime.fromisoformat(stamp)
+            commit = self._tip(tip).commit
+        else:
+            waiting_rows = self.pending_handoffs()
+            waiting = PendingHandoffs(len(waiting_rows), datetime.fromisoformat(waiting_rows[0]["created_at"])) if waiting_rows else NoPendingHandoffs()
+            proposals = cast(tuple[int], self._connection.execute("SELECT COUNT(DISTINCT proposal) FROM held_findings WHERE state='filed'").fetchone())[0]
+            synced_at = self.synced_at()
+            commit = self._synced_tip().commit
         return StyleLedgerSummary(
             sum(rule.complete for rule in progress), len(progress), sum(rule.tier == "unclassified" for rule in self._catalog),
             100.0 * sum(rule.current for rule in repository_counts) / total if total else 0.0,
-            sum(rule.stale for rule in repository_counts), proposals, waiting, self.synced_at(), self._synced_tip().commit,
+            sum(rule.stale for rule in repository_counts), proposals, waiting, synced_at, commit,
         )
 
     def _refresh_sites(self, tip: RepositoryTip) -> None:

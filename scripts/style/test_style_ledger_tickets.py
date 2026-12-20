@@ -1549,6 +1549,31 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_restore_summary(self) -> None:
+        ledger, _, _, _, checkpoint = self.withdrawn_checkpointed_ticket()
+        replies: list[style_ledger.StyleLedgerSummary] = []
+        outputs: list[str] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append(copy.summary_of(()))
+            self._check_writer_rollback(copy, "UPDATE ON tickets", lambda: copy.ticket_restore_checkpoint("1"))
+            copy.ticket_restore_checkpoint("1")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "1: restore requires a dropped ticket"):
+                copy.ticket_restore_checkpoint("1")
+            copy.handoff_add(checkpoint)
+            copy.handoff_add(checkpoint)
+            replies.append(copy.summary_of(()))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                copy.status()
+                copy.status(as_json=True)
+            outputs.append(output.getvalue())
+
+        self.compare_ticket_writers(ledger, ("restore-checkpoint",) * 2 + ("handoff",) * 2, exercise)
+        self.assertEqual(replies[:2], replies[2:])
+        self.assertEqual(outputs[0], outputs[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_restore(self) -> None:
         ledger, _, issue, ids, _ = self.withdrawn_checkpointed_ticket()
 
