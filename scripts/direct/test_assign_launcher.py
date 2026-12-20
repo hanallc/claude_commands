@@ -16,7 +16,6 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -462,7 +461,9 @@ with worker_id_lock(StaffId(sys.argv[1])):
 # Load the product in the private test environment without the parent patches.
 # Each child installs the worker exchange and reads the current assignment.
 RESTORED_SERVER = r"""
-import json, os, runpy, signal, socket
+import json, os, runpy, signal, socket, subprocess, time
+from contextlib import suppress
+from scripts.lib.process_group import send_process_group
 from pathlib import Path
 from scripts.direct import assign, pass_record, progress_history
 from scripts.herdr import worker_panes
@@ -484,12 +485,15 @@ with socket.socket(fileno=0) as server:
                 stdin.close()
                 stdout.close()
                 stderr.close()
-                # The exit limit starts after the parent answers the worker request.
-                if request.readline():
-                    channel.sendall(str(leader.wait(15)).encode())
+                # Keep the leader unreaped while a descendant can hold a pipe open.
+                if deadline := request.readline():
+                    with suppress(subprocess.TimeoutExpired, BrokenPipeError):
+                        code = leader.wait(max(0, float(deadline) - time.monotonic()))
+                        channel.sendall(str(code).encode())
             finally:
                 if leader.returncode is None:
-                    os.kill(leader.pid, signal.SIGKILL)
+                    with suppress(ProcessLookupError):
+                        send_process_group(leader.pid, signal.SIGKILL)
                     leader.wait(15)
 """
 
@@ -583,7 +587,6 @@ sys.setprofile(enter)
             stdin, reply = pipe()
             stdout, output_pipe = pipe()
             stderr, error_pipe = pipe()
-            readers = stack.enter_context(ThreadPoolExecutor(max_workers=2))
             channel, remote = socket.socketpair()
             with channel:
                 with remote, stdin, output_pipe, error_pipe:
@@ -592,12 +595,27 @@ sys.setprofile(enter)
                 channel.sendall((json.dumps([argv, environment]) + "\n").encode())
                 first = self.exchange_worker_request(stdout, reply)
                 reply.close()
-                output_text = readers.submit(stdout.read)
-                error_text = readers.submit(stderr.read)
-                channel.sendall(b"done\n")
+                deadline = time.monotonic() + 15
+                output, errors = bytearray(), bytearray()
+                pending = {stdout.fileno(): output, stderr.fileno(): errors}
+                while pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not (ready := select.select(list(pending), [], [], remaining)[0]):
+                        raise subprocess.TimeoutExpired(command, 15)
+                    for fd in ready:
+                        if chunk := os.read(fd, 65536):
+                            pending[fd].extend(chunk)
+                        else:
+                            del pending[fd]
+
+                channel.settimeout(max(0, deadline - time.monotonic()))
+                channel.sendall(f"{deadline}\n".encode())
                 with channel.makefile("r") as status:
-                    code = int(status.readline())
-            return subprocess.CompletedProcess(command, code, first + output_text.result(), error_text.result())
+                    code = status.readline()
+                if not code:
+                    raise subprocess.TimeoutExpired(command, 15)
+            # readline can buffer text after the first line. Both pipes now have EOF.
+            return subprocess.CompletedProcess(command, int(code), first + stdout.read() + output.decode(), errors.decode())
 
     def exchange_worker_request(self, stdout: TextIO, reply: TextIO) -> str:
         ready, _, _ = select.select([stdout], [], [], 15)
