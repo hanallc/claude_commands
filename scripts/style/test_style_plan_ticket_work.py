@@ -3,6 +3,8 @@
 import io
 import json
 import subprocess
+import tempfile
+from pathlib import Path
 from contextlib import redirect_stdout
 from typing import final
 from unittest import mock
@@ -14,6 +16,41 @@ from scripts.style.style_plan_test_support import StylePlanFixture, require_inst
 
 @final
 class TicketWorkTests(StylePlanFixture):
+    def test_proposal_widen_gate_verify_and_checkpoint_match(self) -> None:
+        require_installed_selector()
+        results: list[object] = []
+        for source in style_config.ReaderSource:
+            case = TicketWorkTests()
+            root = Path(case.enterContext(tempfile.TemporaryDirectory())) / "case"
+            _ = case.enterContext(mock.patch.object(TicketWorkTests, "fixture_root", root))
+            try:
+                case.setUp()
+                ticket = case.approved_reference_ticket()
+                destination = case.sources[1]
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_plan, "run_verification_step",
+                                        return_value=subprocess.CompletedProcess([], 0)) as runner,
+                      case.ledger() as ledger):
+                    ledger.ticket_assign(ticket, "main")
+                    _ = ledger.ticket_base(ticket)
+                    case.widen_for_pipeline(ticket, destination)
+                    case.write(destination, "fn read() { Outcome::NewName; }\n")
+                    gate = case.reference_gate(ticket)
+                    self.assertEqual(gate, (0, "approved proposal\n"))
+                    self.assertEqual(style_plan.verify_ticket(case.repo, ticket), 0)
+                    self.assertEqual(runner.call_count, 3)
+                    checkpoint = case.commit()
+                    ledger.ticket_checkpoint(ticket, checkpoint)
+                    saved = ledger.ticket_get(ticket)
+                    self.assertEqual(saved["checkpoint"], checkpoint)
+                    self.assertEqual(saved["state"], "checkpointed")
+                    results.append((gate, [call.args[1:] for call in runner.call_args_list],
+                                    [entry["path"] for entry in saved["widened"]], saved["state"]))
+            finally:
+                case.tearDown()
+                case.doCleanups()
+        self.assertEqual(results[0], results[1])
+
     def test_verification_plans_select_the_same_packages_and_workspace(self) -> None:
         require_installed_selector()
         ticket = self.verification_ticket()
