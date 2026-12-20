@@ -5319,13 +5319,22 @@ class Ledger:
 
     def _store_reservation_update(self, ticket: TicketRecord, previous: TicketReservation,
                                   updated: TicketReservation) -> None:
+        self._check_reservation_update(ticket, previous, updated)
+        self._save_reservation(ticket["id"], updated)
+
+    def _check_reservation_update(self, ticket: TicketRecord, previous: TicketReservation,
+                                  updated: TicketReservation) -> None:
         added = frozenset(entry for entry in updated.entries if not previous.blocks(entry.path))
         if added:
             self._check_reservation_overlap(ticket, TicketReservation(added))
-        self._save_reservation(ticket["id"], updated)
 
     def _refresh_reservation(self, ticket: TicketRecord, previous: TicketReservation, *,
                              release: bool = False, actual: frozenset[str] = _NO_CHECKPOINT_EDITS) -> None:
+        updated = self._updated_reservation(ticket, previous, release=release, actual=actual)
+        self._store_reservation_update(ticket, previous, updated)
+
+    def _updated_reservation(self, ticket: TicketRecord, previous: TicketReservation, *,
+                             release: bool = False, actual: frozenset[str] = _NO_CHECKPOINT_EDITS) -> TicketReservation:
         base = ticket["base"] or previous.base
         commits = self._reservation_commits(ticket, base)
         plan = self.reservation_plan(ticket, base, commits, extra_paths=actual)
@@ -5335,7 +5344,7 @@ class Ledger:
             retained = frozenset(entry for entry in previous.entries
                                  if entry.role in (ReservationRole.REFERENCE_UPDATE, ReservationRole.CHECKPOINT_EDIT))
             plan = replace(plan, entries=plan.entries | retained)
-        self._store_reservation_update(ticket, previous, plan)
+        return plan
 
     def open_ticket_reservation(self, ticket: TicketRecord, *, base: str = "") -> TicketReservation:
         """Plan queued work and require a saved plan for work that reached assignment."""
@@ -5910,7 +5919,14 @@ class Ledger:
                         if pending is not None:
                             self._connection.rollback()
                             return pending
-                for verdict in (*(restamps.carried if isinstance(restamps, CheckpointRestamps) else ()), *carry.verdicts):
+                verdicts = (restamps.carried if isinstance(restamps, CheckpointRestamps) else ()) + carry.verdicts
+                if target == "checkpointed" and self._ticket_source is style_config.ReaderSource.RUST:
+                    request = self._checkpoint_request(ticket, checkpoint, reservation, self.open_ticket_reservation(ticket), actual)
+                    request.update(recorded_at=_now(), restamps=[asdict(row) for row in verdicts])
+                    self._apply_rust_ticket("checkpoint", request)
+                    self._check_ticket_pipelines(ticket["unit"])
+                    return ()
+                for verdict in verdicts:
                     _ = self._connection.execute(
                         'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
                         + 'SELECT rule,rule_blob,?,?,path,?,verdict,verdict_detail,ticket,worker,?,declared_scope,read_files,generation FROM active_judgments WHERE id=? '
@@ -5918,7 +5934,7 @@ class Ledger:
                         + 'DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,'
                         + 'recorded_at=excluded.recorded_at,declared_scope=excluded.declared_scope,read_files=excluded.read_files,generation=excluded.generation '
                         + 'WHERE judgments.generation!=excluded.generation',
-                        (verdict.scope, verdict.fingerprint, checkpoint, datetime.now(timezone.utc).isoformat(), verdict.judgment_id),
+                        (verdict.scope, verdict.fingerprint, checkpoint, _now(), verdict.judgment_id),
                     )
                 for moved in carry.findings:
                     _ = self._connection.execute(
@@ -5969,6 +5985,15 @@ class Ledger:
             if ticket["branch"]:
                 self._drop_ticket_phases(ticket)
         return result
+
+    def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
+                            previous: TicketReservation, actual: frozenset[str]) -> dict[str, object]:
+        candidate: TicketRecord = {**ticket, "state": "checkpointed", "checkpoint": checkpoint}
+        plan = self._updated_reservation(candidate, previous, actual=actual)
+        self._check_reservation_update(candidate, previous, plan)
+        return {"id": ticket["id"], "branch": ticket["branch"], "candidate": checkpoint,
+                "session_dir": reservation[0], "phase": reservation[1], "revision": self.revision(),
+                "plan": self._reservation_json(plan)}
 
     def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str) -> None:
         id = ticket["id"]
@@ -6377,6 +6402,10 @@ class Ledger:
                 raise LedgerError(f"{id}: cannot restore while its unit has open tickets")
             self._check_reservation_overlap(ticket, self.open_ticket_reservation(ticket))
             now = _now()
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("restore-checkpoint", {"id": id, "revision": self.revision(), "recorded_at": now})
+                self._check_ticket_pipelines(ticket["unit"])
+                return
             _ = self._connection.executemany(
                 "UPDATE held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
                 [(id, now, finding_id) for finding_id in ticket["finding_ids"]])
@@ -6455,6 +6484,13 @@ class Ledger:
                 raise LedgerError(f"{id}: ticket changed during verification; repeat checkpoint")
             self._check_checkpoint_cells(id, publication.commit)
             actual = self.ticket_changed_paths({**ticket, "base": ticket["base"] or checked_plan.base}, publication.commit)
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                request = self._checkpoint_request(ticket, publication.commit, (publication.session_dir, publication.phase),
+                                                   checked_plan, actual)
+                request.update(parent=publication.parent, index_paths=json.dumps(publication.paths))
+                self._apply_rust_ticket("prepare-publication", request)
+                self._check_ticket_pipelines(ticket["unit"])
+                return
             self._refresh_reservation({**ticket, "checkpoint": publication.commit}, checked_plan, actual=actual)
             self._check_ticket_pipelines(ticket["unit"])
             _ = self._connection.execute("INSERT INTO ticket_publications VALUES (?,?,?,?,?,?,?)",
@@ -6464,6 +6500,12 @@ class Ledger:
     def finish_publication(self, publication: PendingPublication) -> None:
         """Remove the publication record once the caller releases its reservation."""
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                result = self._write_rust_ticket("finish-publication", {"id": publication.ticket, "candidate": publication.commit})
+                if result not in ({"status": "applied"}, {"status": "matching"}):
+                    raise LedgerError("cargo style ticket did not finish publication")
+                return
             _ = self._connection.execute("DELETE FROM ticket_publications WHERE ticket=? AND candidate=?",
                                          (publication.ticket, publication.commit))
 

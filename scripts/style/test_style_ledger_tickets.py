@@ -70,6 +70,46 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_checkpoint(self) -> None:
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        rule = self.rule("read")
+        path = self.sources[0]
+        owner = ticket_owner_id("names")
+        ledger.ticket_add("1", owner, "read", "names", "crates/alpha", [path], [rule])
+        ledger.ticket_assign("1", "main")
+        self.assertEqual(ledger.ticket_base("1"), self.initial_tip)
+        self.record(rule, path, self.initial_tip, "fixed", ticket="1")
+        self.write(path, "pub fn renamed() -> u32 { 1 }\n")
+        checkpoint = self.commit("Rename the function")
+        publication = style_ledger.PendingPublication("1", "main", self.initial_tip, checkpoint, (path,), str(self.root), "7")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket, = copy.ticket_open(owner)
+            copy.prepare_publication("1", publication, ticket, copy.open_ticket_reservation(ticket))
+            self.assertEqual(copy.pending_publication("main"), publication)
+            copy.ticket_checkpoint("1", checkpoint, str(self.root), "7")
+            copy.ticket_checkpoint("1", checkpoint)
+            copy.finish_publication(publication)
+            copy.finish_publication(publication)
+            self.assertEqual({row.commit for row in copy.latest_ticket_judgments("1")}, {checkpoint})
+
+        actions = ("prepare-publication", "checkpoint", "finish-publication", "finish-publication")
+        self.compare_ticket_writers(ledger, actions, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_restore(self) -> None:
+        ledger, _, issue, ids, _ = self.withdrawn_checkpointed_ticket()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.ticket_restore_checkpoint("1")
+            for finding in copy.named_held(ids):
+                self.assertEqual(finding.state, style_ledger.Filed(issue))
+                self.assertEqual(finding.build_ticket, style_ledger.BuildTicket("1"))
+
+        self.compare_ticket_writers(ledger, ("restore-checkpoint",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_assignment_and_drop(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip)
