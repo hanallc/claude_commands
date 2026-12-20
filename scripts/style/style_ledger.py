@@ -4238,6 +4238,10 @@ class Ledger:
         except (OSError, sqlite3.Error, style_reader.ReaderError, ValueError) as error:
             raise LedgerError(str(error)) from error
 
+    def _apply_rust_ticket(self, action: str, request: dict[str, object]) -> None:
+        if self._write_rust_ticket(action, request) != {"status": "applied"}:
+            raise LedgerError(f"cargo style ticket {action} did not apply the checked change")
+
     @_ticket_operation("add")
     def ticket_add(
         self, id: str, unit: str, kind: TicketKind, family: str, crate: str,
@@ -5249,8 +5253,9 @@ class Ledger:
             raise TicketReservationRefused(plan.reason)
         return plan
 
-    def _save_reservation(self, ticket: str, plan: TicketReservation) -> None:
-        data = json.dumps({
+    @staticmethod
+    def _reservation_json(plan: TicketReservation) -> str:
+        return json.dumps({
             "base": plan.base,
             "paths": sorted((entry.path, entry.role) for entry in plan.entries),
             "moves": [(move.old, move.new) for move in plan.moves],
@@ -5258,6 +5263,12 @@ class Ledger:
             "attributes": plan.scan_path_attributes,
             "roots": sorted(plan.crate_roots),
         })
+
+    def _save_reservation(self, ticket: str, plan: TicketReservation) -> None:
+        data = self._reservation_json(plan)
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("reservation", {"id": ticket, "plan": data})
+            return
         _ = self._connection.execute(
             "INSERT INTO ticket_reservations VALUES (?,?) ON CONFLICT(ticket) DO UPDATE SET plan=excluded.plan",
             (ticket, data),
@@ -5875,36 +5886,30 @@ class Ledger:
                     )
                 if building:
                     not_built.extend(self._record_build_checks(checks))
-                if target == "dropped" and ticket["kind"] == "proposal":
-                    _ = self._connection.execute(
-                        "UPDATE held_findings SET build_ticket='',updated_at=? WHERE build_ticket=? AND state='filed'",
-                        (_now(), id),
-                    )
-                if target == "assigned":
-                    self._remember_assigned_worktree(ticket, branch)
-                    plan = self.check_assignment_paths(ticket, branch)
-                    self._save_reservation(id, plan)
-                    self._acquire_blocked_needs(ticket)
-                    active = self._assignment_predecessors(ticket)
-                    if active:
-                        _ = self._connection.executemany("INSERT INTO ticket_predecessors VALUES (?,?)",
-                                                         [(id, peer["id"]) for peer in active])
-                        _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (assignment_tip, id))
-                        for peer in active:
-                            if peer["state"] == "assigned" and not peer["base"]:
-                                base = (assignment_tip if peer["branch"] == branch else
-                                        _git(self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}"))
-                                _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (base, peer["id"]))
-                # Check before merge removes the successor from the open set, after any carried finding moves.
-                if target == "merged":
-                    self._check_ticket_pipelines(ticket["unit"])
-                _ = self._connection.execute(
-                    "UPDATE tickets SET state=?,branch=?,checkpoint=?,updated_at=? WHERE id=?",
-                    (target, branch if target == "assigned" else ticket["branch"],
-                     commit if target == "checkpointed" else ticket["checkpoint"], _now(), id),
-                )
                 if target == "dropped":
+                    if self._ticket_source is style_config.ReaderSource.RUST:
+                        batch = required_owner.batch if isinstance(required_owner, BatchOwner) else None
+                        self._apply_rust_ticket("recover" if batch is not None else "drop", {
+                            "id": id, "state": ticket["state"], "batch": batch, "recorded_at": _now(),
+                        })
+                    else:
+                        if ticket["kind"] == "proposal":
+                            _ = self._connection.execute(
+                                "UPDATE held_findings SET build_ticket='',updated_at=? WHERE build_ticket=? AND state='filed'",
+                                (_now(), id),
+                            )
+                        _ = self._connection.execute("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?", (_now(), id))
                     self._queue_ticket_drop(ticket)
+                elif target == "assigned":
+                    self._assign_ticket(ticket, branch, assignment_tip)
+                else:
+                    # Check the pipeline before merge removes the successor from the open set.
+                    if target == "merged":
+                        self._check_ticket_pipelines(ticket["unit"])
+                    _ = self._connection.execute(
+                        "UPDATE tickets SET state=?,branch=?,checkpoint=?,updated_at=? WHERE id=?",
+                        (target, ticket["branch"], checkpoint, _now(), id),
+                    )
                 if target == "checkpointed":
                     self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), actual=actual)
                 self._check_ticket_pipelines(ticket["unit"])
@@ -5921,6 +5926,35 @@ class Ledger:
             if ticket["branch"]:
                 self._drop_ticket_phases(ticket)
         return result
+
+    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str) -> None:
+        id = ticket["id"]
+        self._remember_assigned_worktree(ticket, branch)
+        plan = self.check_assignment_paths(ticket, branch)
+        predecessors: dict[str, str | None] = {}
+        for peer in self._assignment_predecessors(ticket):
+            base = None
+            if peer["state"] == "assigned" and not peer["base"]:
+                base = tip if peer["branch"] == branch else _git(
+                    self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}")
+            predecessors[peer["id"]] = base
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("assign", {
+                "id": id, "branch": branch, "tip": tip, "predecessors": predecessors,
+                "plan": self._reservation_json(plan), "recorded_at": _now(),
+            })
+            return
+        self._save_reservation(id, plan)
+        self._acquire_blocked_needs(ticket)
+        if predecessors:
+            _ = self._connection.executemany("INSERT INTO ticket_predecessors VALUES (?,?)",
+                                             [(id, peer_id) for peer_id in predecessors])
+            _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (tip, id))
+            for peer_id, base in predecessors.items():
+                if base is not None:
+                    _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (base, peer_id))
+        _ = self._connection.execute("UPDATE tickets SET state='assigned',branch=?,updated_at=? WHERE id=?",
+                                     (branch, _now(), id))
 
     def _queue_ticket_drop(self, ticket: TicketRecord) -> None:
         """Save the owner's run in the transaction that drops the ticket."""
@@ -6069,7 +6103,14 @@ class Ledger:
             if ticket["state"] != "assigned":
                 raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
             self._check_publication_mutation(id)
-            _ = self._connection.execute("UPDATE tickets SET base=?,updated_at=? WHERE id=?", (base, _now(), id))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                reply = self._write_rust_ticket("base", {
+                    "id": id, "branch": ticket["branch"], "base": base, "recorded_at": _now(),
+                })
+                if reply != {"status": "base", "base": base}:
+                    raise LedgerError(f"{id}: cargo style ticket base returned a different commit")
+            else:
+                _ = self._connection.execute("UPDATE tickets SET base=?,updated_at=? WHERE id=?", (base, _now(), id))
             self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket))
             self._check_ticket_pipelines(ticket["unit"])
             return base

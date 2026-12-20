@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from contextlib import closing, redirect_stdout
@@ -38,8 +39,55 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.style.ledger_test_support import (remove_finding_anchor_schema, remove_generation_schema, LedgerTestCase, LedgerStatus, style_unit_id)
 
 
+def _has_ticket_extension() -> bool:
+    binary = os.environ.get("STYLE_READER_BINARY")
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    return bool(binary and Path(binary).resolve().with_name("libcargo_style_ticket" + suffix).is_file())
+
+
 @final
 class StyleLedgerTicketsTests(LedgerTestCase):
+    def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
+                               exercise: Callable[[style_ledger.Ledger], None]) -> None:
+        """Run the same operations on two copies. Only the random revision differs."""
+        snapshots: list[list[str]] = []
+        write = style_reader.TicketWriter.write
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            database = self.root / f"{source.value}.sqlite"
+            with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+                original.backup(copy)
+            with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                  mock.patch.object(style_ledger, "_now", return_value="2026-01-01T00:00:00+00:00"),
+                  mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
+                  closing(style_ledger.Ledger(self.repo, database)) as ledger):
+                before = ledger.revision()
+                exercise(ledger)
+                self.assertNotEqual(ledger.revision(), before)
+                self.assertEqual(tuple(cast(str, call.args[1]) for call in writer.call_args_list),
+                                 actions if source is style_config.ReaderSource.RUST else ())
+                snapshots.append(sorted(line for line in self.ledger_contents(ledger)
+                                        if line.startswith("INSERT INTO") and '"ledger_revision"' not in line))
+        self.assertEqual(snapshots[0], snapshots[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_assignment_and_drop(self) -> None:
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip)
+        rule = self.rule("assign")
+        owner = style_ledger.BatchOwner("intent")
+        for ticket in ("1", "2"):
+            ledger.ticket_add(ticket, ticket_owner_id("read"), "read", "names", "crates/alpha",
+                              list(self.sources[:2]), [rule], batch_owner=owner)
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.ticket_assign("1", "main")
+            copy.ticket_assign("1", "main")
+            self.assertEqual(copy.ticket_base("1"), self.initial_tip)
+            copy.ticket_drop("1")
+            copy.ticket_drop_batch("2", owner)
+
+        self.compare_ticket_writers(ledger, ("assign", "base", "reservation", "drop", "recover"), exercise)
+
     def test_peer_migration_preserves_old_rows_and_accepts_multiple_peers(self) -> None:
         database = self.root / "old-peers.sqlite"
         with closing(sqlite3.connect(database)) as connection, connection:
