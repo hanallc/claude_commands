@@ -840,7 +840,7 @@ def fetch_queued_commit(destination: str, line: str) -> str:
         return ""
     try:
         fetched = change_review.git_step("-C", str(checkout), "fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                                         request.unit.branch)
+                                         origin_refspec(request.unit.branch))
     except (change_review.ChangeReviewError, OSError) as error:
         return str(error)
     if fetched.returncode:
@@ -919,19 +919,49 @@ def merged_checkpoints(production: Production, *, record: staff.StaffSnapshot | 
     return tuple(found[commit] for commit in commits if commit in found)
 
 
-def fetch_origin_unit_branch(checkout: Path, branch: str, *flags: str) -> bool:
-    """Fetch the unit branch if it exists on origin."""
-    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", branch)
-    if fetched.returncode and git(checkout, "ls-remote", "--exit-code", "origin",
-                                  f"refs/heads/{branch}").returncode == 2:
+def origin_refspec(branch: str) -> str:
+    return f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+
+
+def remove_origin_blockers(checkout: Path, output: str, heads: set[str]) -> bool:
+    """Remove only stale tracking refs that conflict with a rejected destination."""
+    prefix = "refs/remotes/origin/"
+    rejected = {fields[3].removeprefix(prefix) for line in output.splitlines()
+                if line.startswith("! ") and len(fields := line.split()) == 4 and fields[3].startswith(prefix)}
+    rejected.intersection_update(heads)
+    if not rejected:
         return False
-    _ = good(fetched, "ancestry")
-    return True
+    refs = good(git(checkout, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", prefix), "ancestry")
+    removed = False
+    for line in refs.splitlines():
+        fields = line.split()
+        if len(fields) != 2:  # Keep symbolic refs such as origin/HEAD.
+            continue
+        ref, old = fields
+        branch = ref.removeprefix(prefix)
+        if branch not in heads and any(name.startswith(branch + "/") or branch.startswith(name + "/")
+                                       for name in rejected):
+            _ = good(git(checkout, "update-ref", "--no-deref", "-d", ref, old), "ancestry")
+            removed = True
+    return removed
 
 
-def fetch_origin_heads(checkout: Path, *flags: str) -> str:
-    """Fetch the origin heads and keep tracking refs that other worktrees use."""
-    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", "+refs/heads/*:refs/remotes/origin/*")
+def fetch_origin_heads(checkout: Path, *flags: str, branches: Sequence[str] = ("*",),
+                       required: Sequence[str] = ()) -> str:
+    """Fetch explicit destinations together. A missing unit branch can have a phase branch instead."""
+    command = ("fetch", "--no-prune", "--porcelain", *flags, "origin")
+    fetched = git(checkout, *command, *map(origin_refspec, branches))
+    if fetched.returncode:
+        listing = good(git(checkout, "ls-remote", "--heads", "origin"), "ancestry")
+        heads = {line.split("\trefs/heads/", 1)[1] for line in listing.splitlines() if "\trefs/heads/" in line}
+        if heads.issuperset(required):
+            present = [branch for branch in branches if branch == "*" or branch in heads]
+            if not present:
+                return ""
+            if len(present) != len(branches):
+                fetched = git(checkout, *command, *map(origin_refspec, present))
+            if fetched.returncode and remove_origin_blockers(checkout, fetched.stdout, heads):
+                fetched = git(checkout, *command, *map(origin_refspec, present))
     _ = good(fetched, "ancestry")
     return fetched.stdout
 
@@ -949,7 +979,7 @@ def on_origin(request: MergeRequest) -> str | None:
     else:
         if git(checkout, "merge-base", "--is-ancestor", request.commit, unit_tip).returncode == 0:
             return f"origin/{request.unit.branch}"
-    fetched = fetch_origin_heads(checkout, "--porcelain", "--verbose")
+    fetched = fetch_origin_heads(checkout, "--verbose")
     advertised = {fields[2]: fields[1] for line in fetched.splitlines()
                   if line[:1] in (" ", "+", "*", "=") and len(fields := line[1:].split()) == 3
                   and fields[2].startswith("refs/remotes/origin/")}
@@ -4181,31 +4211,34 @@ def unpushed_checkpoint_sources(production: ProductionDocument, published: str) 
     for line in merges.splitlines():
         parents, _, subject = line.partition("\t")
         source = parents.split()[1]
-        target = checkpoint_merge_target(source, production.merge_branch)
-        if subject.endswith(target) and re.fullmatch(rf"Merge {unit_names.NAME.pattern} phase .+",
-                                                      subject.removesuffix(target)):
+        if re.fullmatch(rf"Merge {unit_names.NAME.pattern} phase .+ \({source[:7]}\) into \S+", subject):
             sources.add(source)
     return sources
 
 
-def needs_tracking_ref_refresh(checkout: Path, revision: str, refreshed: set[str]) -> bool:
-    """Check whether the revision uses a tracking ref that the batch has not fetched."""
-    if not revision.startswith(("origin/", "remotes/origin/", "refs/remotes/origin/")):
-        return False
-    base = re.split(r"[~^:]|@\{", revision, maxsplit=1)[0]
-    symbolic = git(checkout, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", base)
-    ref = symbolic.stdout.rstrip("\n")
-    return symbolic.returncode == 0 and ref.startswith("refs/remotes/origin/") and ref not in refreshed
+def tracking_branch(checkout: Path, revision: str) -> str:
+    """Keep revision suffixes for resolution after the branch refresh."""
+    match = re.match(r"^(?:(?:refs/)?remotes/)?origin/(.+)", revision)
+    if not match:
+        return ""
+    branch = re.split(r"[~^:]|@\{", match[1], maxsplit=1)[0]
+    if git(checkout, "check-ref-format", f"refs/heads/{branch}").returncode:
+        raise Refusal(f"Invalid origin branch in {revision}")
+    if branch == "HEAD":
+        target = git(checkout, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        if target.stdout.startswith("refs/remotes/origin/"):
+            return target.stdout.strip().removeprefix("refs/remotes/origin/")
+    return branch
 
 
 def resolve_batch_checkpoints(requests: tuple[MergeRequest, ...]) -> tuple[MergeRequest, ...]:
     checkout = requests[0].production.checkout
-    refreshed = {f"refs/remotes/origin/{branch}" for branch in dict.fromkeys(request.unit.branch for request in requests)
-                 if fetch_origin_unit_branch(checkout, branch, "--no-write-fetch-head")}
+    named = tuple(tracking_branch(checkout, request.commit) for request in requests)
+    branches = dict.fromkeys(branch or request.unit.branch for branch, request in zip(named, requests, strict=True))
+    _ = fetch_origin_heads(checkout, "--no-write-fetch-head", branches=tuple(branches),
+                           required=tuple(filter(None, named)))
     resolved: dict[int, MergeRequest] = {}
     for index, request in enumerate(requests):
-        if needs_tracking_ref_refresh(checkout, request.commit, refreshed):
-            continue
         try:
             resolved[index] = resolved_checkpoint(request)
         except checkpoint_gate.Stop:
