@@ -37,9 +37,8 @@ import math
 import sys
 import time
 from contextlib import contextmanager, nullcontext, suppress
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from threading import BoundedSemaphore, Lock
-from weakref import WeakKeyDictionary
 from functools import cache, cached_property
 from importlib import import_module
 from dataclasses import dataclass, field, replace
@@ -1603,34 +1602,48 @@ class SubmitStarts:
 SUBMIT_UNPROVED = SubmitUnproved()
 
 
-_pane_notice_lock = Lock()
-_pane_notices: WeakKeyDictionary[TextIO, set[str]] = WeakKeyDictionary()
+def _write_supervisor_notice(path: Path, message: str) -> None:
+    try:
+        if os.path.samestat(path.stat(), os.fstat(sys.stderr.fileno())):
+            # The marker defines the run boundary, even when one process serves several runs.
+            Context().run(unit_runs.report_anomaly, message)
+            return
+    except (OSError, ValueError):
+        pass
+    # A helper can redirect stderr while the supervisor still owns the notice.
+    with path.open("a", encoding="utf-8") as output:
+        print(message, file=output)
 
 
 def _report_pane_notice(message: str) -> None:
-    """Share notices across supervisor processes without sharing stale pane evidence."""
+    """The pane evidence run handles local repeats. Supervisors also share a marker."""
     diagnostics = os.environ.get("DETACHED_SUPERVISOR_LOG")
-    if diagnostics:
-        try:
-            path = Path(diagnostics)
-            if path.is_file() and os.path.samestat(path.stat(), os.fstat(sys.stderr.fileno())):
-                # Each process needs its own file description for the lock.
-                with path.open("rb") as stream:
-                    fcntl.flock(stream, fcntl.LOCK_EX)
-                    line = (message + "\n").encode()
-                    if line not in stream:
-                        unit_runs.report_anomaly(message)
-                        _ = sys.stderr.flush()
+    if not diagnostics:
+        print(message, file=sys.stderr)
+        return
+    path = Path(diagnostics)
+    if path.suffix != ".supervisor" or not path.is_file():
+        return
+    digest = hashlib.sha256(message.encode()).digest()
+    capacity = 1024 * len(digest)
+    emitted = False
+    try:
+        with path.with_suffix(".notices").open("a+b") as markers:
+            fcntl.flock(markers, fcntl.LOCK_EX)
+            _ = markers.seek(0)
+            saved = markers.read(capacity + 1)
+            if len(saved) > capacity or digest in saved:
                 return
-        except (OSError, ValueError):
-            pass
-    # Separate commands in one process can have different output streams.
-    with _pane_notice_lock:
-        output = sys.stderr
-        notices = _pane_notices.setdefault(output, set[str]())
-        if message not in notices:
-            print(message, file=output)
-            notices.add(message)
+            if len(saved) == capacity:
+                message = "herdr: additional unknown panes in this run retain their row placement"
+                digest = b"+"
+            _write_supervisor_notice(path, message)
+            emitted = True
+            _ = markers.write(digest)
+    except OSError:
+        if not emitted:
+            with suppress(OSError):
+                _write_supervisor_notice(path, message)
 
 
 class RestorePaneEvidenceRun(pane_reader.PaneEvidenceRun):

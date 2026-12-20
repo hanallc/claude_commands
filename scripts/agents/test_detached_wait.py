@@ -502,6 +502,8 @@ wait
                                + "with socket.socket(socket.AF_UNIX) as peer:\n"
                                + "    peer.connect(sys.argv[1])\n"
                                + "    peer.recv(1)\n"
+                               + "import os\n"
+                               + "assert 'DETACHED_SUPERVISOR_LOG' not in os.environ\n"
                                + "print('command output', flush=True)\n"
                                + "print('command error', file=sys.stderr)\n"
                                + "raise SystemExit(23)", str(address)]
@@ -542,3 +544,4 @@ with open({str(SCRIPT)!r}) as source:
                     self.assertIn("finish diagnostic", diagnostics)
                     self.assertIn("reap diagnostic", diagnostics)
                     self.assertEqual(diagnostics.count("pane evidence is unknown"), 1, diagnostics)
+                    self.assertEqual(path.with_suffix(".notices").stat().st_size, 32)

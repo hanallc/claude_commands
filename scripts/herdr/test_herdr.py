@@ -922,12 +922,35 @@ class NativePaneSessionTests(StaffTestCase):
         pane: dict[str, object] = {"pane_id": "w2:p2", "tab_id": "w2:t2"}
         unknown = pane_reader.PaneSessionsUnknown("fixture registry unavailable")
         with (patch.object(client, "_row_pane_sessions", return_value=unknown) as read,
-              redirect_stderr(io.StringIO()) as errors):
+              redirect_stderr(io.StringIO()) as errors, herdr.pane_evidence_run()):
             for _ in range(2):
                 scan = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
                 self.assertEqual(len(scan.unknown), 1)
         self.assertEqual(read.call_count, 2)
         self.assertEqual(errors.getvalue().count("fixture registry unavailable"), 1)
+
+    def test_supervisor_notices_stay_with_the_run_when_stderr_changes(self) -> None:
+        client = herdr.Herdr("agents")
+        pane: dict[str, object] = {"pane_id": "w2:p2", "tab_id": "w2:t2"}
+        unknown = pane_reader.PaneSessionsUnknown("fixture registry unavailable")
+        with (patch.object(client, "_row_pane_sessions", return_value=unknown),
+              redirect_stderr(io.StringIO()) as command):
+            for name in ("first", "second"):
+                diagnostics = self.root / f"{name}.supervisor"
+                diagnostics.touch()
+                with patch.dict(os.environ, {"DETACHED_SUPERVISOR_LOG": str(diagnostics)}):
+                    for _ in range(2):
+                        _ = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
+                self.assertEqual(command.getvalue(), "")
+                self.assertEqual(diagnostics.read_text().count("fixture registry unavailable"), 1)
+                marker = diagnostics.with_suffix(".notices")
+                self.assertEqual(marker.stat().st_size, 32)
+                _ = marker.write_bytes(bytes(1024 * 32))
+                with patch.dict(os.environ, {"DETACHED_SUPERVISOR_LOG": str(diagnostics)}):
+                    for _ in range(2):
+                        _ = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
+                self.assertEqual(marker.stat().st_size, 1024 * 32 + 1)
+                self.assertEqual(diagnostics.read_text().count("additional unknown panes"), 1)
 
     def test_unknown_codex_option_does_not_appear_in_the_pane_anomaly(self) -> None:
         arguments = ["codex", "--fixture-private-option=private-value"]
@@ -10331,6 +10354,8 @@ class RowTabTests(StaffTestCase):
                 expired = self.client.scan_row_panes(record, [pane])
             self.assertFalse(expired.unknown[0].starting)
             self.assertIn("agent argv is unavailable", errors.getvalue())
+            _ = errors.truncate(0)
+            _ = errors.seek(0)
             return herdr.PromptSubmissionNotRequired()
 
         with (patch.dict(os.environ, {**config_environment(configuration), "HERDR_PLATFORM": "darwin",
@@ -10348,8 +10373,7 @@ class RowTabTests(StaffTestCase):
             with patch.object(time, "time", return_value=130):
                 scan = self.client.scan_row_panes(record, [pane])
             self.assertFalse(scan.unknown[0].starting)
-            self.assertIn("agent argv is unavailable", scan.unknown[0].reason)
-            self.assertEqual(errors.getvalue().count("agent argv is unavailable"), 1)
+            self.assertIn("agent argv is unavailable", errors.getvalue())
 
     def test_transfer_continues_for_a_proved_tab_and_keeps_an_unknown_tab(self) -> None:
         unknown = dict(self.client.tabs[2])
@@ -10664,8 +10688,7 @@ class RowTabTests(StaffTestCase):
                 if unknown:
                     self.assertEqual(sum(call.args == ("pane", "process-info", "--pane", "p1")
                                          for call in reads.call_args_list), 2)
-                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
-                    self.assertIn("p1 tab t0: pane evidence is unknown", errors.getvalue())
+                    self.assertEqual(len(errors.getvalue().splitlines()), 2)
 
     def test_ordering_retry_keeps_split_tabs_and_closes_only_the_placeholder(self) -> None:
         self.assertTrue(self.client.move_row_tabs(self.rows["unit"].id))

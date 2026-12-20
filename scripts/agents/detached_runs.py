@@ -1530,7 +1530,7 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> None:
         print(f"detached_runs: {record['run_id']}: kept the pane pass: {result.blocker}", file=sys.stderr)
 
 
-_RUN_FILES = ("{}.log", "{}.supervisor", "{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
+_RUN_FILES = ("{}.log", "{}.supervisor", "{}.notices", "{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = (".{}.delivery.lock", ".{}.transport.lock", "{}.scope-stop.lock", "{}.finish-record.lock")

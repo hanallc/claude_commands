@@ -680,7 +680,9 @@ Only the command writes stdout and stderr to the run log. The result message use
 The run record names the `.supervisor` file in `supervisor_log`.
 The waiter, stop monitor, cleanup process and finish process write diagnostics there.
 They report each unknown pane and reason once per run. Each scan still checks the pane.
-The cleanup process removes both files with the record.
+The processes share a `.notices` file with up to 1024 message hashes.
+After 1024 different notices, they report one summary for further notices.
+The cleanup process removes all three files with the record.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
