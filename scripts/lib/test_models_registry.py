@@ -173,6 +173,23 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def test_cast_saves_the_live_row_during_a_merge(self) -> None:
+        from scripts.agents import cast as producer_cast
+
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"producer": "claude:opus:high"}})
+        self.seed()
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+        line = "producer.dwight=codex:gpt-test:medium"
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              main_push_lock.merge_lock(self.repo, "cast-test"),
+              patch("builtins.print") as output):
+            configuration = producer_cast.save_profile(registry_rows.RowChange("roles", "producer.dwight", line))
+            output.assert_any_call("The producer.dwight row is live now. The running merge publishes it to main.")
+            self.assertIn(line, path.read_text())
+            self.assertEqual(configuration.text, path.read_text())
+            self.assertNotIn(line, self.git("show", "HEAD:config/models.conf").stdout)
+
     def test_migration_reconcile_receipt_clears_the_pending_mac(self) -> None:
         config = self.repo / "config"
         registry = write_registry(config / "models.conf")

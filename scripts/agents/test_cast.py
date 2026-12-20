@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import io
+import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from unittest.mock import patch
 
 from scripts.accounts import accounts
-from scripts.agents import cast, producer_creation, producer_lifecycle, restart, shutdown, stop_resume
+from scripts.agents import cast, pane_record, producer_creation, producer_lifecycle, restart, shutdown, stop_resume
 from scripts.agents.test_stop_resume import producer_first_fixture
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import session_footer
+from scripts.lib import models_registry, session_footer
 from scripts.message import roster
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -46,8 +47,10 @@ class CastTests(unittest.TestCase):
                 row = staff.StaffRow(staff.native_id(identity), role, "dwight", staff.STAFF_ROOT,
                                      current_session=staff.native_id(identity))
                 with (self.subTest(role=role), patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
-                      patch.object(cast, "resolve", return_value=(world.pane, world.identity, "dwight"))):
-                    status, text = self.invoke("dwight", "producer", "--dry-run")
+                      patch.object(cast, "resolve", return_value=(world.pane, world.identity, "dwight")),
+                      patch.object(models_registry, "save_registry") as save):
+                    status, text = self.invoke("dwight", "producer")
+                    save.assert_not_called()
                     self.assertEqual(status, 2)
                     self.assertIn("another staff row" if role == "producer" else "already unit", text)
                     self.assertIn("agents ", text)
@@ -76,6 +79,28 @@ class CastTests(unittest.TestCase):
             prepare.assert_not_called()
             stop.assert_not_called()
 
+    def test_claude_needs_the_transcript_in_the_producer_account_before_save(self) -> None:
+        with producer_first_fixture("claude") as world:
+            target = cast.Target(world.pane, "dwight", world.identity,
+                                 models_registry.LaunchSettings("claude", "opus", "high", ""), world.home, "claude3")
+            destination = accounts.NamedAccount("claude4", world.case.root / ".claude4")
+            with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  patch.object(cast, "resolve", return_value=(world.pane, world.identity, "dwight")),
+                  patch.object(cast, "observe", return_value=target),
+                  patch.object(accounts, "role_account", return_value=destination),
+                  patch.object(models_registry, "save_registry") as save,
+                  patch.object(stop_resume, "stop_producer") as stop):
+                status, text = self.invoke("dwight", "producer")
+                self.assertEqual(status, 2, text)
+                self.assertIn(f"agents move {world.identity} claude4", text)
+                save.assert_not_called()
+                stop.assert_not_called()
+                project = destination.dir / "projects/example"
+                project.mkdir(parents=True)
+                _ = (project / f"{world.identity}.jsonl").write_text("{}")
+                status, text = self.invoke("dwight", "producer", "--dry-run")
+                self.assertEqual(status, 0, text)
+
     def test_id_adopts_the_live_thread_and_retries_after_stop(self) -> None:
         with producer_first_fixture("codex") as world:
             client = world.case.client
@@ -83,42 +108,56 @@ class CastTests(unittest.TestCase):
             world.environment = {"CODEX_HOME": str(world.home), "HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane}
             client.rows.append({"pane_id": world.pane, "workspace_id": "w1", "terminal_id": "fixture",
                                 "label": "original", "session_id": world.identity})
+            world.arguments.append(["--model", "gpt-test", "-c", 'model_reasoning_effort="medium"'])
             readme = world.folder / "README.md"
             readme.unlink()
+            shared_resume = stop_resume.resume
+
             def resume(session: str, *, why: str, client: herdr.Herdr) -> stop_resume.ClaudeUp:
                 self.assertIs(client, world.case.client)
                 row = staff.initial_snapshot().rows_by_id[staff.StaffId(session)]
                 self.assertEqual(row.current_session, world.identity)
-                self.assertIn("you are now producer dwight", why)
-                self.assertIn("$producer-produce", why)
+                self.assertEqual(why, "You are now producer dwight. Run $producer-produce and continue your last unfinished work.")
                 self.assertEqual(row.home, staff.SessionHome(world.home))
-                profile = stop_resume.cast_profile(world.identity)
-                assert profile is not None
-                self.assertEqual((profile.settings.model, profile.settings.effort, profile.home), ("gpt-own", "high", world.home))
                 entry = pane_launch.launch(world.pane, world.identity, str(world.folder), world.environment, ["codex"], kind="codex")
                 arguments = stop_resume.resume_arguments(entry)
-                self.assertIn("gpt-own", arguments)
-                self.assertIn('model_reasoning_effort="high"', arguments)
+                self.assertIn("gpt-test", arguments)
+                self.assertIn('model_reasoning_effort="medium"', arguments)
                 self.assertEqual(arguments[:2], ["resume", world.identity])
-                return stop_resume.ClaudeUp(world.identity, "w1:p8", "codex1")
+                return stop_resume.ClaudeUp(world.identity, "w1:p8", "codex2")
 
             with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
                   patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
                   patch.object(accounts.WorkerModelRecorder, "codex_transcript_model",
-                               return_value=accounts.ObservedSessionModel("gpt-own", "high")),
+                               return_value=accounts.ObservedSessionModel("gpt-test", "medium")),
                   patch.object(producer_lifecycle, "install_producer_media_rules"),
                   patch.object(producer_lifecycle, "tell_list_producer"),
                   patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(world.identity)),
-                  patch.object(stop_resume, "resume", side_effect=OSError("fixture interruption")) as start):
+                  patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save,
+                  patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"}),
+                  patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed(
+                      world.identity, "No conversation found")) as start):
                 args = (world.identity, "producer", "dwight", "--job", "Plan the work")
                 status, text = self.invoke(*args)
                 self.assertEqual(status, 2, text)
-                self.assertIn("fixture interruption", text)
+                self.assertIn("No conversation found", text)
+                self.assertIn(world.pane, [row["pane_id"] for row in client.rows])
+                self.assertFalse(world.started_panes)
+                self.assertIn("producer.dwight=codex:gpt-test:medium", models_registry.current_launch_snapshot().text)
+                save.assert_called_once()
                 self.assertIn("Plan the work", readme.read_text())
                 world.active = False
+                start.side_effect = shared_resume
+                with patch.object(pane_record, "publication_for_session", return_value=None):
+                    status, text = self.invoke(*args)
+                self.assertEqual(status, 2, text)
+                self.assertIn(f"No saved launch for conversation {world.identity}", text)
+                self.assertIn(world.pane, [row["pane_id"] for row in client.rows])
+                self.assertFalse(world.started_panes)
                 start.side_effect = resume
                 status, text = self.invoke(*args)
                 self.assertEqual(status, 0, text)
                 self.assertIn(f"before {world.identity}, after {world.identity}", text)
                 self.assertFalse(producer_creation.cast_path("dwight").exists())
-                self.assertIsNone(stop_resume.cast_profile(world.identity))
+                self.assertIn("codex1 -> codex2 (workers account)", text)
+                save.assert_called_once()

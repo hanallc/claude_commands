@@ -1610,12 +1610,11 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
 
 def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
                     configuration: models_registry.LaunchModelConfiguration | None = None,
-                    observed: models_registry.LaunchSettings | None = None,
                     mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Keep saved launch options with the producer's current model settings; a Claude producer runs with Remote Control."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = observed or models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
+    settings = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
     if settings.kind == "claude":
         entry = entry.copy()
         entry["remote_control"] = True

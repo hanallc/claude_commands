@@ -1015,7 +1015,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
-    command = commands.add_parser("cast", description="Make a live session a producer. Keep its conversation and account.")
+    command = commands.add_parser("cast", description="Make a live session a producer. Resume its conversation on the role account.")
     _ = command.add_argument("session", metavar="SESSION", help="Herdr tab name or native session ID")
     _ = command.add_argument("role", choices=("producer",))
     _ = command.add_argument("producer", metavar="NAME", nargs="?", default="", help="The tab name is the default. An ID needs NAME.")

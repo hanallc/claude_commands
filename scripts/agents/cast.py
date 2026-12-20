@@ -8,8 +8,10 @@ from pathlib import Path
 
 from scripts.accounts import accounts
 from scripts.agents import producer_creation, producer_lifecycle, restart, stop_resume, worker_lifecycle
+from scripts.claude_to_codex.sync import command_for_family
 from scripts.herdr import herdr, pane_launch, pane_reader
-from scripts.lib import models_registry
+from scripts.lib import models_registry, registry_rows
+from scripts.lib.transcripts import transcript_paths
 from scripts.production import staff
 from scripts.production.development_roles import base_kind
 from scripts.whoami import agent_accounts
@@ -19,11 +21,28 @@ from scripts.whoami import agent_accounts
 class Target:
     pane: str
     tab: str
-    profile: stop_resume.ProducerCast
+    identity: str
+    settings: models_registry.LaunchSettings
+    home: Path
+    account: str
 
-    def model_row(self, name: str) -> str:
-        settings = self.profile.settings
-        return f"producer.{name}={settings.kind}:{settings.model}:{settings.effort}"
+    def model_row(self, name: str) -> registry_rows.RowChange:
+        key = "producer." + registry_rows.encode_component(name)
+        settings = self.settings
+        return registry_rows.RowChange("roles", key, f"{key}={settings.kind}:{settings.model}:{settings.effort}")
+
+
+def save_profile(row: registry_rows.RowChange) -> models_registry.LaunchModelConfiguration:
+    current = models_registry.current_launch_snapshot()
+    if registry_rows.values(current.text).get((row.section, row.key)) == row.replacement.partition("=")[2]:
+        return current
+    after = registry_rows.replay(current.text, [row], False)
+    result = models_registry.save_registry(current.path, current.text, after, f"Set the profile for {row.key}")
+    if result.publication == models_registry.RegistryPublication.DEFERRED:
+        print(f"The {row.key} row is live now. The running merge publishes it to main.")
+    elif result.publication == models_registry.RegistryPublication.UNCONFIRMED:
+        raise OSError(f"The {row.key} row is live. Publication failed. {result.detail}")
+    return models_registry.current_launch_snapshot()
 
 
 def resolve(client: herdr.Herdr, session: str, by_id: bool) -> tuple[str, str, str]:
@@ -74,7 +93,7 @@ def observe(client: herdr.Herdr, pane: str, identity: str, tab: str) -> Target:
     if not model:
         raise ValueError(f"{pane}: cannot read the Claude model")
     settings = models_registry.LaunchSettings(kind, model, effort, "")
-    return Target(pane, tab, stop_resume.ProducerCast(identity, settings, home, account))
+    return Target(pane, tab, identity, settings, home, account)
 
 
 def _recover(saved: dict[str, object]) -> Target:
@@ -85,7 +104,7 @@ def _recover(saved: dict[str, object]) -> Target:
     if kind not in ("claude", "codex"):
         raise ValueError("Unknown producer family in the saved cast")
     settings = models_registry.LaunchSettings(kind, field("model"), field("effort"), "")
-    return Target(field("pane"), field("tab"), stop_resume.ProducerCast(field("identity"), settings, Path(field("home")), field("account")))
+    return Target(field("pane"), field("tab"), field("identity"), settings, Path(field("home")), field("account"))
 
 
 def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
@@ -107,7 +126,7 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
         saved = producer_creation.read_record(journal)
         target = _recover(saved) if saved and saved.get("session") == session else None
         if target is not None:
-            identity, pane, tab = target.profile.identity, target.pane, target.tab
+            identity, pane, tab = target.identity, target.pane, target.tab
         else:
             pane, identity, tab = resolve(client, session, by_id)
         own = record.by_current_session(identity)
@@ -120,37 +139,49 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
         recovering = target is not None
         if target is None:
             target = observe(client, pane, identity, tab)
-        profile = target.profile
-        print(f"Session {identity}, tab {tab}, pane {pane}, account {profile.account} ({profile.home})")
+        if target.settings.kind == "claude":
+            destination = accounts.role_account("producer")
+            if (destination.dir.resolve() != target.home.resolve()
+                    and not transcript_paths(destination.dir / "projects", f"*/{identity}.jsonl")):
+                raise ValueError(f"{destination.label} has no Claude transcript for {identity}. "
+                                 + f"Run agents move {identity} {destination.label}.")
+        print(f"Session {identity}, tab {tab}, pane {pane}, account {target.account} ({target.home})")
         print(f"Producer {name}, README {folder / 'README.md'}, job {job}")
-        print(target.model_row(name))
+        change = target.model_row(name)
+        print(change.replacement)
         if dry_run:
             return 0
 
-        # Publish the observed model row here when the named producer writer is available.
-        configuration = models_registry.launch_snapshot()
+        configuration = save_profile(change)
         if own is None or not recovering:
             producer_lifecycle.prepare_folder(folder, producer_lifecycle.producer_readme(name, job))
             _ = stop_resume.adopt_named_producer(stop_resume.ProducerFirstStart(name, folder), identity, pane, client,
-                settings=profile.settings, configured_home=profile.home, configuration=configuration)
+                settings=target.settings, configured_home=target.home, configuration=configuration)
             own = staff.initial_snapshot().by_current_session(identity)
         if own is None:
             raise ValueError(f"{identity}: producer admission did not record the conversation")
         producer_creation.write_record(journal, {"session": session, "identity": identity, "pane": pane, "tab": tab,
-            "account": profile.account, "home": str(profile.home), "kind": profile.settings.kind,
-            "model": profile.settings.model, "effort": profile.settings.effort})
+            "account": target.account, "home": str(target.home), "kind": target.settings.kind,
+            "model": target.settings.model, "effort": target.settings.effort})
         with staff.row_operation(own.id):
             if staff.initial_snapshot().by_current_session(identity) is None:
                 raise ValueError(f"{name}: the producer changed. Run agents status.")
             stopped = stop_resume.stop_producer(own.id, f"cast as producer {name}", deadline=worker_lifecycle.effective_deadline())
             if not isinstance(stopped, (stop_resume.Stopped, stop_resume.NotRunning)):
                 raise ValueError(stopped.reason if isinstance(stopped, stop_resume.StopFailed) else f"{name}: stop failed")
-            resumed = stop_resume.resume_cast(own, profile, client)
+            command = command_for_family("/producer:produce", target.settings.kind)
+            message = stop_resume.ProducerCastMessage(
+                f"You are now producer {name}. Run {command} and continue your last unfinished work.")
+            resumed = stop_resume.resume(str(own.id), why=message, client=client)
         if not isinstance(resumed, stop_resume.ClaudeUp):
             raise ValueError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else f"{name}: resume failed")
         if resumed.session_id != identity:
             raise ValueError(f"{name}: expected conversation {identity}, resumed {resumed.session_id}. Run agents status.")
-        print(f"Producer {name}, staff {own.id}, account {resumed.account}, tab {name}, pane {resumed.pane_id}")
+        account = resumed.account
+        if account != target.account:
+            role = "workers" if target.settings.kind == "codex" else "producer"
+            account = f"{target.account} -> {account} ({role} account)"
+        print(f"Producer {name}, staff {own.id}, account {account}, tab {name}, pane {resumed.pane_id}")
         print(f"Conversation before {identity}, after {resumed.session_id}")
         journal.unlink()
         producer_lifecycle.tell_list_producer(own, job)

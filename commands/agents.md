@@ -66,7 +66,10 @@ The tab name supplies the default producer name. Supply NAME with a session ID.
 Use `--dry-run` to see the session, profile, account and README path without changes.
 Use `--job` to give the producer a job in its README.
 
-The command registers the producer, stops the session and resumes the same conversation in its account.
+The command saves the live model and effort in the producer row before it registers the producer.
+It stops the session and resumes the same conversation on the role account.
+Codex uses the workers account. Claude uses the producer account.
+If that account lacks the Claude transcript, move the session first.
 Repeat the command with the same options after an interruption.
 
 ## Create a producer
