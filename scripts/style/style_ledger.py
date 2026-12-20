@@ -2261,22 +2261,6 @@ class Judgment:
     ticket: str = ""
 
 
-@dataclass(frozen=True)
-class _InputComparison:
-    matched: bool
-    history: bool
-    blobs: tuple[str, ...]
-
-
-type _CoverageReads = list[dict[str, object] | str]
-
-
-@dataclass(frozen=True)
-class _TicketCoverage:
-    result: dict[str, object]
-    reads: dict[tuple[str, str], _CoverageReads]
-
-
 @dataclass
 class CellTipReads:
     """The synced inputs that can change the cell's decision."""
@@ -4024,13 +4008,10 @@ class Ledger:
             self._object_groups[name] = stored
         return stored
 
-    def _track_rule_pin(self, blob: str, rule: Rule) -> None:
+    def _judgment_rule_matches(self, blob: str, rule: Rule) -> bool:
         repository = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
         if repository is not None and blob != rule.blob:
             self._judgment_reads.add("rule:" + json.dumps((str(repository), blob), separators=(",", ":")))
-
-    def _judgment_rule_matches(self, blob: str, rule: Rule) -> bool:
-        self._track_rule_pin(blob, rule)
         return rule_catalog.judged_text_unchanged(blob, rule)
 
     def _finding_rule_matches(self, blob: str, rule: Rule, *, compared_blob: str = "") -> bool:
@@ -4077,8 +4058,7 @@ class Ledger:
         return result.returncode == 1
 
     def _judgment_inputs_match(self, row: Judgment, tip: RepositoryTip, scope: CellInputScope, path: str,
-                               family: Family | None, *, synced: bool = False,
-                               proof: _InputComparison | None = None) -> bool:
+                               family: Family | None, *, synced: bool = False) -> bool:
         """Reuse only comparisons with the same immutable inputs and policy."""
         if not self._maintaining_cell:
             return self._compare_judgment_inputs(row, tip, scope, path, family)
@@ -4097,14 +4077,7 @@ class Ledger:
         self._judgment_reads = {row.commit, tip.commit}
         failures = self._judgment_read_failures
         try:
-            if proof is None:
-                matched = self._compare_judgment_inputs(row, tip, scope, path, family)
-            else:
-                matched = proof.matched
-                if proof.history:
-                    _ = self._tip(row.commit)
-                for blob in proof.blobs:
-                    _ = self._rust_code(blob)
+            matched = self._compare_judgment_inputs(row, tip, scope, path, family)
             required = sorted(self._judgment_reads)
             if failures == self._judgment_read_failures and self._judgment_objects_available(tuple(required)):
                 facts.publish_input("scope_comparison", key, JUDGMENT_READER_VERSION, json.dumps((matched, required)))
@@ -12149,10 +12122,10 @@ class Ledger:
                 (snapshot.commit, snapshot.tree, tool, config, int(passed), counts, pins),
             )
 
-    def _judgments(self, rule: str, path: str, identity: int | None = None) -> tuple[Judgment, ...]:
+    def _judgments(self, rule: str, path: str) -> tuple[Judgment, ...]:
         rows = cast(list[tuple[str, str, str, Verdict, str, str, str, str]], self._connection.execute(
             'SELECT rule_blob,input_fingerprint,"commit",verdict,input_scope,declared_scope,read_files,ticket FROM active_judgments '
-            + "WHERE rule=? AND path=? AND (? IS NULL OR id=?) ORDER BY recorded_at DESC,id DESC", (rule, path, identity, identity),
+            + "WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC", (rule, path),
         ).fetchall())
         return tuple(Judgment(blob, fingerprint, commit, verdict, CellInputScope(scope), DeclaredInputScope(declared), _read_files(reads), ticket)
                      for blob, fingerprint, commit, verdict, scope, declared, reads, ticket in rows)
@@ -12291,8 +12264,7 @@ class Ledger:
         return self._cell_scope_identities[key]
 
     def _maintained_judgment(self, cells: JudgmentCells, rule: Rule, path: str,
-                             tip: RepositoryTip, crate: str, branch: str,
-                             coverage: tuple[Cell, _CoverageReads] | None = None) -> tuple[CellState, str]:
+                             tip: RepositoryTip, crate: str, branch: str) -> tuple[CellState, str]:
         self._judgment_reads = set()
         def ancestor(commit: str) -> bool:
             return self._synced_cell_ancestor(cells.facts, commit, tip.commit)
@@ -12320,8 +12292,6 @@ class Ledger:
 
         def calculate() -> tuple[CellState, str]:
             with self._maintained_cell_reads():
-                if coverage is not None:
-                    return coverage[0].state, self._publish_coverage_reads(rule, path, tip, coverage[1], reads)
                 return self._judgment_state(rule, path, tip, reads)
         return cells.result(rule.rule_id, path, identity, self._judgment_objects_available,
                             calculate,
@@ -12391,7 +12361,7 @@ class Ledger:
                     yield cell, row, scope
                 break
 
-    def _ticket_coverage(self, **selection: object) -> _TicketCoverage:
+    def _ticket_coverage(self, **selection: object) -> dict[str, object]:
         checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
 
         def attempt() -> dict[str, object]:
@@ -12408,53 +12378,8 @@ class Ledger:
             return reply
 
         reply = retry_on_change(attempt)
-        self._catalog = rule_catalog.load_rules(checkout, coverage=reply)
-        rows = cast(list[tuple[str, str, _CoverageReads]], reply["reads"])
-        return _TicketCoverage(style_reader.json_object(reply["result"]),
-                               {(rule, path): events for rule, path, events in rows})
-
-    def _publish_coverage_reads(self, rule: Rule, path: str, tip: RepositoryTip, events: _CoverageReads,
-                                reads: CellTipReads | None = None) -> str:
-        """Store the immutable facts that the Rust judgment reader used."""
-        verdict = ""
-        scope = _cell_scope(rule, path, tip)
-        for event in events:
-            if event == "branch":
-                if reads is not None:
-                    reads.branch = True
-                continue
-            if isinstance(event, str):
-                raise LedgerError(f"unknown coverage read {event}")
-            if "pin" in event:
-                self._track_rule_pin(style_reader.json_text(event["pin"]), rule)
-            elif "synced" in event:
-                commit, ancestor = cast(tuple[str, bool], event["synced"])
-                if reads is not None:
-                    self._ancestors[commit, tip.commit] = ancestor
-                    reads.commits.add(commit)
-                    self._judgment_reads.add(commit)
-                    _ = reads.ancestor(commit)
-            elif "ancestor" in event:
-                commit, target, ancestor = cast(tuple[str, str, bool], event["ancestor"])
-                self._ancestors[commit, target] = ancestor
-                _ = self._is_ancestor(commit, target)
-            elif "compare" in event:
-                identity, target, matched, history, blobs = cast(tuple[int, str, bool, bool, list[str]], event["compare"])
-                row = self._judgments(rule.rule_id, path, identity)[0]
-                synced = reads is not None and target == tip.commit
-                if reads is not None and synced:
-                    if isinstance(row.reads, ReadFiles):
-                        reads.file_sets.add(row.reads.paths)
-                    else:
-                        reads.scopes.add(_comparison_scope(row.declared_scope, scope))
-                target_tip = tip if target == tip.commit else self._tip(target)
-                _ = self._judgment_inputs_match(row, target_tip, scope, path, rule.family, synced=synced,
-                                                proof=_InputComparison(matched, history, tuple(blobs)))
-            elif "verdict" in event:
-                verdict = style_reader.json_text(event["verdict"])
-            else:
-                raise LedgerError("invalid coverage evidence")
-        return verdict
+        self._catalog = rule_catalog.load_rules(checkout, catalog=reply)
+        return style_reader.json_object(reply["result"])
 
     def judged_at_base(self, cells: Iterable[Cell], base: str) -> tuple[Cell, ...]:
         """Return the stale cells that a ticket based at base cannot change. Only a merge into base changes their inputs."""
@@ -12462,11 +12387,7 @@ class Ledger:
             supplied = tuple(cells)
             tip = self._tip(base)
             result = self._ticket_coverage(repeated={"cells": [asdict(cell) for cell in supplied], "base": tip.commit})
-            for (name, path), events in result.reads.items():
-                rule = _judgment_rule(self._component_rule(name), path)
-                with self._maintained_cell_reads():
-                    _ = self._publish_coverage_reads(rule, path, tip, events)
-            return tuple(supplied[i] for i in cast(list[int], result.result["repeated"]))
+            return tuple(supplied[i] for i in cast(list[int], result["repeated"]))
         return tuple(cell for cell, _, _ in self._repeated_judgments(cells, base))
 
     def _lint_coverage(self, tool: LintTool, tip: RepositoryTip) -> LintCoverage:
@@ -12495,20 +12416,8 @@ class Ledger:
             # A coverage read inside a selection commits its cells now; the declaration stage does not hold them.
             self._flush_refill_writes()
 
-    def _coverage_rows(self, rule_id: str | None = None, crate: str | None = None,
-                       snapshot: _TicketCoverage | None = None) -> Iterator[tuple[Cell, str]]:
-        if snapshot is None and self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
-            _ = self.synced_commit()
-            snapshot = self._ticket_coverage(coverage={"rule": rule_id, "member": crate})
-        selected: dict[str, dict[str, Cell]] = defaultdict(dict)
-        if snapshot is None:
-            self._catalog = self._load_rules()
-        else:
-            for data in cast(list[dict[str, object]], snapshot.result["cells"]):
-                cell = Cell(style_reader.json_text(data["rule"]), style_reader.json_text(data["path"]),
-                            style_reader.json_text(data["crate"]), cast(Tier, data["tier"]),
-                            cast(Family | None, data["family"]), cast(CellState, data["state"]))
-                selected[cell.rule][cell.path] = cell
+    def _coverage_rows(self, rule_id: str | None = None, crate: str | None = None) -> Iterator[tuple[Cell, str]]:
+        self._catalog = self._load_rules()
         self._branch_tips.clear()
         self._synced_cell_ancestors.clear()
         self._cell_scope_identities.clear()
@@ -12548,56 +12457,43 @@ class Ledger:
                 continue
             if definition.tier in ("E", "unclassified"):
                 continue
-            if snapshot is not None:
-                paths = list(selected[definition.rule_id])
-                files = list(selected[definition.rule_id + "#uncovered"])
+            files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
+                     or _under(path, definition.reach.crate_dir.as_posix())]
+            sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
+            if definition.tier == "B":
+                paths = sorted({site.path for site in sites})
+            elif definition.tier == "D":
+                paths = (sorted({tip.crate(path) for path in files} | {site.crate for site in sites})
+                         if definition.input_scope == "manifest" else sorted(set(files) | {site.path for site in sites}))
             else:
-                files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
-                         or _under(path, definition.reach.crate_dir.as_posix())]
-                sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
-                if definition.tier == "B":
-                    paths = sorted({site.path for site in sites})
-                elif definition.tier == "D":
-                    paths = (sorted({tip.crate(path) for path in files} | {site.crate for site in sites})
-                             if definition.input_scope == "manifest" else sorted(set(files) | {site.path for site in sites}))
-                else:
-                    paths = files
+                paths = files
             components = [(definition, paths)]
             if definition.tier == "B" and definition.candidates is not None and definition.candidates.surface == "partial":
                 components.append((replace(definition, rule_id=definition.rule_id + "#uncovered", tier="C"), files))
             lint_coverage = LintCoverage(False, False, {}, {})
             lint_key = ""
-            lint_run: int | None = None
             if definition.tier == "A":
                 tool = cast(LintTool, style_rules.parse_frontmatter(definition.path)["mechanism"][0])
                 lint_key = tool
-                if snapshot is None:
-                    if tool not in lint_tools:
-                        lint_tools[tool] = self._lint_coverage(tool, tip)
-                    lint_coverage = lint_tools[tool]
-                    lint_run = lint_coverage.run
-                else:
-                    evidence = style_reader.json_object(snapshot.reads[definition.rule_id, ""][0])
-                    lint_run = cast(int | None, evidence["lint"])
+                if tool not in lint_tools:
+                    lint_tools[tool] = self._lint_coverage(tool, tip)
+                lint_coverage = lint_tools[tool]
             for component, component_paths in components:
                 if rule_id is not None and rule_id.endswith("#uncovered") and component.rule_id != rule_id:
                     continue
                 observed_rules.append(component.rule_id)
                 for path in component_paths:
-                    supplied = selected[component.rule_id].get(path)
-                    cell_crate = supplied.crate if supplied else path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path)
+                    cell_crate = path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path)
                     if crate is not None and cell_crate != crate:
                         continue
                     if component.tier == "A":
                         state: CellState = "open"
-                        if supplied is not None:
-                            state = supplied.state
-                        elif lint_coverage.has_runs:
+                        if lint_coverage.has_runs:
                             state = "current" if (lint_coverage.passed and lint_coverage.diagnostics.get(path, 0) == 0
                                                   and rule_catalog.judged_text_unchanged(lint_coverage.rule_blobs.get(component.rule_id, ""), component)) else "stale"
                         verdict = ""
                         if self._maintain_judgments:
-                            lint_identity = cell_identity((lint_key, lint_run, state, component.blob,
+                            lint_identity = cell_identity((lint_key, lint_coverage.run, state, component.blob,
                                                            component.judgment_identity, facts.object_store,
                                                            tip.blobs.get(path), cell_crate, component.family))
                             state, verdict = maintained.result(
@@ -12607,41 +12503,50 @@ class Ledger:
                                 crate=cell_crate, family=component.family, tier=component.tier)
                     else:
                         judged_rule = _judgment_rule(component, path)
-                        proof = ((supplied, snapshot.reads[component.rule_id, path])
-                                 if supplied is not None and snapshot is not None else None)
-                        if self._maintain_judgments:
-                            state, verdict = self._maintained_judgment(maintained, judged_rule, path, tip, cell_crate, branch, proof)
-                        elif proof is None:
-                            state, verdict = self._judgment_state(judged_rule, path, tip)
-                        else:
-                            state = proof[0].state
-                            verdict = next((style_reader.json_text(e["verdict"]) for e in proof[1]
-                                            if isinstance(e, dict) and "verdict" in e), "")
+                        state, verdict = (self._maintained_judgment(maintained, judged_rule, path, tip, cell_crate, branch)
+                                          if self._maintain_judgments else self._judgment_state(judged_rule, path, tip))
                     yield Cell(component.rule_id, path, cell_crate, cast(Tier, component.tier), component.family, state), verdict
         if self._maintain_judgments:
             maintained.finish(observed_rules, crate, all_rules=rule_id is None)
 
+    def _coverage_report(self, rule: str | None, crate: str | None, *, cells: bool) -> dict[str, object]:
+        _ = self.synced_commit()
+        report = self._ticket_coverage(coverage={"rule": rule, "member": crate, "cells": cells})
+        self._refresh_sites(self._synced_tip())
+        return report
+
     def cells(self, rule: str | None = None, crate: str | None = None) -> Iterator[Cell]:
+        if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
+            report = self._coverage_report(rule, crate, cells=True)
+            selected: dict[str, list[Cell]] = defaultdict(list)
+            for data in cast(list[dict[str, object]], report["cells"]):
+                cell = Cell(style_reader.json_text(data["rule"]), style_reader.json_text(data["path"]),
+                            style_reader.json_text(data["crate"]), cast(Tier, data["tier"]),
+                            cast(Family | None, data["family"]), cast(CellState, data["state"]))
+                selected[cell.rule].append(cell)
+            for definition in self._catalog:
+                yield from selected[definition.rule_id]
+                yield from selected[definition.rule_id + "#uncovered"]
+            return
         for cell, _ in self._coverage(rule, crate):
             yield cell
 
     def rule_counts(self, scope: CoverageScope) -> tuple[RuleCounts, ...]:
+        return self._rule_counts(scope, None)
+
+    def _rule_counts(self, scope: CoverageScope, rule_id: str | None) -> tuple[RuleCounts, ...]:
         crate = _crate_filter(scope)
         if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
-            _ = self.synced_commit()
-            with self._refill_publication():
-                snapshot = self._ticket_coverage(coverage={"rule": None, "member": crate})
-                for _ in self._coverage_rows(None, crate, snapshot):
-                    pass
-                self._flush_refill_writes()
+            report = self._coverage_report(rule_id, crate, cells=False)
             counts = {style_reader.json_text(row["rule_id"]): RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                                   style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
                                                   style_reader.json_integer(row["open"]), style_reader.json_integer(row["awaiting_merge"]),
                                                   style_reader.json_integer(row["held"]),
                                                   input_scope=cast(InputScope, row["input_scope"]))
-                      for row in cast(list[dict[str, object]], snapshot.result["rules"])}
-            return tuple(counts[rule.rule_id] for rule in self._catalog if rule.tier != "unclassified")
-        return self._count_rows(self._coverage(None, crate))
+                      for row in cast(list[dict[str, object]], report["rules"])}
+            return tuple(counts[rule.rule_id] for rule in self._catalog if rule.tier != "unclassified"
+                         and (rule_id is None or rule.rule_id == base_rule(rule_id)))
+        return self._count_rows(self._coverage(rule_id, crate))
 
     def _count_rows(self, coverage: Iterable[tuple[Cell, str]]) -> tuple[RuleCounts, ...]:
         states: dict[str, Counter[CellState]] = {}
@@ -12665,11 +12570,11 @@ class Ledger:
 
     def status(self, rule: str | None = None, scope: CoverageScope = _WHOLE_REPOSITORY, as_json: bool = False) -> None:
         if as_json:
-            coverage = tuple(self._coverage(rule, _crate_filter(scope)))
+            coverage = tuple(self.cells(rule, _crate_filter(scope)))
             unclassified = self.unclassified_rules()
-            print(json.dumps({"cells": [asdict(cell) for cell, _ in coverage], "unclassified_rules": unclassified}, sort_keys=True))
+            print(json.dumps({"cells": [asdict(cell) for cell in coverage], "unclassified_rules": unclassified}, sort_keys=True))
         else:
-            rows = self._count_rows(self._coverage(rule, _crate_filter(scope)))
+            rows = self._rule_counts(scope, rule)
             repository_rows = self.rule_counts(scope) if rule or isinstance(scope, CrateCoverage) else rows
             complete = {row.rule_id: row.complete for row in repository_rows}
             unclassified = self.unclassified_rules()

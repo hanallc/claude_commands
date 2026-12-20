@@ -41,6 +41,13 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.style.ledger_test_support import (remove_finding_anchor_schema, remove_generation_schema, LedgerTestCase, LedgerStatus, style_unit_id)
 
 
+def _python_coverage_fact(line: str) -> bool:
+    """Only Python coverage reads the stored cells, their dependencies, ancestry witnesses and scope comparisons."""
+    return (line.startswith(('INSERT INTO "refill_cells" ', 'INSERT INTO "refill_cell_ancestors" ',
+                             """INSERT INTO "refill_dependencies" VALUES('refill_cells',"""))
+            or (line.startswith('INSERT INTO "refill_inputs" ') and line.split(",", 2)[1] == "'scope_comparison'"))
+
+
 def _has_ticket_extension() -> bool:
     binary = os.environ.get("STYLE_READER_BINARY")
     suffix = ".dylib" if sys.platform == "darwin" else ".so"
@@ -54,8 +61,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
 
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
-                               exercise: Callable[[style_ledger.Ledger], None]) -> None:
-        """Run the same operations on two copies. Only the random revision differs."""
+                               exercise: Callable[[style_ledger.Ledger], None], *, coverage: bool = False) -> None:
+        """Run the same operations on two copies. Exclude the random revision and optional Python coverage facts."""
         self._use_reader_protocol()
         snapshots: list[list[str]] = []
         write = style_reader.TicketWriter.write
@@ -74,8 +81,16 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(tuple(cast(str, call.args[1]) for call in writer.call_args_list),
                                  actions if source is style_config.ReaderSource.RUST else ())
                 snapshots.append(sorted(line for line in self.ledger_contents(ledger)
-                                        if line.startswith("INSERT INTO") and '"ledger_revision"' not in line))
+                                        if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
+                                        and not (coverage and _python_coverage_fact(line))))
         self.assertEqual(snapshots[0], snapshots[1])
+
+    def _check_coverage_rollback(self, ledger: style_ledger.Ledger, operation: Callable[[], object]) -> None:
+        def read() -> None:
+            with ledger.selection_write(), ledger.selection_effect():
+                _ = operation()
+
+        self._check_writer_rollback(ledger, "INSERT ON refill_cells", read)
 
     def _check_writer_rollback(self, ledger: style_ledger.Ledger, event: str, operation: Callable[[], object]) -> None:
         with closing(sqlite3.connect(ledger.database)) as db:
@@ -525,16 +540,20 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self._check_writer_rollback(copy, "INSERT ON refill_results", save)
                 save()
                 save()
-            self._check_writer_rollback(copy, "INSERT ON refill_cells", lambda: tuple(copy.cells()))
+            self._check_coverage_rollback(copy, lambda: tuple(copy.cells()))
             paths = tuple(self.sources)
             for _ in range(2):
                 results.append((tuple(copy.cells()), copy.line_counts(self.initial_tip, paths)))
             self.assertEqual(results[-2], results[-1])
+            if style_config.ticket_source() is style_config.ReaderSource.RUST:
+                self.assertFalse(any(map(_python_coverage_fact, self.ledger_contents(copy))))
+            with copy.selection_write(), copy.selection_effect():
+                self.assertEqual(tuple(copy.cells()), results[-1][0])
             with closing(sqlite3.connect(copy.database)) as db:
                 for table in ("refill_cells", "refill_cell_ancestors", "refill_objects", "refill_results"):
                     self.assertIsNotNone(cast(tuple[int] | None, db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()))
 
-        self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise)
+        self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise, coverage=True)
         self.assertEqual(results[:2], results[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -595,7 +614,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 counts = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
                 self.assertEqual((counts.current, counts.stale), (len(self.sources) - 1, 1))
 
-        self.compare_ticket_writers(seed, ("lint",) * 3, exercise)
+        self.compare_ticket_writers(seed, ("lint",) * 3, exercise, coverage=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_lint(self) -> None:
@@ -659,7 +678,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)
             replies.append([])
-            self._check_writer_rollback(copy, "INSERT ON refill_cells", lambda: copy.rule_counts(style_ledger.WholeRepository()))
+            self._check_coverage_rollback(copy, lambda: copy.rule_counts(style_ledger.WholeRepository()))
             with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
                 for _ in range(2):
                     for flags in (("--json",), ("--crate", "crates/alpha"), ("--rule", "unknown")):
@@ -669,7 +688,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertIn("unknown rule", replies[-1][-1][2])
             self.assertEqual(copy.rule_counts(style_ledger.WholeRepository())[0].current, 1)
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -685,7 +704,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)
-            self._check_writer_rollback(copy, "INSERT ON refill_cells", lambda: tuple(copy.cells(rule)))
+            self._check_coverage_rollback(copy, lambda: tuple(copy.cells(rule)))
             for _ in range(2):
                 cells = tuple(copy.cells(rule))
                 self.assertEqual({cell.path: cell.state for cell in cells},
@@ -694,7 +713,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 with self.assertRaisesRegex(style_ledger.LedgerError, "unknown rule"):
                     _ = tuple(copy.cells("unknown"))
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+            with copy.selection_write(), copy.selection_effect():
+                committed = tuple(copy.cells(rule))
+                self.assertEqual([cell.path for cell in copy.judged_at_base(committed, self.initial_tip)], [path])
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pins(self) -> None:
@@ -1026,7 +1049,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                       style_ledger.Ledger(self.repo, path), closing(sqlite3.connect(path)) as db):
                     self.assertEqual(db.execute("SELECT finding_id,built_at FROM held_findings").fetchall(), [("saved", "built-time")])
                     self.assertEqual(db.execute("SELECT verdict,verdict_detail FROM judgments").fetchall(), [("held", "detail")])
-                    snapshots.append(tuple(line for line in db.iterdump() if line.startswith("INSERT INTO") and '"ledger_revision"' not in line))
+                    snapshots.append(tuple(line for line in db.iterdump() if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
+                                        and not (coverage and _python_coverage_fact(line))))
         self.assertEqual(snapshots, [snapshots[0]] * 4)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

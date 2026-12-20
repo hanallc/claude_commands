@@ -598,7 +598,7 @@ def _catalog_rule(row: dict[str, object]) -> Rule:
                 cast(RuleOrigin, row["origin"]), approval)
 
 
-def load_rules(repo_root: Path | None, *, coverage: dict[str, object] | None = None) -> tuple[Rule, ...]:
+def load_rules(repo_root: Path | None, *, catalog: dict[str, object] | None = None) -> tuple[Rule, ...]:
     """Read every global rule, then root and member rules in a repository.
 
     Global rules predating classification metadata remain unclassified.
@@ -608,7 +608,7 @@ def load_rules(repo_root: Path | None, *, coverage: dict[str, object] | None = N
     """
     global_root = style_rules.NATE_STYLE_DIR.resolve()
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        reply = coverage if coverage is not None else _rule_request.read("rule_catalog", global_root=str(global_root),
+        reply = catalog if catalog is not None else _rule_request.read("rule_catalog", global_root=str(global_root),
                                    repository=str(repo_root.expanduser().resolve()) if repo_root else None)
         if "invalid" in reply:
             raise RuleValidationError(Path(json_text(reply["path"])), json_text(reply["invalid"]))
