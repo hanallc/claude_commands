@@ -3001,6 +3001,33 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(reader.call_count, 3)
             self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
 
+    def test_one_refusal_covers_all_fields_of_an_item(self) -> None:
+        """List 2474: after one refusal of an update or an add, no field gets a second refusal."""
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words.startswith("Accepted"):
+                return review.QuestionAccepted(words)
+            return review.QuestionReviewFailed(words, ("Name the check.",))
+
+        item = self.add()
+        update = ("update", "--source", "nate", "--id", item.id)
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
+        for name, command in (("update", update), ("add", add)):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", side_effect=answer) as reader):
+                first = (*command, "--title", "Accepted title", "--latest-status", "Accepted status.",
+                         "--next-step", "Check it.")
+                code, _, errors = self.command(*first)
+                self.assertEqual(code, 1)
+                self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+                self.assertNotIn("latest_status:", errors)
+                calls = reader.call_count
+                # The field that passed changes, and the refused field changes: neither gets a second refusal.
+                second = (*command, "--title", "Fix the check", "--latest-status", "The check runs.",
+                          "--next-step", "Check the page.")
+                code, _, errors = self.command(*second)
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual(reader.call_count, calls)
+
     def test_a_fixed_rule_refusal_is_the_one_refusal(self) -> None:
         """List 2474: a sentence or length refusal also gives the review, and the next call that keeps the rules saves."""
         limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
@@ -3940,8 +3967,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (working, "--eta", "Paused", "Use --mark Paused."),
             (working, "--eta", "Delivered", "A Working item needs an owner and an ETA. Set --owner and --eta."),
             (working, "--latest-status", "x" * (limit + 1),
-             f"--latest-status limit is {limit} characters. write it for nate: two short sentences"),
-            (working, "--next-step", "Read /tmp/proof.txt.", "Revise the list field draft. omit-file-path: /tmp/proof.txt"),
+             f"latest_status: --latest-status limit is {limit} characters. write it for nate: two short sentences"),
+            (working, "--next-step", "Read /tmp/proof.txt.", "next_step: Revise the list field draft. omit-file-path: /tmp/proof.txt"),
             (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
         )
         with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):

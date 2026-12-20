@@ -10713,12 +10713,14 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     prior = console_text.draft_field_refusals(draft)
     refused = {key.text for key in prior}
     keys = [key for _, _, key in sent] + (prior if new_item else [])
-    spent = any(key.text in refused for _, _, key in sent)
+    # One refusal for the item over all fields: after it, no field gets a model review.
+    spent = bool(refused)
     reasons: list[str] = []
     # Check every field so a refusal in this call does not hide feedback for later fields.
     for name, words, key in sent:
         limit = limits.get(name, "")
-        outcome = console_text.check(words, "list field", key=None if spent else key, caller_refused=bool(limit))
+        outcome = console_text.check(words, "list field", key=None if spent else key,
+                                     one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(limit))
         if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field")))):
             reasons.append(f"{name}: {found}")
     if reasons:

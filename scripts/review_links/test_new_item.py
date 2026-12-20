@@ -1315,6 +1315,44 @@ class NewItemServerTests(unittest.TestCase):
                             expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
                         self.assertEqual(the_list.item_description(added), expected)
 
+    def test_a_title_limit_refusal_is_the_one_refusal(self) -> None:
+        """List 2474: the title limit refusal also gives the review, and the next draft that keeps the limit files."""
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        document = server.root.parent / "bob"
+        document.mkdir()
+        bob = fixture_member("producer", name="bob", doc=staff.LiveDoc(local_machine(), document))
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        body = "\n\nKeep the details as written."
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(change_page, "send_message"),
+              mock.patch.object(review, "review_question",
+                                return_value=review.QuestionReviewFailed("", ("Name the screenshot.",))) as reader,
+              mock.patch("platform.system", return_value="Linux")):
+            before = {item.id for item in the_list.records(keeper.id)}
+            errors = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                refused = new_item.main(["task", bob.name, "Check the layout ".ljust(201, "x") + body])
+            self.assertEqual(refused, new_item.Outcome.FAILED, errors.getvalue())
+            self.assertIn("The limit is 200.", errors.getvalue())
+            self.assertIn("Name the screenshot.", errors.getvalue())
+            self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
+            errors = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                outcome = new_item.main(["task", bob.name, "Check the layout." + body])
+            server.finish_new_item_posts()
+            self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
+            reader.assert_called_once()
+
     def test_new_item_send_checks_the_title_before_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
