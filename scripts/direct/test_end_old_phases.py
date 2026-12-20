@@ -19,7 +19,9 @@ from scripts.lib import session_folder, unit_runs
 from scripts.lint import ended_work
 from scripts.production import staff
 
-EIGHT_DAYS = 8 * ended_work.DAY_SECONDS
+
+def after_the_keep_time() -> float:
+    return time.time() + ended_work.keep_seconds() + ended_work.DAY_SECONDS
 
 
 def item_ends(items: Iterable[str]) -> dict[str, ended_work.WorkEnd]:
@@ -76,7 +78,7 @@ class EndOldPhasesTests(AssignLauncherFixture):
         self.add_event(phase, "checkpoint", event_id=phase, checkpoint_commit=commit, checkpoint_repository=repository)
 
     def answers(self, *options: str) -> list[str]:
-        later = time.time() + EIGHT_DAYS
+        later = after_the_keep_time()
         with (contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors,
               mock.patch.object(end_old_phases, "clock", return_value=later)):
             code = end_old_phases.main([str(self.native.fixture.parent.id), *options])
@@ -95,8 +97,9 @@ class EndOldPhasesTests(AssignLauncherFixture):
         current = self.state()["phase"]
         main_commit, branch = self.commits["main"][:10], self.commits["branch"][:10]
         unit = self.native.fixture.parent.name
+        no_work = f"no work in {ended_work.keep_seconds() // ended_work.DAY_SECONDS} days"
         expected = [f"{unit}  {line}" for line in (
-            "none  ends as dropped: no work in 7 days",
+            f"none  ends as dropped: {no_work}",
             "l10  ends as completed: L10 is Closed",
             "l11  stays open: L11: its List item is not Closed",
             "l12  stays open: L12: the List cannot find its item",
@@ -120,7 +123,7 @@ class EndOldPhasesTests(AssignLauncherFixture):
         self.assertEqual({phase: event["status"] for phase, event in finished.items()},
                          {"none": "stopped", "l10": "completed", "merged": "completed"})
         dropped = [(event["phase_id"], event["reason"]) for event in self.recorded() if event["event_type"] == "phase_dropped"]
-        self.assertEqual(dropped, [("none", "no work in 7 days")])
+        self.assertEqual(dropped, [("none", no_work)])
         for phase, event in finished.items():
             # The phase times end at the last event. The folder keeps its full time from now.
             self.assertLess(cast(float, event["timestamp_epoch"]) - cast(float, started[phase]), 60)
@@ -135,13 +138,13 @@ class EndOldPhasesTests(AssignLauncherFixture):
 
     def test_a_phase_with_recent_work_gets_no_answer(self) -> None:
         self.start("old", "recent", "current")
-        later = time.time() + EIGHT_DAYS
+        later = after_the_keep_time()
         self.add_event("recent", "activity_finished", timestamp_epoch=later)
         self.assertEqual([phase.id for phase in progress_history.old_phases(self.session_dir, later - 1)], ["old", "current"])
 
     def test_a_phase_that_starts_work_after_the_list_stays_open(self) -> None:
         self.start("old", "current")
-        before = time.time() + EIGHT_DAYS
+        before = after_the_keep_time()
         listed = progress_history.old_phases(self.session_dir, before)
         self.add_event("old", "activity_finished", timestamp_epoch=before + 1)
         self.assertEqual(progress_history.end_old_phases(
