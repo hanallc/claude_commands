@@ -204,6 +204,18 @@ def bare_duplicates(candidates: tuple[style_ledger.HeldFinding, ...],
     When several match, the nearest line wins, then the lower finding id. Only filed and built findings count: the
     ledger withdraws no other state, and a waived finding is not built.
     """
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        def sites(rows: tuple[style_ledger.HeldFinding, ...]) -> list[dict[str, object]]:
+            return [{"id": row.finding_id, "path": row.path, "line": row.line, "rule": row.rule,
+                     "before": row.before, "after": row.after, "state": style_ledger.held_state_name(row.state)}
+                    for row in rows if row.kind == "rename"]
+
+        reply = _proposal_request({"operation": "duplicates", "candidates": sites(candidates),
+                                   "holders": sites(holders)}, "ticket-work")
+        try:
+            return {row.finding_id: json_text(reply[row.finding_id]) for row in candidates if row.finding_id in reply}
+        except style_reader.ReaderError as error:
+            raise style_ledger.LedgerError(f"invalid duplicate plan: {error}") from error
     pairs = [(finding, pair) for finding in holders if isinstance(finding.state, (style_ledger.Filed, style_ledger.Built))
              if isinstance(pair := approved_rename(finding.kind, finding.before, finding.after), ApprovedRename)]
     duplicates: dict[str, str] = {}
@@ -1451,6 +1463,48 @@ class MovePlan:
     duplicates: tuple[style_ledger.BareDuplicate, ...] = ()
 
 
+def _migration_selection(issues: list[Issue], findings: Mapping[str, style_ledger.HeldFinding],
+                         moved: Mapping[Path, dict[str, Path]], holding: Mapping[Path, style_ledger.TicketRecord],
+                         open_ids: set[str], directories: tuple[str, ...], scope: MoveScope) -> dict[Path, dict[str, DecisionKey] | str]:
+    requests: list[dict[str, object]] = []
+    sites: dict[str, dict[str, str]] = {}
+    for issue in issues:
+        ids = list(dict.fromkeys(issue.fields.get("style_findings", [])))
+        if not ids:
+            continue
+        ticket = holding.get(issue.path)
+        requests.append({"path": str(issue.path), "ids": ids, "moved": sorted(moved[issue.path]),
+                         "holding": f"{ticket['id']} ({ticket['state']})" if ticket else ""})
+        for identity in ids:
+            if identity in findings:
+                item = findings[identity]
+                sites[identity] = {"path": item.path, "rule": item.rule, "blob": item.rule_blob,
+                                   "filed": str(item.state.proposal) if isinstance(item.state, style_ledger.Filed) else "",
+                                   "build": item.build_ticket.ticket if isinstance(item.build_ticket, style_ledger.BuildTicket) else ""}
+    if not requests:
+        return {}
+    reply = _proposal_request({"operation": "migration", "directories": directories, "resume": isinstance(scope, ResumeMigration),
+                               "issues": requests, "findings": sites, "open": sorted(open_ids),
+                               "refile": sorted(scope.refilings) if isinstance(scope, FileBuiltAgain) else []}, "ticket-work")
+    selected: dict[Path, dict[str, DecisionKey] | str] = {}
+    try:
+        for path in moved:
+            result = json_object(reply[str(path)])
+            if result["status"] == "refused":
+                selected[path] = json_text(result["reason"])
+            elif result["status"] == "accepted":
+                keys: dict[str, DecisionKey] = {}
+                for identity, destination in json_object(result["taken"]).items():
+                    key = json_object(destination)
+                    keys[identity] = DecisionKey(json_text(key["rule"]), json_text(key["member"]), json_text(key["blob"]))
+                selected[path] = keys
+            else:
+                raise style_ledger.LedgerError(f"{path}: invalid migration status")
+    except (KeyError, style_reader.ReaderError) as error:
+        raise style_ledger.LedgerError(f"invalid migration selection: {error}") from error
+    return selected
+
+
 def plan_moves(ledger: style_ledger.Ledger, proposals: Path, issues: list[Issue], scope: MoveScope) -> MovePlan:
     """Plan the move of the findings scope takes from each old issue into their decisions, and each open issue's close."""
     owner = _configured_style_owner(ledger.repo)
@@ -1467,38 +1521,49 @@ def plan_moves(ledger: style_ledger.Ledger, proposals: Path, issues: list[Issue]
     keys: dict[str, DecisionKey] = {}
     origin: dict[str, Issue] = {}
     moved_before: set[str] = set()
+    history: dict[Path, dict[str, Path]] = {
+        issue.path: ledger.moved_findings(issue.path) if isinstance(scope, ResumeMigration) else {}
+        for issue in issues if issue.fields.get("style_findings")}
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+    selections = _migration_selection(issues, all_findings, history, holding, open_ids, directories, scope) if rust else {}
     for issue in issues:
         identities = tuple(dict.fromkeys(issue.fields.get("style_findings", [])))
         if not identities:
             continue
-        # An earlier run that stopped moved these findings from this issue. Reopen moves only what it files again.
-        moved = ledger.moved_findings(issue.path) if isinstance(scope, ResumeMigration) else {}
-        taken = frozenset(identity for identity in identities if identity in moved or identity in refile or (
-            identity in all_findings and isinstance(state := all_findings[identity].state, style_ledger.Filed)
-            and state.proposal == issue.path))
-        # Migrate leaves an old issue whole while any of its findings is being built; reopen looks only at what it takes.
-        checked = identities if isinstance(scope, ResumeMigration) else tuple(sorted(taken))
-        if issue.path in holding:
-            ticket = holding[issue.path]
-            refusals.append(f"{issue.path}: live build ticket {ticket['id']} ({ticket['state']})")
-        elif any(identity not in all_findings for identity in identities):
-            refusals.append(f"{issue.path}: unknown findings")
-        elif any(isinstance(build := all_findings[identity].build_ticket, style_ledger.BuildTicket)
-                 and build.ticket in open_ids for identity in checked):
-            refusals.append(f"{issue.path}: live build ticket")
+        moved = history[issue.path]
+        if rust:
+            selection = selections[issue.path]
         else:
-            owned: list[style_ledger.HeldFinding] = []
-            for finding in (all_findings[identity] for identity in identities):
-                if finding.finding_id in taken:
-                    owned.append(finding)
-                    keys[finding.finding_id] = decision_key(finding, directories)
-                    origin[finding.finding_id] = issue
-                else:
-                    lines.append(f"kept {finding.finding_id}: {style_ledger.held_state_name(finding.state)}, not filed to {issue.path}")
-            moved_before.update(moved)
-            sources.append(LegacyIssue(issue, tuple(owned)))
+            taken = frozenset(identity for identity in identities if identity in moved or identity in refile or (
+                identity in all_findings and isinstance(state := all_findings[identity].state, style_ledger.Filed)
+                and state.proposal == issue.path))
+            # Migrate leaves an old issue whole while any of its findings is being built; reopen looks only at what it takes.
+            checked = identities if isinstance(scope, ResumeMigration) else tuple(sorted(taken))
+            if issue.path in holding:
+                ticket = holding[issue.path]
+                selection = f"live build ticket {ticket['id']} ({ticket['state']})"
+            elif any(identity not in all_findings for identity in identities):
+                selection = "unknown findings"
+            elif any(isinstance(build := all_findings[identity].build_ticket, style_ledger.BuildTicket)
+                     and build.ticket in open_ids for identity in checked):
+                selection = "live build ticket"
+            else:
+                selection = {identity: decision_key(all_findings[identity], directories) for identity in taken}
+        if isinstance(selection, str):
+            refusals.append(f"{issue.path}: {selection}")
+            lines.append(f"refused {refusals[-1]}")
             continue
-        lines.append(f"refused {refusals[-1]}")
+        owned: list[style_ledger.HeldFinding] = []
+        for identity in identities:
+            finding = all_findings[identity]
+            if identity in selection:
+                owned.append(finding)
+                keys[identity] = selection[identity]
+                origin[identity] = issue
+            else:
+                lines.append(f"kept {identity}: {style_ledger.held_state_name(finding.state)}, not filed to {issue.path}")
+        moved_before.update(moved)
+        sources.append(LegacyIssue(issue, tuple(owned)))
     groups: dict[DecisionKey, list[style_ledger.HeldFinding]] = defaultdict(list)
     for source in sources:
         for finding in source.owned:

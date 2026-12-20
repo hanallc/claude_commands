@@ -170,6 +170,35 @@ class StyleProposalsTests(unittest.TestCase):
         return results[0][0]
 
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_migration_and_duplicates_match(self) -> None:
+        with self.ledger() as ledger:
+            decision, qualified, bare = self.bare_duplicate_decision(ledger)
+            duplicate = self.hold(ledger, line=3, before="Value", after="Count")
+            moved = self.hold(ledger, line=4, before="Kind::Size", after="Kind::Length")
+            old = self.legacy_issue(ledger, "old", duplicate, moved)
+            before = self.written(ledger)
+
+            def preview(source: style_config.ReaderSource) -> str:
+                with self._ticket_path(source), redirect_stdout(io.StringIO()) as out:
+                    style_proposals.migrate(ledger, self.proposals, "parent", dry_run=True)
+                    self.assertEqual(style_proposals.drop_duplicates(ledger, dry_run=True), ())
+                    return out.getvalue()
+
+            expected = preview(style_config.ReaderSource.PYTHON)
+            for item in (bare, duplicate):
+                self.assertIn(f"drop {item.finding_id} in {decision}: duplicate of {qualified.finding_id}", expected)
+            self.assertIn(f"close {old}: merged into {decision.name}", expected)
+            self.assertIn("totals: create 0, move 1, close 1", expected)
+            self.assertEqual(preview(style_config.ReaderSource.RUST), expected)
+            self.assertEqual(self.written(ledger), before)
+            with self._ticket_path(style_config.ReaderSource.RUST), redirect_stdout(io.StringIO()):
+                style_proposals.migrate(ledger, self.proposals, "parent")
+                self.assertEqual(style_proposals.drop_duplicates(ledger, dry_run=False), ())
+            self.assertEqual(frontmatter(old)["status"], ["closed"])
+            self.assertEqual({row.finding_id for row in style_proposals.issue_findings(ledger, decision)},
+                             {qualified.finding_id, moved.finding_id})
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_ticket_renamed_declaration_matches(self) -> None:
         with self.ledger() as ledger:
             finding, issue = self.renamed_parent(ledger)
