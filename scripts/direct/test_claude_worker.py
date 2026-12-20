@@ -477,7 +477,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.assertEqual(calls[-1]["STAFF_ID"], "")
                 self.assertEqual(calls[-1]["folder_lock_fds"], [])
                 folder = root / ("fresh-impl" if count == 1 else "fresh-impl-2")
-                self.assertEqual(calls[-1]["session_folder"], str(folder))
+                self.assertEqual(calls[-1]["session_folder"], str(session_folder.temp_folder(folder)))
                 self.assertEqual(session_folder.folder_for(root, row.current_session), folder)
                 record = session_folder.read_record(folder)
                 assert record is not None
