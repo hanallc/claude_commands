@@ -88,6 +88,7 @@ from scripts.worktree import worktree_records
 
 from scripts.direct import recorder_state  # noqa: E402
 from scripts.direct.phase_paths import (
+    EDIT_WORK_PREFIX as EDIT_WORK_PREFIX,
     PHASES_DIR as PHASES_DIR,
     WORKTREE_FILE as WORKTREE_FILE,
     phase_directory as phase_directory,
@@ -136,7 +137,6 @@ FAILS_OPEN = frozenset({UNCONFIGURED, LEDGER_UNREADABLE})
 SESSION_ENVIRONMENT = BERTH_SESSION_ENV
 PHASE_BINDINGS = "berth-owner-bindings"
 INSTANCE_NAMES_DIR = "berth_instances"
-EDIT_WORK_PREFIX = "adhoc-edit-"
 # The engine leaves the phase unmapped when another session holds every checked path.
 LEFT_UNMAPPED = "left_unmapped"
 # cargo-berth's ledger folder in the repository's common git directory, and its map from a

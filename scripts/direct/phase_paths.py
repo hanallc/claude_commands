@@ -4,6 +4,7 @@
 A run folder under a `run` folder keeps its phases in `phases`.
 A unit with no run level has its run folder at <session folder>/unit and its work folders beside it.
 The recorder saves the work folder name of each phase.
+The claim of an edit with no phase is in the `edits` folder of that run folder.
 """
 from __future__ import annotations
 try:
@@ -14,17 +15,15 @@ except FileNotFoundError:
 import sys
 from pathlib import Path
 
-from scripts.direct import recorder_state
+from scripts.direct import recorder_state, work_names
+from scripts.direct.work_names import phase_directory_name as phase_directory_name
 from scripts.lib import session_folder, unit_runs
 
 PHASES_DIR = "phases"
 WORKTREE_FILE = "worktree"
-
-
-def phase_directory_name(phase: str) -> str:
-    """Keep the same characters as the phase launchers."""
-    name = "".join(character for character in phase if character.isalnum() or character in "._-")
-    return "" if name in (".", "..") else name
+# The folder of a unit that has no run level keeps the claims of edits with no phase here.
+EDITS_DIR = "edits"
+EDIT_WORK_PREFIX = "adhoc-edit-"
 
 
 def phase_directory(session_dir: Path, phase: str) -> Path:
@@ -34,7 +33,11 @@ def phase_directory(session_dir: Path, phase: str) -> Path:
         return session_dir / PHASES_DIR / name
     if not name:
         raise ValueError(f"phase {phase!r} gives no folder name")
-    return session_dir.parent / recorder_state.work_names(session_dir).get(name, name)
+    if name.startswith(EDIT_WORK_PREFIX):
+        return session_dir / EDITS_DIR / name
+    names = recorder_state.work_names(session_dir)
+    unit = session_dir.parent
+    return unit / (names.get(name) or work_names.free_name(unit, names, work_names.unnamed_work(name)))
 
 
 def run_directory(directory: Path) -> Path:
@@ -63,7 +66,7 @@ def work_directories(run: Path) -> tuple[Path, ...]:
     if not session_folder.is_unit_folder(run):
         return unit_runs.directory_children(run / PHASES_DIR)
     folders = {run.parent / name for name in recorder_state.work_names(run).values()}
-    return tuple(sorted(folder for folder in folders if folder.is_dir()))
+    return (*sorted(folder for folder in folders if folder.is_dir()), *unit_runs.directory_children(run / EDITS_DIR))
 
 
 def phase_files(run: Path, pattern: str) -> list[Path]:
@@ -74,14 +77,16 @@ def phase_files(run: Path, pattern: str) -> list[Path]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: phase_paths.py <run folder> <phase id>", file=sys.stderr)
+    if len(argv) not in (1, 2):
+        print("usage: phase_paths.py <run folder> [<phase id>]", file=sys.stderr)
         return 2
-    if not phase_directory_name(argv[1]):
+    if len(argv) == 2 and not phase_directory_name(argv[1]):
         print(f"ERROR: phase id names no directory: {argv[1]}", file=sys.stderr)
         return 2
     try:
-        print(phase_directory(Path(argv[0]), argv[1]))
+        run = Path(argv[0])
+        for folder in (phase_directory(run, argv[1]),) if len(argv) == 2 else work_directories(run):
+            print(folder)
     except (OSError, ValueError, recorder_state.OldRecorderState) as error:
         print(f"phase_paths: {error}", file=sys.stderr)
         return 1

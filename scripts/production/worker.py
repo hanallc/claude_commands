@@ -1093,13 +1093,14 @@ class CompletionArtifacts:
     @contextmanager
     def _directory(self, path: Path, *, create: bool = False) -> Generator[int]:
         """Open the recorded run first, then open each relative component."""
-        root = self.run.absolute()
+        run = self.run.absolute()
+        root = unit_runs.work_root(run)
         path = path.absolute()
         if ".." in path.parts or not path.is_relative_to(root):
             raise OSError(f"{path}: the destination must stay in the recorded run")
         policy = self.policy
         if isinstance(policy, EnrolledPaths):
-            if refusal := worker_panes.review_artifact_refusal(root, policy):
+            if refusal := worker_panes.review_artifact_refusal(run, policy):
                 raise OSError(refusal.reason)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as descriptors:
@@ -1109,7 +1110,11 @@ class CompletionArtifacts:
                 parent = os.open(folder, flags, dir_fd=parent)
                 _ = descriptors.callback(os.close, parent)
             if isinstance(policy, EnrolledPaths):
-                self._require_saved_run_owner(parent, policy)
+                recorded = parent
+                for folder in run.relative_to(root).parts:
+                    recorded = os.open(folder, flags, dir_fd=recorded)
+                    _ = descriptors.callback(os.close, recorded)
+                self._require_saved_run_owner(recorded, policy)
             for folder in path.relative_to(root).parts:
                 if create:
                     with suppress(FileExistsError):

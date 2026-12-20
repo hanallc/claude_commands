@@ -50,7 +50,8 @@ State:
   dispatch. Owned by <EarlyReviewArm/>.
 - `APPLICATION_SMOKE_RESULT`: starts as `not_run`.
 - `FINDINGS`: the current phase's `findings.py` ledger.
-- `PHASE_DIR`: `${SESSION_DIR}/phases/<phase id>`, one per open phase, so a
+- `PHASE_DIR`: the folder that `progress_history.py work-folder --session-dir
+  "${SESSION_DIR}" --phase-id <id>` prints and makes, one per open phase, so a
   later phase running beside the current one keeps its own state. It holds that
   phase's reservation state, its `phase_baseline` and `progress_baseline_status`,
   its `files` list, its prompts, and every file its launchers write: each
@@ -323,7 +324,7 @@ under that directory. This avoids half-applied durable-state writes.
   Run more tests through the queue with `copies.py run`.
   `sitecustomize.py` refuses a second direct test in the same command or session.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
-- Put saved run output (traces, captures, logs) in the phase folder `<run>/phases/<phase>/bulk/`.
+- Put saved run output (traces, captures, logs) in `${PHASE_DIR}/bulk/`.
   Keep the output under a few GB. The sweep lists it when the phase ends.
   To keep the output, write a reason in `bulk/KEEP`.
   Keep prompts, replies and small notes beside `bulk/`. Use the run's `tmp/` for TMPDIR.
@@ -603,7 +604,9 @@ phase's gates pass. Follow its order through the next turn boundary.
 
 <PrepareSession>
 Run `bash ~/.claude/scripts/direct/prepare_session.sh` under
-<ToolingContract/>. Capture `SESSION_DIR` and set `WORKING_DIR`. The script also
+<ToolingContract/>. Capture `SESSION_DIR` and set `WORKING_DIR`.
+`SESSION_DIR` is `/session/<unit>/unit`, and each piece of work has its folder beside it.
+With an open run, the script prints the folder of that run. It also
 records the open run in the director's staff row.
 Run `end_session.sh` through <RunSummary/> or single-mode completion for every exit.
 

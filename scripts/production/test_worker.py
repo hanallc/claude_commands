@@ -48,7 +48,7 @@ from scripts.production.worker_compaction_fixture import SUPERVISOR_RECORDS, own
 from scripts.production import fake_unit_host, staff, test_holds, worker, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
-from scripts.lib import atomic_file, conf, file_lock, models_registry, process_stop, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_stop, session_folder, unit_runs
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
@@ -6611,6 +6611,24 @@ class WorkerCommandTests(unittest.TestCase):
         state["owner_staff_id"] = owner.id
         atomic_file.write_text_atomic(state_path, json.dumps(state))
         return owner, paths
+
+    def test_a_review_reply_can_go_in_a_work_folder_of_the_unit(self) -> None:
+        owner, paths = self.enrolled_showrunner()
+        root = (self.fixture.root / "session").resolve()
+        run = root / "demo" / session_folder.UNIT
+        work = run.parent / "L2899"
+        for folder in (run, work, root / "other"):
+            folder.mkdir(parents=True)
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: owner.id}))
+        with (patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)}),
+              patch.object(worker_panes, "resolve_production_paths", return_value=paths)):
+            artifacts = worker.CompletionArtifacts(owner, run)
+            self.assertEqual(artifacts.authorized_path(work / "reply.md"), work / "reply.md")
+            with self.assertRaises(OSError):
+                _ = artifacts.authorized_path(root / "other/reply.md")
+            _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: "other-member"}))
+            with self.assertRaises(OSError):
+                _ = artifacts.authorized_path(work / "reply.md")
 
     def test_restart_restores_an_active_astra_review_and_keeps_the_closed_legacy_worker(self) -> None:
         from scripts.agents import restart, shutdown_record

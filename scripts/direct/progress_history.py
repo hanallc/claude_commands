@@ -37,7 +37,7 @@ from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 from scripts.production.development_roles import base_kind
 from scripts.agents import worker_lifecycle  # noqa: E402
 from scripts.direct import pass_record as pass_recorder
-from scripts.direct import phase_paths, phase_table, plan_history, recorder_state, work_record  # noqa: E402
+from scripts.direct import phase_paths, phase_table, plan_history, recorder_state, work_names, work_record  # noqa: E402
 from scripts.direct.pass_record import CompletionActions as CompletionActions, DispatchDelivery as DispatchDelivery
 from scripts.direct.pass_record import MatchedDispatch as MatchedDispatch, SCHEMA_VERSION as SCHEMA_VERSION
 from scripts.direct.pass_record import HookCompletion as HookCompletion, NoHookCompletion as NoHookCompletion
@@ -46,7 +46,7 @@ from scripts.direct.pass_record import dispatch_delivery as dispatch_delivery, h
 from scripts.direct.pass_record import require_ordinary_review_run as require_ordinary_review_run
 from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
-from scripts.lib import conf, file_lock, git_files, unit_runs
+from scripts.lib import conf, file_lock, git_files, session_folder, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -1255,6 +1255,11 @@ def _record_plan(session_dir: Path, state: dict[str, object], plan_doc: str) -> 
 def _start_run(args: argparse.Namespace) -> None:
     session_dir = pass_recorder.argument_session_dir(args)
     existing = pass_recorder.state_path(session_dir)
+    has_run_level = not session_folder.is_unit_folder(session_dir)
+    if not has_run_level and existing.exists() and unit_runs.terminal_run(_read_state(session_dir)):
+        if isinstance(_run_pointer(session_dir, staff.initial_snapshot()), staff.StaffRow):
+            raise SystemExit(f"{session_dir}: complete the pending run end before a new start")
+        recorder_state.set_ended_run_aside(session_dir)
     if existing.exists():
         state = _ensure_project_timing(
             session_dir,
@@ -1285,7 +1290,7 @@ def _start_run(args: argparse.Namespace) -> None:
     working_dir_value = pass_recorder.string(current.get("working_dir")) or working_dir_value
     working_dir = Path(working_dir_value).expanduser().resolve()
     now = pass_recorder.now_epoch()
-    run_id = session_dir.name
+    run_id = session_dir.name if has_run_level else str(uuid.uuid4())
     branch = _git_value(working_dir, "branch", "--show-current")
     if not branch:
         short_hash = _git_value(working_dir, "rev-parse", "--short", "HEAD")
@@ -1314,6 +1319,9 @@ def _start_run(args: argparse.Namespace) -> None:
         "project_last_percent": None,
         "project_percent_started_at": None,
     }
+    # The work folders of the unit stay, so their names stay.
+    if not has_run_level and (names := recorder_state.work_names(session_dir)):
+        state[recorder_state.WORK_NAMES_KEY] = dict(names)
     if isinstance(owner, staff.StaffRow):
         state[unit_runs.OWNER_FIELD] = owner.id
         _claim_run_pointer(owner, session_dir)
@@ -1374,7 +1382,6 @@ def _start_phase(args: argparse.Namespace) -> None:
     now = pass_recorder.now_epoch()
     phase_id = pass_recorder.arg_string(args, "phase_id", "ad hoc")
     plan_doc = pass_recorder.optional_arg(args, "plan_doc")
-    phase_dir = phase_reservation.phase_directory(session_dir, phase_id)
     # An unchanged retry keeps the open phase, regardless of the caller's worktree.
     open_phase = pass_recorder.open_phase_named(state, phase_id)
     if open_phase is not None:
@@ -1386,7 +1393,7 @@ def _start_phase(args: argparse.Namespace) -> None:
             _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
             _finish_phase_start(session_dir, state, open_phase)
             return
-        worktree = phase_reservation.phase_worktree(phase_dir)
+        worktree = phase_reservation.phase_worktree(phase_reservation.phase_directory(session_dir, phase_id))
         root = phase_reservation.repository_root(Path.cwd())
         if root is not None and root.resolve() != worktree.root.resolve():
             raise SystemExit(f"Phase {phase_id} is already open in {worktree.root}; "
@@ -1403,6 +1410,7 @@ def _start_phase(args: argparse.Namespace) -> None:
             + f"`### Phase {phase_id} — <title>  · status: todo` under ## Phases, then start it."
         )
     started_at = _optional_epoch(args, "started_at", "--started-at", now)
+    phase_dir = _name_work(session_dir, state, _named_work(args, state, phase_id, plan_doc, kind, item))
     # Unit phases reserve a worktree at dispatch. Showrunner reviews do not reserve a worktree.
     if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
         try:
@@ -1505,6 +1513,43 @@ def _work_identity(
     if plan is not None and _plan_lists_phase(plan, phase_id):
         return work_record.WorkKind.PHASE, item
     return (work_record.WorkKind.ITEM if item else work_record.WorkKind.TASK), item
+
+
+def _named_work(args: argparse.Namespace, state: dict[str, object], phase_id: str, plan_doc: str,
+                kind: work_record.WorkKind, item: str) -> work_names.Work:
+    plan = Path(plan_doc).expanduser() if plan_doc else _run_plan_path(state)
+    return work_names.Work(phase_id, kind, item, pass_recorder.arg_string(args, "phase_title"), work_names.plan_name(plan))
+
+
+def _name_work(session_dir: Path, state: dict[str, object], work: work_names.Work) -> Path:
+    """Save the folder name of the work before its first file, and return the folder."""
+    phase = phase_paths.phase_directory_name(work.phase)
+    if session_folder.is_unit_folder(session_dir) and phase and not phase.startswith(phase_paths.EDIT_WORK_PREFIX):
+        names = dict(recorder_state.work_names(session_dir))
+        unit = session_dir.parent
+        if phase not in names or work_names.belongs_to_other_work(unit, names[phase], work):
+            names[phase] = work_names.free_name(unit, names, work)
+            state[recorder_state.WORK_NAMES_KEY] = names
+            _write_state(session_dir, state)
+    return phase_paths.phase_directory(session_dir, work.phase)
+
+
+def _work_folder_command(args: argparse.Namespace) -> None:
+    """Print the folder of a phase and make it, so its first files can precede the phase start."""
+    session_dir = pass_recorder.argument_session_dir(args)
+    state = _read_state(session_dir)
+    phase_id = pass_recorder.arg_string(args, "phase_id")
+    if not phase_paths.phase_directory_name(phase_id):
+        raise SystemExit(f"{phase_id!r} gives no folder name")
+    if pass_recorder.open_phase_named(state, phase_id) is None:
+        plan_doc = pass_recorder.optional_arg(args, "plan_doc")
+        kind, item = _work_identity(args, state, phase_id, plan_doc, "")
+        folder = _name_work(session_dir, state, _named_work(args, state, phase_id, plan_doc, kind, item))
+    else:
+        folder = phase_paths.phase_directory(session_dir, phase_id)
+    if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+        folder.mkdir(parents=True, exist_ok=True)
+    print(folder)
 
 
 def _work_folder(session_dir: Path, phase_id: str) -> Path | None:
@@ -2423,7 +2468,8 @@ def _review_stage_files(passed: dict[str, object], delivery: DispatchDelivery) -
 
 
 def _recovery_artifact(run: Path, path: Path) -> bool:
-    return path.is_absolute() and not path.is_symlink() and path.resolve().is_relative_to(run.resolve())
+    return (path.is_absolute() and not path.is_symlink()
+            and path.resolve().is_relative_to(unit_runs.work_root(run).resolve()))
 
 
 def _review_stage_hashes(run: Path, passed: dict[str, object], delivery: DispatchDelivery) -> dict[str, str]:
@@ -8731,6 +8777,15 @@ def _build_parser() -> argparse.ArgumentParser:
                                  help="What the work is. The default is a plan phase, then a List item, then a task.")
     _ = start_phase.add_argument("--started-at", default="")
     start_phase.set_defaults(handler=_start_phase)
+
+    work_folder = subparsers.add_parser("work-folder", help="Print the folder of a phase. Run it after start-run.")
+    _ = work_folder.add_argument("--session-dir", required=True)
+    _ = work_folder.add_argument("--phase-id", "--phase", required=True)
+    _ = work_folder.add_argument("--phase-title", default="", help="The ticket name of a style phase.")
+    _ = work_folder.add_argument("--plan-doc", default="")
+    _ = work_folder.add_argument("--item", default="", help="The List item of this work, such as L2899.")
+    _ = work_folder.add_argument("--kind", choices=[kind.value for kind in work_record.WorkKind], default="")
+    work_folder.set_defaults(handler=_work_folder_command)
 
     start_wait = subparsers.add_parser("start-wait")
     _ = start_wait.add_argument("--session-dir", required=True)
