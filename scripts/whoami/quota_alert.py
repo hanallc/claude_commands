@@ -2372,8 +2372,6 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
                 if target.stop_is_due(clock()):
                     if deferred := _stop_claude_account(protection.protects, target, clock):
                         recoveries.append((target, protection, deferred))
-    if accounts.is_mac_stop_authority():
-        log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock))
     for target, protection, deferred in recoveries:
         if target.stop_is_due(clock()):
             _ = _stop_claude_account(protection.protects, target, clock, recovery=deferred)
@@ -2436,49 +2434,6 @@ def _claude_move_protection(covered_groups: frozenset[role_map.ClaudeGroup]) -> 
     if unresolved:
         print("quota-alert: cannot check Claude move coverage: a move member has no staff row", file=sys.stderr)
     return codex_hard_stop.ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=bool(unresolved))
-
-
-def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount],
-                                 clock: Callable[[], datetime]) -> list[str]:
-    log: list[str] = []
-    for evidence in exhausted:
-        with _claim_groups(_groups_on_accounts((evidence.label,))) as busy:
-            if not _stop_one_exhausted_claude_on_mac(evidence, clock, busy, log):
-                break
-    return log
-
-
-def _stop_one_exhausted_claude_on_mac(evidence: ExhaustedClaudeAccount, clock: Callable[[], datetime],
-                                     busy_groups: frozenset[role_map.ClaudeGroup], log: list[str]) -> bool:
-    """Stop one account's processes on the Mac; give False when the Mac did not answer."""
-    selections = role_map.read_role_map(fresh=True).groups
-    label = evidence.label
-    prepared: frozenset[role_map.ClaudeGroup] = frozenset(
-        group for group in role_map.CLAUDE_GROUPS
-        if isinstance(selected := cast(role_map.StoredGroupSelection | str | None, selections.get(group)), dict)
-        and selected.get("source_account") == label and selected["label"] != label)
-    protection = _claude_move_protection(busy_groups | prepared)
-    for home in (f".{label}", ".claude"):
-        now = clock()
-        reset = evidence.current_reset(now)
-        if not isinstance(reset, refusals.KnownReset):
-            break
-        weekly_zero = codex_hard_stop.WeeklyZero("Claude", evidence.login, evidence.source.weekly.at)
-        request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protection)
-        lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
-        try:
-            text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)
-            report = codex_hard_stop.decode_mac_stop_report(text)
-        except role_map.RemoteCommandRefused:
-            log.append(f"quota-alert: {label}: Mac stop not done for {home}; retry next pass.")
-            continue
-        except (OSError, ValueError, subprocess.SubprocessError):
-            log.append(f"quota-alert: {label}: Mac stop not confirmed for {home}; retry next pass.")
-            return False
-        _log_account_stop(f"{label} on mac", report)
-        if report.failures or report.awaiting_exit or report.unverified:
-            log.append(f"quota-alert: {label}: Mac stop incomplete for {home}; retry next pass.")
-    return True
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -2743,35 +2698,8 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     return report
 
 
-def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
-    """Stop the Mac Codex processes of an account natedev found at zero; return True when none is left."""
-    now = clock()
-    reading = refusals.stored_reading("codex", owner.login, now)
-    weekly = reading.weekly if isinstance(reading, (refusals.FreshReading, refusals.StaleReading)) else None
-    if not isinstance(weekly, refusals.ReadingWindow):
-        return False
-    if weekly.left != 0 or not isinstance(weekly.reset, refusals.KnownReset) or weekly.reset.at <= now:
-        return True
-    request = codex_hard_stop.MacCodexStopRequest(codex_hard_stop.WeeklyZero("Codex", owner.login, weekly.at))
-    lease = role_map.RequestChannelLease((weekly.reset.at - now).total_seconds())
-    try:
-        text = role_map.ssh_role_map(("codex-stop-local", request.encode()), machine="mac", lease=lease)
-        report = codex_hard_stop.decode_mac_stop_report(text)
-    except role_map.RemoteCommandRefused:
-        print(f"quota-alert: {owner.label}: Mac Codex stop not done; retry next pass.", flush=True)
-        return False
-    except (OSError, ValueError, subprocess.SubprocessError):
-        print(f"quota-alert: {owner.label}: Mac Codex stop not confirmed; retry next pass.", flush=True)
-        return False
-    _log_account_stop(f"{owner.label} on mac", report)
-    if report.failures or report.awaiting_exit or report.unverified:
-        print(f"quota-alert: {owner.label}: Mac Codex stop incomplete; retry next pass.", flush=True)
-        return False
-    return True
-
-
 def _end_weekly_zero_tracking(stopped: list[agent_accounts.KnownCodexAccount]) -> None:
-    """Stop tracking each account whose stops all reported done."""
+    """Stop tracking accounts after the local stop succeeds."""
     with state_file(stop_on_mode_entry=False) as state:
         tracked = state.get("weekly_zero_stop_accounts", {})
         for owner in stopped:
@@ -2911,19 +2839,15 @@ def _retry_weekly_zero_reports() -> None:
 @contextmanager
 def _weekly_zero_state(readings: CodexAlertPassReadings,
                        clock: Callable[[], datetime]) -> Generator[tuple[State, frozenset[str]]]:
-    from scripts.accounts import accounts
-
     with state_file(stop_on_mode_entry=False) as state:
         credit_accounts = agent_accounts.codex_credit_accounts()
         yield state, credit_accounts
         existing = set(state.get("weekly_zero_stop_cleanups", {}))
         exhausted = _exhausted_codex_accounts(state, readings, clock, credit_accounts)
 
-    # Keep an account tracked until each stop reports done, so a stale reading still retries.
+    # Retry incomplete stops even when the reading becomes stale.
     local = {owner: _stop_codex_account(owner, clock) for owner in exhausted}
     incomplete: set[agent_accounts.KnownCodexAccount] = set()
-    if exhausted and accounts.is_mac_stop_authority():
-        incomplete.update(owner for owner in exhausted if not _stop_codex_on_mac(owner, clock))
     for owner, report in local.items():
         if report is None or report.unverified or report.failures or report.awaiting_exit:
             incomplete.add(owner)
@@ -3957,4 +3881,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
-

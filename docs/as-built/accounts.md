@@ -763,18 +763,8 @@ Before the first signal for an account, the quota pass checks eligibility again 
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
 It resolves the account's sessions directory before checking the rollout path.
 It records which leaders receive SIGKILL before it waits for exit.
-On natedev, the quota pass also stops the same Codex login on the Mac.
-It sends `accounts.py codex-stop-local` over ssh with the login and the time of the zero reading.
-The SSH input stays open until the weekly reset, and the Mac checks it before each signal.
-The Mac stops each Codex home that holds the login, and skips a linked home.
-It selects a process when its own Codex home and its nearest Codex ancestor use that account.
-It reads processes through libproc and signals each one by its PID version.
-A process that fails a read is read again after 0, 0.05 and 0.2 seconds.
-So a short-lived process that exits during the scan is skipped, not reported as unverified.
-It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
-The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
-The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
-So a failed Mac stop is tried again on the next pass, also with a stale reading.
+natedev tracks the account until the local stop succeeds.
+It retries an incomplete stop even with a stale reading until the weekly reset.
 A shared Codex server's rollout does not identify a worker.
 Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
 After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
@@ -1029,9 +1019,8 @@ The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 With credits off, natedev uses only its own fresh weekly reading to decide when to move or stop Claude.
 At zero, natedev checks prepared group moves before it stops Claude.
-The Mac still checks its own usage before each signal and refuses the signal if a newer reading shows allowance.
 The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
-It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
+It holds those claims during the local stop on natedev.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
 The scan excludes processes that no longer exist or belong to another user.
 For an unreadable process, the scan uses the executable link to identify Claude or another program.

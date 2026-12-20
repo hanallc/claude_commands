@@ -16,7 +16,6 @@ import io
 import json
 import math
 import os
-import pwd
 import re
 import shlex
 import shutil
@@ -572,8 +571,6 @@ class CommandLine(argparse.Namespace):
     resume_swap: bool = False
     server: str = ""
     direction: McpDirection = "off"
-    claude_stop_request: str = ""
-    codex_stop_request: str = ""
     move_log: Path = Path()
     batch: str = ""
     selection_id: str = ""
@@ -698,16 +695,6 @@ def accounts_home() -> Path:
 
 def _accounts_state_dir() -> Path:
     return accounts_home() / ".local/state/accounts"
-
-
-def is_mac_stop_authority() -> bool:
-    """Use the Mac transport only from natedev's installed account state."""
-    if remote.local_machine() != role_map.ROLE_MAP_HOST:
-        return False
-    try:
-        return accounts_home().resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    except (KeyError, OSError, RuntimeError):
-        return False
 
 
 def main_config_dir() -> Path:
@@ -11127,10 +11114,6 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
             _ = control.add_argument("selection_id")
         if action in ("group-move-register", "group-move-close", "group-move-report"):
             _ = control.add_argument("change")
-    claude_stop = commands.add_parser("claude-stop-local")
-    _ = claude_stop.add_argument("claude_stop_request")
-    codex_stop = commands.add_parser("codex-stop-local")
-    _ = codex_stop.add_argument("codex_stop_request")
     writer = commands.add_parser("role-map-write")
     _ = writer.add_argument("change")
     _ = writer.add_argument("--check-move-capacity", action="store_true", help=argparse.SUPPRESS)
@@ -11726,24 +11709,6 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     if hasattr(options, "label"):
         options.label = note_file.canonical_label(options.label)
     try:
-        if options.action == "claude-stop-local":
-            from scripts.production import codex_hard_stop
-
-            try:
-                request = codex_hard_stop.MacClaudeStopRequest.decode(options.claude_stop_request)
-                print(codex_hard_stop.run_mac_claude_stop(request, sys.stdin.fileno()).encode())
-            except (OSError, ValueError) as error:
-                raise AccountsError(f"accounts: Mac Claude stop: {error}") from error
-            return 0
-        if options.action == "codex-stop-local":
-            from scripts.production import codex_hard_stop
-
-            try:
-                codex_request = codex_hard_stop.MacCodexStopRequest.decode(options.codex_stop_request)
-                print(codex_hard_stop.run_mac_codex_stop(codex_request, sys.stdin.fileno()).encode())
-            except (OSError, ValueError) as error:
-                raise AccountsError(f"accounts: Mac Codex stop: {error}") from error
-            return 0
         if options.action == "trust":
             return trust_accounts()
         if options.action == "migrate-accounts-state":
