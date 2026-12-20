@@ -233,7 +233,24 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertEqual(db.execute("SELECT released FROM ticket_berth_claims").fetchall(), [(1,)])
                 self.assertEqual(release.call_count, 2)
 
+        def interrupt(copy: style_ledger.Ledger) -> None:
+            with mock.patch.object(copy, "_release_berth_claim", side_effect=InterruptedError("stop before release")):
+                with self.assertRaisesRegex(InterruptedError, "stop before release"):
+                    copy.ticket_drop("1")
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute("SELECT state FROM tickets WHERE id='1'").fetchone(), ("dropped",))
+                self.assertEqual(db.execute("SELECT ticket FROM pending_ticket_drops").fetchall(), [("1",)])
+                self.assertEqual(db.execute("SELECT released FROM ticket_berth_claims").fetchall(), [(0,)])
+            with mock.patch.object(copy, "_release_berth_claim",
+                                   return_value=style_ledger.HeldReservationRelease("released", False)) as release:
+                copy.ticket_drop("1")
+                release.assert_called_once()
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute("SELECT ticket FROM pending_ticket_drops").fetchall(), [])
+                self.assertEqual(db.execute("SELECT released FROM ticket_berth_claims").fetchall(), [(1,)])
+
         queue = ("berth-drops-table", "berth-queue-drop")
+        self.compare_ticket_writers(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), interrupt)
         self.compare_ticket_writers(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

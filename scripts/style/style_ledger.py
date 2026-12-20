@@ -6377,8 +6377,11 @@ class Ledger:
         id = ticket["id"]
         with self._write_transaction(immediate=True):
             self._queue_ticket_drop(ticket)
-            saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
-                "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
+            if self._ticket_writer is not None:
+                saved, pending_run, pending_phase = cast(tuple[str, str, str], _decision(self._ticket_writer, "claim-drop", id))
+            else:
+                saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
+                    "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
         session, checkpoint = self._ticket_reservation(id)
         if session and checkpoint:
             checkpoint_folder = phase_reservation.phase_directory(Path(session), checkpoint)
@@ -6387,13 +6390,16 @@ class Ledger:
                 self._save_phase_claim(id, held.reservation_id, held.worktree, checkpoint_folder, "dropped")
         claims: list[tuple[str, str, str, str]] = []
         if self._has_berth_table("ticket_berth_claims"):
-            has_work = self._has_berth_table("ticket_berth_claim_work")
-            claims = cast(list[tuple[str, str, str, str]], self._connection.execute(
-                "SELECT c.reservation,c.worktree,"
-                + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
-                + "FROM ticket_berth_claims c "
-                + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
-                + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
+            if self._ticket_writer is not None:
+                claims = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "claim-dropped", id))
+            else:
+                has_work = self._has_berth_table("ticket_berth_claim_work")
+                claims = cast(list[tuple[str, str, str, str]], self._connection.execute(
+                    "SELECT c.reservation,c.worktree,"
+                    + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
+                    + "FROM ticket_berth_claims c "
+                    + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
+                    + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
         runs = {Path(directory).parent.parent for _, _, directory, _ in claims if directory}
         if saved:
             runs.add(Path(saved))
@@ -6876,15 +6882,21 @@ class Ledger:
         when that tip contains it. A confirmed release, or a record that holds no reservation, clears the run folder
         and phase, so a later merge makes no berth call; a release that fails keeps them for the next merge or reconcile.
         """
-        rows = cast(list[tuple[str, str, str]], self._connection.execute(
-            "SELECT state,reservation_session_dir,reservation_phase FROM tickets WHERE id=?", (id,)).fetchall())
-        if not rows:
-            raise LedgerError(f"unknown ticket {id}")
-        state, session_dir, phase = rows[0]
-        if not session_dir:
-            return None
-        if state not in FINAL_TICKET_STATES:
-            raise LedgerError(f"{id}: its reservation is released at ticket merge, not in state {state}")
+        if self._ticket_writer is not None:
+            reference = cast(tuple[str, str] | None, _decision(self._ticket_writer, "claim-phase", id))
+            if reference is None:
+                return None
+            session_dir, phase = reference
+        else:
+            rows = cast(list[tuple[str, str, str]], self._connection.execute(
+                "SELECT state,reservation_session_dir,reservation_phase FROM tickets WHERE id=?", (id,)).fetchall())
+            if not rows:
+                raise LedgerError(f"unknown ticket {id}")
+            state, session_dir, phase = rows[0]
+            if not session_dir:
+                return None
+            if state not in FINAL_TICKET_STATES:
+                raise LedgerError(f"{id}: its reservation is released at ticket merge, not in state {state}")
         scripts = Path(__file__).resolve().parents[1]
         merged = self._style_branch_tip()[1]
         result = subprocess.run([str(scripts / "lib/py"), str(scripts / "direct/phase_reservation.py"), "release-held",
@@ -6935,13 +6947,18 @@ class Ledger:
                 + "released=0",
                 (),
             )
-            previous = cast(tuple[str, str] | None, self._connection.execute(
-                "SELECT ticket,worktree FROM ticket_berth_claims WHERE reservation=?", (reservation,)).fetchone())
-            if previous is not None and previous != (id, str(root)):
-                raise LedgerError(f"reservation {reservation} already belongs to ticket {previous[0]} in {previous[1]}")
-            if previous is None:
-                if ticket["state"] != expected:
-                    raise LedgerError(f"ticket {id}: cannot record a berth claim in state {ticket['state']}")
+            if self._ticket_writer is not None:
+                insert = bool(_decision(self._ticket_writer, "claim-save", id, reservation, str(root), expected))
+            else:
+                previous = cast(tuple[str, str] | None, self._connection.execute(
+                    "SELECT ticket,worktree FROM ticket_berth_claims WHERE reservation=?", (reservation,)).fetchone())
+                if previous is not None and previous != (id, str(root)):
+                    raise LedgerError(f"reservation {reservation} already belongs to ticket {previous[0]} in {previous[1]}")
+                if previous is None:
+                    if ticket["state"] != expected:
+                        raise LedgerError(f"ticket {id}: cannot record a berth claim in state {ticket['state']}")
+                insert = previous is None
+            if insert:
                 self._write_row(
                     "berth-save-claim",
                     "INSERT INTO ticket_berth_claims(reservation,ticket,worktree) VALUES (?,?,?)",
@@ -6960,10 +6977,13 @@ class Ledger:
                     "INSERT OR IGNORE INTO ticket_berth_claim_work VALUES (?,?,?)",
                     (reservation, *identity),
                 )
-                saved = cast(tuple[str, str], self._connection.execute(
-                    "SELECT directory,work_name FROM ticket_berth_claim_work WHERE reservation=?", (reservation,)).fetchone())
-                if saved != identity:
-                    raise LedgerError(f"reservation {reservation} already belongs to another phase instance")
+                if self._ticket_writer is not None:
+                    _ = _decision(self._ticket_writer, "claim-work", reservation, *identity)
+                else:
+                    saved = cast(tuple[str, str], self._connection.execute(
+                        "SELECT directory,work_name FROM ticket_berth_claim_work WHERE reservation=?", (reservation,)).fetchone())
+                    if saved != identity:
+                        raise LedgerError(f"reservation {reservation} already belongs to another phase instance")
 
     def _has_berth_table(self, table: str) -> bool:
         return self._connection.execute(
@@ -7005,15 +7025,18 @@ class Ledger:
     def _holder_has_live_ticket(self, id: str, unit: str, worktree: Path) -> bool:
         from scripts.direct import phase_reservation
 
-        if self._has_berth_table("ticket_berth_worktrees"):
-            join = "LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id "
-            column = "w.worktree"
+        if self._ticket_writer is not None:
+            rows = cast(list[tuple[str, str | None]], _decision(self._ticket_writer, "claim-live", id))
         else:
-            join = ""
-            column = "NULL"
-        rows = cast(list[tuple[str, str | None]], self._connection.execute(
-            f"SELECT DISTINCT t.unit,{column} FROM tickets t {join}"
-            + "WHERE t.id<>? AND t.state IN ('assigned','checkpointed')", (id,)).fetchall())
+            if self._has_berth_table("ticket_berth_worktrees"):
+                join = "LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id "
+                column = "w.worktree"
+            else:
+                join = ""
+                column = "NULL"
+            rows = cast(list[tuple[str, str | None]], self._connection.execute(
+                f"SELECT DISTINCT t.unit,{column} FROM tickets t {join}"
+                + "WHERE t.id<>? AND t.state IN ('assigned','checkpointed')", (id,)).fetchall())
         for owner, path in rows:
             if path is None and owner == unit:
                 return True
@@ -7033,12 +7056,15 @@ class Ledger:
 
         try:
             checked: set[Path] = set()
-            rows = cast(list[tuple[str, str, str, int]], self._connection.execute(
-                "SELECT ticket,session_dir,phase,max(publishing) FROM ("
-                + "SELECT id AS ticket,reservation_session_dir AS session_dir,reservation_phase AS phase,0 AS publishing "
-                + "FROM tickets WHERE reservation_session_dir!='' OR reservation_phase!='' "
-                + "UNION ALL SELECT ticket,session_dir,phase,1 FROM ticket_publications WHERE session_dir!='' OR phase!=''"
-                + ") GROUP BY ticket,session_dir,phase").fetchall())
+            if self._ticket_writer is not None:
+                rows = cast(list[tuple[str, str, str, int]], _decision(self._ticket_writer, "claim-exclusions"))
+            else:
+                rows = cast(list[tuple[str, str, str, int]], self._connection.execute(
+                    "SELECT ticket,session_dir,phase,max(publishing) FROM ("
+                    + "SELECT id AS ticket,reservation_session_dir AS session_dir,reservation_phase AS phase,0 AS publishing "
+                    + "FROM tickets WHERE reservation_session_dir!='' OR reservation_phase!='' "
+                    + "UNION ALL SELECT ticket,session_dir,phase,1 FROM ticket_publications WHERE session_dir!='' OR phase!=''"
+                    + ") GROUP BY ticket,session_dir,phase").fetchall())
             named: set[str] = set()
             for ticket, session, phase, publishing in rows:
                 try:
@@ -7053,9 +7079,12 @@ class Ledger:
                 checked.add(directory)
             holders = phase_reservation.phase_claim_holders(self.repo, checked, unit, self._reported_missing_holders)
             if self._has_berth_table("ticket_berth_claims"):
-                exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
-                    "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
-                    + "WHERE c.released=0 OR t.state IS NULL OR t.state NOT IN ('merged','dropped')").fetchall())
+                if self._ticket_writer is not None:
+                    exact = cast(list[tuple[object, str, str | None]], _decision(self._ticket_writer, "claim-exact"))
+                else:
+                    exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
+                        "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
+                        + "WHERE c.released=0 OR t.state IS NULL OR t.state NOT IN ('merged','dropped')").fetchall())
                 for value, path, state in exact:
                     reservation = phase_reservation.berth_claim_id(value, "saved ticket claim")
                     if state is None:
@@ -7161,14 +7190,17 @@ class Ledger:
 
         releases: list[HeldReservationRelease] = []
         if self._has_berth_table("ticket_berth_claims"):
-            has_work = self._has_berth_table("ticket_berth_claim_work")
-            rows = cast(list[tuple[str, str, str, str, str, str, str]], self._connection.execute(
-                "SELECT c.ticket,c.reservation,c.worktree,t.reservation_session_dir,t.reservation_phase,"
-                + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
-                + "FROM ticket_berth_claims c JOIN tickets t ON t.id=c.ticket "
-                + ("LEFT JOIN ticket_berth_claim_work w ON w.reservation=c.reservation " if has_work else "")
-                + "WHERE t.state='merged' AND c.released=0 AND (?='' OR c.ticket=?) ORDER BY c.ticket,c.reservation",
-                (id, id)).fetchall())
+            if self._ticket_writer is not None:
+                rows = cast(list[tuple[str, str, str, str, str, str, str]], _decision(self._ticket_writer, "claim-merged", id))
+            else:
+                has_work = self._has_berth_table("ticket_berth_claim_work")
+                rows = cast(list[tuple[str, str, str, str, str, str, str]], self._connection.execute(
+                    "SELECT c.ticket,c.reservation,c.worktree,t.reservation_session_dir,t.reservation_phase,"
+                    + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
+                    + "FROM ticket_berth_claims c JOIN tickets t ON t.id=c.ticket "
+                    + ("LEFT JOIN ticket_berth_claim_work w ON w.reservation=c.reservation " if has_work else "")
+                    + "WHERE t.state='merged' AND c.released=0 AND (?='' OR c.ticket=?) ORDER BY c.ticket,c.reservation",
+                    (id, id)).fetchall())
             for ticket, reservation, worktree, session, phase, saved_directory, name in rows:
                 directory = Path(saved_directory) if saved_directory else None
                 if directory is None and session:
@@ -7204,9 +7236,12 @@ class Ledger:
                                 )
                 releases.append(release)
 
-        saved = cast(list[tuple[str]], self._connection.execute(
-            "SELECT id FROM tickets WHERE state='merged' AND reservation_session_dir!='' "
-            + "AND (?='' OR id=?) ORDER BY id", (id, id)).fetchall())
+        if self._ticket_writer is not None:
+            saved = cast(list[tuple[str]], _decision(self._ticket_writer, "claim-sessions", id))
+        else:
+            saved = cast(list[tuple[str]], self._connection.execute(
+                "SELECT id FROM tickets WHERE state='merged' AND reservation_session_dir!='' "
+                + "AND (?='' OR id=?) ORDER BY id", (id, id)).fetchall())
         for (ticket,) in saved:
             try:
                 release = self.release_held_reservation(ticket)
@@ -7215,17 +7250,24 @@ class Ledger:
             if release is not None:
                 releases.append(release)
         if self._has_berth_table("ticket_berth_releases"):
-            holders = cast(list[tuple[str, str, str, str]], self._connection.execute(
-                "SELECT r.ticket,r.reservation,r.worktree,t.unit FROM ticket_berth_releases r "
-                + "JOIN tickets t ON t.id=r.ticket WHERE t.state='merged' AND (?='' OR r.ticket=?) "
-                + "ORDER BY r.ticket,r.reservation", (id, id)).fetchall())
+            if self._ticket_writer is not None:
+                holders = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "claim-holders", id))
+            else:
+                holders = cast(list[tuple[str, str, str, str]], self._connection.execute(
+                    "SELECT r.ticket,r.reservation,r.worktree,t.unit FROM ticket_berth_releases r "
+                    + "JOIN tickets t ON t.id=r.ticket WHERE t.state='merged' AND (?='' OR r.ticket=?) "
+                    + "ORDER BY r.ticket,r.reservation", (id, id)).fetchall())
             for ticket, reservation, worktree, unit in holders:
                 with self._connection:
                     # Keep assignment from changing the result until Berth answers.
                     _ = self._connection.execute("BEGIN IMMEDIATE")
-                    current = cast(tuple[str, str] | None, self._connection.execute(
-                        "SELECT r.worktree,t.unit FROM ticket_berth_releases r JOIN tickets t ON t.id=r.ticket "
-                        + "WHERE r.reservation=? AND r.ticket=? AND t.state='merged'", (reservation, ticket)).fetchone())
+                    if self._ticket_writer is not None:
+                        pair = cast(list[str] | None, _decision(self._ticket_writer, "claim-current", reservation, ticket))
+                        current = (pair[0], pair[1]) if pair is not None else None
+                    else:
+                        current = cast(tuple[str, str] | None, self._connection.execute(
+                            "SELECT r.worktree,t.unit FROM ticket_berth_releases r JOIN tickets t ON t.id=r.ticket "
+                            + "WHERE r.reservation=? AND r.ticket=? AND t.state='merged'", (reservation, ticket)).fetchone())
                     if current is None:
                         continue
                     try:
