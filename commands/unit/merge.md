@@ -110,7 +110,13 @@ Use existing worker roles; command execution can use `--role test`.
 When no worker is free, retain the order and wait for a worker result or capacity notice.
 The no-worker and launch-failure shell fallbacks do not apply to merge operations.
 
-Store the operation's inputs under `OP="$SESSION_DIR/phases/$ORDER_ID"`.
+Store the operation's inputs under `OP`. This command prints the folder and makes it:
+
+```sh
+OP="$(~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py work-folder \
+  --session-dir "$SESSION_DIR" --phase-id "$ORDER_ID" --kind merge)"
+```
+
 Apply <WritePromptContract/> with <MergeWorkerCommands/> and <MergeWorkerPaths/>.
 Replace the implementation prompt's commit prohibition with the order's exact merge, push, and promotion permissions.
 Treat each order as one recorder phase.

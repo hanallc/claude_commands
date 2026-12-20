@@ -2,8 +2,8 @@
 
 The session root is build_folders.conf roots.session (/session on natedev, ~/session on the Mac).
 A session folder holds the session's TMPDIR, its Claude Code scratchpad (claude-<uid>), its tool
-folders, its scratch folders (scripts/lib/scratch.py) and a unit's run folders in `run`.
-A unit with no run level has its run folder in `unit` and its work folders beside it. The folder name is the staff member's name (`verify`, `builds`);
+folders and its scratch folders (scripts/lib/scratch.py).
+A unit has its run folder in `unit` and its work folders beside it. Older run folders are in `run`. The folder name is the staff member's name (`verify`, `builds`);
 a worker adds its unit (`demo-impl`); a session with no staff row takes its working folder's name.
 A name gets `-2`, `-3` and so on only while a live session holds the plain name (user decision 2,
 2026-11-15).

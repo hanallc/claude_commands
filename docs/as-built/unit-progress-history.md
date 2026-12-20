@@ -28,7 +28,22 @@ per-run JSONL files under:
 ```
 
 The live session cache remains in
-`<run root>/<run-id>/progress_history_state.json`. The run root of a new run is `/session/<name>/run`. Readers also find older runs under `/tmp/claude/unit` and `/tmp/claude/delegate`. Deleting `/tmp`
+`/session/<name>/unit/progress_history_state.json`. Its `run_id` names the history file, and each start has its own id.
+An older run keeps its state in `<run root>/<run-id>/`. The run root is `/session/<name>/run`, `/tmp/claude/unit` or `/tmp/claude/delegate`.
+`work_names` in the state holds the folder name of each phase (`scripts/direct/work_names.py`):
+
+| Work | Folder in `/session/<name>/` |
+| --- | --- |
+| A List item | `L2899` |
+| Second work of the same item | `L2899/reviewer` |
+| A plan phase | `rich-text-phase-8` |
+| A style ticket | `style-2066` |
+| A merge | `merge-415` |
+| Other work | `task-<phase id>` |
+| The claim of an edit with no phase | `unit/edits/adhoc-edit-<hash>` |
+
+`progress_history.py work-folder` saves the name, makes the folder and prints it.
+ Deleting `/tmp`
 does not remove the durable event stream.
 
 The guard refuses old recorder state with a root `phase_last_percent` key.

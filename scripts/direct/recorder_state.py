@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -20,6 +21,8 @@ from scripts.lib.recorder_snapshot import (
 OPEN_PHASES_KEY = "open_phases"
 # The folder name of each phase in a unit that has no run level.
 WORK_NAMES_KEY = "work_names"
+# A unit that has no run level keeps the state of each ended run here, with the run id as its name.
+ENDED_RUNS_DIR = "ended_runs"
 
 
 @dataclass(frozen=True)
@@ -44,9 +47,25 @@ def _names(run: Path) -> RunNames:
     path = run / STATE_FILENAME
     try:
         status = path.stat()
-        return _recorded_names(path, status.st_mtime_ns, status.st_size, status.st_ino)
     except FileNotFoundError:
-        return RunNames(run.name, MappingProxyType({}))
+        ended = _last_ended_run(run)
+        if ended is None:
+            return RunNames(run.name, MappingProxyType({}))
+        path, status = ended
+    return _recorded_names(path, status.st_mtime_ns, status.st_size, status.st_ino)
+
+
+def _last_ended_run(run: Path) -> tuple[Path, os.stat_result] | None:
+    """Find the state that a new start of this unit folder continues from."""
+    states = [(path, path.stat()) for path in (run / ENDED_RUNS_DIR).glob("*.json")]
+    return max(states, key=lambda state: state[1].st_mtime_ns, default=None)
+
+
+def set_ended_run_aside(run: Path) -> None:
+    """Move the state of the last run out of the way. One rename, so a stop leaves a readable state."""
+    folder = run / ENDED_RUNS_DIR
+    folder.mkdir(mode=0o700, exist_ok=True)
+    _ = (run / STATE_FILENAME).rename(folder / f"{run_id(run)}.json")
 
 
 def run_id(run: Path) -> str:
