@@ -1182,12 +1182,36 @@ done
             with self.subTest(attempt=attempt):
                 result = self.run_checkpoint(checkpoint).process
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("alpha: staff parent is receiving; use that production", result.stdout)
+                self.assertIn("alpha: staff parent is receiving, and the unit made no worktree", result.stdout)
                 self.assertEqual((self.git("show-ref"), self.git("status", "--porcelain")), before)
                 self.assertEqual(self.git("show-ref", cwd=self.origin), origin)
                 self.assertEqual(self.doc.read_bytes(), document)
                 self.assertEqual(Path(self.env["STAFF_FILE"]).read_bytes(), record)
                 self.assertEqual(self.events("checkpoint-test"), [])
+
+    def test_a_unit_of_another_repo_merges_from_its_worktree_in_this_repo(self) -> None:
+        """List 5805: a unit whose own worktree is in another repo sends a row from a worktree it made here."""
+        checkpoint = self.checkpoint()
+        receiving_checkout = self.root / "receiving"
+        _ = self.git("init", "-b", "main", str(receiving_checkout), cwd=self.root)
+        _ = shutil.copy(self.unit / ".unit.toml", receiving_checkout / ".unit.toml")
+        _ = self.git("-c", "user.name=Checkpoint Test", "-c", "user.email=checkpoint@example.invalid",
+                     "commit", "--allow-empty", "-m", "receiving start", cwd=receiving_checkout)
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+            parent = recorded_showrunner("receiving", self.root / "receiving-production.md")
+            unit = unit_membership("example", "alpha")
+            moved = staff.move(unit.id, staff.ReportsTo(parent.id))
+            _ = staff.set_worktree(moved.id, staff.PresentWorktree(local_machine(), receiving_checkout),
+                                   expected=moved.worktree)
+        records = self.root / "worktree-records"
+        self.env["WORKTREES_STATE_DIR"] = str(records)
+        made = {"version": 1, "path": str(self.unit), "branch": "alpha-branch", "repo": str(self.checkout),
+                "base": checkpoint, "merge_branch": "production", "owner": "alpha", "made_at": STARTED, "stage": "done"}
+        (records / "made").mkdir(parents=True)
+        _ = (records / "made" / "alpha.json").write_text(json.dumps(made), encoding="utf-8")
+        result = self.run_checkpoint(checkpoint).process
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), checkpoint)
 
 
 @final

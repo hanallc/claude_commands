@@ -765,8 +765,37 @@ def require_merge_test_programs(commands: tuple[tuple[str, ...], ...], checkout:
                           + f"nor an executable file in {checkout}")
 
 
-def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnapshot
-                      ) -> tuple[staff.StaffRow, staff.StaffRow | None, list[staff.StaffRow], Path]:
+class WorkCheckout(NamedTuple):
+    """A worktree that a unit made in the destination repo, when the unit's own worktree is in another repo."""
+    path: Path
+    branch: str
+
+
+def _work_checkout(unit: str, main_checkout: Path, commit: str) -> WorkCheckout | None:
+    """Find the made worktree of the unit in this repo whose branch holds the commit; any one when no commit is given."""
+    for path in sorted(worktree_records.state_folder().glob("*.json")):
+        try:
+            made = worktree_records.read_record(path)
+        except (OSError, ValueError):
+            continue
+        if made.owner != unit or made.stage is not worktree_records.MakeStage.DONE:
+            continue
+        checkout = Path(made.path)
+        if not worktree_records.registered_checkout(checkout, main_checkout, made.branch):
+            continue
+        if commit and git(main_checkout, "merge-base", "--is-ancestor", commit, f"refs/heads/{made.branch}").returncode:
+            continue
+        return WorkCheckout(checkout, made.branch)
+    return None
+
+
+def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnapshot, commit: str = ""
+                      ) -> tuple[staff.StaffRow, staff.StaffRow | None, list[staff.StaffRow], Path, WorkCheckout | None]:
+    """Find the unit of a row and the staff parent whose production records it.
+
+    A unit of another production whose own worktree is in another repo can send a row from a worktree that it made
+    in this repo. The row then merges as a row of this production (List 5805).
+    """
     name = unit_names.name(name)
     rows = record.children(production.owner.id, "unit")
     selected = next((row for row in rows if row.name == name), None)
@@ -776,14 +805,21 @@ def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnap
     except worktree_records.Refused as error:
         raise Refusal(str(error)) from error
     parent = None
+    work = None
     if selected.parent != staff.ReportsTo(production.owner.id):
         parent = record.parent_of(selected)
-        if parent is None or base_kind(parent.kind) != "showrunner" or not worktree_in_repo(selected, main_checkout):
+        if parent is None or base_kind(parent.kind) != "showrunner":
             raise Refusal(f"unit {name}: staff parent is {parent.name if parent else 'unavailable'}; use that production")
-        rows.extend(record.children(parent.id, "unit"))
+        if worktree_in_repo(selected, main_checkout):
+            rows.extend(record.children(parent.id, "unit"))
+        elif (work := _work_checkout(name, main_checkout, commit)) is not None:
+            parent = None
+        else:
+            raise Refusal(f"unit {name}: staff parent is {parent.name}, and the unit made no worktree in {main_checkout}"
+                          + (f" whose branch holds {commit[:10]}" if commit else "") + "; use that production")
     if isinstance(selected.worktree, staff.RemovedWorktree):
         raise Refusal(f"unit {name} is not a staff unit of this production")
-    return selected, parent, rows, main_checkout
+    return selected, parent, rows, main_checkout, work
 
 
 def check_queued_checkpoint(unit: str, destination: str, branch: str, line: str) -> MergeRequest:
@@ -856,12 +892,14 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
     record = staff.snapshot()
     production = read_production(cast(str, args.production), record)
     name = cast(str, args.unit)
-    selected, parent, rows, main_checkout = _checkpoint_staff(production, name, record)
+    selected, parent, rows, main_checkout, work = _checkpoint_staff(production, name, record, cast(str, args.hash))
     parent_production = read_production(parent) if parent is not None else StaffParentIsDestination()
     resolver = session_staff.RowResolver(record)
     unit = unit_from_row(selected, resolver)
     if isinstance(unit, UnitUnavailable):
         raise Refusal(f"unit {name}: {unit.reason}")
+    if work is not None:
+        unit = unit._replace(worktree=work.path, branch=work.branch)
     units = (unit, *(unit_from_row(row, resolver) for row in rows
                      if row.id != selected.id and worktree_in_repo(row, main_checkout)))
     policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))))
