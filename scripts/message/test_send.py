@@ -1978,6 +1978,63 @@ class SendTests(SendFixture):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.log()[-1]["via"], "postmaster")
 
+    def test_successful_relay_never_searches_transcripts(self) -> None:
+        self.session("recipient", "Recipient")
+        self.outcome = send.Result("sent", "accepted")
+        with mock.patch.object(sessions, "transcript_locations") as lookup:
+            result = self.send("--to", "session:recipient", "--from", "writer", "--text", "Report.")
+        self.assertEqual(result.outcome, "sent")
+        lookup.assert_not_called()
+
+    def test_one_user_entry_confirms_only_one_identical_submission(self) -> None:
+        self.session("recipient", "Recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+        options = local_options(["--to", "session:recipient", "--from", "writer", "--text", "Report."])
+        with mock.patch.object(review_hold, "request_kept_delivery"):
+            for _ in range(2):
+                self.fresh_repeat_history()
+                self.assertEqual(send.send(options).outcome, "kept")
+        first, second = self.relayed
+        self.assertNotEqual(first.delivery_id, second.delivery_id)
+        transcript = self.root / "recipient.jsonl"
+        at = datetime.now(timezone.utc)
+        _ = transcript.write_text(relay_transcript(send.agent_text(first, via_relay=True), at + timedelta(seconds=1)))
+        rows = send.read_queue(send.queue_for("session:recipient"))
+        with mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
+            self.assertEqual([send.relay_transcript_received(row["initial_receipt"]) for row in rows], [True, False])
+
+    def test_body_receipt_skips_archives_and_stops_at_send_time(self) -> None:
+        at = datetime.now(timezone.utc)
+        message = send.Message("recipient", "writer", "", "Report.", None, delivery_id="unique")
+        receipt = send.relay_body_receipt(message, "recipient", at.isoformat())
+        transcript = self.root / "recipient.jsonl"
+        body = send.agent_text(message, via_relay=True)
+        _ = transcript.write_text(relay_transcript(body, at + timedelta(seconds=2)) + relay_transcript("older", at))
+        archive = transcript.with_suffix(".jsonl.zst")
+        _ = archive.write_bytes(b"archive")
+        with (mock.patch.object(sessions, "transcript_locations", return_value=[archive, transcript]),
+              mock.patch.object(send.transcripts, "open_transcript", side_effect=AssertionError("archive decode"))):
+            self.assertFalse(send.relay_transcript_received(receipt))
+
+    def test_busy_notice_lock_keeps_the_message_until_notice_acceptance(self) -> None:
+        self.session("recipient", "Recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+        identity = staff.StaffId("session:recipient")
+        options = local_options(["--to", identity, "--from", "session:writer", "--text", "Report."])
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(send, "relay_transcript_received", return_value=False),
+              mock.patch.object(send, "send_delay_notice", side_effect=[review_hold.DirectorReleaseLockBusy(), None]) as notice):
+            self.assertEqual(send.send(options).outcome, "kept")
+            self.outcome = send.Result("sent", "accepted")
+            self.assertEqual(send.deliver_kept(identity), 3)
+            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(send.deliver_kept(identity), 0)
+            self.assertEqual(send.deliver_kept(identity), 0)
+        self.assertEqual(notice.call_count, 2)
+        self.assertEqual(notice.call_args_list[0], notice.call_args_list[1])
+        self.assertEqual(len(self.relayed), 2)
+        self.assertEqual(self.log()[-1]["outcome"], "sent")
+
     def test_move_timeout_accepts_a_late_transcript_without_another_copy(self) -> None:
         self.session("recipient", "Recipient")
         transcript = self.root / "resume.jsonl"
@@ -2203,6 +2260,15 @@ class SendTests(SendFixture):
                 receipt = self.root / "postmaster" / "results" / claims[0].name
                 self.assertEqual(send.as_dict(send.loads(receipt.read_text()))["outcome"], "abandoned" if abandoned else "delivered")
                 attempt, saved = self.log()[-2:]
+                identity = staff.StaffId(send.POSTMASTER_CHECK + claims[0].stem)
+                send.release_kept(identity, {})
+                send.release_kept(identity, {})
+                if abandoned:
+                    self.assertEqual(self.log()[-1], saved)
+                else:
+                    self.assertEqual(self.log()[-2], saved)
+                    self.assertEqual(self.log()[-1]["outcome"], "sent")
+                    self.assertIn("confirmed", str(self.log()[-1]["detail"]))
                 self.assertEqual((attempt["via"], attempt["postmaster"]), ("postmaster", "claimed-no-result"))
                 self.assertEqual((saved["kept_event"], saved["outcome"]), ("reader", "kept"))
 
@@ -2513,6 +2579,11 @@ class SendTests(SendFixture):
                 clock.elapsed += postmaster.wait_seconds()
                 clock.after_sleep()
                 self.postmaster_heartbeat(clock)
+                watch, = (self.root / "postmaster/outbox").glob("*.watch")
+                send.release_kept(staff.StaffId(send.POSTMASTER_CHECK + watch.stem), {})
+                if outcome == "delivered":
+                    self.assertEqual(self.log()[-1]["outcome"], "sent")
+                    self.assertEqual(self.log()[-1]["key"], key)
                 self.postmaster_mod(clock, texts)
                 result = send.send(options)
                 self.assertEqual(result.outcome, "skipped" if outcome == "delivered" else "sent")
