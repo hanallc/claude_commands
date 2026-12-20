@@ -3856,9 +3856,11 @@ STEPS
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='800px';
   await nextFrame(2);
-  const pageFetch=window.fetch;
+  const pageFetch=window.fetch,originalRow=row(2);
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
+   // Hold the reply until the table removes the original row.
+   await until(()=>!originalRow.isConnected,'the original row to leave');
    shown='fresh';
    return Response.json({answer:'saved',words_saved:true,version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',REPLY});
   };
