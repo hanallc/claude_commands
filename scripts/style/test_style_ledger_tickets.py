@@ -1124,44 +1124,48 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_recheck(self) -> None:
-        ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
+        ledger, _, _, ids, checkpoint = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())
         with closing(sqlite3.connect(ledger.database)) as db, db:
             _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
 
+        outer = "fn label(checkout_info: usize) {"
+        site = "    map(|g| g + 1)"
+        for path in self.sources[:2]:
+            self.write(path, f"{outer}\n{site}\n}}\n")
+        blocked = self.commit("Keep an outer parameter in scope")
+        self.write(PARENT_FILE, "pub enum Outcome { Old }\n")
+        absent = self.commit("Keep the old variant")
+
         def exercise(copy: style_ledger.Ledger) -> None:
-            block = style_ledger.OuterBindingBlocked("conflict", "new", 2, "let new = 1;")
+            block = style_ledger.OuterBindingBlocked("rename blocked by outer binding 'checkout_info' at line 1",
+                                                    "checkout_info", 1, outer)
             copy.record_rename_block(ids[0], block)
             copy.record_gate_rename_refusals("1", [(ids[0], "first"), (ids[1], "second")])
             copy.record_gate_rename_refusals("1", [(ids[1], "changed")])
             with closing(sqlite3.connect(copy.database)) as db:
                 self.assertEqual(db.execute("SELECT * FROM rename_gate_refusals").fetchall(), [("1", ids[1], "changed")])
-            allowed = style_ledger.BuildAdmissionAllowed()
             unchecked = approved_renames.NoAppliedCheck("rename")
             missing = approved_renames.RenameNotApplied(PARENT_FILE)
             for cause in (unchecked, block, missing):
-                evidence = style_ledger.BuiltEntryEvidence(cause, allowed)
-                outcome: object
-                raw: dict[str, object]
-                if cause == unchecked:
-                    outcome = "unchecked"
-                    raw = {"status": "no_applied_check", "kind": "rename"}
-                elif cause == block:
-                    outcome = {"blocked": {"kind": "blocked", "reason": "conflict", "name": "new", "line": 2, "text": "let new = 1;"}}
-                    raw = {"status": "blocked", "reason": "conflict", "name": "new", "line": 2, "text": "let new = 1;"}
-                else:
-                    outcome = "not_applied"
-                    raw = {"status": "not_applied", "path": PARENT_FILE}
-                results = [{"identity": identity, "outcome": outcome} for identity in sorted(ids)]
-                reply = {"revision": {"revision": copy.revision()}, "effect": {"recheck": results},
-                         "failures": [{"identity": identity, "cause": raw} for identity in sorted(ids)]}
-                with (mock.patch.object(copy, "_built_check", return_value=evidence),
-                      mock.patch.object(copy, "_ticket_read", return_value=reply)):
-                    failures = copy.recheck_merged_findings()
-                    self.assertEqual([failure.cause for failure in failures], [cause] * 2)
+                with closing(sqlite3.connect(copy.database)) as db, db:
+                    target = self.initial_tip if cause == unchecked else blocked if cause == block else absent
+                    _ = db.execute("UPDATE tickets SET checkpoint=?,base=? WHERE id='1'", (target, target))
+                    if cause == block:
+                        _ = db.execute("UPDATE held_findings SET ticket='1',line=2,text=?,before='g',after='checkout_info'", (site,))
+                    elif cause == missing:
+                        _ = db.execute("UPDATE held_findings SET path=?,ticket='outside',before='Outcome::Old',after='Outcome::New'",
+                                       (PARENT_FILE,))
+                failures = copy.recheck_merged_findings()
+                self.assertEqual([failure.cause for failure in failures], [cause] * 2)
                 if cause == block:
                     with closing(sqlite3.connect(copy.database)) as db, db:
                         _ = db.execute("UPDATE held_findings SET build_ticket='1'")
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE tickets SET checkpoint=?,base=? WHERE id='1'", (checkpoint, self.initial_tip))
+                for item in ledger.named_held(ids):
+                    _ = db.execute("UPDATE held_findings SET path=?,line=?,text=? WHERE finding_id=?",
+                                   (item.path, item.line, item.text, item.finding_id))
             self.assertEqual(copy.recheck_merged_findings(), ())
 
         self.compare_ticket_writers(ledger, ("build-change",) * 6, exercise)

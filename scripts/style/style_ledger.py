@@ -4918,13 +4918,11 @@ class Ledger:
                                      "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
                                     text=True, capture_output=True, check=False)
             if result.returncode:
-                message = result.stderr.strip()
-                if operation in ("share_checkpoint", "binding_renames", "bulk_release", "ticket_refuse", "recheck_merged", "build", "candidates"):
-                    message = message.removeprefix("cargo-style: ")
-                if message in ("ledger changed during build checks", "ledger changed during bulk release"):
-                    raise ChangedBeforeLock(message)
-                raise LedgerError(message or f"ticket {action} exited {result.returncode}")
-            return style_reader.json_object(cast(object, json.loads(result.stdout)))
+                raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
+            reply = json_object(cast(object, json.loads(result.stdout)))
+            if reply.get("status") == "changed":
+                raise ChangedBeforeLock(text(reply["message"]))
+            return reply
         except (OSError, style_reader.ReaderError, json.JSONDecodeError) as error:
             raise LedgerError(str(error)) from error
 
