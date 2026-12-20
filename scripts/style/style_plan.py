@@ -1283,14 +1283,11 @@ def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> 
     from scripts.lib import unit_runs
 
     record = run / unit_runs.STATE_FILE
-    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
     state = cast(dict[str, object], json.loads(record.read_text())) if record.is_file() else {}
     passes = cast(dict[str, dict[str, object]], state.get("pass", {}))
     slot = f"style-ticket-{ticket_id}"
     active = passes.get(slot, {})
     if active.get("status") != "active":
-        if rust and _ticket_work("widen", status="inactive").get("next") != "done":
-            raise style_ledger.CheckCouldNotRun("ticket-work widen: expected no changes for inactive dispatch")
         return
     phase = cast(dict[str, str], active["phase"])
     directory = phase_reservation.phase_directory(run, phase["id"])
@@ -1300,7 +1297,7 @@ def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> 
                            key=lambda path: int(path.name.split("_")[1]), reverse=True)
         paths_file = directory / "ticket-paths.txt"
         files = directory / phase_reservation.FILES_FILE
-        if rust:
+        if style_config.ticket_source() is style_config.ReaderSource.RUST:
             _rust_widen(ticket_id, widened, manifests, files, paths_file)
             return
         for manifest_path in manifests:

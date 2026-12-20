@@ -130,7 +130,9 @@ class TicketWorkTests(StylePlanFixture):
                 run = self.root / source.value
                 phase = run / "phases" / "17"
                 phase.mkdir(parents=True)
-                style_plan.widen_live_dispatch(run, ticket, (destination,))
+                with mock.patch.object(style_plan, "_ticket_work") as planner:
+                    style_plan.widen_live_dispatch(run, ticket, (destination,))
+                    planner.assert_not_called()
                 self.assertFalse(list(phase.iterdir()))
                 state = {"pass": {worker: {"status": "active", "phase": {"id": "17"}}}}
                 _ = (run / "progress_history_state.json").write_text(json.dumps(state))
