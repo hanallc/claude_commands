@@ -7774,15 +7774,19 @@ class Ledger:
                 result[path] = len(_git_bytes(self.repo, "show", f"{commit}:{path}").stdout.decode().splitlines())
         return result
 
-    def _cell_finding_states(self, rule: str, path: str, commit: str) -> tuple[tuple[str, HeldStateName], ...]:
+    def _cell_finding_states(self, rule: str, path: str, commit: str, *, live: bool = False) -> tuple[tuple[str, HeldStateName], ...]:
         """Map each finding to its rule cell without loading unrelated finding evidence."""
         definition = self._component_rule(rule)
         tip = self._tip(commit)
+        if self._ticket_writer is not None:
+            crates = tip.crate_dirs if definition.tier == "D" and definition.input_scope == "manifest" else None
+            selected = cast(list[tuple[str, HeldStateName]], _decision(self._ticket_writer, "finding-cell", rule, path, crates, live))
+            return tuple((identity, state) for identity, state in selected)
         rows = cast(list[tuple[str, str, HeldStateName]], self._connection.execute(
             "SELECT finding_id,path,state FROM held_findings WHERE rule=? ORDER BY created_at,finding_id", (rule,),
         ).fetchall())
         return tuple((finding_id, state) for finding_id, site, state in rows
-                     if _finding_cell(definition, site, tip) == path)
+                     if _finding_cell(definition, site, tip) == path and (not live or state in ("unfiled", "filed")))
 
     def _cell_findings(self, rule: str, path: str, commit: str) -> tuple[HeldFinding, ...]:
         """Every finding whose site maps to this rule's cell at the commit, in any state."""
@@ -7790,8 +7794,7 @@ class Ledger:
 
     def _open_cell_finding_ids(self, rule: str, path: str, commit: str) -> tuple[str, ...]:
         """Use the held-verdict rule to select live findings for a cell."""
-        return tuple(finding_id for finding_id, state in self._cell_finding_states(rule, path, commit)
-                     if state in ("unfiled", "filed"))
+        return tuple(finding_id for finding_id, state in self._cell_finding_states(rule, path, commit, live=True))
 
     def _same_input_open_findings(self, rule: str, path: str, tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
         """Prove that a live finding and a clean judgment read the same rule and cell inputs."""
@@ -7823,11 +7826,16 @@ class Ledger:
         return tuple(contradictions)
 
     def proposal_findings(self, proposal: Path) -> tuple[HeldFinding, ...]:
+        if self._ticket_writer is not None:
+            selected = cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-proposal", str(proposal)))
+            return tuple(self._held_from(row) for row in selected)
         rows = self._held_rows("WHERE h.proposal=?", (str(proposal),))
         return tuple(self._held_from(row) for row in rows)
 
     def proposal_paths(self) -> tuple[Path, ...]:
         """Every issue that holds a finding, in any state."""
+        if self._ticket_writer is not None:
+            return tuple(Path(path) for path in cast(list[str], _decision(self._ticket_writer, "finding-paths")))
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT DISTINCT proposal FROM held_findings WHERE proposal<>'' ORDER BY proposal",
         ).fetchall())
@@ -7835,6 +7843,8 @@ class Ledger:
 
     def open_build_finding_ids(self) -> frozenset[str]:
         """Filed findings that a ticket which is not final holds."""
+        if self._ticket_writer is not None:
+            return frozenset(cast(list[str], _decision(self._ticket_writer, "finding-builds")))
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
             + "WHERE h.state='filed' AND t.state NOT IN ('merged','dropped')",
@@ -7856,19 +7866,23 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
-            moved = self.moved_findings(source)
+            moved = self.moved_findings(source) if self._ticket_writer is None else {}
             for finding_id, decision in sorted(decisions.items()):
-                if finding_id in moved:
-                    if moved[finding_id] != decision:
-                        raise LedgerError(f"{finding_id}: moved from {source} to {moved[finding_id]}, not {decision}")
-                    continue
-                finding = self._held(finding_id)
-                if not isinstance(finding.state, Filed) or finding.state.proposal != source:
-                    raise LedgerError(f"{finding_id}: finding is not filed to {source}")
-                if isinstance(finding.build_ticket, BuildTicket):
-                    ticket = self._ticket(finding.build_ticket.ticket)
-                    if ticket["state"] not in FINAL_TICKET_STATES:
-                        raise LedgerError(f"{finding_id}: live build ticket {ticket['id']}")
+                if self._ticket_writer is not None:
+                    if not _decision(self._ticket_writer, "finding-move", finding_id, str(source), str(decision)):
+                        continue
+                else:
+                    if finding_id in moved:
+                        if moved[finding_id] != decision:
+                            raise LedgerError(f"{finding_id}: moved from {source} to {moved[finding_id]}, not {decision}")
+                        continue
+                    finding = self._held(finding_id)
+                    if not isinstance(finding.state, Filed) or finding.state.proposal != source:
+                        raise LedgerError(f"{finding_id}: finding is not filed to {source}")
+                    if isinstance(finding.build_ticket, BuildTicket):
+                        ticket = self._ticket(finding.build_ticket.ticket)
+                        if ticket["state"] not in FINAL_TICKET_STATES:
+                            raise LedgerError(f"{finding_id}: live build ticket {ticket['id']}")
                 if self._ticket_source is style_config.ReaderSource.RUST:
                     self._apply_rust_ticket("move-issue", {
                         "revision": self.revision(), "recorded_at": now, "identity": finding_id,
@@ -7890,16 +7904,23 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
             for duplicate in sorted(duplicates, key=lambda item: item.finding_id):
-                finding = self._held(duplicate.finding_id)
-                if finding.state == Withdrawn(duplicate.decision, DuplicateOf(duplicate.qualified)):
-                    continue
-                if not isinstance(finding.state, (Filed, Built)):
-                    raise LedgerError(f"{duplicate.finding_id}: cannot withdraw a {held_state_name(finding.state)} finding as a duplicate")
-                if isinstance(finding.build_ticket, BuildTicket):
-                    ticket = self._ticket(finding.build_ticket.ticket)
-                    if ticket["state"] not in FINAL_TICKET_STATES:
-                        raise LedgerError(f"{duplicate.finding_id}: build ticket {ticket['id']} still holds the finding")
-                source = finding.state.proposal
+                if self._ticket_writer is not None:
+                    selected = _decision(self._ticket_writer, "finding-duplicate", duplicate.finding_id,
+                                         str(duplicate.decision), duplicate.qualified)
+                    if selected is None:
+                        continue
+                    source = Path(style_reader.json_text(selected))
+                else:
+                    finding = self._held(duplicate.finding_id)
+                    if finding.state == Withdrawn(duplicate.decision, DuplicateOf(duplicate.qualified)):
+                        continue
+                    if not isinstance(finding.state, (Filed, Built)):
+                        raise LedgerError(f"{duplicate.finding_id}: cannot withdraw a {held_state_name(finding.state)} finding as a duplicate")
+                    if isinstance(finding.build_ticket, BuildTicket):
+                        ticket = self._ticket(finding.build_ticket.ticket)
+                        if ticket["state"] not in FINAL_TICKET_STATES:
+                            raise LedgerError(f"{duplicate.finding_id}: build ticket {ticket['id']} still holds the finding")
+                    source = finding.state.proposal
                 if self._ticket_source is style_config.ReaderSource.RUST:
                     self._apply_rust_ticket("duplicate", {
                         "revision": self.revision(), "recorded_at": now, "identity": duplicate.finding_id,
@@ -8233,20 +8254,28 @@ class Ledger:
     def file_held(self, finding_id: str, proposal: Path) -> None:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            finding = self._held(finding_id)
-            if isinstance(finding.state, Withdrawn) and isinstance(finding.state.by, DuplicateOf):
-                retained = self._held(finding.state.by.finding_id)
-                if retained.text.startswith("Move the whole file "):
-                    finding = retained
-                    finding_id = finding.finding_id
+            if self._ticket_writer is not None:
+                finding_id = style_reader.json_text(_decision(self._ticket_writer, "finding-retained", finding_id))
+                finding = self._held(finding_id)
+            else:
+                finding = self._held(finding_id)
+                if isinstance(finding.state, Withdrawn) and isinstance(finding.state.by, DuplicateOf):
+                    retained = self._held(finding.state.by.finding_id)
+                    if retained.text.startswith("Move the whole file "):
+                        finding = retained
+                        finding_id = finding.finding_id
             folded = self._fold_test_file_findings(finding)
             if folded:
                 finding_id = folded[0].finding_id
                 finding = self._held(finding_id)
-            if isinstance(finding.state, Filed) and finding.state.proposal == proposal:
-                return
-            if not isinstance(finding.state, Unfiled):
-                raise LedgerError(f"{finding_id}: cannot file finding in state {held_state_name(finding.state)}")
+            if self._ticket_writer is not None:
+                if not _decision(self._ticket_writer, "finding-file", finding_id, str(proposal)):
+                    return
+            else:
+                if isinstance(finding.state, Filed) and finding.state.proposal == proposal:
+                    return
+                if not isinstance(finding.state, Unfiled):
+                    raise LedgerError(f"{finding_id}: cannot file finding in state {held_state_name(finding.state)}")
             if self._ticket_source is style_config.ReaderSource.RUST:
                 self._apply_rust_ticket("file-held", {
                     "identity": finding_id, "proposal": str(proposal), "recorded_at": _now(), "revision": self.revision(),

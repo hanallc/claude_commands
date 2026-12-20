@@ -1020,6 +1020,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("move-issue", "duplicate"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_proposal_filters_and_move_refusals(self) -> None:
+        _, source, ids = self.decision_findings()
+        ledger = self.ledger()
+        target = self.root / "new.md"
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self.assertEqual(copy.proposal_paths(), (source,))
+            self.assertEqual({item.finding_id for item in copy.proposal_findings(source)}, set(ids))
+            self.assertFalse(copy.open_build_finding_ids())
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot file finding in state filed"):
+                copy.file_held(ids[0], target)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "finding is not filed"):
+                copy.move_issue_findings(target, {ids[0]: source})
+            self._check_writer_rollback(copy, "UPDATE ON held_findings",
+                                        lambda: copy.move_issue_findings(source, {ids[0]: target}))
+            for _ in range(2):
+                copy.move_issue_findings(source, {ids[0]: target})
+            with self.assertRaisesRegex(style_ledger.LedgerError, "moved from"):
+                copy.move_issue_findings(source, {ids[0]: source})
+            self.assertEqual(copy.proposal_findings(target)[0].finding_id, ids[0])
+
+        self.compare_ticket_writers(ledger, ("move-issue",) * 2, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_recheck(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())
