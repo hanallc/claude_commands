@@ -1469,8 +1469,15 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                               list(self.sources[:2]), [rule], batch_owner=owner)
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot record start commit in state queued"):
+                _ = copy.ticket_base("1")
+            copy.ticket_drop_batch("999", owner)
+            with self.assertRaisesRegex(style_ledger.TicketBatchMismatch, "ledger records batch intent"):
+                copy.ticket_drop_batch("1", style_ledger.BatchOwner("other"))
             copy.ticket_assign("1", "main")
             copy.ticket_assign("1", "main")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "assigned to branch refs/heads/main"):
+                copy.ticket_assign("1", "other")
             self.assertEqual(copy.ticket_base("1"), self.initial_tip)
             copy.ticket_drop("1")
             copy.ticket_drop_batch("2", owner)

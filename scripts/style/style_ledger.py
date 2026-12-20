@@ -6021,28 +6021,37 @@ class Ledger:
     def _ticket_arrived(self, ticket: TicketRecord, target: TicketState, commit: str = "", branch: str = "",
                         reservation: tuple[str, str] = ("", "")) -> bool:
         """Check state, repeats and predecessor order from ledger rows, before any Git proof."""
-        state = ticket["state"]
-        if state == target:
-            if target == "assigned" and ticket["branch"] != branch:
-                raise LedgerError(f"{ticket['id']}: assigned to branch {ticket['branch']}")
-            if target == "checkpointed" and reservation[0]:
-                held = self._ticket_reservation(ticket["id"])
-                if held[0] and held != reservation:
-                    raise LedgerError(f"{ticket['id']}: checkpointed holding the reservation of phase {held[1]} in {held[0]}")
-                # A repeat stores the reservation an earlier checkpoint did not name.
-                return ticket["checkpoint"] == commit and held == reservation
-            if target == "checkpointed":
-                return ticket["checkpoint"] == commit
-            return True
-        predecessor = {"assigned": "queued", "checkpointed": "assigned", "merged": "checkpointed"}
-        if (target == "dropped" and state in ("merged", "dropped")) or (target != "dropped" and predecessor.get(target) != state):
-            raise LedgerError(f"{ticket['id']}: cannot become {target} from {state}")
+        if self._ticket_writer is not None:
+            result = _decision(self._ticket_writer, "pipeline-state", ticket["id"], target, commit, branch, reservation)
+            if ticket["state"] == target or result:
+                return bool(result)
+        else:
+            state = ticket["state"]
+            if state == target:
+                if target == "assigned" and ticket["branch"] != branch:
+                    raise LedgerError(f"{ticket['id']}: assigned to branch {ticket['branch']}")
+                if target == "checkpointed" and reservation[0]:
+                    held = self._ticket_reservation(ticket["id"])
+                    if held[0] and held != reservation:
+                        raise LedgerError(f"{ticket['id']}: checkpointed holding the reservation of phase {held[1]} in {held[0]}")
+                    # A repeat stores the reservation an earlier checkpoint did not name.
+                    return ticket["checkpoint"] == commit and held == reservation
+                if target == "checkpointed":
+                    return ticket["checkpoint"] == commit
+                return True
+            predecessor = {"assigned": "queued", "checkpointed": "assigned", "merged": "checkpointed"}
+            if (target == "dropped" and state in ("merged", "dropped")) or (target != "dropped" and predecessor.get(target) != state):
+                raise LedgerError(f"{ticket['id']}: cannot become {target} from {state}")
         if target == "assigned":
             active = self._assignment_predecessors(ticket)
             assigned = tuple(peer for peer in active if peer["state"] == "assigned")
             waiting = sum(peer["state"] == "checkpointed" for peer in active)
             # Zero assigned tickets fit every positive limit from the configuration contract.
-            if waiting >= 2 or (assigned and len(assigned) >= self._ticket_capacity(ticket["unit"])):
+            if self._ticket_writer is not None:
+                limit = self._ticket_capacity(ticket["unit"]) if assigned and waiting < 2 else 1
+                _ = _decision(self._ticket_writer, "pipeline-capacity", ticket["id"], ticket["unit"],
+                              [peer["id"] for peer in active], limit)
+            elif waiting >= 2 or (assigned and len(assigned) >= self._ticket_capacity(ticket["unit"])):
                 held = assigned[0] if assigned else active[0]
                 raise LedgerError(f"{ticket['id']}: unit {ticket['unit']} already has {held['id']} in state {held['state']}")
         if target == "merged":
@@ -6477,19 +6486,29 @@ class Ledger:
     def ticket_base(self, id: str) -> str:
         """Remember the assigned branch's start before publishing its first phase."""
         ticket = self._ticket(id)
-        if ticket["base"]:
-            return ticket["base"]
-        if ticket["state"] != "assigned":
-            raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
-        # Resolve the branch before the write lock; an assigned ticket keeps its branch.
-        base = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
-        with self._write_transaction(immediate=True):
-            ticket = self._ticket(id)
+        if self._ticket_writer is not None:
+            stored = cast(str, _decision(self._ticket_writer, "pipeline-base", id, False))
+            if stored:
+                return stored
+        else:
             if ticket["base"]:
                 return ticket["base"]
             if ticket["state"] != "assigned":
                 raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
-            self._check_publication_mutation(id)
+        # Resolve the branch before the write lock; an assigned ticket keeps its branch.
+        base = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
+        with self._write_transaction(immediate=True):
+            ticket = self._ticket(id)
+            if self._ticket_writer is not None:
+                stored = cast(str, _decision(self._ticket_writer, "pipeline-base", id, True))
+                if stored:
+                    return stored
+            else:
+                if ticket["base"]:
+                    return ticket["base"]
+                if ticket["state"] != "assigned":
+                    raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
+                self._check_publication_mutation(id)
             if self._ticket_source is style_config.ReaderSource.RUST:
                 reply = self._write_rust_ticket("base", {
                     "id": id, "branch": ticket["branch"], "base": base, "recorded_at": _now(),
@@ -7332,14 +7351,24 @@ class Ledger:
     @_ticket_operation("recover")
     def ticket_drop_batch(self, id: str, owner: BatchOwner) -> None:
         """Release only this intent's claim, rechecking ownership under the transition write lock."""
-        exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
-        if not exists:
-            return
-        actual = self.ticket_batch_owner(id)
-        if actual != owner:
-            raise TicketBatchMismatch(id, actual)
-        if self._ticket(id)["state"] == "merged":
-            return
+        if self._ticket_writer is not None:
+            record = cast(tuple[str, str | None] | None, _decision(self._ticket_writer, "pipeline-batch", id))
+            if record is None:
+                return
+            state, batch = record
+            if batch != owner.batch:
+                raise TicketBatchMismatch(id, BatchOwner(batch) if batch else UNBATCHED_TICKET)
+            if state == "merged":
+                return
+        else:
+            exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
+            if not exists:
+                return
+            actual = self.ticket_batch_owner(id)
+            if actual != owner:
+                raise TicketBatchMismatch(id, actual)
+            if self._ticket(id)["state"] == "merged":
+                return
         _ = self._ticket_transition(id, "dropped", required_owner=owner)
 
     def open_tickets(self, *, include_queued: bool = False) -> tuple[TicketRecord, ...]:
