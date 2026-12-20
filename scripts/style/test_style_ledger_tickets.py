@@ -762,6 +762,36 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[:11], replies[11:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_removed_git_refusals(self) -> None:
+        self.write("README.md", "Before the ticket")
+        _ = self.commit("Start after the initial tip")
+        seed, rule, base = self.removed_ticket()
+        path = self.sources[1]
+        _ = self.git("checkout", "-q", "-b", "outside")
+        (self.repo / path).unlink()
+        _ = self.commit("Delete outside the ticket")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "--no-ff", "-q", "outside", "-m", "Merge the deletion")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            replies.append([])
+            before = self.ledger_contents(copy)
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for commit, reason in ((self.initial_tip, "not under"), (base, "still in the tree"),
+                                       ("HEAD", "not a commit of 1's own")):
+                    result = self.cli("record", "--rule", rule, "--ticket", "1", "--path", path,
+                                      "--commit", commit, "--verdict", "removed", "--worker", "judge", success=False)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(reason, result.stderr)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            self.assertEqual(self.ledger_contents(copy), before)
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_record(self) -> None:
         ledger, rule, _ = self.removed_ticket()
         kept, removed = self.sources[:2]
@@ -1546,6 +1576,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             for _ in range(2):
                 _ = command(*waive, "1")
             _ = command("held", "list", "--json")
+            document = self.rule_dir / "read.md"
+            original = document.read_text()
+            try:
+                _ = document.write_text(original + "Additional rule requirement\n")
+                for verdict in ("waived", "removed"):
+                    _ = command(*record, "--verdict", verdict, refusal="rule body changed")
+            finally:
+                _ = document.write_text(original)
 
         self.compare_ticket_writers(seed, ("hold", "hold", "generation", "record", "file-held",
                                            "generation", "record", "waive-held"), exercise)
