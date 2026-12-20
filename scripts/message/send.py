@@ -158,7 +158,7 @@ from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from stat import S_ISREG
-from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
+from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypeGuard, TypedDict, cast, get_args, overload
 
 from scripts.accounts import claude_login
 from scripts.alerts import registry, switch
@@ -177,6 +177,7 @@ from scripts.notify import decision_priority
 from scripts.notify.push_catalog import NEEDS_GO_ASK, NEEDS_GO_TEXT
 from scripts.message import review_hold, send_budget
 from scripts.message.review_hold import (
+    log_release_wait as log_release_wait, machine as machine, now as now, report_release_error as report_release_error,
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
 )
 from scripts.message.send_result import (
@@ -1572,14 +1573,6 @@ class Options(NamedTuple):
 # ---------------------------------------------------------------------------
 
 
-def now() -> datetime:
-    return datetime.now(timezone.utc).replace(microsecond=0)
-
-
-def machine() -> str:
-    return socket.gethostname().split(".")[0]
-
-
 def file_name(name: str) -> str:
     return "".join(char if char.isalnum() or char in "._- " else "_" for char in name) or "_"
 
@@ -1802,6 +1795,10 @@ def _queued_not_newer(entry: QueuedMessage, order: QueueOrder | LegacyQueueOrder
     return isinstance(order, LegacyQueueOrder) or "send_order" not in entry or entry["send_order"] <= order.value
 
 
+def _has_message_key(entry: QueuedMessage) -> TypeGuard[KeyedMessage]:
+    return entry["key"] is not None
+
+
 def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
     if message.key is None:
         entry: QueuedMessage = {
@@ -1952,6 +1949,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 suffix = ":recovery:" if window_states is None else ":"
                 notice_key = message.key + suffix + entry["kept_id"]
                 message = replace(message, key=notice_key)
+                assert _has_message_key(entry)
                 entry["key"] = notice_key
             elif _once_accepted_locked(message.key):
                 return
@@ -9562,9 +9560,9 @@ def save_broadcast_failure(targets: str, sender: str, body: str, receipt: str, *
                            reason: str = LOCAL_BROADCAST) -> None:
     """Keep the first deadline when concurrent sends add recipients."""
     if receipt.startswith("peer-report:broadcast:"):
-        from scripts.production import broadcast
+        from scripts.message import broadcast_notices
         _, identifier, digest = receipt.removeprefix("peer-report:").split(":")
-        _ = broadcast.save_peer_notices(identifier, [f"{broadcast.PEER_NOTICE}{digest} {targets}"])
+        _ = broadcast_notices.save_peer_notices(identifier, [f"{broadcast_notices.PEER_NOTICE}{digest} {targets}"])
         return
     address = staff_queue_key(PENDING_READER)
     path = queue_path(address)
@@ -9625,7 +9623,7 @@ def finish_broadcast_notice(targets: str, sender: str, body: str, receipt: str, 
 
 def recover_broadcast_notice(entry: QueuedMessage) -> Result:
     from scripts.message import roster
-    from scripts.production import broadcast
+    from scripts.message import broadcast_notices
 
     receipt = (entry["key"] or "").removeprefix(BROADCAST_RECOVERY)
     if entry["reason"] in (LOCAL_BROADCAST, REMOTE_BROADCAST):
@@ -9644,10 +9642,8 @@ def recover_broadcast_notice(entry: QueuedMessage) -> Result:
                                          lambda args: run(args, "", delivery_timeout()))
         if code != 0:
             raise OSError("The peer report is unavailable.")
-        lines = cast(list[str], json.loads(output))
-        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
-            raise ValueError("Invalid peer report.")
-        prefix = f"{broadcast.PEER_NOTICE}{digest} "
+        lines = broadcast_notices.parse_peer_notices(output)
+        prefix = f"{broadcast_notices.PEER_NOTICE}{digest} "
         targets.extend(f"{host} {line.removeprefix(prefix)}" for line in lines if line.startswith(prefix))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         if now().timestamp() < entry.get("kept_notice_at", 0):
@@ -10054,42 +10050,6 @@ def _pause_delivery(message: Message) -> PauseDelivery:
     if message.text == f"{review_hold.PAUSE_CONTINUATION} {quota_state.no_worker_notice()}":
         return PauseDelivery.CONTINUATION
     return PauseDelivery.ORDINARY
-
-
-_lost_release_rows = 0
-
-
-def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
-                     inbox_ns: int | None = None, summary: str = "") -> None:
-    global _lost_release_rows
-    # A busy message lock can cause the wait. Only take the log lock here.
-    at = now()
-    if deadline is not None and deadline <= at.timestamp():
-        deadline = None
-    entry = {
-        "time": at.isoformat(), "machine": machine(), "from": "send.py", "to": recipient,
-        "key": None, "summary": summary or ("Deferred batch" if receipt else "Release worker past lifetime"),
-        "text": "", "outcome": "pending", "batch_receipt": receipt, "detail": reason, "worker_pid": os.getpid(),
-        "next_retry": None if deadline is None else datetime.fromtimestamp(deadline, at.tzinfo).isoformat(),
-    }
-    if inbox_ns is not None:
-        entry["summary"] = "Release inbox wait"
-        entry["wait_seconds"] = max(0, time.time_ns() - inbox_ns) / 1_000_000_000
-    if entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
-        entry["outcome"] = "measured"
-    try:
-        try:
-            repeat_guard.append_jsonl(STATE / "log.jsonl", entry)
-        except BlockingIOError:
-            repeat_guard.append_jsonl(STATE / "log.jsonl", entry)
-    except OSError as error:
-        _lost_release_rows += 1
-        repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
-
-
-def report_release_error(recipient: str, detail: str) -> None:
-    log_release_wait(recipient, None, detail, None, summary="Release worker error")
-    print(detail, file=sys.stderr)
 
 
 def log_busy_reservations(key: review_hold.BatchRecipientKey, reason: str, *, only: str = "") -> None:
@@ -11306,7 +11266,7 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
         recovery = not recovery
         states = read(recovery)
     if recovery:
-        delivery.callback(_notice_keys.reset, _notice_keys.set(directory))
+        _ = delivery.callback(_notice_keys.reset, _notice_keys.set(directory))
         if mixed:
             turn.touch()
     else:
@@ -13782,7 +13742,7 @@ def hand_over_release_worker(descriptor: int, *, startup: tuple[str, ...] = ()) 
         parent, child = socket.socketpair()
         with parent, child:
             _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command, "confirm", *startup], stdin=descriptor,
-                                 stdout=child, stderr=subprocess.DEVNULL, start_new_session=True)
+                                 stdout=child.fileno(), stderr=subprocess.DEVNULL, start_new_session=True)
             child.close()
             parent.settimeout(5)
             if parent.recv(1) != b"R":
@@ -13792,7 +13752,7 @@ def hand_over_release_worker(descriptor: int, *, startup: tuple[str, ...] = ()) 
     except OSError as error:
         # Replace this worker in place if the host cannot create another process.
         log_release_wait("release worker", None, str(error), None)
-        os.dup2(descriptor, 0)
+        _ = os.dup2(descriptor, 0)
         os.execv(sys.executable, [*command[:2], *startup] if startup else command)
 
 
@@ -14168,6 +14128,8 @@ def main(argv: list[str]) -> int:
 
 
 review_hold.release_marked_group = release_director_batch
+review_hold.release_clock = lambda: now()
+review_hold.release_log_directory = lambda: STATE
 
 
 if __name__ == "__main__":
