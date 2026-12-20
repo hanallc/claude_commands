@@ -1803,6 +1803,41 @@ class SendTests(SendFixture):
                 self.assertEqual(len(self.relayed), 2)
                 self.assertFalse(send.read_queue(send.queue_for(owner)))
 
+    def test_slow_retry_receipt_cannot_block_kept_delivery_after_the_deadline(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "receipt_scan_max_seconds=300")
+        self.session("recipient", "Recipient")
+        owner = staff.StaffId("session:recipient")
+        at = send.now()
+        message = send.Message(owner, "send.py", "Group", "Report.", "producer-batch:slow",
+                               review_batch=True, once_per_key=True)
+        retries: dict[staff.StaffId, float] = {}
+        elapsed = 0.0
+
+        def exhaust_scan(_receipt: send.RelayTranscriptReceipt) -> None:
+            nonlocal elapsed
+            elapsed += operation_deadline.remaining()
+
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              redirect_stderr(io.StringIO())):
+            send.enqueue(message, "busy", at, recipient=send.StableRecipient(owner), kept_after_busy=True)
+            self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+            send.release_kept(owner, retries)
+            self.outcome = send.Result("sent", "accepted")
+            with mock.patch.object(send, "relay_transcript_received", side_effect=exhaust_scan) as scan:
+                clock.return_value = datetime.fromtimestamp(retries[owner], timezone.utc)
+                send.release_kept(owner, retries)
+                self.assertEqual(len(self.relayed), 1)
+                clock.return_value = at + timedelta(seconds=301)
+                send.release_kept(owner, retries)
+                self.assertEqual(len(self.relayed), 2)
+                scan.assert_called_once()
+                self.assertGreater(elapsed, 0)
+                self.assertLess(elapsed, review_hold.batch_retry_seconds())
+            self.assertNotIn(owner, retries)
+            self.assertFalse(send.read_queue(send.queue_for(owner)))
+
     def test_unreadable_initial_receipt_allows_delivery_after_the_deadline(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "receipt_scan_max_seconds=300")
         self.session("recipient", "Recipient")
