@@ -1220,15 +1220,18 @@ def admit_wait_files(folder: Path) -> PlaceOnceFiles:
 def local_placement_request(local: wire.AdmitRequest, repo: Path) -> wire.PlacementRequest:
     """The placement request of a step that runs only on this machine, with the local part of local."""
     from scripts.build_queue import execution_identity
-    from scripts.build_targets import build_targets
+    from scripts.build_targets import target_config
+    from scripts.direct import step_selection
     from scripts.mac_test import claim_state
 
     step = local.profile.step if isinstance(local.profile, admission_records.StepProfile) else "build"
     kind: placement.StepCommandKind = ("test" if step == "nextest" else "lint" if step in ("clippy", "mend-check")
                                        else step if step in placement.STEP_COMMAND_KINDS else "build")
-    constraints = build_targets.fixed_placement_constraints(
+    # The builder loads build_targets at the call, so this module does not import the Mac and copy modules.
+    constraints = admission_client.placement_constraint_builder()(
         repo, "", kind, tuple(local.argv), claim_state.submitting_session(claim_state.CALLING_SESSION),
-        execution_identity.SourceKeyUnavailable("a cargo step names no commit"))
+        execution_identity.SourceKeyUnavailable("a cargo step names no commit"), target_config.ANY_ELIGIBLE_TARGET,
+        step_selection.ROUTED, writes_tree=False)
     candidates = tuple(item for item in constraints.candidates if item.destination.provider == "local")
     if not candidates:
         raise QueuePlaceRefused("build_targets.conf names no local target")
