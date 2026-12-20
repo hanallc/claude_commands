@@ -452,6 +452,24 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("listed-sites",) * 2 + ("set-tip",) * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_lint_coverage(self) -> None:
+        rule = self.rule("coverage", "tier: A\nmechanism: clippy\n")
+        self.set_tip(self.initial_tip)
+        seed = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with self.assertRaisesRegex(style_ledger.LedgerError, "diagnostic counts must be nonnegative"):
+                copy.lint_record(self.initial_tip, "clippy", True, {"missing": -1})
+            self._check_writer_rollback(copy, "INSERT ON lint_runs", lambda: copy.lint_record(self.initial_tip, "clippy", True, {}))
+            self.assertEqual({cell.state for cell in copy.cells(rule)}, {"open"})
+            for _ in range(2):
+                copy.lint_record(self.initial_tip, "clippy", True, {self.sources[0]: 1})
+                counts = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
+                self.assertEqual((counts.current, counts.stale), (len(self.sources) - 1, 1))
+
+        self.compare_ticket_writers(seed, ("lint",) * 3, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_lint(self) -> None:
         rule = self.rule("lint", "tier: A\nmechanism: clippy\n")
         ledger = self.ledger()

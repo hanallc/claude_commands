@@ -11866,7 +11866,27 @@ class Ledger:
         ).fetchall())
         return {(rule, path): commit for rule, path, commit in rows}
 
+    def write_workspace_lint(self, target: dict[str, object], tool: LintTool, passed: bool,
+                             diagnostics: dict[str, int], inputs: dict[str, object]) -> None:
+        with self._connection:
+            if not self._connection.in_transaction:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+            self._apply_rust_ticket("lint", {
+                "tip": target["tip"], "tree": target["tree"], "tool": tool, "config": inputs["config_hash"],
+                "passed": passed, "diagnostics": diagnostics, "pins": inputs["rule_blobs"],
+            })
+
     def lint_record(self, tip: str, tool: LintTool, passed: bool, diagnostics: dict[str, int]) -> None:
+        if self._ticket_writer is not None:
+            _ = self._decision("coverage", {"diagnostics": diagnostics})
+            snapshot = self._tip(tip)
+            self._catalog = self._load_rules()
+            rules = [(rule.rule_id, rule.tier, style_rules.parse_frontmatter(rule.path)["mechanism"][0]
+                      if rule.tier == "A" else "", rule.blob) for rule in self._catalog]
+            selected_pins = self._decision("coverage", {"pins": (tool, rules)})
+            self.write_workspace_lint({"tip": snapshot.commit, "tree": snapshot.tree}, tool, passed, diagnostics,
+                                      {"config_hash": _config_hash(self.repo, snapshot, tool), "rule_blobs": selected_pins})
+            return
         if any(count < 0 for count in diagnostics.values()):
             raise LedgerError("diagnostic counts must be nonnegative")
         snapshot = self._tip(tip)
@@ -11879,14 +11899,6 @@ class Ledger:
         counts = json.dumps(diagnostics, sort_keys=True)
         pins = json.dumps(rule_blobs, sort_keys=True)
         with self._connection:
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                if not self._connection.in_transaction:
-                    _ = self._connection.execute("BEGIN IMMEDIATE")
-                self._apply_rust_ticket("lint", {
-                    "tip": snapshot.commit, "tree": snapshot.tree, "tool": tool, "config": config,
-                    "passed": passed, "diagnostics": counts, "pins": pins,
-                })
-                return
             _ = self._connection.execute(
                 "INSERT INTO lint_runs(tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json) VALUES (?,?,?,'workspace',?,?,?,?) "
                 + "ON CONFLICT(tree,tool,scope,config_hash) DO UPDATE SET tip=excluded.tip,passed=excluded.passed,diagnostics_json=excluded.diagnostics_json,rule_blobs_json=excluded.rule_blobs_json",
@@ -12236,6 +12248,10 @@ class Ledger:
 
     def _lint_coverage(self, tool: LintTool, tip: RepositoryTip) -> LintCoverage:
         config_hash = _config_hash(self.repo, tip, tool)
+        if self._ticket_writer is not None:
+            run = cast(tuple[bool, bool, dict[str, int], dict[str, str], int | None],
+                       self._decision("coverage", {"lint": (tool, tip.tree, config_hash)}))
+            return LintCoverage(*run)
         rows = cast(list[tuple[int, str, str, int, str, str]], self._connection.execute(
             "SELECT id,tree,config_hash,passed,diagnostics_json,rule_blobs_json FROM lint_runs "
             + "WHERE tool=? AND scope='workspace' AND tree=? AND config_hash=? ORDER BY id DESC",
@@ -12287,26 +12303,36 @@ class Ledger:
                 branch = str(error)
         observed_rules: list[str] = []
         lint_tools: dict[LintTool, LintCoverage] = {}
-        if rule_id is not None:
-            if rule_id.endswith("#uncovered"):
-                _ = self._component_rule(rule_id)
-            elif not any(rule.rule_id == rule_id for rule in self._catalog):
+        if rule_id is not None and rule_id.endswith("#uncovered"):
+            _ = self._component_rule(rule_id)
+        if self._ticket_writer is not None:
+            selected = cast(list[int], self._decision("coverage", {"rules": (
+                base_rule(rule_id) if rule_id is not None else None, [(r.rule_id, r.tier) for r in self._catalog])}))
+            definitions = [self._catalog[index] for index in selected]
+        else:
+            if rule_id is not None and not any(rule.rule_id == base_rule(rule_id) for rule in self._catalog):
                 raise LedgerError(f"unknown rule {rule_id}")
-        for definition in self._catalog:
-            if rule_id is not None and definition.rule_id != base_rule(rule_id):
-                continue
-            if definition.tier in ("E", "unclassified"):
-                continue
-            files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
-                     or _under(path, definition.reach.crate_dir.as_posix())]
+            definitions = [r for r in self._catalog if (rule_id is None or r.rule_id == base_rule(rule_id))
+                           and r.tier not in ("E", "unclassified")]
+        for definition in definitions:
             sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
-            if definition.tier == "B":
-                paths = sorted({site.path for site in sites})
-            elif definition.tier == "D":
-                paths = (sorted({tip.crate(path) for path in files} | {site.crate for site in sites})
-                         if definition.input_scope == "manifest" else sorted(set(files) | {site.path for site in sites}))
+            if self._ticket_writer is not None:
+                files, paths = cast(tuple[list[str], list[str]], self._decision("coverage", {"paths": {
+                    "tier": definition.tier, "manifest": definition.input_scope == "manifest",
+                    "directory": definition.reach.crate_dir.as_posix() if isinstance(definition.reach, MemberReach) else ".",
+                    "files": [(path, tip.crate(path)) for path in tip.rust_files],
+                    "sites": [(site.path, site.crate) for site in sites],
+                }}))
             else:
-                paths = files
+                files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
+                         or _under(path, definition.reach.crate_dir.as_posix())]
+                if definition.tier == "B":
+                    paths = sorted({site.path for site in sites})
+                elif definition.tier == "D":
+                    paths = (sorted({tip.crate(path) for path in files} | {site.crate for site in sites})
+                             if definition.input_scope == "manifest" else sorted(set(files) | {site.path for site in sites}))
+                else:
+                    paths = files
             components = [(definition, paths)]
             if definition.tier == "B" and definition.candidates is not None and definition.candidates.surface == "partial":
                 components.append((replace(definition, rule_id=definition.rule_id + "#uncovered", tier="C"), files))
@@ -12322,13 +12348,23 @@ class Ledger:
                 if rule_id is not None and rule_id.endswith("#uncovered") and component.rule_id != rule_id:
                     continue
                 observed_rules.append(component.rule_id)
+                lint_states: dict[str, CellState] = {}
+                if component.tier == "A" and self._ticket_writer is not None:
+                    pin = lint_coverage.rule_blobs.get(component.rule_id, "")
+                    identity = rule_catalog.historical_identities({pin}, component)[pin] if lint_coverage.passed else ""
+                    states = cast(list[CellState], self._decision("coverage", {"lint_states": (
+                        lint_coverage.has_runs, lint_coverage.passed, identity, component.judgment_identity,
+                        component_paths, lint_coverage.diagnostics)}))
+                    lint_states = dict(zip(component_paths, states, strict=True))
                 for path in component_paths:
                     cell_crate = path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path)
                     if crate is not None and cell_crate != crate:
                         continue
                     if component.tier == "A":
                         state: CellState = "open"
-                        if lint_coverage.has_runs:
+                        if self._ticket_writer is not None:
+                            state = lint_states[path]
+                        elif lint_coverage.has_runs:
                             state = "current" if (lint_coverage.passed and lint_coverage.diagnostics.get(path, 0) == 0
                                                   and rule_catalog.judged_text_unchanged(lint_coverage.rule_blobs.get(component.rule_id, ""), component)) else "stale"
                         verdict = ""
@@ -12357,6 +12393,13 @@ class Ledger:
         return self._count_rows(self._coverage(None, _crate_filter(scope)))
 
     def _count_rows(self, coverage: Iterable[tuple[Cell, str]]) -> tuple[RuleCounts, ...]:
+        if self._ticket_writer is not None:
+            cells = [(cell.rule, cell.state, verdict) for cell, verdict in coverage]
+            catalog = [(r.rule_id, r.tier) for r in self._catalog]
+            totals = cast(list[tuple[int, int, int, int, int, int]], self._decision("coverage", {"counts": (catalog, cells)}))
+            return tuple(RuleCounts(self._catalog[i].rule_id, cast(Tier, self._catalog[i].tier),
+                                    current, stale, opened, pending, held_count, self._catalog[i].input_scope)
+                         for i, current, stale, opened, pending, held_count in totals)
         states: dict[str, Counter[CellState]] = {}
         held: Counter[str] = Counter()
         for cell, verdict in coverage:

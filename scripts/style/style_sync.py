@@ -927,9 +927,11 @@ def _workspace_lint(repo: Path, checkout: Path, tip: str, common_dir: Path) -> i
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
         plan = _rule_request.read("lint_records", scope="workspace", repo=str(repo), tip=tip, **result)
         records = _tool_records(plan)
+        target = style_reader.json_object(plan["target"])
         with style_ledger.open_ledger(repo) as ledger:
-            for record in records:
-                ledger.lint_record(tip, record.tool, record.passed, dict(record.diagnostics))
+            for record, raw in zip(records, style_reader.json_list(plan["records"]), strict=True):
+                inputs = style_reader.json_object(style_reader.json_object(raw)["inputs"])
+                ledger.write_workspace_lint(target, record.tool, record.passed, dict(record.diagnostics), inputs)
         if notice := style_reader.json_text(plan["notice"]):
             print(notice)
         return style_reader.json_integer(plan["status"])

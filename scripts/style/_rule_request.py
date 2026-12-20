@@ -18,7 +18,7 @@ _setup: ContextVar[subprocess.Popen[str] | None] = ContextVar("repository_setup"
 
 @contextmanager
 def _stream(*, shared: bool = False) -> Iterator[subprocess.Popen[str]]:
-    with subprocess.Popen([str(style_reader.reader_binary()), "ticket-work"], stdin=subprocess.PIPE,
+    with style_reader.TicketWriter.command_reader() as binary, subprocess.Popen([str(binary), "ticket-work"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as process:
         assert process.stdin is not None
         print('{"operation":"repository_setup"}', file=process.stdin, flush=True)
