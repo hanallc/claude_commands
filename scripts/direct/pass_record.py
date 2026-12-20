@@ -814,6 +814,15 @@ def record_event(
     return event
 
 
+def settle_pass_results(passed: dict[str, object]) -> None:
+    worker = string(passed.get("worker_id"))
+    instance = string(passed.get("instance_id"))
+    if worker and instance:
+        from scripts.message import send
+
+        send.reconcile_run_results(staff.StaffId(worker), ended=instance)
+
+
 def close_slot_pass(
     session_dir: Path,
     state: dict[str, object],
@@ -845,6 +854,7 @@ def close_slot_pass(
     current_pass["status"] = status
     current_pass["finished_at"] = number(event.get("timestamp_epoch"), now)
     write_state(session_dir, state)
+    settle_pass_results(current_pass)
     return True
 
 

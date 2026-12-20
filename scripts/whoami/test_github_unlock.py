@@ -16,6 +16,7 @@ from typing import Self, cast, override
 from unittest.mock import call, patch
 
 from scripts.agents import remote
+from scripts.for_you.action import ActionStore
 from scripts.lib import conf, file_lock, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import github_unlock
@@ -195,6 +196,36 @@ class GitHubUnlockTests(unittest.TestCase):
         self.assertEqual(github_unlock.read_all(due)[1], github_unlock.MachineUnlock("mac", github_unlock.Locked(), due))
         self.assertEqual(list(self.notes.iterdir()), [])
 
+    def test_daily_interval_requires_a_current_unlock(self) -> None:
+        _ = write_config_fixture(self.config, "github_unlock_remote_read_minutes=1440\ngithub_unlock_days=7\n")
+        _ = self.publish(peer=peer_reply())
+        due = AT + timedelta(days=1)
+        _ = self.publish(at=due - timedelta(seconds=1))
+        _ = self.publish(at=due, peer=peer_reply(replace(PEER_OBSERVATION, checked_at=due)))
+        for state, observation in (
+            ("locked", replace(PEER_OBSERVATION, ssh_key_cached=github_unlock.SshCache.COLD)),
+            ("unknown", replace(PEER_OBSERVATION, ssh_key_cached=github_unlock.SshCache.UNKNOWN)),
+            ("late", replace(PEER_OBSERVATION, unlocked_at=AT - timedelta(days=4), checked_at=AT - timedelta(days=3))),
+            ("ended", replace(PEER_OBSERVATION, unlocked_at=AT - timedelta(days=7) + timedelta(minutes=5))),
+        ):
+            with self.subTest(state=state):
+                _ = (self.state / "mac.json").write_text(observation.json_line())
+                _ = (self.state / "mac.attempt").write_text(AT.isoformat())
+                _ = self.publish(at=AT + timedelta(seconds=299))
+                _ = self.publish(at=AT + timedelta(minutes=5), peer=peer_reply())
+
+    def test_filing_and_updating_a_github_step_request_a_check_on_the_next_pass(self) -> None:
+        _ = write_config_fixture(self.config, "github_unlock_remote_read_minutes=1440\n")
+        _ = self.publish(peer=peer_reply())
+        store = ActionStore(self.state.parent / "actions")
+        for minute, reason in enumerate(("Release", "Build"), start=1):
+            _ = store.add(title="GitHub access", command="github-warmup", machine="mac", cwd="/fixture",
+                          requested_by="fixture", reason=reason, waits="Build", concerns="GitHub",
+                          dedupe_key="github-access")
+            now = AT + timedelta(minutes=minute)
+            _ = self.publish(at=now, peer=peer_reply(replace(PEER_OBSERVATION, checked_at=now)))
+        self.assertEqual(len(store.list()), 1)
+
     def test_failed_peer_reads_keep_the_old_result_and_respect_the_interval(self) -> None:
         _ = self.publish(peer=peer_reply())
         peer_path = self.state / "mac.json"
@@ -223,6 +254,17 @@ class GitHubUnlockTests(unittest.TestCase):
         self.assertEqual(github_unlock.read_all(stale)[1], replace(MAC_UNKNOWN, checked_at=AT, late=True))
         self.assertEqual(github_unlock.read_all(stale, include_stale=True)[1],
                          github_unlock.MachineUnlock("mac", github_unlock.Warm(PEER_END), AT, late=True))
+
+        _ = write_config_fixture(self.config, "github_unlock_remote_read_minutes=1440\ngithub_unlock_days=7\n")
+        before = AT - timedelta(seconds=1)
+        for index, limit in enumerate((timedelta(minutes=15), timedelta(days=3))):
+            cutoff = AT + limit
+            current = github_unlock.read_all(cutoff)[index]
+            self.assertFalse(current.late)
+            self.assertTrue(github_unlock.has_warm_observation_after(current.machine, before, now=cutoff))
+            stale = cutoff + timedelta(microseconds=1)
+            self.assertTrue(github_unlock.read_all(stale)[index].late)
+            self.assertFalse(github_unlock.has_warm_observation_after(current.machine, before, now=stale))
 
     def test_check_time_has_sixty_seconds_of_clock_tolerance(self) -> None:
         _ = self.publish(peer=peer_reply())

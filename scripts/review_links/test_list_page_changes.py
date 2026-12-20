@@ -2288,6 +2288,18 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_filed_words_name_their_author(self) -> None:
+        # List 5767: an agent's words never show as Nate's words.
+        agent = new_item_dialog.CommandFiling(new_item_dialog.SessionFiler("fixture-session"),
+                                              new_item_dialog.FilingWords.FILER)
+        self.assertEqual(new_item_dialog.append_feedback("Notice.", "Fix it.",
+                                                         author=new_item_dialog.filing_author(agent)),
+                         "Notice.\n\nsession fixture-session's words:\nFix it.")
+        for nate in (replace(agent, words=new_item_dialog.FilingWords.NATE), new_item_dialog.NoCommandFiling.RECORDED):
+            self.assertEqual(new_item_dialog.append_feedback("Notice.", "Fix it.",
+                                                             author=new_item_dialog.filing_author(nate)),
+                             "Notice.\n\nNate's words:\nFix it.")
+
     def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
         owner = replace(OWNER, doc=staff.LiveDoc("natedev", self.root / "sdlc.md"))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
@@ -2482,8 +2494,9 @@ class ListPageTests(ListPageFixture):
 """)
         send.assert_called_once()
         self.assertEqual(send.call_args.args[1], (DWIGHT.id,))
-        self.assertEqual(send.call_args.args[2], new_item_dialog.append_feedback(
-            "New Task List item 6. You are the assignee.", "Which margin fits?\n\nUse 16 pixels."))
+        # List 5767: the answer names the agent that wrote it, and only Nate's own words say Nate.
+        self.assertEqual(send.call_args.args[2], new_item_dialog.append_feedback(new_item_dialog.append_feedback(
+            "New Task List item 6. You are the assignee.", "Which margin fits?"), "Use 16 pixels.", author=OWNER.name))
         for identity, kind, title, tags in (
             ("L1", list_records.ItemType.INVESTIGATION, "Which width?", {"investigation"}),
             ("L2", list_records.ItemType.PROPOSAL, "Which width fits?", {"proposal"}),

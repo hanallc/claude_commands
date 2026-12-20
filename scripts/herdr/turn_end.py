@@ -845,7 +845,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             _remove_completed_restart(row, delivery)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     if isinstance(pane, worker_panes.ReuseCompletedPane):
-        late = f"late result of pass {instance} in run {run.name}"
+        late = f"late result of pass {instance} in run {recorder_state.run_id(run)}"
         if late not in completion.details:
             completion = replace(completion, details=(*completion.details, late))
             progress_history.save_hook_completion(run, instance, completion)

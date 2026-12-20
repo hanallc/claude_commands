@@ -5963,7 +5963,7 @@ class Ledger:
                 + "FROM ticket_berth_claims c "
                 + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
                 + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
-        runs = {Path(directory).parent.parent for _, _, directory, _ in claims if directory}
+        runs = {phase_reservation.run_directory(Path(directory)) for _, _, directory, _ in claims if directory}
         if saved:
             runs.add(Path(saved))
         if pending_phase:
@@ -5994,8 +5994,8 @@ class Ledger:
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
             if folder is not None and any(
-                    phase_reservation.phase_directory_name(phase_id) == folder.name
-                    for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
+                    phase_reservation.phase_directory_name(phase_id) == phase_reservation.phase_name(folder)
+                    for phase_id in recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))):
                 raise LedgerError(f"ticket {id}: phase {folder} is still open")
             release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name, keep_work=True)
             if release.still_held:

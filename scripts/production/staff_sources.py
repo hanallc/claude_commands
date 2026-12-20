@@ -496,8 +496,8 @@ def live() -> dict[str, object]:
     for identity in unregistered:
         _problem(identity, "current native session has no staff row; identity publication is incomplete")
     incomplete = bool(unregistered or pane_problems) or scan.claude_registry_incomplete or scan.codex_scan_incomplete
-    for root in unit_runs.run_roots(os.environ.get("ROSTER_RUN_ROOT")):
-        for run in sorted({path.parent for path in root.glob("*/*.pending.json")}):
+    for run in unit_runs.run_folders(os.environ.get("ROSTER_RUN_ROOT")):
+        if any(run.glob("*.pending.json")):
             publications = pending_publication_evidence(run)
             for diagnostic in publications.diagnostics:
                 incomplete = True

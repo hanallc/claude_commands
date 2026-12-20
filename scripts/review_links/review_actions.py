@@ -1293,11 +1293,13 @@ def save_submission_assignee_copy(saved: review_submissions.SavedSubmission,
         return change_page.NoMessageDelivery()
     message = f'New {saved.kind.value} {_submission_reference(saved)}. You are the assignee.'
     atomic_file.sync_folder(saved.path.parent)
-    return save_assignee_copy(saved.original_path, saved.details.request_id, assignment.id, message, saved.words, status)
+    author = new_item_dialog.filing_author(new_item_dialog.command_filing(saved.details.notice))
+    return save_assignee_copy(saved.original_path, saved.details.request_id, assignment.id, message, saved.words, status,
+                              author=author)
 
 
 def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, message: str, words: str,
-                       status: change_page.DeliveryStatus
+                       status: change_page.DeliveryStatus, *, author: str
                        ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Save the copy under the delivery lock before the first-message claim."""
     row = request + change_page.ASSIGNEE_ROW_SUFFIX
@@ -1313,7 +1315,7 @@ def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, mess
     else:
         record: change_page.StoredReviewMessage = {
             'source': str(path), 'row': row, 'saved': True, 'owner': assignee,
-            'message': new_item_dialog.append_feedback(message, words), 'submission_request': row,
+            'message': new_item_dialog.append_feedback(message, words, author=author), 'submission_request': row,
         }
         page = change_page.ReviewMessagePage(path, path.parent, (row,), '', record)
         intent = change_page.DeliveryIntent(secrets.token_hex(), 'verdict', recipients=(assignee,))

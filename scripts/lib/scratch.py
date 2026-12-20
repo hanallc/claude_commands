@@ -1053,11 +1053,13 @@ def target(task: str, word: str, *,
 
 
 def free_name(folder: Path, name: str) -> Path:
-    """The first of `name`, `name-2`, `name-3` ... that is free in the session folder; `run` is never free."""
+    """The first of `name`, `name-2`, `name-3` ... that is free in the session folder.
+
+    The run folder names `run` and `unit` are never free."""
     number = 1
     while True:
         path = folder / (name if number == 1 else f"{name}-{number}")
-        if path.name != session_folder.RUN and not os.path.lexists(path):
+        if path.name not in (session_folder.RUN, session_folder.UNIT) and not os.path.lexists(path):
             return path
         number += 1
 
