@@ -1713,6 +1713,14 @@ class MergeGroupRound(TypedDict):
 MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
 
 
+class MergeTest(TypedDict):
+    parent: int | None
+    label: str
+    state: str
+    current: bool
+    description: str
+
+
 class MergeGroup(TypedDict):
     id: str
     subset: str
@@ -1735,6 +1743,7 @@ class MergeGroup(TypedDict):
     hold: str
     round: int
     rounds: list[MergeGroupRound]
+    tests: list[MergeTest]
     active_items: list[str]
     members: list[MergeGroupMember]
 
@@ -1743,7 +1752,10 @@ class _MergeGroupFields(TypedDict):
     merge_group: NotRequired[MergeGroup]
 
 
-def _earlier_rounds(group: merge_group_record.GroupRecord) -> list[MergeGroupRound]:
+def _merge_tests(group: merge_group_record.GroupRecord, members: list[MergeGroupMember], *,
+                 waiting: bool) -> tuple[list[MergeGroupRound], list[MergeTest]]:
+    rows: dict[int, tuple[str, ...]] = {}
+    bases: dict[int, str] = {}
     cutoff = group.run_count if group.subset_id else group.run_count + 1
     results: dict[int, MergeGroupRound] = {}
     attempts: dict[str, dict[merge_bisect.CommandId, merge_bisect.LedgerEntry]] = {}
@@ -1754,17 +1766,164 @@ def _earlier_rounds(group: merge_group_record.GroupRecord) -> list[MergeGroupRou
             commands[entry.command] = entry
     for run_id, commands in attempts.items():
         number = int(run_id.rsplit("/s", 1)[1])
+        entry = next(iter(commands.values()))
+        rows[number] = entry.rows
+        bases[number] = entry.base
         failed = any(isinstance(entry.result, merge_bisect.Failed) for entry in commands.values())
-        results[number] = {"round": number, "purpose": next(iter(commands.values())).purpose,
+        results[number] = {"round": number, "purpose": entry.purpose,
                            "result": "failed" if failed else "no verdict"}
-    gates = [(group.evidence_id(saved.run_id), saved.run.purpose, saved.gate)
+    plan = group.plan
+    if plan is not None:
+        for saved in plan.gates:
+            number = int(group.evidence_id(saved.run_id).rsplit("/s", 1)[1])
+            rows[number] = tuple(plan.row_commits[row] for row in saved.run.rows)
+    gates = [(group.evidence_id(saved.run_id), saved.run.purpose, saved.run.base_commit, saved.gate)
              for saved in group.plan.gates] if group.plan is not None else []
-    gates.extend((saved.subset_id, saved.purpose, saved.result) for saved in group.evidence)
-    for run_id, purpose, result in gates:
+    gates.extend((saved.subset_id, saved.purpose, saved.base_commit, saved.result) for saved in group.evidence)
+    for run_id, purpose, base, result in gates:
         number = int(run_id.rsplit("/s", 1)[1])
+        bases[number] = base
         results[number] = {"round": number, "purpose": purpose,
                            "result": "passed" if result.green else "failed" if result.complete else "no verdict"}
-    return [results[number] for number in sorted(results) if number < cutoff]
+    rounds = [results[number] for number in sorted(results) if number < cutoff]
+    current: int | None = None
+    if isinstance(group.progress, merge_group_record.Gating):
+        run = group.progress.run
+        bases[group.run_count] = run.base_commit
+        rows[group.run_count] = tuple(plan.row_commits[row] for row in run.rows) if plan else run.rows
+        if not waiting and group.hold is None and group.run_count not in results:
+            current = group.run_count
+    active = group.progress.run if current is not None and isinstance(group.progress, merge_group_record.Gating) else None
+    tests = _merge_tree(members, results, rows, current, active.purpose if active else None, bases)
+    if active and active.purpose == merge_bisect.Purpose.CONFIRM_MAIN and active.rows:
+        tests[-1]["description"] += _confirmation_next(plan, active)
+    return rounds, tests
+
+
+def _confirmation_next(plan: merge_bisect.Plan | None, run: merge_bisect.Run) -> str:
+    """Ask the immutable planner what a repeat of the recorded failure would do."""
+    if plan is None or plan.action != run:
+        return ""
+    previous = next((saved.gate for saved in reversed(plan.gates)
+                     if saved.run.base_commit == run.base_commit and saved.run.rows == run.rows
+                     and saved.scope == plan.scope and saved.gate.complete), None)
+    if previous is None:
+        return " If it fails, the planner tests it again on main."
+    if previous.green:
+        return ""
+    after = merge_bisect.observe(plan, run, previous)
+    if any(d.row == run.rows[-1] and d.outcome == merge_bisect.Outcome.SENT_BACK for d in after.decided):
+        return " If it fails the same way again, it goes back to its unit."
+    if isinstance(after.action, merge_bisect.Run) and after.action.purpose == merge_bisect.Purpose.CONFIRM_TIP:
+        return " If the same failure occurs, the planner checks the change on the merged tip."
+    if after.hold == merge_bisect.Hold.UNSETTLED:
+        return " If the same failure occurs, the planner puts the group on hold."
+    return ""
+
+
+def _merge_tree(members: list[MergeGroupMember], results: dict[int, MergeGroupRound],
+                rows: dict[int, tuple[str, ...]], current: int | None,
+                purpose: merge_bisect.Purpose | None, bases: dict[int, str]) -> list[MergeTest]:
+    """Use one node per saved run. A command retry in the same run adds no node."""
+    positions: dict[str, list[int]] = {}
+    for index, member in enumerate(members):
+        positions.setdefault(member["commit"], []).append(index)
+    tests: list[MergeTest] = []
+    failures: dict[int, list[int]] = {}
+    subsets: list[set[int]] = []
+    root: int | None = None
+    last_failure: dict[int, int] = {}
+    tested_after_merges: set[int] = set()
+    numbers = sorted(results)
+    if current is not None:
+        numbers.append(current)
+    original_main = bases.get(numbers[0]) if numbers else None
+    for number in numbers:
+        recorded = results.get(number)
+        run_purpose = recorded["purpose"] if recorded else purpose
+        state: str = recorded["result"] if recorded else "in test"
+        commits = rows.get(number, ())
+        indices = {i for commit in commits for i in positions.get(commit, ())}
+        if number == current:
+            indices = {i for i, member in enumerate(members) if member["active"]}
+        index = len(tests)
+        parent = None
+        description = ""
+        label = f"Test run {number}"
+        if not indices:
+            if (recorded and recorded["purpose"] == merge_bisect.Purpose.MAIN) or (number == current and not commits):
+                label = "main, without the changes"
+                description = "This row tests main without the changes. If it fails, the fault is on main and no change goes back."
+                parent = root
+        else:
+            first, last = min(indices), max(indices)
+            # A subset belongs to the most recent failed test that contains every member.
+            candidates = min((failures.get(i, []) for i in indices), key=len)
+            parent = next((i for i in reversed(candidates) if indices <= subsets[i]), None)
+            confirmation = run_purpose in (merge_bisect.Purpose.CONFIRM_MAIN, merge_bisect.Purpose.CONFIRM_TIP)
+            # The planner puts the required changes before the change under test.
+            targets = positions.get(commits[-1], []) if confirmation and commits else []
+            if targets:
+                parent = last_failure.get(targets[0], parent)
+            if len(indices) == 1:
+                member = members[first]
+                item = member["item"].split("/")[-1]
+                label = f"Change {first + 1}" + (f", {item}" if item else "")
+                name = item or label
+                if parent is not None and subsets[parent] == indices:
+                    label = f"{name} again, alone"
+                    title = f", {member['title']}" if member["title"] else ""
+                    description = f"This row tests {name}{title}, one more time, alone."
+                else:
+                    description = f"This row tests change {first + 1} alone."
+                base_commit = bases.get(number)
+                if run_purpose == merge_bisect.Purpose.CONFIRM_TIP and base_commit and base_commit != original_main:
+                    tested_after_merges.add(first)
+                    label = f"{name} alone, after the merges"
+                    description = description.removesuffix(".") + " after the merges."
+                if run_purpose == merge_bisect.Purpose.CONFIRM_MAIN:
+                    base_name = "main"
+                    if base_commit and (first in tested_after_merges or base_commit != original_main):
+                        if base_commit == original_main:
+                            base_name = "the original main"
+                        label = f"{name} alone, on {base_name}"
+                    description = description.removesuffix(".") + f" on {base_name}."
+            elif len(indices) == len(members):
+                label = f"All {len(indices)} changes"
+                description = f"This row tests {label.lower()} together. If it passes, {label.lower()} merge."
+            else:
+                label = (f"Changes {first + 1} to {last + 1}" if last - first + 1 == len(indices)
+                         else "Changes " + ", ".join(str(i + 1) for i in sorted(indices)))
+                description = f"This row tests {label.lower()} together."
+                if run_purpose == merge_bisect.Purpose.BISECT and parent is not None and first > min(subsets[parent]):
+                    description += " If it fails, the next tests check each half."
+                else:
+                    description += f" If it passes, these {len(indices)} changes merge."
+            if len(indices) > 1 and confirmation:
+                base = "main" if run_purpose == merge_bisect.Purpose.CONFIRM_MAIN else "the merged tip"
+                again = " again" if parent is not None and subsets[parent] == indices else ""
+                description = f"This row tests {label.lower()}{again} on {base}. The test includes the required changes."
+                label += f"{again} on {base}"
+            if state == "passed" and all(members[i]["outcome"] == merge_bisect.Outcome.MERGED for i in indices):
+                state = "passed, merged"
+            if state == "failed":
+                if len(indices) == 1:
+                    last_failure[first] = index
+                for position in targets:
+                    last_failure[position] = index
+                if parent is None:
+                    root = index
+                for i in indices:
+                    failures.setdefault(i, []).append(index)
+        if number == current and purpose == merge_bisect.Purpose.RECHECK:
+            description = "This row repeats a test to check an earlier failure."
+        subsets.append(indices)
+        tests.append({"parent": parent, "label": label, "state": state, "current": number == current,
+                      "description": description if number == current else ""})
+    for position, index in last_failure.items():
+        if members[position]["outcome"] in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE):
+            tests[index]["state"] = "failed, sent back"
+    return tests
 
 
 _LIST_ITEM_KEY = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)/(L[1-9][0-9]*)")
@@ -1818,13 +1977,14 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
             row["item_key"] = f"{target.keeper}/L{target.number}"
             row["item_url"] = console_place_url("studio", target.studio_url())
         members.append(row)
+    rounds, tests = _merge_tests(group, members, waiting=waiting)
     since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
     return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
             "units": len({member.row.unit for member in group.members}), "repository": MERGE_LINE_REPOSITORY, "now": "",
             "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
             "waiting": waiting, "part": _merge_group_part(group, len(active)),
-            "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": _earlier_rounds(group),
+            "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": rounds, "tests": tests,
             "active_items": list(dict.fromkeys(member["item"] for member in members if member["active"] and member["item"])),
             "members": members}
 
