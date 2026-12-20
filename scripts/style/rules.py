@@ -278,8 +278,29 @@ def _validated_rule_history(repo: Path, repository: RuleRepositoryIdentity) -> V
         return _RULE_BODIES[repository]
 
 
+def _history(rule: Rule, judged: str, compared: str) -> tuple[str, bool]:
+    def evaluate() -> tuple[str, bool]:
+        reply = _rule_request.read("rule_evaluation", evaluation="history", path=str(rule.path), origin=rule.origin,
+                                   blob=rule.blob, identity=rule.judgment_identity, judged=judged, compared=compared)
+        return json_text(reply["identity"]), reply["unchanged"] is True
+
+    if judged == compared == rule.blob:
+        return evaluate()
+    repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
+    if repo is None:
+        return "", False
+    try:
+        repository = RuleRepositoryIdentity.at(repo)
+        result = evaluate()
+        return result if repository == RuleRepositoryIdentity.at(repo) else ("", False)
+    except OSError:
+        return "", False
+
+
 def historical_judgment_identity(blob: str, rule: Rule) -> str:
     """Read the validated identity of one rule pin. An empty identity gives no proof."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return _history(rule, blob, blob)[0]
     if blob == rule.blob:
         return rule.judgment_identity
     repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
@@ -301,6 +322,8 @@ def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = 
     A batch reader and validated identities are shared for the life of this run.
     """
     current = compared_blob or rule.blob
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return _history(rule, judged_blob, current)[1]
     if judged_blob == current == rule.blob:
         return bool(rule.judgment_identity)
     repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)

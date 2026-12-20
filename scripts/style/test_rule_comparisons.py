@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,3 +74,46 @@ class RuleComparisons(unittest.TestCase):
                                  ("tier: B\ntier: C", "duplicate frontmatter")):
             _ = (directory / "example.md").write_text(f"---\n{metadata}\n---\n")
             self.compare_invalid(reason)
+
+    def test_units_and_focus(self) -> None:
+        folder = self.root / "docs/style"
+        folder.mkdir(parents=True)
+        first = folder / "first.md"
+        second = folder / "second.md"
+        _ = second.write_text("No heading\n")
+        _ = self.enterContext(mock.patch.object(style_rules, "list_style_files", return_value=[first, second]))
+        for tags in ("tags: [non-negotiable, 'a, b']", "tags:\n  - non-negotiable\n  - 'a, b'", "tags: plain"):
+            _ = first.write_text(
+                f"---\n{tags}\nsee_also: ['[[second]]', \"[[second]]\", '[[missing]]']\n"
+                "pre_filter: 'one''s'\ncandidates:\n  kind: regex\n  paths: [one, two]\n---\n## First\n")
+            results: list[tuple[style_rules.RuleFrontmatter, str, str, list[style_rules.Unit]]] = []
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                with mock.patch.object(style_config, "ticket_source", return_value=source):
+                    results.append((style_rules.parse_frontmatter(first), style_rules.extract_title(first),
+                                    style_rules.read_pre_filter(first), style_rules.focused_units(
+                                        self.root, ["first", "first.md", "docs/style/first.md", str(second)])))
+                    with self.assertRaisesRegex(SystemExit, "Could not resolve guideline: missing"):
+                        _ = style_rules.resolve_focus_targets(["missing"], self.root)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[1][-1][0].see_also_guideline_ids, ("docs/style/second.md",))
+
+    def test_history(self) -> None:
+        _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.root))
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        path = self.root / "rust/names.md"
+        path.parent.mkdir()
+        pins: list[str] = []
+        for extra in ("", "tags: [one]\n", "input_scope: file\n"):
+            content = f"---\ntier: C\nfamily: names\n{extra}---\n# Old\n"
+            pins.append(subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
+                                       text=True, input=content, capture_output=True, check=True).stdout.strip())
+        _ = path.write_text("---\ntier: C\nfamily: names\n---\n# New\n")
+        current, = self.catalog(None)
+        results: list[tuple[list[str], list[bool]]] = []
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            with mock.patch.object(style_config, "ticket_source", return_value=source):
+                results.append(([rules.historical_judgment_identity(pin, current) for pin in pins],
+                                [rules.judged_text_unchanged(pins[0], current, compared_blob=pin)
+                                 for pin in [*pins, current.blob, "invalid"]]))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[1][1], [True, True, False, False, False])
