@@ -5993,7 +5993,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except ValueError as error:
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
-        if route.path == review_page.NEW_ITEM_PATH and self.headers.get_content_type() == "application/json":
+        if route.path in NEW_ITEM_PATHS and self.headers.get_content_type() == "application/json":
             try:
                 payload = cast(object, json.loads(body.decode("utf-8")))
             except (ValueError, RecursionError):
@@ -6002,7 +6002,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 fields = cast(dict[str, object], payload)
                 if self.valid_request_token(fields.get("token")):
                     try:
-                        _ = self.new_item_title_refusal(fields, limits)
+                        if fields.get("kind") == new_item_dialog.SCHEDULED_KIND:
+                            scheduled = new_item_dialog.read_scheduled_request(fields)
+                            _ = new_item.check_scheduled_request(scheduled, live_words_limit=limits.words_chars)
+                        elif route.path == review_page.NEW_ITEM_PATH:
+                            _ = self.new_item_title_refusal(fields, limits)
                     except record_store.SubmissionError as error:
                         self.hold_admission_refusal(route.path, 400, str(error))
                         return
