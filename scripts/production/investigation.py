@@ -829,14 +829,18 @@ def _require_review_entry(item: Investigation) -> None:
 def remove(owner: staff.StaffId, identity: str, *, caller: staff.StaffRow,
            members: staff.StaffSnapshot) -> Investigation:
     """Remove an investigation from Review and retain its List evidence."""
-    if caller.id not in owner_chain(owner, members):
-        raise InvestigationError(f"{identity}: only the owner or a parent can remove this investigation")
     store = _store(owner)
     with store.locked():
         path = _record_path(store, identity)
         item = _load(store, identity, path)
         _require_review_entry(item)
         _require_no_list_move(item)
+        if caller.id not in owner_chain(owner, members):
+            if not isinstance(item.list_destination, ListDestination):
+                raise InvestigationError(f"{identity}: only the owner or a parent can remove this investigation")
+            close_report = cast(Callable[[ListDestination, str, staff.StaffRow], None],
+                                import_module("scripts.production.the_list").close_mistaken_report)
+            close_report(item.list_destination, investigation_record_key(item), caller)
         return _save(store, replace(item, review_presence=InvestigationReviewPresence.REMOVED), path)
 
 
@@ -1042,7 +1046,11 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "remove":
             identity = cast(str, args.id)
             removed = remove(owner, identity, caller=caller, members=record)
-            print(f"removed from Review: {removed.display_title}")
+            if caller.id in owner_chain(owner, record):
+                print(f"removed from Review: {removed.display_title}")
+            else:
+                assert isinstance(removed.list_destination, ListDestination)
+                print(f"{removed.id} removed from Review. L{removed.list_destination.number} closed.")
         else:
             for item in records(owner, include_read=cast(bool, args.all)):
                 print(f"{item.state} | {item.display_title}")

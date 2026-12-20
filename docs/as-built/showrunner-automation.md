@@ -1051,7 +1051,12 @@ Other state changes receive one refusal line.
 5. Include read investigations with `investigation.py list --all`.
 6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
 
-The remove command keeps the native record as List evidence. It refuses a missing entry or an entry outside the caller's staff chain.
+The remove command keeps the native record as List evidence. It refuses a missing entry.
+The owner or a parent can remove the Review entry without changing the List item.
+Outside that chain, use `--owner <staff ID>` for a report you filed in error.
+The List must name your staff ID as the requester. The item must be New.
+The command refuses questions, scheduled items and items where nate wrote or made a page edit.
+It closes the List item before it removes the Review entry. Repeat the command if the Review write fails.
 
 Answer and read commands accept `--owner <staff id>` to select another owner's record.
 The native answer command accepts an initial investigation answer without a Review exchange.

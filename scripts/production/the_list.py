@@ -8737,6 +8737,48 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
     return changed
 
 
+def _nate_wrote_on_item(item: ListItem) -> bool:
+    if item.questions:
+        return True
+    for entry in item.log:
+        if isinstance(entry.what, MarkedRead) or entry.what == "Marked read":
+            continue
+        if isinstance(entry.what, QuestionClosed) or is_page_source(entry.source) or entry.source in (
+                "nate", IMAGE_ANSWER_SOURCE, CHANGE_VERDICT_SOURCE, TOP_PRIORITY_SOURCE):
+            return True
+    if item.conversation and any(message.sender is list_exchange.Nate.USER for message in item.conversation.messages):
+        return True
+    return any(exchange.asker is list_exchange.Nate.USER or
+               (exchange.answerer is list_exchange.Nate.USER and isinstance(exchange.answer, list_exchange.ExchangeAnswer))
+               for exchange in item.filed_exchanges)
+
+
+def close_mistaken_report(destination: list_destination.ListDestination, key: str, caller: staff.StaffRow) -> None:
+    """Close the requester's untouched report while the investigation owner lock protects its destination."""
+    identity = f"L{destination.number}"
+    words = "Filed in error"
+
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        if item.requested_by != caller.id:
+            raise ListError(f"{identity}: only the requester can remove this filing.")
+        if is_question_type(item):
+            raise ListError(f"{identity}: you cannot remove a question this way.")
+        if item.schedule is not NoSchedule.UNSET or item.state is ItemState.SCHEDULED:
+            raise ListError(f"{identity}: you cannot remove a scheduled item this way.")
+        if not isinstance(item.report, ListReport) or item.report.evidence_key != key:
+            raise ListError(f"{identity}: the List item does not match this investigation.")
+        if _nate_wrote_on_item(item):
+            raise ListError(f"{identity}: nate wrote on this item.")
+        if item.state is ItemState.CLOSED and item.closed_by == caller.name and item.closing_words == words:
+            return item
+        if item.state is not ItemState.NEW:
+            raise ListError(f"{identity}: only a New item can be removed this way.")
+        return _closed_item(item, moment, words, caller.name, item.schedule)
+
+    event = FieldChange("Closed", {"closing_words": words, "closer_name": caller.name})
+    _ = _change(destination.keeper, identity, edit, event, caller.name, unread=False, question_move=QuestionMove.CLOSE)
+
+
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
           guarded: frozenset[str] | None = None,
           notice: PageItemNotice | NoPageRequest = NoPageRequest.ABSENT,

@@ -1763,6 +1763,22 @@ class NewItemServerTests(unittest.TestCase):
             self.assertEqual(refused.status, 400)
             self.assertEqual(len(the_list.records(owner.id)), len(cases))
 
+            item = list_records.load(owner.id, "L1")
+            assert isinstance(item.report, list_records.ListReport)
+            report = investigation.list_evidence_record(item.report.evidence_key)
+            output, errors = io.StringIO(), io.StringIO()
+            with (mock.patch.object(staff, "runtime_id", return_value=filer.current_session),
+                  redirect_stdout(output), redirect_stderr(errors)):
+                code = investigation.main(["remove", "--owner", owner.id, "--id", report.id])
+            self.assertEqual(code, 0, errors.getvalue())
+            self.assertEqual(output.getvalue(), f"{report.id} removed from Review. L1 closed.\n")
+            self.assertNotIn(report.id, [entry.id for entry in investigation.records(owner.id, include_read=True)])
+            self.assertNotIn(item.id, [row.id for row in the_list.records(owner.id)])
+            closed = list_records.load(owner.id, item.id)
+            self.assertEqual((closed.state, closed.closing_words, closed.closed_by),
+                             (list_records.ItemState.CLOSED, "Filed in error", filer.name))
+            self.assertEqual(closed.log[-1].source, filer.name)
+
     def test_bug_and_enhancement_use_the_list_from_the_new_item_window(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
