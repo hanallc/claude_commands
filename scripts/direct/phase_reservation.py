@@ -3009,10 +3009,15 @@ def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) ->
     if not reservation:
         return ""
     unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
-    files = _file_arguments([entry for entry in _phase_files(phase) if not entry.endswith("/")])
+    entries = _phase_files(phase)
+    files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
     command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
                           *_order_arguments(unit.name, phase.phase, order), *(files or ["PATH"])])
-    hint = "" if files else " Replace PATH with the overlapping file."
+    hint = ""
+    if not files:
+        hint = " Replace PATH with the overlapping file."
+    elif any(entry.endswith("/") for entry in entries):
+        hint = " Add the overlapping file if the command does not name it."
     return (f".\nRun this command in the phase worker's session from the phase checkout at {phase.worktree.root}."
             + f" The director session gets session_worktree_mismatch.{hint}\n{command}")
 

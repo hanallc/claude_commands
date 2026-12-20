@@ -415,6 +415,7 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertIn("phase worker's session", error)
             self.assertIn(str(self.first), error)
             self.assertIn("director session gets session_worktree_mismatch", error)
+            self.assertIn("Add the overlapping file if the command does not name it.", error)
             command = ["cargo-berth", "claim", "--reservation", "r1", *order, "--overlap-why",
                        f"reservation phase 1 integrates before {before} and after {after}."]
             self.assertEqual(shlex.split(error.splitlines()[-1]),
@@ -445,6 +446,7 @@ class WorktreeAttributionTests(unittest.TestCase):
             code, error = self.claim("1", self.first, *order)
         self.assertEqual(code, 1)
         self.assertIn("already holds", error)
+        self.assertNotIn("overlapping file", error)
         self.assertEqual(shlex.split(error.splitlines()[-1]), [
             "cargo-berth", "claim", "--reservation", "r1", *order, "--overlap-why",
             f"reservation phase 1 integrates after {order[1]}.", "--path", "file:first.txt"])
