@@ -94,7 +94,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         for path in paths:
             self.write(path, "pub enum Outcome { New }\n")
         checkpoint = self.commit("Apply the approved changes")
-        _ = self.git("switch", "-c", "review", start)
+        _ = self.git("branch", "review", start)
         seed = self.ledger()
         seed.set_tip(start, "main")
         snapshots: list[tuple[str, ...]] = []
@@ -105,6 +105,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             revisions = iter(range(1, 10000))
             connection.create_function("random", 0, lambda: next(revisions))
             copy.ticket_add("1", ticket_owner_id("judge"), "read", "names", "crates/alpha", paths, [rule])
+            _ = self.git("switch", "review")
             copy.ticket_assign("1", "review")
             self.assertEqual(copy.ticket_base("1"), start)
             ids: list[str] = []
@@ -118,6 +119,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.ticket_merge("1"), ())
             copy.ticket_add("2", ticket_owner_id("names"), "proposal", "names", "crates/alpha", paths, [rule],
                             proposal=str(issue), finding_ids=tuple(ids))
+            _ = self.git("switch", "main")
             copy.ticket_assign("2", "main")
             copy.set_tip(checkpoint, "main")
             copy.ticket_checkpoint("2", checkpoint)
@@ -880,7 +882,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 self.assertEqual(copy.ticket_get(identity)["state"], "dropped")
 
         actions = ("berth-drops-table", "berth-queue-drop", "withdraw-superseded")
-        self.compare_ticket_writers(ledger, actions * 2, exercise)
+        cleanup = ("berth-drops-table", "berth-queue-drop", "berth-finish-drop")
+        self.compare_ticket_writers(ledger, actions * 2 + cleanup, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_share(self) -> None:
