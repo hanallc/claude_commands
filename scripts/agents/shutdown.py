@@ -3902,9 +3902,39 @@ def finish_retirement_on_worktree_host(row: staff.StaffRow) -> RetirementResult:
         return RetirementResult.PENDING
 
 
+def retirement_journal_problem(identity: staff.StaffId, record: staff.StaffSnapshot) -> str:
+    """Check the claimed journal again before reporting missing facts."""
+    journal = retirement_journal_folder() / f"{identity}.json"
+    try:
+        _ = journal.lstat()
+    except FileNotFoundError:
+        return f"the staff claim for {identity} remains, but the cleanup facts are missing"
+    except OSError as error:
+        return f"cannot inspect the retirement journal for {identity}: {error}"
+    try:
+        saved = read_retirement_journal(journal)
+        if isinstance(saved, NoRetirementJournal):
+            return f"cannot open the retirement journal for {identity}"
+        if saved.get("completed_row") is None:
+            return f"the retirement journal for {identity} has no completed staff row"
+        row = staff.StaffRow.from_json(saved["completed_row"])
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        return f"cannot read the retirement journal for {identity}: {error}"
+    if row.id != identity:
+        return f"the retirement journal for {identity} has a different staff ID ({row.id})"
+    expected = "showrunner" if isinstance(record.retirement_cleanup.get(identity), staff.ShowrunnerRetirementReceipt) else "unit"
+    if base_kind(row.kind) != expected:
+        return f"the retirement journal for {identity} contains {row.kind}, expected {expected}"
+    if expected == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
+        return f"the retirement journal for {identity} has no unit worktree"
+    if record.by_id(identity) is not None:
+        return f"the staff row for {identity} still exists"
+    return f"the retirement journal for {identity} is now present. Retry retirement"
+
+
 def missing_retirement_journal(identity: staff.StaffId, record: staff.StaffSnapshot) -> RetirementResult:
     if identity in record.retirement_cleanup:
-        print(f"Cleanup is incomplete: the staff claim for {identity} remains, but the cleanup facts are missing.")
+        print(f"Cleanup is incomplete: {retirement_journal_problem(identity, record)}.")
         return RetirementResult.PENDING
     return RetirementResult.COMPLETE
 
@@ -3983,12 +4013,13 @@ def retirement_receipt(reference: str, record: staff.StaffSnapshot, *,
             if reference in (journal.stem, saved.get("qualified_name")):
                 raise RetirementDeferred(f"cannot read the saved staff row for {journal.stem}: {error}") from error
             continue
-        if base_kind(row.kind) not in ("unit", "showrunner") or (kind != "either" and row.kind != kind):
+        role = base_kind(row.kind)
+        if role not in ("unit", "showrunner") or (kind != "either" and role != kind):
             continue
-        if base_kind(row.kind) == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
+        if role == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
             continue
         parent = record.parent_of(row)
-        qualified = f"{parent.name}/{row.name}" if base_kind(row.kind) == "unit" and parent is not None else saved.get("qualified_name")
+        qualified = f"{parent.name}/{row.name}" if role == "unit" and parent is not None else saved.get("qualified_name")
         if (journal == retirement_journal(row)
                 and record.by_id(row.id) is None and reference in (row.id, row.name, row.current_session, qualified)):
             matches.append(row)
@@ -4500,10 +4531,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
             print(output, end="" if output.endswith("\n") else "\n")
         return status
     if receipt is not None:
-        if not os.path.lexists(retirement_journal_folder() / f"{identity}.json"):
-            return missing_retirement_journal(identity, record).code
-        print(f"Cleanup is incomplete: cannot read the cleanup facts for {identity}.")
-        return 0
+        return missing_retirement_journal(identity, record).code
     return None
 
 

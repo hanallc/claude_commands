@@ -562,6 +562,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertFalse(pending.exists())
             self.assertEqual(legacy.read_text(), saved)
             self.assertIn("cannot verify the production", result.stderr)
+            self.assertIn(shlex.join(["rm", "--", str(legacy)]), result.stderr)
 
     def test_interrupted_admissions_keep_separate_bases_for_same_named_test_units(self) -> None:
         pilot = prepare_pilot_launch(self)

@@ -27,6 +27,7 @@ from scripts.copies.workspace_test_support import registered_workspace
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, build_folders, conf, merged_branch, models_registry, peer_reach, process_start, scratch
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import live_settings, main_push_lock
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster, sessions
@@ -960,6 +961,79 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(code, 0, output)
         self.assertIsNone(staff.by_id(unit.id))
         self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+
+    def interrupted_showrunner_retirement(self) -> tuple[staff.StaffRow, Path]:
+        document = self.checkout / "interrupted.md"
+        _ = document.write_bytes(self.doc.read_bytes())
+        owner = fixture_member("test_showrunner", name="interrupted", doc=staff.LiveDoc(remote.local_machine(), document))
+        timer = Path(os.environ["NOTIFIER_STATE_DIR"]) / f"showrunner-{owner.id}"
+        timer.mkdir(parents=True)
+        _ = (timer / "conf").write_text(f"TARGET=session:{owner.id}\n", encoding="utf-8")
+        with mock.patch.object(shutdown, "cleanup_retired_test_state", side_effect=OSError("fixture interruption")):
+            code, output = self.retire(reference=owner.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("fixture interruption", output)
+        self.assertIsInstance(shutdown.read_showrunner_retirement(owner), shutdown.CompletedShowrunnerCleanup)
+        self.assertIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertTrue(timer.is_dir())
+        return owner, timer
+
+    def test_retire_during_a_merge_removes_the_test_profile_on_main(self) -> None:
+        document = self.checkout / "merging.md"
+        _ = document.write_bytes(self.doc.read_bytes())
+        owner = fixture_member("test_showrunner", name="merging", doc=staff.LiveDoc(remote.local_machine(), document))
+        key = f"showrunner.{owner.name}"
+        path = write_registry(self.checkout / "config/models.conf", {"roles": {key: "claude:opus:high"}})
+        _ = git(self.checkout, "add", "config/models.conf")
+        _ = git(self.checkout, "commit", "-qm", "Add the test profile")
+        _ = git(self.checkout, "push", "-q", "origin", "main")
+        environment = {"MODELS_CONFIG_FILE": str(path), "MODELS_CONFIG_PUBLISH": "1",
+                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state")}
+        with mock.patch.dict(os.environ, environment), mock.patch.object(models_registry, "DEFAULT_PATH", path):
+            with main_push_lock.merge_lock(self.checkout, "retirement-test"):
+                code, output = self.retire(reference=owner.id)
+                self.assertEqual(code, 0, output)
+                self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
+                self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+                self.assertIn(key, git(self.checkout, "show", "origin/main:config/models.conf"))
+                publication = live_settings.publish_in_merge(self.checkout)
+                self.assertFalse(publication.failed, publication.lines)
+        shared = git(self.root / "origin.git", "show", "main:config/models.conf")
+        self.assertNotIn(key, models_registry.parse_registry(shared)["roles"])
+
+    def test_retry_completes_test_showrunner_retirement(self) -> None:
+        owner, timer = self.interrupted_showrunner_retirement()
+        code, output = self.retire(reference=owner.id)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertFalse(shutdown.retirement_journal(owner).exists())
+        self.assertFalse(timer.exists())
+
+    def test_only_an_absent_retirement_journal_reports_missing_facts(self) -> None:
+        owner, timer = self.interrupted_showrunner_retirement()
+        journal = shutdown.retirement_journal(owner)
+        other = staff.by_id(self.unit_staff_id)
+        assert other is not None
+        for text, reason in (
+            ("{}", "no completed staff row"),
+            ("{", "cannot read the retirement journal"),
+            (json.dumps({"completed_row": other.to_json()}), "different staff ID"),
+            (json.dumps({"completed_row": replace(other, id=owner.id).to_json()}), "expected showrunner"),
+        ):
+            with self.subTest(reason=reason):
+                _ = journal.write_text(text, encoding="utf-8")
+                code, output = self.retire(reference=owner.id)
+                self.assertNotEqual(code, 0, output)
+                self.assertNotIn("cleanup facts are missing", output)
+                self.assertIn(reason, output)
+                self.assertEqual(journal.read_text(), text)
+                self.assertIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+                self.assertTrue(timer.is_dir())
+        journal.unlink()
+        code, output = self.retire(reference=owner.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(f"Cleanup is incomplete: the staff claim for {owner.id} remains, but the cleanup facts are missing.",
+                      output.splitlines())
 
     def test_showrunner_retirement_requires_and_moves_its_duty(self) -> None:
         document = self.root / "old-show.md"

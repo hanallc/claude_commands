@@ -265,6 +265,161 @@ mac.hosts=mac-fixture.local
         remote = models_registry.parse_registry(self.git("show", "origin/main:config/models.conf").stdout)
         self.assertEqual(remote["roles"][row], f"{replacement.value()}, codex:gpt-test:high")
 
+    def test_prune_clears_the_retired_key_only_when_the_merge_takes_the_removal(self) -> None:
+        key = "producer.desk.model"
+        record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"producer.desk": "claude:opus:high"}})
+        self.seed()
+        before = path.read_text()
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+
+        def prune() -> None:
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _key, _value, _record: False)
+
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=True),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(staff, "clear_retired_test_model_keys") as clear):
+            with patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"}), self.assertRaisesRegex(OSError, "MODELS_CONFIG_PUBLISH"):
+                prune()
+            self.assertEqual(path.read_text(), before)
+            for status in (models_registry.RegistryPublication.DEFERRED, models_registry.RegistryPublication.UNCONFIRMED):
+                saved = models_registry.SavedRegistry(before, False, status, "publication pending")
+                with (self.subTest(status=status), patch.object(models_registry, "save_registry", return_value=saved),
+                      self.assertRaisesRegex(OSError, "publication pending")):
+                    prune()
+            clear.assert_not_called()
+            with main_push_lock.merge_lock(self.repo, "prune-test"):
+                prune()
+                clear.assert_called_once_with(frozenset({key}))
+                self.assertNotIn(("roles", key), registry_rows.role_values(path.read_text()))
+                publication = live_settings.publish_in_merge(self.repo)
+                self.assertFalse(publication.failed, publication.lines)
+        shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+        self.assertNotIn(("roles", key), registry_rows.role_values(shared))
+
+    def test_prune_keeps_the_key_when_a_merge_cannot_publish_the_removal(self) -> None:
+        self.check_prune_behind_main(during_merge=True)
+
+    def test_prune_finds_a_retired_profile_only_on_remote_main(self) -> None:
+        self.check_prune_behind_main(during_merge=False)
+
+    def check_prune_behind_main(self, *, during_merge: bool) -> None:
+        key = "producer.desk.model"
+        record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
+        path = write_registry(self.repo / "config/models.conf")
+        self.seed()
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(path, {"roles": {"producer.desk": "claude:opus:high"}}, update=True)
+        profile = path.read_text()
+        _ = self.git("commit", "-qam", "Add the retired profile")
+        _ = self.git("push", "-q", "origin", "main")
+        _ = self.git("reset", "--hard", original)
+        _ = self.git("update-ref", "refs/remotes/origin/main", original)
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+
+        def prune() -> None:
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _key, _value, _record: False)
+
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=True),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(staff, "clear_retired_test_model_keys") as clear):
+            if during_merge:
+                write_text_atomic(path, profile)
+                with main_push_lock.merge_lock(self.repo, "prune-test"):
+                    with self.assertRaisesRegex(OSError, "merge cannot publish"):
+                        prune()
+                    self.assertNotIn(("roles", key), registry_rows.role_values(path.read_text()))
+                    with self.assertRaisesRegex(OSError, "merge cannot publish"):
+                        prune()
+                clear.assert_not_called()
+            prune()
+            clear.assert_called_once_with(frozenset({key}))
+        shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+        self.assertNotIn(("roles", key), registry_rows.role_values(shared))
+
+    def test_pending_showrunner_removal_cannot_hide_a_worker_only_on_main(self) -> None:
+        self.check_retired_worker_on_main(during_merge=True)
+
+    def test_fast_forward_removes_the_new_model_for_the_same_retired_worker(self) -> None:
+        self.check_retired_worker_on_main(during_merge=False)
+
+    def check_retired_worker_on_main(self, *, during_merge: bool) -> None:
+        owner = staff.StaffRow(staff.StaffId("desk-owner"), "test_showrunner", "desk", staff.StaffRoot(),
+                               current_session=staff.StaffId("owner-session"))
+        worker = staff.StaffRow(staff.StaffId("desk-worker"), "test_worker", "seat", staff.ReportsTo(owner.id),
+                                current_session=staff.StaffId("worker-session"))
+        worker_key = f"worker.{worker.id}"
+        owner_key = f"showrunner.{owner.name}"
+        path = write_registry(self.repo / "config/models.conf", {
+            "roles": {owner_key if during_merge else worker_key: "claude:opus:high"}})
+        self.seed()
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(path, {"roles": {worker_key: "claude:sonnet:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Update the worker profile")
+        _ = self.git("push", "-q", "origin", "main")
+        _ = self.git("reset", "--hard", original)
+        record = staff.StaffSnapshot(())
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+
+        def retire() -> None:
+            models_registry.remove_retired_test_models((owner, worker), frozenset({worker.id}),
+                                                      pilot_reserved=lambda _key, _value, _record: False)
+
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=True),
+              patch.object(staff, "local_snapshot", return_value=record)):
+            if during_merge:
+                with main_push_lock.merge_lock(self.repo, "retirement-test"), self.assertRaisesRegex(OSError, "merge cannot publish"):
+                    retire()
+                self.assertNotIn(owner_key, models_registry.parse_registry(path.read_text())["roles"])
+            retire()
+        shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+        roles = models_registry.parse_registry(shared)["roles"]
+        self.assertNotIn(worker_key, roles)
+        self.assertNotIn(owner_key, roles)
+
+    def test_prune_rechecks_reservations_after_a_fast_forward(self) -> None:
+        key = "unit.parent/desk.model"
+        value = "claude:opus:high"
+        record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
+        path = write_registry(self.repo / "config/models.conf", {"roles": {key.removesuffix(".model"): value}})
+        self.seed()
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(path, {"roles": {"showrunner": "claude:sonnet:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Change the showrunner default")
+        _ = self.git("push", "-q", "origin", "main")
+        peer = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = self.git("reset", "--hard", original)
+        checked: list[str] = []
+
+        def reserve(address: registry_rows.RoleKey, saved: str, authority: staff.StaffSnapshot) -> bool:
+            self.assertEqual((address.encoded(), saved, authority), (key, value, record))
+            checked.append(self.git("rev-parse", "HEAD").stdout.strip())
+            return False
+
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=True),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(staff, "clear_retired_test_model_keys") as clear):
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=reserve)
+        shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+        roles = registry_rows.role_values(shared)
+        self.assertNotIn(("roles", key), roles)
+        self.assertEqual(roles["roles", "showrunner.model"], "claude:sonnet:high")
+        self.assertEqual(checked, [original, peer])
+        clear.assert_called_once_with(frozenset({key}))
+
     def test_pilot_commit_keeps_pending_rows_and_checks_the_retirement_revision(self) -> None:
         name = f"i1716-{uuid4().hex}-9-pilot"
         parent_id, control_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
@@ -1142,30 +1297,74 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual((live_owner.staff_id, test_owner.staff_id), (east.id, test.id))
         self.assertNotEqual(live_owner.key, test_owner.key)
 
+    def test_prune_reports_the_retry_command_when_the_registry_keeps_changing(self) -> None:
+        key = "unit.parent/desk.model"
+        value = "claude:opus:high"
+        record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
+        registry = write_registry(self.path, {"roles": {key.removesuffix(".model"): value}})
+        before = registry.read_text()
+
+        def replace_registry(_address: registry_rows.RoleKey, _value: str, _record: staff.StaffSnapshot) -> bool:
+            write_text_atomic(registry, before)
+            return False
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=False),
+              self.assertRaisesRegex(OSError, "agents prune-test-state")):
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=replace_registry)
+        self.assertEqual(registry.read_text(), before)
+
     def test_prune_keeps_an_identical_pilot_replacement(self) -> None:
         key = "unit.parent/desk.model"
         value = "claude:opus:high"
         record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
         registry = write_registry(self.path, {"roles": {key.removesuffix(".model"): value}})
         before = registry.read_text()
-        replaced = False
+        checks = 0
 
         def reserve(address: registry_rows.RoleKey, saved: str, authority: staff.StaffSnapshot) -> bool:
-            nonlocal replaced
+            nonlocal checks
+            checks += 1
             self.assertEqual((address.encoded(), saved, authority), (key, value, record))
-            if replaced:
+            if checks > 1:
                 return True
             models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _address, _value, _record: False)
             self.assertNotIn(("roles", key), registry_rows.role_values(registry.read_text()))
             write_text_atomic(registry, before)
-            replaced = True
             return False
 
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(staff, "authority_snapshot", return_value=record),
               patch.object(staff, "is_owner", return_value=False)):
             models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=reserve)
-        self.assertTrue(replaced)
+        self.assertEqual(checks, 2)
+        self.assertEqual(registry.read_text(), before)
+
+    def test_retirement_retry_keeps_an_identical_pilot_replacement(self) -> None:
+        parent, _, unit, _ = self.namesake_units("desk").rows
+        parent = replace(parent, name="parent")
+        retired = replace(unit, kind="test_unit")
+        key = "unit.parent/desk.model"
+        value = "claude:opus:high"
+        record = staff.StaffSnapshot((parent,), retired_test_model_keys=frozenset({key}))
+        registry = write_registry(self.path, {"roles": {key.removesuffix(".model"): value}})
+        before = registry.read_text()
+        replaced = False
+
+        def snapshot() -> staff.StaffSnapshot:
+            nonlocal replaced
+            if not replaced:
+                replaced = True
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _address, _value, _record: False)
+                self.assertNotIn(("roles", key), registry_rows.role_values(registry.read_text()))
+                write_text_atomic(registry, before)
+            return record
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(staff, "authority_snapshot", side_effect=snapshot),
+              patch.object(staff, "is_owner", return_value=False)):
+            models_registry.remove_retired_test_models((retired,), frozenset(), pilot_reserved=lambda _address, _value, _record: True)
         self.assertEqual(registry.read_text(), before)
 
     def test_conditional_unit_edit_keeps_namesake_profiles_separate(self) -> None:

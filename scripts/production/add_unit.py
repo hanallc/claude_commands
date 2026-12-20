@@ -1839,13 +1839,18 @@ def _move_legacy_opening(production: Production, unit: str, record: staff.StaffS
     fields = read_opening(legacy)
     native = fields.get("session_id") or fields.get("resume")
     member = record.by_member_reference(native) if native else None
+    clear = shlex.join(["rm", "--", str(legacy)])
+    recovery = ("Confirm that the original launch stopped and no production needs this opening. "
+                + f"Then run {clear} and repeat Add Unit.")
     if member is None:
         if not native or _retired_pilot_opening(production, unit, record, legacy_identity=native) != target:
-            raise Refusal(f"{legacy}: cannot verify the production for the pending opening")
+            raise Refusal(f"{legacy}: cannot verify the production for the pending opening. "
+                          + f"Staff cannot identify the original owner. {recovery}")
     else:
         family = member.ownership.family if isinstance(member.ownership, staff.RecordedOwnership) else ""
         if not _opening_matches_owner(native, member, family):
-            raise Refusal(f"{legacy}: cannot verify the production for the pending opening")
+            raise Refusal(f"{legacy}: cannot verify the production for the pending opening. "
+                          + f"The saved session does not match the Staff owner. {recovery}")
         if (not development_roles.is_test_kind(member.kind) or development_roles.base_kind(member.kind) != "unit"
                 or member.parent != staff.ReportsTo(production.owner.id) or unit not in member.current_and_former_names):
             return
