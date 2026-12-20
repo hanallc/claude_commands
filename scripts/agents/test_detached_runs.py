@@ -4579,6 +4579,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
         return path
 
     def test_run_started_after_director_stop_delivers_to_the_director(self) -> None:
+        self.check_result_after_stop(change_phase=False)
+
+    def test_run_after_stop_and_phase_change_reaches_the_director(self) -> None:
+        self.check_result_after_stop(change_phase=True)
+
+    def check_result_after_stop(self, *, change_phase: bool) -> None:
         row = self.fixture.worker("impl", family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
@@ -4588,6 +4594,18 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(finish(stopped, 143), 0)
         self.assertIn("Result: STOPPED", self.inputs[0][1])
         self.assertEqual(worker_panes.worker_pass(row, self.run_dir).get("status"), "canceled")
+        if change_phase:
+            state_path = self.run_dir / unit_runs.STATE_FILE
+            state = cast(dict[str, object], json.loads(state_path.read_text()))
+            state["open_phases"] = []
+            write_text_atomic(state_path, json.dumps(state))
+            arguments = ["progress_history.py", "start-phase", "--session-dir", str(self.run_dir),
+                         "--phase-id", "41", "--phase-title", "Next"]
+            with (patch.object(sys, "argv", arguments),
+                  patch("scripts.direct.phase_reservation.reset_for_start"),
+                  patch("scripts.direct.phase_reservation.restore")):
+                progress_history.main()
+            self.assertEqual(json.loads(state_path.read_text())["pass"], {})
         self.inputs.clear()
         self.notices.clear()
         caller = detached_runs.PaneCaller(str(self.run_dir), row.name, row.id)
@@ -4601,11 +4619,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertFalse(self.inputs)
         owner = send.staff_queue_key(row.id)
         self.assertFalse(send.pending(owner))
-        saved, = send.read_queue(send.queue_path(owner))
-        deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
-        with patch.object(send, "now", return_value=deadline):
-            send.release_kept(row.id, {})
-            send.release_kept(row.id, {})
+        self.assertEqual(len(self.notices), 1)
+        send.release_kept(row.id, {})
         (target, text), = self.notices
         self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
         self.assertIn(later.stem, text)
