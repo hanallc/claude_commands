@@ -716,6 +716,22 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse((retired_checkout / "target").is_symlink())
         self.assertFalse((self.root / "build/origin/former-unit").exists())
 
+    def test_migration_takes_the_home_branch_from_the_staff_row(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        home = self.add_linked_tree(main, self.trees / "origin/cables/physical", "cables")
+        probe = self.add_linked_tree(main, self.trees / "origin/cables/probe", "cables-probe")
+        # No staff row names this folder as a home, so its bare unit branch is off the rule.
+        stray = self.add_linked_tree(main, self.trees / "origin/drums/stray", "drums")
+        self.migration_unit("cables", staff.PresentWorktree(remote.local_machine(), home))
+        dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        for folder in (home, probe):
+            self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        self.assertIn(f"keep {stray}: unit unknown", dry.stdout)
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=True), "cables")
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=False), "cables-physical")
+
     def test_migration_uses_producer_model_paths_and_checks_the_branch_suffix(self) -> None:
         self.layout_fixture()
         main = self.migration_main()
@@ -732,8 +748,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         unknown = self.add_linked_tree(main, self.home / "rust/origin_input-filters", "extras-input-others")
         dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        for folder in (queue, home, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
+        for folder in (queue, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
             self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        # The folder name "worktree" does not mark a home; only a staff row does.
+        self.assertIn(f"keep {home}: unit unknown", dry.stdout)
         new = self.trees / "origin/extras/input-modifiers"
         self.assertIn(f"move {extras} -> {new} | extras | input-modifiers | branch name | retired-unit", dry.stdout)
         self.assertIn(f"keep {unknown}: unit unknown", dry.stdout)

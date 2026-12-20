@@ -332,6 +332,9 @@ Uncertain ownership or failed closure produces a retained-pane diagnostic.
 The final diff event uses `EventKind.STAGE_READY` for a review with two stages.
 The hook saves the first stage's DONE reply before the second stage starts.
 The director sends the final-diff event with `turn_end.py stage-ready <worker>`.
+A stopped reviewer pane gives the director a notice that names `worker.py restore`.
+`worker.py restore` sends Stage 2 to a reviewer that finished Stage 1 when the final diff is ready.
+A reviewer with a delivered Stage 2 gets no second copy.
 
 ### Hook input sources
 
@@ -676,12 +679,22 @@ The run record saves the caller's staff ID. The waiter starts in a separate proc
 After the waiter starts, `start` saves its identity and prints the start line.
 When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
 The cleanup process removes old records by age. It does not read the worker transcript.
-The run log records cleanup errors (List 433).
+The command writes its standard output and errors to `<run>.log`.
+The waiter, stop monitor, finish process and start cleanup write their output and errors to `<run>.supervisor`.
+Cleanup removes both logs with the record of a finished run.
+If the supervisor cannot start, `start` stops any command that it admitted.
+It removes all run files except the supervisor log.
+It prints the path to `<run>.supervisor`. This file also receives output from the delivery of old results.
+Cleanup removes supervisor and command logs without records after the same retention period as a finished run.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
 The waiter waits with `wait -n`. In bash 5.3, `wait` with a PID allocates a table of about 512 KiB.
-The command waits for `start` to save its PID, group, and start identity before it can run.
+Before the command runs, `start` saves its PID, group, and start identity.
+After the monitor starts, `start` reserves `<run>/tmp` under the record lock.
+The command uses that folder for `TMPDIR`, `TEMP`, and `TMP`.
+If the write to the admission pipe fails, `start` removes the folder under the lock.
+It releases the lock before it stops the command.
 For Verify, `start` also accepts the script pin before the command can run.
 If the scope fails before admission, the waiter starts the unscoped command once.
 The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
@@ -697,6 +710,10 @@ A run that the worker canceled before receipt sends no result.
 The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
 The sender restores the pane if the worker parked for this run.
 The sender does not wait for idle or a transcript receipt.
+If an open worker pane has unknown status, the queue keeps the result. This check uses no delivery copy.
+The release timer retries the worker until the existing deadline. An idle worker receives the result once.
+At the deadline, the director takes the result. The log records this handoff as `kept`.
+Ordinary messages still go directly to the holder when the worker status is unknown.
 If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
 For a stopped or closed worker, `send.py` routes the message to the holder.
 The run record saves only the outcome line from `send.py`.
@@ -940,6 +957,13 @@ Detached command records retain their own process and working directory checks.
 `codex_test_support.py` owns the shared launcher fixtures with their existing names.
 
 ## Pane closure and restore
+
+Restore scans all panes for duplicate identities.
+It reports unknown panes only in the parent’s tabs.
+
+When a detached run holds a parked worker, `worker.py answer` returns 8.
+It names each run and gives the `detached_runs.py stop` command for its record.
+Wait for the result unless you intend to cancel the run.
 
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.

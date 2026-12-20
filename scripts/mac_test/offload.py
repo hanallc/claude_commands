@@ -1193,12 +1193,17 @@ class MacClaimIdle:
     """The probe checked all checkouts for the claim and found no process."""
 
 
+MAC_CLAUDE_HEAD_UNREAD = "unavailable"
+_MAC_CLAUDE_HEAD_PROBE = 'printf \'claude_head=%s\\n\' "$(git -C "$HOME/.claude" rev-parse --verify --quiet HEAD 2>/dev/null)"'
+
+
 @dataclass(frozen=True)
 class MacHostProbeSnapshot:
-    """Disk space and completed claim scans from one SSH command."""
+    """Disk space, completed claim scans and the ~/.claude commit of the Mac from one SSH command."""
 
     disk: ProbeSnapshot
     claims: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle]
+    claude_head: str = MAC_CLAUDE_HEAD_UNREAD
 
 
 @dataclass(frozen=True)
@@ -3001,8 +3006,8 @@ print("[/]" + re.sub(r"([.\[\]{}()*+?|^$\\])", r"\\\1", checkout[1:]))
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
                    claims: Sequence[MacClaimProbe], *, record_result: bool = True,
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
-    """Read disk space and scan both checkout paths in one SSH command."""
-    script = [_MAC_DISK_PROBE]
+    """Read disk space, the ~/.claude commit and both checkout paths in one SSH command."""
+    script = [_MAC_DISK_PROBE, _MAC_CLAUDE_HEAD_PROBE]
     timeout = config.probe_timeout_s
     if claims:
         if any(isinstance(claim.origin, SavedMacProbeOrigin) for claim in claims):
@@ -3069,7 +3074,9 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
-            return MacHostProbeSnapshot(disk, scans)
+            heads = [line.removeprefix("claude_head=") for line in result.stdout.splitlines()
+                     if line.startswith("claude_head=")]
+            return MacHostProbeSnapshot(disk, scans, heads[0] if heads and heads[0] else MAC_CLAUDE_HEAD_UNREAD)
     if record_result:
         return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
     return UNAVAILABLE_PROBE

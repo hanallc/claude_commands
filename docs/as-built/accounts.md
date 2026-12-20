@@ -33,17 +33,17 @@ This document describes the implementation and its constraints.
 Shared whoami modules use canonical `scripts.whoami` imports.
 Loading the same module under two names creates distinct runtime types and breaks state checks across callers.
 
-The agent-notes job runs these parts in separate processes:
+The agent-notes job runs each part in a separate process.
 
 1. Notes.
 2. Quota alerts.
-3. Pacing.
-4. Refusal moves.
-5. Unit recovery.
-6. Login reminders.
-7. Phase note pruning.
-8. Producer folder size checks.
-9. Vault commits.
+3. Refusal moves.
+4. Unit recovery.
+5. Login reminders.
+6. Phase note pruning.
+7. Producer folder size checks.
+8. Vault commits.
+9. Vault text saves (`vault_save`).
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
 `config/agent_notes.conf` supplies its schedules and process limits.
@@ -278,6 +278,11 @@ Setup and account checks detect duplicate sign-ins across homes.
 Cutover journals preserve interrupted identity moves and support an explicit undo.
 Setup waits for Codex to answer `initialize` before it reports success.
 Shared session indexing can require up to twenty minutes.
+Before the first Claude launch, a move writes trust once for each distinct member folder in the target home.
+This lets new Claude processes read all the entries at startup.
+A process that already runs there can still save an older file and erase entries.
+The final launcher writes trust again for its current folder after account selection.
+
 The [trust guide](../accounts.md#trusted-worktrees) describes configured project roots and guarded trust-file updates.
 
 ## Role map and launch selection
@@ -418,6 +423,10 @@ Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
 Each attempt has its own move ID and cause.
+If Claude misses the registration deadline, the mover saves the restart message with the session and move IDs.
+When the session appears on the target, recovery changes the failed journal outcome to confirmed.
+The local completion pass claims the message under the progress lock and sends it once through the relay.
+Page and status reads never send the message.
 A session proved live on the target writes no request or outcome to the journal.
 The batch progress record in `~/.local/state/accounts/move-progress/` starts with the selected members in queue order.
 It records the initiator and a safe display reason once.
@@ -541,6 +550,12 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
+The completion pass checks for a live local batch with the same group and selection.
+The process ID and start time identify the owner.
+The completion pass logs the live owner once and leaves the members to that batch.
+A later pass can complete remaining members after the owner exits, even without an end mark.
+A manual move keeps priority over an automatic move.
+The row deadline does not limit the total time of the batch.
 An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
 It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
 It sends SIGKILL if the same job still holds the row after the grace period.
@@ -1039,7 +1054,9 @@ The usage report carries both counts. The store omits each unavailable count.
 Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
-At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+With credits off, natedev uses only its own fresh weekly reading to decide when to move or stop Claude.
+At zero, natedev checks prepared group moves before it stops Claude.
+The Mac still checks its own usage before each signal and refuses the signal if a newer reading shows allowance.
 The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
 It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
@@ -1093,7 +1110,7 @@ The role history sets the move time even if the role has no members or all resta
 A separate member move does not change the role move time.
 When a role moves, the page excludes restart costs from the destination account’s rate.
 The delay starts when the last moved session restarts.
-The key `rate.restart_report_delay_minutes` in `config/accounts.conf` sets the delay to 5 minutes by default.
+The key `rate.restart_usage_report_delay_minutes` in `config/accounts.conf` sets the delay to 5 minutes by default.
 The page uses the first weekly reading at or after the end of the delay as the baseline.
 The rate includes valid spans before and after a weekly reset.
 When the role map knows the source label, it writes `source_account` in `roles.jsonl`.
@@ -1256,7 +1273,15 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
-When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
+Claude calls the asynchronous `StopFailure` hook for a `rate_limit` error.
+On both machines, the hook reads only the event and starts a detached job.
+On the Mac, the job forwards the same command to natedev.
+On natedev, the job skips the refusal pass if another job holds the schedule lock.
+Otherwise, it runs the refusal pass immediately and records a successful pass in the usual schedule.
+The watcher checks the transcript and the group account before it starts a move.
+The first valid "hit your weekly limit" refusal on the current group account starts the head percent rule.
+The watcher starts the group batch before it records the next member’s refusal.
+Later refusals in the same group do not start another rule in that pass.
 The trigger does not require a fresh source reading or a completed hold.
 The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
 The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.
@@ -1415,8 +1440,13 @@ Each note shows its roles and live session count.
 Existing session rows remain as history and supply no current staff facts.
 Unchanged notes are not rewritten.
 Usage reads retain account identity and reading outcome; a failed read never becomes a zero-percent reading.
-Recent usage can be reused, but low quota, resets, queued moves, and identity changes require fresh checks.
-One Codex app-server serves each home within a pass.
+The notes timer subtracts two `parts.notes.interval_seconds` intervals from the `usage_stale_minutes` limit in `config/accounts.conf`.
+It reuses a reading only while its age is below that limit after subtraction.
+A reused reading never becomes stale before the next normal pass.
+The quota part uses the full age limit.
+The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
+A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
+The timer starts one Codex app-server per numbered home on a live read.
 
 ## Machine-local settings and promotion
 
@@ -1448,7 +1478,19 @@ It refreshes only when the clean hash matches the staged blob.
 The guarded refresh checks the same input and staged hashes under Git's index lock.
 It preserves concurrent edits, staged content, unmerged entries, and executable-mode changes.
 A clean failure stops refresh and writes its diagnostic to the local error log.
-Promotion never hides an unrelated dirty setting.
+On both machines, promotion and `main_sync` merge `settings.json` and `.claude/settings.local.json` without stopping for different values.
+The merge compares each key with the previous commit and recurses into dictionaries.
+It preserves local values that the clean filter removes.
+If any version contains invalid JSON or lacks a top-level object, the update keeps the live file, logs the reason, and continues.
+
+1. If only one side changed a key, the merge takes that change.
+2. If both sides changed a single value, the live value wins. The log shows the file and key path once.
+3. If both sides changed a list, the merge starts with the update list.
+   It removes entries that Nate removed from the previous list.
+   It appends entries that Nate added if the update does not already contain them.
+
+The merge compares whole list entries.
+If Nate and the update change the same hook group, the result contains both groups.
 
 ## Runtime configuration and constraints
 
@@ -1539,17 +1581,46 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
-**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+The Moves card on the Accounts page shows all running moves and hides earlier results.
+When no move runs, the card shows only the most recent move until the card expires.
+The Moves dialog keeps the earlier results.
 
-Older retries without an original batch ID stay on separate lines.
+The card and the dialog show one entry per selection ID.
+A batch without a selection ID keeps its own entry.
+An entry starts at the first batch start and stays live while any batch runs.
+It ends at the last batch end.
+
+The page counts each member once. It uses the latest member timestamp across all batches.
+A later observation on the same account preserves the resume message receipt.
+The card and dialog read the delivery result from the saved move record.
+They count each running session once, whether the receipt arrives on time or late.
+Only an unknown delivery result adds a message to the attention table.
+
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+Older retries without an original batch ID or selection ID stay on separate lines.
 The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
 The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
 
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
-The card uses the longest successful start for this group on this machine before the move or latest retry.
-Without a sample, it uses `move.start_default_seconds` in `config/accounts.conf` (72 seconds).
-It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
+For a group, the card uses the previous completed selection with the same cause, group and machine.
+It excludes the current selection, retries, stopped batches and batches whose writer died.
+Only batches that ended by the start of this move qualify.
+Each batch needs two or more successful results at distinct times.
+The card counts members already on the target and excludes later recoveries.
+It divides the span from the first success to the last by the number of gaps.
+It averages those values with equal weight for each batch.
+
+Each member adds one average gap to the time budget.
+Without a sample, the whole group gets `move.start_default_seconds` from `config/accounts.conf`.
+The card divides this budget equally among the members.
+It shows the smaller of the unfinished members’ share and the budget minus the time since the first batch started.
+It rounds up to seconds and shows minutes and seconds above 90 seconds.
+When the budget expires, the card shows **Taking longer than expected** until all members finish.
+
+For one member or a linked retry, the card uses the longest successful start for this group on this machine before the move or latest retry.
+Without a sample, it uses `move.start_default_seconds`.
+It subtracts each row's elapsed time and shows the largest time left.
 While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
 A late row shows how much longer it takes than usual.
 

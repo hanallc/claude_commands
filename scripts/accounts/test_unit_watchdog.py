@@ -497,7 +497,12 @@ class QualifiedRecoveryTests(StaffTestCase):
                                                text=f"Fixture notice {detail}")
                     result = send.send(failure)
                     self.assertEqual(result.outcome, "kept", result.detail)
-                    wake.assert_called_once_with(parent.id)
+                    # The pause lock can also wake the director for an earlier retry.
+                    recipients = [call.args[0] for call in wake.call_args_list]
+                    self.assertEqual(recipients.count(parent.id), 1)
+                    self.assertEqual(set(recipients), {parent.id, director.id})
+                    originals = send.read_queue(send.queue_path(send.staff_queue_key(director.id)))
+                    self.assertEqual(sum(entry["text"] == send.body_text(failure) for entry in originals), 1)
                     notices = send.read_queue(send.queue_path(send.staff_queue_key(parent.id)))
                     self.assertEqual(sum(send.body_text(failure) in notice["text"] for notice in notices), 1)
                     self.assertFalse(staff.delivery_recorded(director.id, failure.delivery_id))
@@ -1192,9 +1197,7 @@ class UnitWatchdogTests(unittest.TestCase):
                   patch.object(unit_lookup, "observed_session_labels", return_value=evidence),
                   patch.object(herdr.Herdr, "retitle", return_value=False) as retitle,
                   patch.object(staff, "initial_snapshot", return_value=record),
-                  patch.object(stop_resume, "_detach"),
-                  patch.object(herdr, "heal_claude_trust", return_value=herdr.Trusted(
-                      Path(cast(str, owner["cwd"])), config / ".claude.json", Path(cast(str, owner["cwd"]))))):
+                  patch.object(stop_resume, "_detach")):
                 result = self.shared_resume("alpha", why="maintenance complete")
                 row = record.by_current_session(owner["session_id"])
                 assert row is not None

@@ -8,10 +8,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import patch
 
 from scripts.hooks import transcript_guard
+from scripts.production import staff
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 HOOK = Path(__file__).resolve().parent / "pre-tool-use-transcript-guard.py"
@@ -91,6 +93,58 @@ class TranscriptGuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertNotEqual(self.bash(command), "")
 
+    def test_python_refuses_a_write_whose_target_is_a_conversation_file(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for code in (
+            f"p = Path('{path}')\np.write_text('x')",
+            f"with open('{path}', 'w') as f:\n    f.write('x')",
+            f"import os\nos.remove('{path}')",
+            f"import shutil\nshutil.copy('/tmp/forged', '{path}')",
+            f"import shutil\nshutil.rmtree('~/.claude/projects/{PROJECT}')",
+            f"p = '{path}'\nopen(p, 'w').write('x') (",
+            f"def f(p):\n    open(p, 'w').write('x')\nf('{path}')",
+            f"for p in ['{path}']:\n    Path(p).unlink()",
+            f"a, b = '{path}', 1\nopen(a, 'w').write('x')",
+            f"m = input()\nopen('{path}', m).write('x')",
+            f"import shutil\nshutil.copy('/tmp/x', dst='{path}')",
+            f"import os\nos.rename(src='/tmp/x', dst='{path}')",
+            f"Path.write_text(Path('{path}'), 'x')",
+            f"from os import unlink\nunlink('{path}')",
+            f"import shutil\nshutil.rmtree('~/.claude/projects/{PROJECT}/memory/..')",
+            f"import os\nos.chdir('~/.claude/projects/{PROJECT}')\nopen('session.jsonl', 'a').write('x')",
+            f"import shutil\nshutil.unpack_archive('/tmp/a.zip', '~/.claude/projects/{PROJECT}')",
+        ):
+            with self.subTest(code=code):
+                self.assertNotEqual(self.bash(f"python3 - <<'PY'\n{code}\nPY"), "")
+        for command in (f"python3 -W ignore -c \"open('{path}', 'a').write('x')\"",
+                        f"python3 -X dev -c \"open('{path}', 'a').write('x')\"",
+                        f"python3 /dev/stdin <<'PY'\nopen('{path}', 'a').write('x')\nPY",
+                        f"cd ~/.claude/projects/{PROJECT} && python3 -c \"open('session.jsonl', 'a').write('x')\"",
+                        f"cd \"$W\" && py - <<'PY'\nPath('out.txt').write_text('{path}')\nPY",
+                        f"cd ~/.claude/projects/{PROJECT} && echo x >> session.jsonl"):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.bash(command), "")
+
+    def test_python_allows_a_write_to_another_file_whose_text_names_a_projects_path(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for code in (
+            f"from pathlib import Path\nPath('/tmp/state.json').write_text('read {path}')",
+            f"s = 'home / \".claude4/projects/builds\" / name'\nPath('test_x.py').write_text(s)",
+            f"open('/tmp/out.txt', 'w').write(open('{path}').read())",
+            f"import shutil\nshutil.copy('{path}', '/tmp/copy.jsonl')",
+            f"Path('~/.claude/projects/{PROJECT}/memory/note.md').write_text('x')",
+            f"p = Path('test_x.py')\np.write_text(p.read_text().replace('a', 'home / \".claude/projects\"'))",
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(self.bash(f"python3 - <<'PY'\n{code}\nPY"), "")
+        self.assertEqual(self.bash(f"python3 -c \"open('/tmp/x', 'w').write('{path}')\""), "")
+        self.assertEqual(self.bash(f"py - <<'PY'\nPath('t.py').write_text('{path}')\nPY\npy -m unittest t"), "")
+        self.assertEqual(self.bash(f"cd /tmp/worktree && py - <<'PY'\nPath('out.txt').write_text('{path}')\nPY"), "")
+        for command in ('cd "$W" && echo x >> log.jsonl', 'cd "$W" && rm old.jsonl', 'cd "$W" && jq . a.json > out.jsonl'):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "")
+        self.assertNotEqual(self.bash(f"printf \"open('{path}', 'w')\" | python3 -"), "")
+
     def test_bash_refuses_a_relative_path_inside_a_projects_folder(self) -> None:
         self.assertNotEqual(self.bash("echo x >> session.jsonl", cwd=self.folder), "")
         self.assertNotEqual(self.bash("mv session.jsonl old.jsonl", cwd=self.folder), "")
@@ -147,6 +201,55 @@ class TranscriptGuardTests(unittest.TestCase):
         stdout, _ = self.run_hook("Write", "on", file_path=str(self.conversation), content="x")
         output = cast(dict[str, dict[str, str]], json.loads(stdout))
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def memory_refusal(self, kind: str | None, tool: str, **tool_input: str) -> transcript_guard.MemoryRefusal | None:
+        """The memory refusal for a session whose staff row has this kind (None: no staff row)."""
+        payload = {"tool_name": tool, "tool_input": tool_input, "cwd": str(self.home), "session_id": "fixture-session"}
+        row = None if kind is None else SimpleNamespace(kind=kind)
+        with patch.object(staff, "local_by_current_session", return_value=row) as lookup:
+            reason = transcript_guard.memory_refusal(json.dumps(payload))
+        lookup.assert_called_once_with("fixture-session")
+        return reason
+
+    def test_a_unit_director_a_worker_or_a_showrunner_cannot_write_a_memory_file(self) -> None:
+        memory = f"~/.claude3/projects/{PROJECT}/memory"
+        calls: tuple[tuple[str, dict[str, str]], ...] = (
+            ("Write", {"file_path": str(self.memory)}),
+            ("Edit", {"file_path": f"{memory}/new.md"}),
+            ("Bash", {"command": f"echo note >> {memory}/note.md"}),
+            ("Bash", {"command": f"cp /tmp/note.md {memory}/"}),
+            ("Bash", {"command": f"rm {memory}/note.md"}),
+            ("Bash", {"command": f"python3 -c \"open('{self.memory}', 'w').write('x')\""}),
+        )
+        for kind in ("unit", "worker", "showrunner", "test_unit", "test_worker", "test_showrunner"):
+            for tool, tool_input in calls:
+                with self.subTest(kind=kind, tool=tool, tool_input=tool_input):
+                    self.assertIsNotNone(self.memory_refusal(kind, tool, **tool_input))
+        self.assertEqual(self.memory_refusal("unit", "Write", file_path=str(self.memory)),
+                         transcript_guard.MemoryRefusal(f"Write on memory file {self.memory}", transcript_guard.UNIT_ADVICE))
+        self.assertIsNone(self.memory_refusal("unit", "Bash", command=f"cat {memory}/note.md > /tmp/out.md"))
+
+    def test_a_showrunner_refusal_sends_the_note_to_the_list_item_or_the_producer(self) -> None:
+        refused = self.memory_refusal("showrunner", "Write", file_path=str(self.memory))
+        self.assertEqual(refused, transcript_guard.MemoryRefusal(
+            f"Write on memory file {self.memory}",
+            "A showrunner does not write a memory file. Put the note in the List item, or send it to your producer."))
+
+    def test_a_producer_or_a_session_with_no_staff_row_writes_a_memory_file(self) -> None:
+        for kind in ("producer", "test_producer", None):
+            for tool, tool_input in (("Write", {"file_path": str(self.memory)}),
+                                     ("Bash", {"command": f"echo note >> {self.memory}"})):
+                with self.subTest(kind=kind, tool=tool):
+                    self.assertIsNone(self.memory_refusal(kind, tool, **tool_input))
+        # A conversation file stays closed to all, and the conversation check runs without the memory rule.
+        self.assertIn("conversation file", self.refusal("Write", file_path=str(self.conversation)))
+        self.assertEqual(self.refusal("Write", file_path=str(self.memory)), "")
+
+    def test_the_memory_check_reads_no_staff_row_for_a_call_that_names_no_memory_folder(self) -> None:
+        with patch.object(staff, "local_by_current_session") as lookup:
+            payload = {"tool_name": "Bash", "tool_input": {"command": "echo x > /tmp/out"}, "session_id": "fixture-session"}
+            self.assertIsNone(transcript_guard.memory_refusal(json.dumps(payload)))
+        lookup.assert_not_called()
 
     def run_hook(self, tool: str, switch: str | None, **tool_input: str) -> tuple[str, list[str]]:
         """Run the hook with this switch value (None: no config file) and return its output and the record lines."""

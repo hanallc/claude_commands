@@ -14,7 +14,7 @@ import shlex
 import subprocess
 import tempfile
 from threading import Event
-from typing import cast
+from typing import cast, override
 import unittest
 from unittest import mock
 
@@ -24,7 +24,7 @@ from scripts.build_queue.memory_feed import FeedStaff
 from scripts.agents.remote import local_machine
 from scripts.buildlog import treekey
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.direct.verify_doc_test_support import CARGO_STUB, VERIFY, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import CARGO_STUB, VERIFY, VerifyDocFixture, install_verify_answers
 from scripts.direct.verify_mac_offload_test_support import processes_carrying, reap
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies
@@ -35,11 +35,21 @@ from scripts.production import staff
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 
 
-DOC_COMMAND = ("bash", str(VERIFY), "doc")
-
-
 class VerifyDocCheckoutTests(VerifyDocFixture):
-    def start_doc(self, *, command: tuple[str, ...] = DOC_COMMAND) -> tuple[ManagedProcess[bytes], Path, str]:
+    @override
+    def build_fixture(self) -> None:
+        super().build_fixture()
+        self.environment["IN_NIX_SHELL"] = "pure"
+        install_verify_answers(self.root / "home")
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.verify_script: Path = self.root / "home/.claude/scripts/direct/verify.sh"
+
+    def start_doc(self, *, command: tuple[str, ...] = ()) -> tuple[ManagedProcess[bytes], Path, str]:
+        if not command:
+            command = ("bash", str(self.verify_script), "doc")
         log = self.root / "verify.log"
         marker = f"TEST_DOC_CHECKOUT={self.root}"
         self.addCleanup(reap, marker)
@@ -221,7 +231,7 @@ else:
         _ = write_config_fixture(self.config, "sweep=on\n")
         process, log, marker = self.start_doc(command=(
             "bash", "-c", 'exec 8>"$1" 74>&8; shift; exec bash "$@"',
-            "doc-sweep", str(sweep_events), str(VERIFY), "doc",
+            "doc-sweep", str(sweep_events), str(self.verify_script), "doc",
         ))
         sweep_pid = wait_for_pid(started, processes=(process,))
         self.assertEqual(process.wait(TEST_HANG_GUARD_SECS), 0, log.read_text())
@@ -375,7 +385,7 @@ else:
                          [build_folders.lease_path(checkout)])
 
     def test_doc_with_an_old_copy_call_reports_that_verify_must_run_again(self) -> None:
-        verify = self.root / "home/.claude/scripts/direct/verify.sh"
+        verify = self.verify_script
         source = verify.read_text(encoding="utf-8")
         current = r'''set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE" --tree "$VERIFY_COPY_TREE" \
             --step "$CMD" ${copy_words[@]+"${copy_words[@]}"} -- "$@"'''
@@ -392,6 +402,7 @@ else:
         self.assertFalse(self.events.exists())
         self.assertEqual(self.pass_records(), [])
 
+        _ = verify.write_text(source, encoding="utf-8")
         retry = self.verify("alpha")
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(len(self.cargo_calls()), 1)

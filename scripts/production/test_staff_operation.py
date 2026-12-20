@@ -16,6 +16,7 @@ import fcntl
 import math
 from unittest import mock
 
+from scripts.lib import file_lock
 from scripts.production import staff
 from scripts.agents import worker_lifecycle
 from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_runtime_id
@@ -112,6 +113,21 @@ class StaffOperationTests(StaffTestCase):
                 self.assertEqual(staff.main(["apply-seed", "--json"]), 0)
             begin.assert_called_once_with()
         self.assertEqual(staff.snapshot(), before)
+
+    def test_holder_text_reads_the_lock_table_again_when_one_read_omits_the_holder(self) -> None:
+        lock = self.staff_file.parent / "operation.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        # The first table read omits every line, as a read can while other locks change (L2887).
+        tables: list[dict[str, int]] = [{}, {file_lock.device_key(lock): 4242}]
+
+        def table(_locks: str = file_lock.PROC_LOCKS) -> dict[str, int]:
+            return tables.pop(0)
+
+        with mock.patch.object(file_lock, "held_flock_keys", side_effect=table) as read:
+            text = staff._operation_lock_holder(lock)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(text, "pid 4242")
+        self.assertEqual(read.call_count, 2)
 
     def test_foreign_holder_refuses_by_lock_pid_and_elapsed_wait(self) -> None:
         lock = self.staff_file.parent / "operation.lock"

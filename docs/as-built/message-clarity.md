@@ -415,6 +415,9 @@ The sender removes the identity file when the relay exits and retains the name.
 
 A native session or registered socket selects one conversation from the routing registry.
 A staff name or `staff:<id>` selects a staff member.
+For an ambiguous name, `send.py` exits with code 2. It sends and saves no message.
+For each matching staff row, it shows the path and `--to staff:<id>`.
+If the sender cannot read the staff file, it keeps the ordinary message for recovery.
 The sender uses the same owner check as the unit report.
 A reply goes first to the verified live relay.
 If the relay socket is unavailable, the sender checks the current staff session for the saved name.
@@ -645,9 +648,10 @@ A failed phone send permits no other phone path.
 Legacy failure records remain readable by the existing tools.
 
 - An auto-mode refusal sends no push (List 659). `--text-id auto_mode.refused` records it:
-  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the Go steps (exit 0).
+  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the showrunner step (exit 0).
   A session that continues its work sends the user nothing.
-  When the refused step stops work, the item's producer opens the Go ask and the session sends `session.needs_go`, which names what waits.
+  When the refused step stops work, the session sends the block to its showrunner with `send.py --urgent`, and the showrunner unblocks it.
+  A refusal sends no push and no `session.needs_go` (List 5663). `REFUSAL_STOPS_WORK` gives this step in the skip and hold details.
   A free-text refusal push is held before the claim.
   The check matches `auto mode` or `auto-mode`, plus `refused`, `denied` or `stopped`, in its title or text.
   A record after a hold is not skipped by `--repeat-minutes`.
@@ -834,7 +838,9 @@ Each receiver-rate flood also has one owner notice.
 The guard sends no phone push.
 Reading saved state drops old phone notices, regardless of their delivery status.
 Completed owner notices stay through the active episode.
-Exit 0 with `SENT:` proves delivery; durable `QUEUED:` or `KEPT:` owns its queued copy.
+Exit 0 with `SENT:` proves delivery. `QUEUED:` means the queue holds a copy.
+`KEPT:` means Send saved a copy for a batch, a pause, a retry or a reader notice.
+This does not confirm delivery to the original recipient.
 Abnormal termination, empty success and `SKIPPED:` remain unknown and retry until confirmed or the configured age limit.
 `notice_max_age_seconds` sets that limit to 86400 seconds after notice creation.
 Unfinished entries survive episode expiry and keep an inactive sender record alive.

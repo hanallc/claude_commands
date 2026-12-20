@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar, Literal, cast, override
 from unittest import mock
 from uuid import uuid4
@@ -122,7 +123,7 @@ def quota_entry_case(arguments: list[str]) -> None:
     from scripts.accounts import refusal_watch
     from scripts.lib import live_settings, mac_wake
     from scripts.maintenance import agent_notes_job
-    from scripts.whoami import codex_pacer, quota_state
+    from scripts.whoami import quota_state
 
     host, entry, observed, left, credits, peer_map = arguments
     source = CodexZeroEpisodeFixture()
@@ -156,10 +157,8 @@ def quota_entry_case(arguments: list[str]) -> None:
         _ = scope.enter_context(mock.patch.object(quota_alert, "relay", return_value=None))
         _ = scope.enter_context(mock.patch.object(note_file, "AGENTS_DIR", source.root))
         _ = scope.enter_context(mock.patch.object(agent_notes, "watch_usage", return_value=[]))
-        _ = scope.enter_context(mock.patch.object(agent_notes, "mark_tier"))
         _ = scope.enter_context(mock.patch.object(agent_notes, "current_session", return_value=None))
         _ = scope.enter_context(mock.patch.object(refusal_watch, "run", return_value=[]))
-        _ = scope.enter_context(mock.patch.object(codex_pacer, "tick"))
         _ = scope.enter_context(mock.patch.object(live_settings, "publish_waiting", return_value=[]))
         _ = scope.enter_context(mock.patch.object(mac_wake, "start", return_value=[]))
         _ = scope.enter_context(mock.patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset())))
@@ -171,7 +170,7 @@ def quota_entry_case(arguments: list[str]) -> None:
         workers_home = agent_accounts.observe_workers_home()
         assert workers_home == source.root / ".codex1", workers_home
         selection = accounts.claude_account_selection()
-        signature = agent_notes.timer_usage_signature(selection, workers_home)
+        signature = agent_notes.timer_usage_signature(selection, workers_home, agent_accounts.numbered_codex_homes())
         usage_store.save_timer_usage(signature, reports, source.now)
         if host == "mac":
             assert peer.called
@@ -191,15 +190,15 @@ def quota_entry_case(arguments: list[str]) -> None:
         agent_notes.main()
 
 
-def fresh_worker_launch(registry: Path, name: str, host: str) -> subprocess.CompletedProcess[str]:
+def fresh_worker_launch(registry: Path, name: str, host: str, owner_port: str = "") -> subprocess.CompletedProcess[str]:
     """Admit a worker with the saved registry through the normal pane launcher."""
     checkout = Path(__file__).resolve().parents[2]
     program = "import sys; from scripts.whoami.quota_alert_test_support import launch_saved_worker; launch_saved_worker(*sys.argv[1:])"
-    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, str(registry), name, host],
+    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, str(registry), name, host, owner_port],
                           cwd=checkout, text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
 
-def launch_saved_worker(registry: str, name: str, host: str) -> None:
+def launch_saved_worker(registry: str, name: str, host: str, owner_port: str = "") -> None:
     from scripts.herdr import worker_panes
     from scripts.herdr.test_worker_panes import WorkerPaneTests
     from scripts.production import staff
@@ -207,6 +206,8 @@ def launch_saved_worker(registry: str, name: str, host: str) -> None:
     fixture = WorkerPaneTests()
     result_output = sys.stdout
     with ExitStack() as scope:
+        if owner_port:
+            _ = scope.enter_context(mock.patch.object(WorkerPaneTests, "shared_owner", SimpleNamespace(port=owner_port)))
         _ = scope.callback(fixture.doCleanups)
         fixture.setUp()
         assert host in ("natedev", "mac")

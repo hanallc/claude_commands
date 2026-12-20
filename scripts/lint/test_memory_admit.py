@@ -2453,6 +2453,27 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         self.assertEqual(gate.test_phase_need_from_rows(step_estimator.anonymous_history_rows(self.root / "admission/anon_peaks.jsonl"), gate.read_reservation(path), "test-host", NOW, 1.2),
                          admission_records.TestPhaseNeed(((GIB + 1) * 8 + 2) // 3, 1, 8, 3, "scaled_up", margin=1.2))
 
+    def test_new_filter_set_holds_the_highest_peak_of_any_filter_set(self) -> None:
+        path = self.phase_step()
+        self.phase_samples([2 * GIB, 5 * GIB, 3 * GIB], changes={"filters": ["other"]})
+        self.phase_samples([4 * GIB], changes={"filters": []})
+        self.phase_samples([20 * GIB], width=16, changes={"filters": ["other"]})
+        self.assertEqual(gate.test_phase_need_from_rows(step_estimator.anonymous_history_rows(self.root / "admission/anon_peaks.jsonl"), gate.read_reservation(path), "test-host", NOW, 1.2),
+                         admission_records.TestPhaseNeed(5 * GIB, 4, 8, 8, "same_width", margin=1.2, history_filters="any_filter_set"))
+
+    def test_new_filter_set_keeps_the_width_rule_and_the_floor(self) -> None:
+        path = self.phase_step()
+        self.phase_samples([GIB // 10, GIB // 5], width=4, changes={"filters": ["other"]})
+        self.assertEqual(gate.test_phase_need_from_rows(step_estimator.anonymous_history_rows(self.root / "admission/anon_peaks.jsonl"), gate.read_reservation(path), "test-host", NOW, 1.2),
+                         admission_records.TestPhaseNeed(GIB, 2, 8, 4, "scaled_up", margin=1.2, history_filters="any_filter_set"))
+
+    def test_exact_filter_history_precedes_other_filter_sets(self) -> None:
+        path = self.phase_step()
+        self.phase_samples([2 * GIB])
+        self.phase_samples([10 * GIB], changes={"filters": ["other"]})
+        self.assertEqual(gate.test_phase_need_from_rows(step_estimator.anonymous_history_rows(self.root / "admission/anon_peaks.jsonl"), gate.read_reservation(path), "test-host", NOW, 1.2),
+                         admission_records.TestPhaseNeed(2 * GIB, 1, 8, 8, "same_width", margin=1.2))
+
     def test_test_phase_need_uses_the_filtered_floor(self) -> None:
         path = self.phase_step()
         self.phase_samples([GIB // 10])
@@ -2461,7 +2482,7 @@ class TestPhaseChargeTests(MemoryQueueFixture):
 
     def test_test_phase_history_never_widens_the_family_or_time_window(self) -> None:
         path = self.phase_step()
-        for changes in ({"filters": ["other"]}, {"package": "other"}, {"repo_identity": "other"},
+        for changes in ({"package": "other"}, {"repo_identity": "other"},
                         {"host": "other"}, {"step": "build"}, {"test_scope": "full"},
                         {"ended_at": store.utc_iso((NOW - timedelta(days=step_estimator.HISTORY_DAYS, seconds=1)).timestamp())},
                         {"ended_at": store.utc_iso((NOW + timedelta(seconds=1)).timestamp())},
@@ -2504,7 +2525,11 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         del legacy_shape["share_percent"]
         with patch.object(progress, "peak_share_percent", side_effect=AssertionError("legacy shape read current share")):
             self.assertEqual(gate.read_need_basis(legacy_shape), admission_records.ShapeRankedPeak(14, 10))
-        for need in (self.phase_need, replace(self.phase_need, margin=1.75), gate.NoTestPhaseNeed("no_width"),
+        self.assertNotIn("history_filters", gate.test_phase_need_record(self.phase_need))
+        self.assertEqual(gate.read_test_phase_need({**gate.test_phase_need_record(self.phase_need), "history_filters": "other"}),
+                         gate.NoTestPhaseNeed("not_recorded"))
+        for need in (self.phase_need, replace(self.phase_need, margin=1.75), replace(self.phase_need, history_filters="any_filter_set"),
+                     gate.NoTestPhaseNeed("no_width"),
                      gate.NoTestPhaseNeed("no_history"), gate.NoTestPhaseNeed("not_recorded")):
             with self.subTest(need=need):
                 encoded = gate.test_phase_need_record(need)
@@ -5584,6 +5609,14 @@ class ShellTests(unittest.TestCase):
         pattern = (r"^waiting for memory since \d\d:\d\d \S+: place 3 in line; hana build needs 15\.8 GiB; "
                    + r"12\.0 GiB free; reason: admission refresh; /build:page shows the detail\n$")
         self.assertRegex(text, pattern)
+
+    def test_wait_line_first_words_name_a_closed_lane_and_not_memory(self) -> None:
+        lane = admission_records.RunLimitWait(0, 0, "claude_commands", "natedev")
+        peak = admission_records.ExpectedPeak(4_200_000_000, "shape", 2, admission_records.ShapeLargest(
+            2, admission_records.NoFloor(), admission_records.NoHeadroom(), admission_records.UnderBudget()))
+        text = self.formatted(peak, available=21 * GIB, reason=lane, position=1)
+        self.assertRegex(text, r"^waiting for the claude_commands lane on natedev \(0\) since \d\d:\d\d \S+: this build is the queue head; ")
+        self.assertNotIn("memory", text)
 
     def test_shell_accepts_shape_source(self) -> None:
         def source(reply: wire.Reply) -> wire.Reply:

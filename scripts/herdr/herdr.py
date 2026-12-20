@@ -2134,7 +2134,14 @@ class Herdr(pane_reader.HerdrReader):
                 matches = pane_launch.reference_panes(pane_launch.StaffLaunchReference(identity), membership, self, entries,
                     evidence=pane_launch.NativePaneEvidence(panes, scan))
                 for pane in matches:
-                    if isinstance(self.pane_activity(pane_reader.json_text(pane.get("pane_id"), "pane id")), PaneAtShell):
+                    # The new tab does not exist yet. These panes belong to earlier launches.
+                    try:
+                        activity = self.pane_activity(pane_reader.json_text(pane.get("pane_id"), "pane id"))
+                    except HerdrFailure as error:
+                        if error.code == "pane_not_found":
+                            continue
+                        raise
+                    if isinstance(activity, PaneAtShell):
                         _ = candidates.setdefault(space, pane_reader.json_text(pane.get("workspace_id"), "herdr workspace id"))
         return candidates
 
@@ -2576,29 +2583,37 @@ class Herdr(pane_reader.HerdrReader):
                                      changing=isinstance(sessions, pane_reader.PaneSessionsChanging),
                                      codex_identity_pending=sessions is pane_reader.PaneSessionsStarting.CODEX_IDENTITY)
                 unknown.append(unread)
-                if not isinstance(sessions, pane_reader.PaneSessionsUnknown):
-                    continue
-                if launches is None:
-                    try:
-                        launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
-                    except (OSError, ValueError):
-                        launches = {}
-                launch = launches.get(unread.pane)
-                member = launch.get("staff_id", "") if launch is not None else ""
-                if member and member not in record.rows_by_id:
-                    continue
-                notice = (self.session, unread.pane, unread.reason)
-                with run.lock:
-                    if notice in run.reported:
-                        continue
-                    print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
-                          + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
-                    run.reported.add(notice)
             else:
                 for identity in sessions:
                     if (row := record.by_current_session(identity)) is not None:
                         found.setdefault(row.id, []).append(pane)
+        if not isinstance(run, RestorePaneEvidenceRun):
+            self.report_unknown_panes(record, unknown, run, launches=launches)
         return RowPaneScan(found, unknown)
+
+    def report_unknown_panes(self, record: staff.StaffSnapshot, unknown: list[UnknownPane],
+                             run: pane_reader.PaneEvidenceRun, *,
+                             launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> None:
+        """Report each persistent problem once. Restore selects the parent tabs first."""
+        for unread in unknown:
+            if unread.starting or unread.changing:
+                continue
+            if launches is None:
+                try:
+                    launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
+                except (OSError, ValueError):
+                    launches = {}
+            launch = launches.get(unread.pane)
+            member = launch.get("staff_id", "") if launch is not None else ""
+            if member and member not in record.rows_by_id:
+                continue
+            notice = (self.session, unread.pane, unread.reason)
+            with run.lock:
+                if notice in run.reported:
+                    continue
+                print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
+                      + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
+                run.reported.add(notice)
 
     @pane_evidence_run()
     def retitle_row(self, row_id: str) -> bool:
@@ -3002,9 +3017,17 @@ class Herdr(pane_reader.HerdrReader):
                     raise HerdrFailure(f"{agent_name}: agent name is taken", "agent_name_taken")
             member_args = ["--member", member.id, member.name] if isinstance(member, session_folder.Member) else []
             helper = str(Path(nix_env.__file__).resolve())
-            self._start_in_shell(name, pane, "claude", terminal,
-                                 [helper, "exec-claude", "--prepared", *member_args, "--", program, *arguments],
-                                 deadline, restart_pane)
+            # A new pane can close before the caller sees the launch error.
+            with tempfile.TemporaryDirectory(prefix="herdr-claude-") as directory:
+                failure = Path(directory) / "trust-error"
+                command = [helper, "exec-claude", "--prepared", "--trust-error", str(failure),
+                           *member_args, "--", program, *arguments]
+                try:
+                    self._start_in_shell(name, pane, "claude", terminal, command, deadline, restart_pane)
+                except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
+                    if failure.is_file():
+                        raise HerdrFailure(failure.read_text(), "claude_trust") from error
+                    raise
 
     def _start_in_shell(self, name: str, pane: str, kind: Literal["claude", "codex"], terminal: str,
                         command: list[str], deadline: float,
@@ -3147,6 +3170,9 @@ class Herdr(pane_reader.HerdrReader):
                                 and isinstance(self.composer(pane, codex=True), ComposerInput)):
                             load.composer_ready()
         except HerdrFailure as error:
+            if error.code == "claude_trust":
+                print(error, file=sys.stderr)
+                return ClaudeTrustNotWritten(str(error))
             if codex_switch_terminal and error.code == "wrong_target":
                 raise
             screen = ""
@@ -4403,18 +4429,6 @@ def claude_trust_keys(folder: Path) -> tuple[Path, ...]:
     return tuple(dict.fromkeys((folder, repository_root(folder), repository_trust_key(folder))))
 
 
-def copy_claude_trust(folder: Path, source: Path, target: Path) -> Trusted | Untrusted | UnreadableTrustFile:
-    """Copy only the source account's trust for this folder into the private target file."""
-    present = claude_trust(folder, target)
-    if not (isinstance(present, Untrusted)
-            or isinstance(present, UnreadableTrustFile) and present.error_class == "FileNotFoundError"):
-        return present
-    granted = claude_trust(folder, source)
-    if not isinstance(granted, Trusted):
-        return granted
-    return _write_claude_trust(folder, target, granted.project_key)
-
-
 def _write_claude_trust(folder: Path, target: Path, project_key: Path) -> Trusted | UnreadableTrustFile:
     """Lock the account file through its read and atomic trust update."""
     from scripts.lib import file_lock
@@ -4466,36 +4480,7 @@ def trust_claude_launch(folder: Path, config_dir: Path | ClaudeTrustFile) -> Non
             return
         reason = f"{folder}: trust anomaly: {target}: {result.error_class}"
     reason = " ".join(reason.splitlines())
-    raise HerdrFailure(reason)
-
-
-@dataclass(frozen=True)
-class TrustCopied:
-    """The target account lacked trust for the folder, and the account `source` had it."""
-
-    folder: Path
-    account_file: Path
-    source: str
-
-
-def heal_claude_trust(
-    folder: Path, target: Path, sources: Sequence[tuple[str, Path]], *, dry_run: bool,
-) -> Trusted | TrustCopied | Untrusted | UnreadableTrustFile:
-    """Copy trust from the first source that trusts the folder.
-
-    A dry run reports the source without a write.
-    """
-    present = claude_trust(folder, target)
-    if not isinstance(present, Untrusted):
-        return present
-    for label, source in sources:
-        if not isinstance(claude_trust(folder, source), Trusted):
-            continue
-        if dry_run:
-            return TrustCopied(present.folder, target, label)
-        copied = copy_claude_trust(folder, source, target)
-        return TrustCopied(present.folder, target, label) if isinstance(copied, Trusted) else copied
-    return present
+    raise HerdrFailure(reason, "claude_trust")
 
 
 def repository_root(directory: Path) -> Path:
@@ -6379,20 +6364,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             model_environment = (configuration.environment(prepared.env)
                                  if isinstance(configuration, models_registry.LaunchModelConfiguration) else prepared.env)
             agent_arguments = models_registry.claude_arguments(agent_arguments, model_environment)
-        try:
-            home = Path(prepared.env.get("HOME") or Path.home())
-            config_dir = prepared.env.get("CLAUDE_CONFIG_DIR")
-            if isinstance(destination, ForkTab):
-                target = ClaudeTrustFile((Path(config_dir) if config_dir else home) / ".claude.json")
-                trust_claude_launch(prepared.directory, target)
-                prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
-            elif isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
-                trust_claude_launch(prepared.directory, ClaudeTrustFile(prepared.claude_home.settings_file))
-            else:
-                trust_claude_launch(prepared.directory, Path(config_dir or home / ".claude"))
-        except HerdrFailure as error:
-            print(str(error), file=sys.stderr)
-            return AgentLaunched("", _without_prompt_transport(opening, launched_at, ClaudeTrustNotWritten(str(error))))
+        if isinstance(destination, ForkTab):
+            prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
     terminal = ""
     if (load := _restart_native_load.get()) is not None:
         load.identity = session_id
@@ -6506,12 +6479,14 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             print(f"herdr {name}:{pane}: start incomplete: {error}; pane retained", file=sys.stderr)
             failure = AgentNotStarted(str(error)) if isinstance(error, AgentExited) else PromptNotSubmitted(str(error))
         outcome = _without_prompt_transport(opening, launched_at, failure)
+    failure_reason = ("Claude trust write failed" if isinstance(outcome, ClaudeTrustNotWritten)
+                      else outcome.reason if isinstance(outcome, PromptNotSubmitted) else "")
     if isinstance(destination, ForkTab):
         if isinstance(outcome, PromptNotSubmitted) and not isinstance(outcome, (ClaudeStartupUnconfirmed, RetainedAgentStart)):
             if client.close_terminal_pane(pane, terminal):
-                print(f"herdr {name}:{pane}: fork pane closed after start failed ({outcome.reason})", file=sys.stderr)
+                print(f"herdr {name}:{pane}: fork pane closed after start failed ({failure_reason})", file=sys.stderr)
             else:
-                print(f"herdr {name}:{pane}: fork terminal closure is unconfirmed ({outcome.reason})", file=sys.stderr)
+                print(f"herdr {name}:{pane}: fork terminal closure is unconfirmed ({failure_reason})", file=sys.stderr)
         return ForkLaunched(pane, outcome, terminal)
     if (isinstance(outcome, AgentNotStarted) and outcome.state == "not_sent"
             and not isinstance(destination, ExistingPane)):
@@ -6522,10 +6497,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             else:
                 closed = client.close_retained_pane(pane)
         except HerdrFailure as error:
-            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; pane retained ({error})", file=sys.stderr)
+            print(f"herdr {name}:{pane}: agent start failed: {failure_reason}; pane retained ({error})", file=sys.stderr)
         else:
             status = "pane closed" if closed else "pane retained"
-            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; {status}", file=sys.stderr)
+            print(f"herdr {name}:{pane}: agent start failed: {failure_reason}; {status}", file=sys.stderr)
     if (resuming_with_prompt and isinstance(outcome, PromptNotSubmitted)
             and (isinstance(destination, ExistingPane) or not isinstance(outcome, AgentNotStarted))):
         outcome = _resume_prompt_failure(outcome, pane)

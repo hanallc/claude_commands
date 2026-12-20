@@ -28,14 +28,14 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
-SETTINGS_PATH = "settings.json"
+SETTINGS_PATHS = ("settings.json", ".claude/settings.local.json")
 REGISTRY_PATH = "config/models.conf"
 ROLE_CONFIGURATION_PATHS = (REGISTRY_PATH, "config/cli.conf")
 ORDER_PATH = "config/settings-orders.json"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
-CLI_TIER_LIMIT = "# one of: fast, flex, default, pace"
+CLI_TIER_LIMIT = "# one of: fast, flex, default"
 CLI_TIER_COMMENT = "# Codex service tier for this CLI task."
 
 
@@ -571,37 +571,32 @@ def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str,
 type _SettingsValue = dict[str, _SettingsValue] | list[_SettingsValue] | str | int | float | None | EllipsisType
 
 
-class SettingsConflict(OSError):
-    def __init__(self, path: str, command: str) -> None:
-        self.path: str = path
-        self.command: str = command
-        super().__init__(
-            f"promotion refused: the live settings.json and the merge both change {path}. "
-            + "Make the live value equal to the merged value, or put the live edit on main. "
-            + "Then run the promotion again. The choice of the value is of nate. Run this only on his word. "
-            + f"To take the merged value, run:\n{command}"
-        )
-
-
-def replay_settings_json(checkout: Path, head: str, target: str) -> tuple[str, str, list[str]] | None:
+def replay_settings_json(checkout: Path, head: str, target: str, relative: str = "settings.json") -> tuple[str, str, list[str]] | None:
     """Merge shared settings in target order and keep the values that the clean filter omits."""
-    path = checkout / SETTINGS_PATH
-    if not all(index_entry(checkout, tree, SETTINGS_PATH).startswith("100644 ") for tree in (head, target)):
+    path = checkout / relative
+    if path.parent.is_symlink():
+        return None
+    if not all(index_entry(checkout, tree, relative).startswith("100644 ") for tree in (head, target)):
         return None
     if not path.is_file() or path.is_symlink() or path.stat().st_mode & stat.S_IXUSR:
         return None
     text = path.read_bytes().decode("utf-8")
-    incoming = show(checkout, target, SETTINGS_PATH)
+    incoming = show(checkout, target, relative)
     # Run the configured clean filter without storing the live blob in the repository.
     objects = git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
     with tempfile.TemporaryDirectory(prefix="settings-clean-") as folder:
         env = {**os.environ, "GIT_OBJECT_DIRECTORY": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
-        oid = git(checkout, "hash-object", "-w", "--path=" + SETTINGS_PATH, "--stdin",
+        oid = git(checkout, "hash-object", "-w", "--path=" + relative, "--stdin",
                   input_text=text, environment=env).strip()
         clean = git(checkout, "cat-file", "blob", oid, environment=env)
 
+    after, notices = _merge_settings(relative, show(checkout, head, relative), clean, incoming, text)
+    return text, after, notices
+
+
+def _merge_settings(relative: str, original: str, clean: str, incoming: str, text: str) -> tuple[str, list[str]]:
     missing: EllipsisType = ...
-    kept_paths: list[str] = []
+    notices: list[str] = []
 
     def fields(value: _SettingsValue) -> dict[str, _SettingsValue]:
         return value if isinstance(value, dict) else {}
@@ -623,21 +618,24 @@ def replay_settings_json(checkout: Path, head: str, target: str) -> tuple[str, s
             return result
         if same(live, base) or same(live, new):
             return new
-        name = ".".join(key if key.isidentifier() else json.dumps(key) for key in keys)
         if same(new, base):
-            kept_paths.append(name)
             return live
-        # Read the live file first and the commit second. A missing key differs from JSON null.
-        edit = "delpaths([$p])" if new is missing else "setpath($p; $t | getpath($p))"
-        program = 'if length != 2 then error("missing settings") else .[1] as $t | .[0] | ' + edit + ' end'
-        command = (
-            f"(cd {shlex.quote(str(checkout.resolve()))} && tmp=$(mktemp settings.json.XXXXXXXX) && "
-            """trap 'rm -f "$tmp"' EXIT && """
-            f"git show {shlex.quote(target + ':' + SETTINGS_PATH)} | "
-            f"jq -s --argjson p {shlex.quote(json.dumps(keys))} {shlex.quote(program)} "
-            'settings.json - > "$tmp" && mv "$tmp" settings.json)'
-        )
-        raise SettingsConflict(name, command)
+        if isinstance(live, list) and isinstance(new, list):
+            def entry(value: _SettingsValue) -> str:
+                return json.dumps(value, sort_keys=True)
+
+            previous = {entry(item) for item in base} if isinstance(base, list) else set[str]()
+            removed = previous - {entry(item) for item in live}
+            seen = previous | {entry(item) for item in new}
+            combined = [item for item in new if entry(item) not in removed]
+            for item in live:
+                if (token := entry(item)) not in seen:
+                    combined.append(item)
+                    seen.add(token)
+            return combined
+        name = ".".join(key if key.isidentifier() else json.dumps(key) for key in keys)
+        notices.append(f"settings: kept the live value of {relative} {name}; the update value differs")
+        return live
 
     def keep_local(raw: _SettingsValue, shared: _SettingsValue, merged: _SettingsValue) -> _SettingsValue:
         if shared is missing and merged is missing:
@@ -652,19 +650,21 @@ def replay_settings_json(checkout: Path, head: str, target: str) -> tuple[str, s
                     result[key] = kept
             return result if result else merged
         if isinstance(raw, list) and (merged is missing or isinstance(merged, list)):
-            # The filter removes whole local hook groups from the shared array.
-            groups = shared if isinstance(shared, list) else []
-            extra = [item for item in raw if item not in groups]
-            return (merged if isinstance(merged, list) else []) + extra
+            shared_items = shared if isinstance(shared, list) else []
+            items = merged if isinstance(merged, list) else []
+            return items + [item for item in raw if not any(same(item, other) for other in shared_items + items)]
         return raw
 
-    versions = (show(checkout, head, SETTINGS_PATH), clean, incoming, text)
-    base, live, new, raw = (cast(_SettingsValue, json.loads(data)) for data in versions)
+    versions = (original, clean, incoming, text)
+    try:
+        base, live, new, raw = (cast(_SettingsValue, json.loads(data)) for data in versions)
+    except json.JSONDecodeError:
+        return text, [f"settings: kept {relative} because a version has invalid JSON"]
     if not all(isinstance(value, dict) for value in (base, live, new, raw)):
-        raise OSError("settings.json must contain an object")
+        return text, [f"settings: kept {relative} because a version is not an object"]
     result = keep_local(raw, live, merge(base, live, new, ()))
     after = incoming if same(result, new) else json.dumps(result, indent=2, ensure_ascii=False) + "\n"
-    return text, after, kept_paths
+    return after, notices
 
 
 def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
@@ -672,12 +672,14 @@ def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
          configuration_pair: bool = False) -> MovePlan:
     """Plan writes for paths that Git must leave in place."""
     target = move.tip
-    changed = changed_paths(checkout, move.head, target, WAITING_PATHS, SETTINGS_PATH)
+    changed = changed_paths(checkout, move.head, target, WAITING_PATHS, *SETTINGS_PATHS)
     managed = pending_files(checkout, pending)
     orders = published_orders(checkout, target)
     plan = MovePlan(source=move.head, target=target, before={}, after={})
-    if SETTINGS_PATH in changed and (settings := replay_settings_json(checkout, move.head, target)):
-        plan["before"][SETTINGS_PATH], plan["after"][SETTINGS_PATH], plan["kept_settings"] = settings
+    for relative in SETTINGS_PATHS:
+        if relative in changed and (settings := replay_settings_json(checkout, move.head, target, relative)):
+            plan["before"][relative], plan["after"][relative], notices = settings
+            plan.setdefault("kept_settings", []).extend(notices)
     forced = {REGISTRY_PATH} if replace_registry else set[str]()
     if configuration_pair:
         forced.update(ROLE_CONFIGURATION_PATHS)
@@ -893,8 +895,8 @@ def _recover_move(checkout: Path, head: str, marker: Path) -> None:
                                      or file_version(checkout / path) != writes["files_before"][path]):
                 raise worktree_edit(path)
         write_files(checkout, plan["after"])
-        if kept := plan.get("kept_settings"):
-            print("kept local settings edits: " + ", ".join(kept), flush=True)
+        for notice in plan.get("kept_settings", []):
+            print(notice, flush=True)
     marker.unlink()
 
 
@@ -983,6 +985,12 @@ def merge_index_entry(checkout: Path, current: str, base: str, other: str, path:
             or current_info[:2] != base_info[:2] or base_info[:2] != other_info[:2]
             or base_info[0] not in ("100644", "100755")):
         raise staged_overlap(path)
+    if path in SETTINGS_PATHS:
+        staged, original, incoming = (git(checkout, "cat-file", "blob", info[2])
+                                      for info in (current_info, base_info, other_info))
+        merged, _ = _merge_settings(path, original, staged, incoming, staged)
+        blob = git(checkout, "hash-object", "-w", "--stdin", input_text=merged).strip()
+        return f"{base_info[0]} blob {blob}\t{path}\0"
     try:
         blob = git(checkout, "merge-file", "--object-id", "--quiet",
                    current_info[2], base_info[2], other_info[2]).strip()

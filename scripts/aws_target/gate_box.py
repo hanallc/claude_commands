@@ -1056,7 +1056,7 @@ def wait_for_metadata(root: Path) -> None:
 
 
 # The live bootstrap verifies the tree before it calls the candidate entry point.
-GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback
+GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
 os.environ.pop('box_dir', None)
 links = json.loads((root / 'links.json').read_text())
@@ -1098,6 +1098,16 @@ def finish_timing_process(process):
         with suppress(ProcessLookupError):
             process.kill()
         process.wait()
+
+def prepare_result():
+    # Leave the JSON object open for the final transfer times.
+    body = safe_gate_record(json.dumps(result).encode()).rstrip()[:-1]
+    if links.get('transfer_version') == '2':
+        encoder = zlib.compressobj(1, wbits=31)
+        prefix = encoder.compress(body)
+        return lambda tail: prefix + encoder.compress(tail) + encoder.flush()
+    return lambda tail: body + tail
+
 try:
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         result['tools'] = {}
@@ -1201,6 +1211,8 @@ finally:
     paired = links.get('production') and gate_request.get('task') == 'paired'
     log_box_end(root, fallback=paired)
     timing_transfer.close()
+    prepared = None
+    log_times = {}
     if not paired:
         try:
             wait_for_metadata(root)
@@ -1220,16 +1232,19 @@ finally:
                         footer += b'\nCloud gate: uploading\n'
                     footer += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
                     collect_gate_log(filtered, footer)
-                with timed(result, 'log_put'):
-                    put('log', source=filtered)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    if not boot_rejection:
+                        prepared = pool.submit(prepare_result)
+                    with timed(log_times, 'log_put'):
+                        put('log', source=filtered)
         except Exception as error:
             result['log_error'] = str(error)
+            prepared = None
     if not boot_rejection:
         stage('result upload')
-        # Encode and filter the result before it gets the upload start time.
-        payload = safe_gate_record(json.dumps(result).encode()).rstrip()
-        started = time.time()
-        payload = payload[:-1] + f', "result_put_started_at": {started}}}'.encode()
+        finish_result = prepared.result() if prepared is not None else prepare_result()
+        log_times['result_put_started_at'] = time.time()
+        payload = finish_result(b', ' + json.dumps(log_times).encode()[1:])
         name = 'result' if links['step'] == 'size' else 'ready-' + links['boot']
         transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
                  content=payload)
@@ -1283,6 +1298,19 @@ MEMORY_USED_AWK = '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {
 # The share of the last 10 s in which a task waited for disk; a box made from a snapshot reads each block from S3 at first use.
 IO_WAIT_AWK = '/^some / {sub(/^avg10=/, "", $2); print $2; exit}'
 
+CPU_MHZ_AWK = '''/^cpu MHz[[:space:]]*:/ {
+    sub(/^[^:]*:[[:space:]]*/, "")
+    if (NF != 1 || $1 !~ /^[0-9]+([.][0-9]+)?$/) next
+    value = $1 + 0
+    for (i = ++n; i > 1 && mhz[i-1] > value; i--) mhz[i] = mhz[i-1]
+    mhz[i] = value
+}
+END {
+    if (!n) {print "unavailable"; exit}
+    median = (mhz[int((n+1)/2)] + mhz[int(n/2)+1]) / 2
+    printf "min=%.3f median=%.3f", mhz[1], median
+}'''
+
 
 # AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
 # so natedev starts the next box before AWS ends this one.
@@ -1317,7 +1345,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         {unlock_if_measuring}set -- $(cpu_ticks)
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
-        printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
+        printf '%s loadavg=%s %s processes=%s cpu_mhz=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(CPU_MHZ_AWK)} /proc/cpuinfo 2>/dev/null || echo unavailable)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
         {'read_spot_notice' + chr(10) + '        ' if notice else ''}{log_upload()}
         flock -u 9
     done
@@ -1419,7 +1447,10 @@ fi
                 f'--max-time 60 -o "$box_dir/{name}"\n')
     downloads = download('guest', 'guest.py')
     if 'request' in links:
-        downloads += download('request', 'request.json')
+        downloads = (downloads.rstrip() + ' &\nguest_pid=$!\nrequest_status=0\n'
+                     + download('request', 'request.json').rstrip() + ' || request_status=$?\n'
+                     + 'wait "$guest_pid" || exit $?\n'
+                     + '[ "$request_status" -eq 0 ] || exit "$request_status"\n')
     production = bool(links.get('production'))
     overlap_source = (production and links['step'] == 'size' and 'request' in links
                       and 'source_sha256' not in links and 'paired' not in links)

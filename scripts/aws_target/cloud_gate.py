@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import IntEnum, StrEnum
 from functools import cache
+import gzip
 import json
 from math import ceil, nextafter
 import os
@@ -27,11 +28,13 @@ import stat
 from statistics import median
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
+import zlib
 from typing import Final, Literal, cast, final, get_args
 
-from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, launch_watch, ledger, machines, run_cost,
-    s3_presign)
+from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, launch_watch, ledger,
+    machines, run_cost, s3_presign)
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch,
@@ -254,6 +257,38 @@ def cleanup_due(reservation: ledger.GateReservation, now: int) -> bool:
 
 def save(path: Path, row: dict[str, object]) -> None:
     write_text_atomic(path, json.dumps(row, sort_keys=True) + '\n')
+
+
+def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, object]:
+    """Read legacy JSON or a gzip stream. Keep the local result in JSON for recovery.
+
+    >>> with TemporaryDirectory() as directory:
+    ...     path = Path(directory) / RESULT_FILE
+    ...     raw = b'{"tests": 3}'
+    ...     for data in (raw, gzip.compress(raw)):
+    ...         _ = path.write_bytes(data)
+    ...         assert read_guest_result(path, len(raw)) == {"tests": 3}
+    ...         assert path.read_bytes() == raw
+    ...     _ = path.write_bytes(gzip.compress(raw))
+    ...     read_guest_result(path, len(raw) - 1)
+    Traceback (most recent call last):
+    ...
+    ValueError: The cloud gate result exceeds the size limit
+    """
+    with path.open('rb') as source:
+        if source.peek(2)[:2] != b'\x1f\x8b':
+            return read(path)
+        try:
+            with gzip.GzipFile(fileobj=source, mode='rb') as stream:
+                data = stream.read(limit + 1)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+            raise ValueError('Invalid compressed cloud gate result') from error
+    if len(data) > limit:
+        raise ValueError('The cloud gate result exceeds the size limit')
+    text = data.decode('utf-8')
+    result = ledger.mapping(cast(object, json.loads(text)))
+    write_text_atomic(path, text)
+    return result
 
 
 def saved_spot_price_reads(launch: dict[str, object]) -> tuple[dict[str, object], ...]:
@@ -1446,6 +1481,12 @@ class GateWorker:
 
     def reconcile(self) -> None:
         """Clean expired or dead attempts while preserving live workers."""
+        if isinstance(key_refusal.read(self.book.directory), key_refusal.KeyRefused):
+            raise AwsUnavailable(key_refusal.REFUSED_REASON)
+        with ledger_writer(self.book.directory):
+            _ = cleanup_attempts(self._due_cleanup_attempts(), self)
+
+    def _due_cleanup_attempts(self) -> list[GateCleanupAttempt]:
         attempts: list[GateCleanupAttempt] = []
         for reservation in self.book.read_open_gate_evidence().gate_reservations:
             if not self.cleanup_due(reservation):
@@ -1467,7 +1508,7 @@ class GateWorker:
                     print(f'Gate cleanup could not read {launch_path}: {detail}', file=sys.stderr)
                     continue
             attempts.append(GateCleanupAttempt(reservation, launch, checked, launch_record_read))
-        _ = cleanup_attempts(attempts, self)
+        return attempts
 
     def record_spot_pause(self, attempt: str, owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown,
                           code: str) -> None:
@@ -1990,7 +2031,7 @@ class GateWorker:
                 def url(method: str, key: str) -> str:
                     return s3_presign.presign(method, ledger.text(deployment, 'bucket') + '.s3.' + self.api.region + '.amazonaws.com',
                         key, self.api.region, signing, datetime.fromtimestamp(at, UTC), max(1, ledger.instant(request, 'expires') - at))
-                links.update(production='true', step='size', expires=str(request['expires']),
+                links.update(production='true', step='size', transfer_version='2', expires=str(request['expires']),
                              guest=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.guest.py'),
                              request=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.json'),
                              log=url('PUT', prefix + '/gate.log'), result=url('PUT', prefix + '/result.json'),
@@ -2564,18 +2605,26 @@ class GateWorker:
                     poll.next_instance_check = min(poll.next_instance_check, poll.test_deadline)
             # The final log can arrive between the list and the result PUT.
             # Read the result immediately in that case. A missing key leaves the normal poll active.
-            received_at = None
+            receipt = None
             log_read = None
             if result_key in etags or final_log:
                 with ExitStack() as reads:
                     if log_changed and poll.downloaded_log_etag and not final_log and not stop_reason:
                         pool = reads.enter_context(ThreadPoolExecutor(max_workers=1))
                         log_read = pool.submit(self.download, bucket, log_key, folder / 'gate.log')
-                    if self.download(bucket, result_key, folder / RESULT_FILE):
+                    # The trial coordinator reads only complete JSON during recovery.
+                    pending = Path(reads.enter_context(TemporaryDirectory(dir=folder))) / RESULT_FILE
+                    if self.download(bucket, result_key, pending):
                         received_at = self.clock()
-            if received_at is not None:
+                        try:
+                            result = read_guest_result(pending)
+                        except (ValueError, KeyError, TypeError) as error:
+                            raise GateMachineLost(str(error)) from error
+                        _ = pending.replace(folder / RESULT_FILE)
+                        receipt = received_at, result
+            if receipt is not None:
+                received_at, result = receipt
                 try:
-                    result = read(folder / RESULT_FILE)
                     validate_result(result, request, instance=instance)
                 except LogUploadFailed as error:
                     return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
@@ -2881,8 +2930,11 @@ def main() -> int:
                           launch_cleanup=SERVICE_CLEANUP, start_launch_watch=launch_watch.start)
 
     if reconcile:
-        with ledger_writer(directory):
+        try:
             gate_worker().reconcile()
+        except AwsUnavailable as error:
+            print(error, file=sys.stderr)
+            return 1
         return 0
     cleanup = cast(Path | None, args.cleanup)
     cleanup_submission = cast(bool, args.cleanup_submission)

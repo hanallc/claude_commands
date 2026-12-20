@@ -1073,59 +1073,6 @@ class AccountsTests(unittest.TestCase):
         self.live_reads.assert_not_called()
         self.codex_reads.assert_not_called()
 
-    def test_mac_weekly_status_returns_saved_readings_for_exact_logins(self) -> None:
-        login = "fixture@example.invalid"
-        other = "other@example.invalid"
-        now = datetime.now(timezone.utc)
-        weekly = usage_store.StoredWindow(left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat())
-        fable: usage_store.StoredWindow = {**weekly, "left": 24}
-        usage_store.write({login: {"weekly": weekly, "weekly_fable": fable},
-                           other: {"weekly": {**weekly, "left": 85}}})
-
-        def transport(arguments: tuple[str, ...], *, machine: str) -> str:
-            self.assertEqual(machine, "mac")
-            with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(accounts.main(list(arguments)), 0)
-            return output.getvalue()
-
-        with (patch.object(role_map, "ssh_role_map", side_effect=transport) as fetch,
-              patch.object(accounts, "read_status", side_effect=AssertionError("unexpected full status read"))):
-            self.assertEqual(accounts.read_mac_claude_weekly((login.upper(), "missing@example.invalid")),
-                             {login: {"weekly": weekly, "weekly_fable": fable}})
-        fetch.assert_called_once_with(
-            ("status", "--stored", "--json", f"--claude-weekly-login={login}",
-             "--claude-weekly-login=missing@example.invalid"), machine="mac")
-
-    def test_mac_weekly_status_keeps_valid_windows_after_invalid_rows_or_timestamps(self) -> None:
-        now = datetime.now(timezone.utc)
-        stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-        weekly = usage_store.StoredWindow(left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat())
-        fable = usage_store.StoredWindow(left=25, at=weekly["at"], resets=weekly["resets"])
-        logins = ("bad-fable", "both-valid", "bad-weekly", "bad-row", "stale", "future")
-        stored: dict[str, usage_store.StoredUsage] = {
-            "bad-fable": {"weekly": weekly, "weekly_fable": {**fable, "at": "invalid"}},
-            "both-valid": {"weekly": weekly, "weekly_fable": fable},
-            "bad-weekly": {"weekly": {**weekly, "resets": "2026-11-30T20:00:00"}, "weekly_fable": fable},
-            "stale": {"weekly": {**weekly, "at": (now - stale_after - timedelta(seconds=1)).isoformat()},
-                      "weekly_fable": fable},
-            "future": {"weekly": {**weekly, "at": (now + timedelta(minutes=1)).isoformat()}},
-            "unrequested": {"weekly": weekly},
-        }
-        expected: dict[str, usage_store.StoredUsage] = {
-            "bad-fable": {"weekly": weekly},
-            "both-valid": {"weekly": weekly, "weekly_fable": fable},
-            "bad-weekly": {"weekly_fable": fable},
-            "stale": {"weekly_fable": fable},
-        }
-        usage_store.write(stored)
-        arguments = ["status", "--stored", "--json", *(f"--claude-weekly-login={login}" for login in logins)]
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(accounts.main(arguments), 0)
-        self.assertEqual(cast(object, json.loads(output.getvalue())), expected)
-
-        with patch.object(role_map, "ssh_role_map", return_value=json.dumps({**stored, "bad-row": []})):
-            self.assertEqual(accounts.read_mac_claude_weekly(logins), expected)
-
     def test_mac_claude_stop_command_checks_one_home_and_returns_the_report(self) -> None:
         login = "signed-in@example.invalid"
         self.login_directory("claude2", login, default=True)
@@ -12063,7 +12010,7 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(saved.get("weekly_fable"), usage_store.StoredWindow(left=0, at=self.now.isoformat(),
             resets=(self.now + timedelta(days=1)).isoformat()))
         usage_store.save_timer_usage("fixture", [report], self.now)
-        cached = usage_store.recent_timer_usage("fixture", self.now)
+        cached = usage_store.recent_timer_usage("fixture", self.now, timedelta(minutes=10))
         assert isinstance(cached, usage_store.RecentTimerUsage)
         self.assertEqual(cached.reports[0].weekly_fable, report.weekly_fable)
         usage_store.save([replace(report, weekly_fable=agent_accounts.NoFableQuota())], self.now)

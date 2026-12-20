@@ -43,11 +43,12 @@ from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, process_supervisor
-from scripts.lib import session_call, testing_marker, unit_runs
+from scripts.lib import session_call, testing_marker, unit_runs, verify_script_pin
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.herdr import pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
 from scripts.message import review_hold, send, send_later
@@ -149,10 +150,13 @@ def private_supervisor(test: unittest.TestCase, path: Path) -> int:
     return stand_in.pid
 
 
-def finish_fixture_start_cleanup(runs: Path, reaped: detached_runs.OrphanReapResult, log: Path | None,
+launch_start_cleanup = detached_runs._launch_start_cleanup  # pyright: ignore[reportPrivateUsage]
+
+
+def finish_fixture_start_cleanup(runs: Path, reaped: detached_runs.OrphanReapResult, _log: IO[str],
                                  _source: Path) -> None:
     """Run cleanup with the fixture's sender and pane mocks."""
-    detached_runs._finish_start_cleanup(runs, reaped, prune=log is not None)  # pyright: ignore[reportPrivateUsage]
+    detached_runs._finish_start_cleanup(runs, reaped, prune=True)  # pyright: ignore[reportPrivateUsage]
 
 
 def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
@@ -487,6 +491,92 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertTrue((pin / ".detached").is_file())
         self.assertIn(f"{pin} (verify, cleanup interrupted by SIGTERM)", errors.getvalue())
 
+    def test_monitor_failure_stops_the_admitted_command_and_removes_its_files(self) -> None:
+        self.check_monitor_failure(scoped=False)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_scoped_monitor_failure_removes_the_stop_lock(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        saved = worker_lifecycle.read_json_object(path)["command_slice"]
+        path.unlink()
+        _ = events.write_text("populated 0\n")
+        with (patch.object(detached_runs, "scope_prefix", return_value=["/bin/sh", "-c", 'exec "$@"', "--"]),
+              patch.object(process_stop, "command_slice", return_value=saved),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups)):
+            self.check_monitor_failure(scoped=True)
+
+    def check_monitor_failure(self, *, scoped: bool) -> None:
+        spawn = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
+
+        def fail_monitor(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
+            if arguments[3:4] == ["stop-watch"]:
+                record = Path(arguments[-1])
+                self.assertTrue(record.with_suffix(".command-active").exists())
+                self.assertEqual(record.with_suffix(".run-slice").exists(), scoped)
+                raise OSError("monitor failed")
+            return spawn(arguments, **options)
+
+        with (patch.object(subprocess, "Popen", new=fail_monitor),
+              patch.object(detached_runs, "_finish_launch_arguments", return_value=["/bin/true"]),
+              patch.object(detached_runs, "stop_command", wraps=detached_runs.stop_command) as stop,
+              contextlib.redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(OSError, "monitor failed")):
+            _ = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "true"])
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        log, = runs.glob("*.supervisor")
+        self.assertEqual(list(runs.glob(f"{log.stem}.*")), [log])
+        stop.assert_called_once_with(log.with_suffix(".json"), ANY, stop_pass=False)
+
+    def test_pinned_waiter_timeout_reports_the_supervisor_log(self) -> None:
+        pin = verify_script_pin.VerifyScriptPin(self.root, self.root, "a" * 40)
+        timeout = subprocess.TimeoutExpired("waiter", 60)
+        with (patch.object(detached_runs, "_verify_command_pin", return_value=pin),
+              patch.object(detached_runs, "_launch_pinned_supervisor", side_effect=timeout),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "fixture"])
+        self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_START_FAILED)
+        log, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.supervisor")
+        self.assertIn(f"see {log}", errors.getvalue())
+        self.assertFalse(log.with_suffix(".json").exists())
+
+    def test_prune_removes_old_logs_from_a_failed_start(self) -> None:
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(exist_ok=True)
+        for suffix in (".supervisor", ".log"):
+            log = runs / ("failed" + suffix)
+            log.touch()
+            os.utime(log, (0, 0))
+        recent = runs / "recent.log"
+        recent.touch()
+        _ = detached_runs.prune_finished(runs)
+        self.assertEqual(list(runs.glob("failed.*")), [])
+        self.assertTrue(recent.exists())
+
+    def test_missing_waiter_keeps_orphan_output_in_the_failed_start_log(self) -> None:
+        orphan = self.record(["fixture"])
+        self.update_record(orphan, pid=0, started_at=0)
+
+        def send_result(path: Path, _record: detached_runs.RunRecord) -> None:
+            print(f"completion for {path.stem}")
+            print("completion notice", file=sys.stderr)
+
+        missing = self.root / "missing/scripts/agents/detached_runs.py"
+        with (patch.object(detached_runs, "__file__", str(missing)),
+              patch.object(detached_runs, "_launch_start_cleanup", new=launch_start_cleanup),
+              patch.object(detached_runs, "_send_result", new=send_result),
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors,
+              self.assertRaises(FileNotFoundError)):
+            _ = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "fixture"])
+        self.assertEqual(output.getvalue(), "")
+        self.assertNotIn("completion notice", errors.getvalue())
+        log, = orphan.parent.glob("*.supervisor")
+        self.assertIn(f"see {log}", errors.getvalue())
+        self.assertIn("completion for r1", log.read_text())
+        self.assertIn("completion notice", log.read_text())
+        self.assertFalse(log.with_suffix(".log").exists())
+        self.assertFalse(log.with_suffix(".json").exists())
+
     def test_verify_launcher_exit_before_supervise_leaves_cleanup_with_verify(self) -> None:
         original = self.root / "installed"
         pin = self.root / "verify-scripts.fixture"
@@ -506,6 +596,14 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_START_FAILED, errors.getvalue())
         self.assertFalse((pin / ".detached").exists())
         self.assertFalse(list((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")))
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        log, = runs.glob("*.supervisor")
+        self.assertIn(f"see {log}", errors.getvalue())
+        self.assertFalse(log.with_suffix(".log").exists())
+        self.assertFalse(log.with_suffix(".record.lock").exists())
+        os.utime(log, (0, 0))
+        _ = detached_runs.prune_finished(runs)
+        self.assertFalse(log.exists())
         verify = Path(__file__).resolve().parents[1] / "direct/verify.sh"
         cleanup = shell_functions(verify, "finish_verify_script_pin") + 'VERIFY_OWNED_PIN=$1; finish_verify_script_pin\n'
         _ = subprocess.run(["bash", "-c", cleanup, "verify", str(pin)], check=True, timeout=TEST_HANG_GUARD_SECS)
@@ -2848,6 +2946,178 @@ sys.exit(1)
                 self.assertIn(f"{path} is not a run record", errors.getvalue())
                 self.assertEqual(path.read_bytes(), original)
 
+    def reserve_temp(self, path: Path) -> Path:
+        with detached_runs.record_lock(path):
+            record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+            detached_runs.prepare_command_temp(path, record)
+        return path.with_suffix("") / "tmp"
+
+    def test_private_temp_recovery_requires_an_empty_group(self) -> None:
+        path = self.record(["fixture"])
+        self.update_record(path, pid=DEAD_PID, shell_waiter=True, command_group=DEAD_PID)
+        folder = self.reserve_temp(path)
+        (folder / "data").touch()
+        with (patch.object(detached_runs, "_supervisor_alive", return_value=False),
+              patch.object(detached_runs, "_group_is_live", return_value=True) as live):
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+            self.assertTrue((folder / "data").is_file())
+            live.return_value = False
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+            self.assertFalse(folder.parent.exists())
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+
+    def test_private_temp_prune_refuses_a_replacement(self) -> None:
+        path = self.finished_run("old", pid=DEAD_PID)
+        folder = self.reserve_temp(path)
+        original = folder.rename(self.root / "original")
+        folder.mkdir()
+        (folder / "data").touch()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertIn("identity changed", errors.getvalue())
+        self.assertTrue((folder / "data").exists())
+        self.assertTrue(path.exists())
+        _ = folder.rename(self.root / "replacement")
+        _ = original.rename(folder)
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertFalse(folder.parent.exists())
+
+    def test_private_temp_cleanup_stays_inside_reservation(self) -> None:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.skipTest("The cleanup test needs Bubblewrap (bwrap)")
+        external = self.root / "external"
+        outside = external / "outside"
+        outside.mkdir(parents=True)
+        _ = (outside / "keep").write_text("original")
+        linked = self.finished_run("linked", pid=DEAD_PID)
+        link = self.reserve_temp(linked)
+        link.rmdir()
+        link.symlink_to(outside, target_is_directory=True)
+        changed = self.finished_run("changed", pid=DEAD_PID)
+        reserved = self.reserve_temp(changed)
+        self.update_record(changed, temp_folder=str(outside))
+        child = self.finished_run("child", pid=DEAD_PID)
+        private = self.reserve_temp(child)
+        self.update_record(child, command=[
+            "/bin/sh", "-ec", 'touch "$TMPDIR/private"; export TMPDIR="$1"; echo child > "$TMPDIR/data"',
+            "child", str(outside),
+        ])
+        script = """
+import json, os, subprocess, sys
+from pathlib import Path
+from scripts.agents import detached_runs
+path = Path(sys.argv[1])
+environment = os.environ.copy()
+command = detached_runs.command_to_exec(json.loads(path.read_text()), path, environment, [])
+subprocess.run(command, env=environment, check=True)
+print(detached_runs.prune_finished(path.parent))
+"""
+        # Bind the parent so that the test can detect removal of the outside folder itself.
+        command = [bwrap, "--ro-bind", "/", "/", "--bind", str(external), str(external),
+                   "--bind", str(self.session), str(self.session)]
+        for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
+            if log := os.environ.get(name):
+                folder = str(Path(log).absolute().parent)
+                command.extend(["--bind", folder, folder])
+        result = subprocess.run([*command, "--", sys.executable, "-c", script, str(child)],
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "['child']")
+        self.assertIn(str(linked), result.stderr)
+        self.assertIn(str(changed), result.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(reserved.is_dir())
+        self.assertFalse(private.parent.exists())
+        self.assertEqual((outside / "keep").read_text(), "original")
+        self.assertEqual((outside / "data").read_text(), "child\n")
+
+    def test_private_temp_reservation_failure(self) -> None:
+        path = self.record(["fixture"])
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=OSError("fixture")),
+              self.assertRaisesRegex(OSError, "fixture")):
+            _ = self.reserve_temp(path)
+        parent = path.with_suffix("")
+        self.assertFalse(parent.exists())
+        parent.mkdir()
+        (parent / "data").touch()
+        with self.assertRaises(FileExistsError):
+            _ = self.reserve_temp(path)
+        self.assertTrue((parent / "data").is_file())
+
+    def test_private_temp_at_launch_and_normal_exit(self) -> None:
+        script = """
+import os, stat, tempfile
+from pathlib import Path
+root = Path(os.environ["UNIT_DETACHED_RECORD"]).with_suffix("") / "tmp"
+for key in ("TMPDIR", "TEMP", "TMP"):
+    print(os.environ.get(key))
+print(oct(stat.S_IMODE(root.stat().st_mode)) if root.is_dir() else "missing")
+if root.is_dir():
+    Path(tempfile.mkdtemp(dir=root), "data").touch()
+"""
+        for inherited in (False, True):
+            with self.subTest(inherited=inherited):
+                path = self.record([sys.executable, "-c", script], run_id=f"normal-{inherited}")
+                folder = path.with_suffix("") / "tmp"
+                with patch.dict(os.environ):
+                    for key in ("TMPDIR", "TEMP", "TMP"):
+                        if inherited:
+                            os.environ[key] = str(self.root)
+                        else:
+                            _ = os.environ.pop(key, None)
+                    record = self.supervise(path)
+                self.assertEqual(record.get("exit_code"), 0)
+                self.assertFalse(folder.exists())
+                self.assertEqual(Path(record["log"]).read_text().splitlines(), [str(folder)] * 3 + ["0o700"])
+
+    def test_private_temp_preserves_the_child_selected_folder(self) -> None:
+        selected = self.root / "selected"
+        script = """
+import os, sys
+from pathlib import Path
+private = Path(os.environ["TMPDIR"])
+selected = Path(sys.argv[1])
+selected.mkdir()
+os.environ["TMPDIR"] = str(selected)
+(selected / "data").touch()
+(private / "link").symlink_to(selected, target_is_directory=True)
+print(private)
+"""
+        path = self.record([sys.executable, "-c", script, str(selected)])
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 0)
+        self.assertTrue((selected / "data").is_file())
+        folder = path.with_suffix("") / "tmp"
+        self.assertFalse(folder.exists())
+        self.assertEqual(Path(record["log"]).read_text().strip(), str(folder))
+
+    def test_private_temp_of_a_nested_run(self) -> None:
+        inner = self.record(["printenv", "TMPDIR"], run_id="inner")
+        script = """
+import os, sys
+from pathlib import Path
+from scripts.agents.detached_wait_test_support import run_and_finish
+from scripts.message import review_hold
+review_hold.request_kept_delivery = lambda identity: None
+folder = Path(os.environ["TMPDIR"])
+marker = folder / "outer"
+marker.touch()
+print(folder)
+assert run_and_finish(Path(sys.argv[1])) == 0
+assert marker.is_file()
+"""
+        outer = self.record([sys.executable, "-c", script, str(inner)], run_id="outer")
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            record = self.supervise(outer)
+        self.assertEqual(record.get("exit_code"), 0, Path(record["log"]).read_text())
+        for path in (inner, outer):
+            with self.subTest(run=path.stem):
+                folder = path.with_suffix("") / "tmp"
+                self.assertFalse(folder.exists())
+                self.assertEqual(path.with_suffix(".log").read_text().strip(), str(folder))
+
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
         command = ["printenv", "BUILDLOG_OWNER_STAFF_ID"]
         path = self.record(command)
@@ -3900,6 +4170,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(options.to, send.staff_queue_key(row.id))
         assert options.kept_entry is not None
         self.assertEqual(options.kept_entry["key"], "detached-run:before-done")
+        assert "kept_receipt" in options.kept_entry
         self.assertEqual(options.key, options.kept_entry["kept_receipt"])
         self.assertTrue(options.once_per_key)
         self.assertTrue(send.once_accepted("detached-run:before-done"))

@@ -90,12 +90,13 @@ from scripts.lib import build_folders, cancellation, conf, file_lock, git_files,
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.copy_record import CopyError
-from scripts.lib.waiting_rows import SETTINGS_PATH, SettingsConflict, matching_worktree_entries, replay_settings_json
+from scripts.lib.waiting_rows import SETTINGS_PATHS, matching_worktree_entries, replay_settings_json
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, TYPE_CHECK_BRANCH, gate_job_for_command, gate_job_from_process, gate_local_only_flag,
     read_step_names,
 )
+from scripts.message.session_send import notice_environment as notice_environment
 from scripts.production import affected_modules  # noqa: E402
 from scripts.production.gate_modules import (
     FAST_TRACK_IMPORTS, GateRefused, discover_test_modules, is_test_module, read_import_paths, test_module_name,
@@ -698,13 +699,6 @@ def gate_memory_limit_gib() -> float:
 # The Gate memory stop and Gate time limit rows on the Alerts page.
 MEMORY_STOP_ALERT = 61
 GATE_TIME_ALERT = 62
-
-
-def notice_environment() -> dict[str, str]:
-    """Omit lock descriptors that the sender does not inherit."""
-    environment = os.environ.copy()
-    _ = environment.pop(file_lock.HELD_FDS_ENV, None)
-    return environment
 
 
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
@@ -3279,14 +3273,12 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
         conflicts = ((staged | files) & promoted) - kept
         different_index = (staged & paths(*diff, "--cached", target, "--")
                            if staged & conflicts else set[str]())
-        if SETTINGS_PATH in conflicts - different_index and replay_settings_json(repo, "HEAD", target):
-            conflicts.remove(SETTINGS_PATH)
+        conflicts.difference_update({relative for relative in (conflicts - different_index).intersection(SETTINGS_PATHS)
+                                     if replay_settings_json(repo, "HEAD", target, relative)})
         conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
                 json.dumps(path) for path in sorted(conflicts))
-    except SettingsConflict as error:
-        return str(error)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return "promotion refused: tracked edit check failed: " + str(error)
     return ""
@@ -3484,8 +3476,6 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
                         raise GateRefused(f"promotion receipt changed: {path}")
                 try:
                     approved.install(main_repo, head)
-                except SettingsConflict as error:
-                    raise GateRefused(str(error)) from error
                 except (OSError, UnicodeError) as error:
                     raise GateRefused(f"promotion refused: {' '.join(str(error).split())}") from error
 
@@ -3611,7 +3601,7 @@ def notify_style(repo: Path, branch: str, tip: str) -> None:
         _ = sys.stdout.flush()
         result = subprocess.run(
             [python, script, "notify", "--repo-dir", str(repo), "--branch", branch, "--tip", tip],
-            capture_output=True, text=True, check=False, timeout=30,
+            capture_output=True, text=True, check=False, timeout=30, env=notice_environment(),
         )
         if result.returncode or result.stdout.strip() or result.stderr.strip():
             detail = failure_detail(result)

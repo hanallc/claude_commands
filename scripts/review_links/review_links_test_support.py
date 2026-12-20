@@ -849,9 +849,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(notice["address"], f"session:{producer.current_session}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
-        item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
+        reference = f"List item {item.number}"
         label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
-        expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
+        expected = f"New {kind.value} {reference} from Review." if legacy_notice else f"New {label} {reference}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
         self.assertTrue(notice["urgent"])
@@ -2535,7 +2535,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             + "# whole: 1..\ngroup_stop_drain_seconds=10\n"
             + "# whole: 1..\nrate.lookback_minutes=60\n"
             + "# whole: 1..\nrate.last_rise_reach_minutes=15\n"
-            + "# whole: 1..\nrate.restart_report_delay_minutes=5\n"
+            + "# whole: 1..\nrate.restart_usage_report_delay_minutes=5\n"
             + "# whole: 1..\nusage_stale_minutes=10\n"
             + "# whole: 1..\nprofile_publication.peer_timeout_seconds=3\n"
             + "# range: 0..100\nmove.next_percent=0\n"
@@ -3856,9 +3856,11 @@ STEPS
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='800px';
   await nextFrame(2);
-  const pageFetch=window.fetch;
+  const pageFetch=window.fetch,originalRow=row(2);
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
+   // Hold the reply until the table removes the original row.
+   await until(()=>!originalRow.isConnected,'the original row to leave');
    shown='fresh';
    return Response.json({answer:'saved',words_saved:true,version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',REPLY});
   };
@@ -3874,9 +3876,13 @@ STEPS
   check(log.scrollTop>0,'The log scrolls before the save.');
   form.elements.feedback.value='Check the log.';
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  let restored=false;
+  window.addEventListener('review-log-restored',event=>{
+   if(event.detail===originalRow.dataset.key) restored=true;
+  });
   form.requestSubmit(form.querySelector('[value="feedback"]'));
-  await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
-  await nextFrame(2);
+  await until(()=>restored && openLog()?.querySelectorAll('[data-log-index]').length>entries,
+   'Review to restore the log position with the saved entry');
   const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
   check(savedLog!==log,'The saved detail replaces the log.');

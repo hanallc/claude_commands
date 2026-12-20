@@ -382,6 +382,26 @@ class AppliedCheckTests(unittest.TestCase):
             with self.subTest(form=label):
                 self.assertIsInstance(approved_renames.rename_admission(source, rename), expected)
 
+    def test_rename_with_include_field_and_nested_vec(self) -> None:
+        for field, value in (("include", 'vec!["~/rust/cargo-port_report"]'),
+                             ("exclude", 'vec!["~/rust/cargo-port_report"]'),
+                             ("include", "expected")):
+            with self.subTest(field=field, value=value):
+                source = ('fn lint_commands_parse() {\n    let dir = tempfile::tempdir().unwrap();\n'
+                          '    let path = dir.path();\n'
+                          f'    assert_eq!(cargo_port_config.lint.{field}, {value});\n}}\n')
+                rename = BindingRename(2, source.splitlines()[1], "dir", "temp_dir")
+                self.assertIsInstance(approved_renames.rename_admission(source, rename), RenameDeclaration)
+
+    def test_rename_refuses_unresolved_macros_inside_assert_eq(self) -> None:
+        for value in ("custom!()", "other::vec![1]", 'include!("items.rs")',
+                      "{ macro_rules! make { () => { 1 } } make!() }", "{ let temp_dir = 1; temp_dir }"):
+            with self.subTest(value=value):
+                source = ("fn f() {\n    let dir = make_dir();\n"
+                          f"    assert_eq!(config.lint.exclude, {value});\n}}\n")
+                rename = BindingRename(2, source.splitlines()[1], "dir", "temp_dir")
+                self.assertNotIsInstance(approved_renames.rename_admission(source, rename), RenameDeclaration)
+
     def test_preceding_enclosing_macro_cannot_hide_a_binding(self) -> None:
         source = "fn label() { introduce!(checkout_info);\n    map(|g| g + 1)\n}\n"
         rename = BindingRename(2, source.splitlines()[1], "g", "checkout_info")

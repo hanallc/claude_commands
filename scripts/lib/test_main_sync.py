@@ -76,6 +76,58 @@ class MainSyncTests(unittest.TestCase):
         _ = git(self.writer, "push", "-q", "origin", "HEAD:main")
         return git(self.writer, "rev-parse", "HEAD")
 
+    def update_settings(self, base: object, live: object, new: object, name: str = "settings.json",
+                        *, staged: bool = False) -> None:
+        source = self.writer / name
+        source.parent.mkdir(exist_ok=True)
+        _ = source.write_text(json.dumps(base))
+        _ = git(self.writer, "add", name)
+        _ = self.commit("before")
+        self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
+        _ = (self.checkout / name).write_text(json.dumps(live))
+        if staged:
+            _ = git(self.checkout, "add", name)
+        _ = source.write_text(json.dumps(new))
+        _ = git(self.writer, "add", name)
+        tip = self.commit("after")
+        self.assertEqual(main_sync.main(["--checkout", str(self.checkout)]), 0)
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
+
+    def test_sync_logs_the_live_value_once(self) -> None:
+        self.update_settings({"permissions": {"defaultMode": "base"}}, {"permissions": {"defaultMode": "live"}},
+                             {"permissions": {"defaultMode": "new"}})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"permissions": {"defaultMode": "live"}})
+        lines = (main_sync.state_dir() / main_sync.SYNC_LOG).read_text().splitlines()
+        self.assertEqual([json.loads(line)["detail"] for line in lines if "settings: kept" in line],
+                         ["settings: kept the live value of settings.json permissions.defaultMode; the update value differs"])
+
+    def test_sync_appends_a_live_list_entry(self) -> None:
+        self.update_settings({"deny": ["A", "B"]}, {"deny": ["A", "B", "X"]}, {"deny": ["A", "C"]})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"deny": ["A", "C", "X"]})
+
+    def test_sync_removes_a_deleted_list_entry(self) -> None:
+        self.update_settings({"deny": ["A", "B"]}, {"deny": ["A"]}, {"deny": ["A", "B", "C"]})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"deny": ["A", "C"]})
+
+    def test_sync_keeps_a_live_edit_on_an_unrelated_update(self) -> None:
+        self.update_settings({"tui": "a"}, {"tui": "b"}, {"tui": "a"})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"tui": "b"})
+
+    def test_sync_takes_an_update_only_edit(self) -> None:
+        self.update_settings({"tui": "a"}, {"tui": "a"}, {"tui": "b"})
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"tui": "b"})
+
+    def test_sync_merges_staged_settings(self) -> None:
+        self.update_settings({"a": 1}, {"a": 2}, {"a": 3, "b": 4}, staged=True)
+        self.assertEqual(json.loads((self.checkout / "settings.json").read_text()), {"a": 2, "b": 4})
+        self.assertEqual(json.loads(git(self.checkout, "show", ":settings.json")), {"a": 2, "b": 4})
+
+    def test_sync_merges_local_settings_and_compares_whole_hook_groups(self) -> None:
+        name = ".claude/settings.local.json"
+        self.update_settings({"hooks": [{"cmd": "old"}]}, {"hooks": [{"cmd": "live"}]},
+                             {"hooks": [{"cmd": "new"}]}, name)
+        self.assertEqual(json.loads((self.checkout / name).read_text()), {"hooks": [{"cmd": "new"}, {"cmd": "live"}]})
+
     def test_it_fast_forwards_and_leaves_untracked_files(self) -> None:
         self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
         tip = self.commit("b")

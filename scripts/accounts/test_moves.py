@@ -3374,6 +3374,11 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
 
 class NativeGroupAdmissionTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # Each private checkout has its own trust key. This fixture forbids Git processes.
+        _ = self.enterContext(patch.object(herdr, "repository_trust_key", side_effect=Path))
+
     @staticmethod
     def private_staff(fixture: StopMoveTests) -> staff.StaffSnapshot:
         record = cast(dict[str, object], json.loads(fixture.staff_file.read_text()))

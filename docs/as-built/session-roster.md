@@ -284,20 +284,20 @@ Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/messa
 
 Send prints an outcome header and logs the full text in `$XDG_STATE_HOME/message/log.jsonl` (default directory `~/.local/state/message`).
 After Review creates `message/review-asks.jsonl`, Send also logs Review Asks there under the same lock (see [review-links.md](review-links.md)).
-Exclude every row with `kept_event` when you count send outcomes. Separate send attempts still count separately.
+Exclude rows with `kept_event` or the outcome `measured` when you count send outcomes. Count each send attempt separately.
+Send logs `Release inbox wait` and `Release worker past lifetime` as `measured`. These rows record timing and contain no message.
 
 | Line | Exit | Meaning |
 |---|---|---|
 | `SENT: <how>` | 0 | delivered; the outbox path reports `postmaster; verbatim` or `postmaster; NOT VERBATIM`, then `session:<id>` |
 | `SKIPPED: <why>` | 0 | key acknowledged, or inside its repeat window |
-| `KEPT: <why>` | 0 | Send saved the message for later delivery |
+| `KEPT: <why>` | 0 | Send saved the message for a batch, a pause continuation, a retry or a reader notice. This does not confirm delivery to the original recipient. |
 | `PENDING: <why>` | 5 | A previous send still needs confirmation |
 | `RETRY: <why>` | 6 | Another send holds the key |
 | `QUEUED: <why>` | 1 | a Claude recipient or staff member without a live transport; kept under its native session id |
 | `REFUSED: <why>` | 2 | `pushover.py` refused before sending; nothing kept |
 | `HELD: <why>` | 4 | a user push not sent: it failed review (revise and resend), or another sender's claim on a legacy hold is live |
 | `REPLACED: <why>` | 0 | a newer version replaced this user push; nothing was sent |
-| `KEPT: <why>` | 0 | The sender saved the message for recovery. |
 | `FAILED: <why>` | 3 | The sender could neither deliver nor keep the message. |
 
 The `--to user` outcomes in full, including `SENT: … rewritten:` and `sent despite failed review:`, are in `docs/as-built/message-clarity.md`.
@@ -487,7 +487,42 @@ The key file replacement syncs its content and directory before the next step st
 | `relay-unconfirmed` | The relay started or completed a recipient write without confirmed acceptance. This stage prevents another send with the same key. |
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
-For an unconfirmed agent relay, each retry checks for a receipt without another relay.
+For an unconfirmed Claude socket write, the recipient queue keeps the first relay receipt with the message.
+This includes account move prompts and messages without keys.
+Older workers preserve the `receipt_message` row for a worker that can check the receipt.
+The sender saves the mailbox marker after the queue write. It starts the worker after it releases the locks.
+Each relay submission has a unique delivery ID in the Sent line.
+The receipt records that ID, the conversation, the start time and the encoded body hash.
+Only an uncertain write needs a transcript search.
+The worker reads the live transcript backwards to the send time. A compressed archive gives no proof.
+The release worker checks each receipt separately. A matching later user entry confirms delivery.
+If one transcript entry matches several old receipts without delivery IDs, the worker marks all those receipts as ambiguous.
+Each message stays in recovery. A later retry cannot use that entry as proof.
+For a confirmed receipt, the worker logs a `sent` event and removes the copy.
+For a move, the retry timer allows `receipt_scan_max_seconds` for the session to resume.
+Other sends keep their normal retry schedule.
+If the receipt is missing, the worker keeps one delay notice until the send path accepts it.
+The transcript scan can use one third of the remaining release time.
+If the scan times out, delivery remains unconfirmed.
+The worker retries the message before it sends the notice.
+If the retry succeeds, the notice reports success.
+If the retry uses the available time, the sender queue keeps the notice for the next release.
+For ordinary messages without a receipt, the worker tries the delay notice once.
+If the sender cannot receive the notice or a lock blocks it, the recovery reader takes the notice.
+The first write counts toward `delivery_copy_limit` (default three).
+If the sender has no address, the notice goes to the duty holder.
+At the limit, the director or the recovery reader takes the message.
+A `kept` event records that transfer. It does not confirm delivery to the original recipient.
+For a pending postmaster claim, the release timer checks the result by entry ID with or without a message key.
+The ten-minute cleanup preserves each pending watch, claim and result until the worker handles the receipt.
+The worker checks for a matching receipt before it applies the `receipt_scan_max_seconds` deadline.
+At the deadline, the reader keeps the unresolved message. The worker logs `kept` and removes the watch and timer.
+If the watch disappears, the worker stops the timer. The original reader notice remains in effect.
+A late delivery receipt adds a final `sent` event. The check never sends another copy.
+A peer receipt can confirm delivery after a reader receives a notice.
+The log marks these updates with `kept_event`. They do not add send attempts or Review Asks.
+
+For an unconfirmed agent relay with a pending key claim, each retry checks for a receipt without another relay.
 Review calls `send.py` once per recipient.
 For Review, `send.py` counts unconfirmed relay attempts up to `delivery_tries` in `review_links.conf`.
 The default is three attempts, including the first send.
@@ -895,6 +930,8 @@ Release recalculates the priority of a kept decision.
 - `uds:` is always this machine's socket, even with `--machine`.
 - A worker keeps its staff identity between turns. Current pane evidence determines whether it can receive a message.
 - Staff worker delivery resolves the observed pane and its holder.
+- An unknown pane status keeps a detached run result in the worker queue until delivery or the retry deadline.
+- At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.
 - The ssh commands run `$HOME/.claude/scripts/...` on the other machine, its main checkout: a branch's changes reach it only once merged and pulled there. A `BROADCAST_SEND` set here is set there to the same path, and a path missing there fails the send there.

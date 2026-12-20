@@ -45,7 +45,7 @@ class UsageStoreTests(unittest.TestCase):
             quotas=[Quota("Weekly", 20, RESETS)], five_hour=Quota("5-hour", 30, RESETS), credit_balance="25"),
             Report("Claude", problem="identity unavailable")]
         usage_store.save_timer_usage("selection", reports, READ)
-        recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=2))
+        recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=2), timedelta(minutes=10))
         self.assertIsInstance(recent, usage_store.RecentTimerUsage)
         assert isinstance(recent, usage_store.RecentTimerUsage)
         self.assertEqual(recent.observed_at, READ)
@@ -63,7 +63,7 @@ class UsageStoreTests(unittest.TestCase):
         report = Report("Claude", email="fixture@example.invalid", claude_credits=credits)
         usage_store.save([report], READ)
         usage_store.save_timer_usage("selection", [report], READ)
-        recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1))
+        recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1), timedelta(minutes=10))
         assert isinstance(recent, usage_store.RecentTimerUsage)
         self.assertEqual(recent.reports[0].claude_credits, credits)
         self.assertIsNone(recent.reports[0].credit_balance)
@@ -86,7 +86,7 @@ class UsageStoreTests(unittest.TestCase):
                 report = Report("Claude", email=login, claude_credits=credits, claude_reset_counts=counts)
                 usage_store.save([report], at)
                 usage_store.save_timer_usage("selection", [report], at)
-                recent = usage_store.recent_timer_usage("selection", at + timedelta(minutes=1))
+                recent = usage_store.recent_timer_usage("selection", at + timedelta(minutes=1), timedelta(minutes=10))
                 assert isinstance(recent, usage_store.RecentTimerUsage)
                 self.assertEqual(recent.reports[0].claude_reset_counts, counts)
                 self.assertIsNone(recent.reports[0].limit_reset_count)
@@ -127,7 +127,7 @@ class UsageStoreTests(unittest.TestCase):
                          "usage": usage},
                     ],
                 }), encoding="utf-8")
-                recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1))
+                recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1), timedelta(minutes=10))
                 assert isinstance(recent, usage_store.RecentTimerUsage)
                 expected = (weekly if weekly >= 0 else None, fable if fable >= 0 else None)
                 stored = usage_store.load()[login]
@@ -147,7 +147,7 @@ class UsageStoreTests(unittest.TestCase):
                     usage_store.save_timer_usage("selection", [report], READ)
                     usage = usage_store.load()[usage_store.key(tool, report.email or "")]
                     self.assertEqual(usage.get("login_ends_at"), RESETS.isoformat() if known and tool == "Claude" else None)
-                    recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1))
+                    recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1), timedelta(minutes=10))
                     assert isinstance(recent, usage_store.RecentTimerUsage)
                     self.assertEqual(recent.reports[0].login_ends_at, agent_accounts.LoginEndKnown(RESETS)
                                      if known and tool == "Claude" else agent_accounts.LoginEndUnknown())
@@ -162,17 +162,17 @@ class UsageStoreTests(unittest.TestCase):
         usage_store.save_timer_usage("selection", [], READ)
         for signature, at in (("other", READ), ("selection", READ - timedelta(seconds=1)),
                               ("selection", READ + timedelta(minutes=10))):
-            self.assertIsInstance(usage_store.recent_timer_usage(signature, at), usage_store.TimerUsageDue)
+            self.assertIsInstance(usage_store.recent_timer_usage(signature, at, timedelta(minutes=10)), usage_store.TimerUsageDue)
         for text in ("bad json", "[]", '{}', '{"signature":"selection","at":42}',
                      json.dumps({"signature": "selection", "at": READ.isoformat(), "reports": [None]})):
             _ = usage_store.timer_file().write_text(text)
-            self.assertIsInstance(usage_store.recent_timer_usage("selection", READ), usage_store.TimerUsageDue)
+            self.assertIsInstance(usage_store.recent_timer_usage("selection", READ, timedelta(minutes=10)), usage_store.TimerUsageDue)
 
     def test_timer_cache_cannot_hide_a_reset(self) -> None:
         usage_store.save_timer_usage("selection", [Report("Codex",
             quotas=[Quota("Weekly", 20, RESETS)],
             five_hour=Quota("5-hour", 25, READ + timedelta(minutes=1)))], READ)
-        self.assertIsInstance(usage_store.recent_timer_usage("selection", READ + timedelta(minutes=2)),
+        self.assertIsInstance(usage_store.recent_timer_usage("selection", READ + timedelta(minutes=2), timedelta(minutes=10)),
                               usage_store.TimerUsageDue)
 
     def test_save_keeps_both_windows_under_the_login_in_lower_case(self) -> None:
@@ -378,10 +378,9 @@ class UsageStoreTests(unittest.TestCase):
             (agent_accounts.CheckedNamedClaudeAccount("claude2", directory, identity),),
             frozenset())
         with (patch.object(agent_accounts, "claude_on_disk", return_value=Report("Claude")),
-              patch.object(agent_accounts, "codex_homes", return_value=[]),
               patch.object(agent_accounts, "claude_live", return_value=Report("Claude",
                   source=agent_accounts.ClaudeDirectorySource(directory), problem="identity unavailable"))):
-            reports = asyncio.run(agent_accounts.live_reports(selection, self.home / ".codex"))
+            reports = asyncio.run(agent_accounts.live_reports(selection, []))
         usage_store.save(reports, READ + timedelta(minutes=2))
         stored = usage_store.load()
         self.assertEqual(usage_store.latest_read_outcome(stored[login]), UsageReadOutcome.ERROR)

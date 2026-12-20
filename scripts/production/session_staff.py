@@ -953,6 +953,12 @@ class ClaudeUnknown(NamedTuple):
     reason: str
 
 
+class UnreportedCodexOwner(ClaudeUnknown):
+    """The foreground Codex process has no session report."""
+
+    __slots__: tuple[str, ...] = ()
+
+
 class PaneHeldByNonAgents(ClaudeUnknown):
     """Non-agent processes block the pane. The pane has no other local ownership blocks."""
 
@@ -1154,6 +1160,8 @@ class SessionLabelObservations:
                 if isinstance(result, UnknownUnit):
                     failures.append(result.reason)
             elif isinstance(pane.identity, UnprovedPaneIdentity):
+                if isinstance(pane.claude, UnreportedCodexOwner) and identity not in pane.identity.candidates:
+                    continue
                 result = checked_unit_owner(pane)
                 if isinstance(result, UnknownUnit):
                     failures.append(result.reason)

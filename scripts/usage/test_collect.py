@@ -5,15 +5,18 @@ from __future__ import annotations
 import io
 import json
 import os
+import select
 import shutil
 import sqlite3
 import subprocess
 import sys
 import unittest
 from unittest import mock
-from contextlib import AbstractContextManager, closing, redirect_stdout
+from collections.abc import Generator
+from contextlib import AbstractContextManager, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import cast, final, override
 from uuid import uuid4
 
@@ -27,7 +30,6 @@ from scripts.usage.collect_test_support import (
     CHILD,
     COLLISION,
     CollectorFixture as CollectorFixture,
-    FAILING_WATCH as FAILING_WATCH,
     FIXTURES as FIXTURES,
     MacRun as MacRun,
     MacStreamReport as MacStreamReport,
@@ -38,11 +40,12 @@ from scripts.usage.collect_test_support import (
     SshBehavior as SshBehavior,
     THREAD,
 )
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_source_readers, isolated_staff_file, source_environment
-from scripts.usage import collect, usage_report
+from scripts.usage import collect, outcomes, usage_report
 
 
 @final
@@ -55,6 +58,65 @@ class CollectTests(CollectorFixture):
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
         _ = self.enterContext(isolated_source_readers())
         _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
+
+    def test_no_arguments_leave_the_store_absent_and_explain_collection_on_request(self) -> None:
+        self.install_ssh_guard()
+        command, environment = self.collector_invocation(db=self.db_path)
+        result = subprocess.run(command[:2], cwd=REPOSITORY, env=environment, capture_output=True,
+                                text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "usage collect: the usage reports collect on request; this start does nothing\n")
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(self.db_path.exists())
+        self.assertFalse((self.root / "ssh-called").exists())
+
+    @contextmanager
+    def default_sources(self) -> Generator[None]:
+        environment = self.default_store_environment()
+        home = Path(environment["HOME"])
+        for name, source in ((".claude/projects", self.claude_root), (".codex/sessions", self.codex_root)):
+            target = home / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(source)
+        (self.state / "agents.jsonl").symlink_to(self.agents_path)
+        paths = outcomes.LocalOutcomeSources(self.root / "readings.jsonl", self.root / "baseline-readings.jsonl",
+                                            self.root / "account-roles.jsonl", self.root / "fixture-repository",
+                                            self.root / "production-docs")
+        with (mock.patch.dict(os.environ, environment), mock.patch.object(outcomes, "default_paths", return_value=paths),
+              mock.patch.object(collect, "collect_mac", return_value=None)):
+            self.assertEqual(collect.store_path().resolve(), self.db_path.resolve())
+            yield
+
+    def test_collect_now_writes_default_turns_and_keeps_source_lines_off_stdout(self) -> None:
+        with self.default_sources(), redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            collect.collect_now()
+        self.assertEqual(errors.getvalue(), "usage: collecting new usage data first\n")
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.all_values(self.rows("SELECT kind, COUNT(*) FROM turns GROUP BY kind ORDER BY kind")),
+                         [("session", 4), ("subagent", 2), ("thread", 4)])
+
+    def test_report_waits_for_the_pass_lock_then_reads_the_new_turn(self) -> None:
+        with self.default_sources(), ForkChildren() as children:
+            reader, writer = children.pipe()
+
+            def report() -> int:
+                with os.fdopen(writer, "w", buffering=1) as messages, redirect_stderr(messages):
+                    return usage_report.main(("output_tokens", "--by", "family", "--zone", "UTC",
+                                              "--since", "2026-10-10T21:37:42Z", "--until", "2026-10-10T21:37:43Z",
+                                              "--production-docs", str(self.root / "production-docs")))
+
+            with self.held_pass_lock() as release_fd:
+                child = children.start(report, pass_fds=(writer,), close_fds=(release_fd,))
+                ready, _, _ = select.select([reader], [], [], TEST_HANG_GUARD_SECS)
+                self.assertTrue(ready, "The report did not start collection")
+                self.assertEqual(os.read(reader, 4096), b"usage: collecting new usage data first\n")
+                with self.assertRaises(TimeoutError):
+                    _ = child.result(timeout=0.2)
+                self.assertFalse(self.db_path.exists())
+                self.append_bytes(self.source_path("claude"), self.claude_line("while-locked", 42))
+            result = child.result()
+            self.assertEqual(result.returncode, 0, result.stderr + os.read(reader, 4096).decode())
+            self.assertIn("| claude | 43 | 1 | 43 |", result.stdout)
 
     def test_collector_cli_keeps_durable_commits_by_default(self) -> None:
         self.assert_cli_durability([], "PRAGMA synchronous=FULL")
@@ -113,6 +175,9 @@ class CollectTests(CollectorFixture):
         _ = self.collect()
         self.assertEqual(self.values(self.turns("claude", native), *columns), expected)
         self.assertEqual(self.rows("SELECT count(*) FROM document_usage_turns WHERE job_id = ?", (job_id,))[0][0], 2)
+        sessions = self.rows("SELECT agent_id FROM attribution_inputs WHERE machine = 'natedev' " +
+                             "AND family = 'claude' AND parent_id = '' AND agent_id = ?", (native,))
+        self.assertEqual(self.values(sessions, "agent_id"), [(native,)])
 
     def test_delayed_producer_receipt_changes_only_turns_at_or_after_the_start(self) -> None:
         producer = staff.StaffId(str(uuid4()))
@@ -496,9 +561,9 @@ class CollectTests(CollectorFixture):
         for table, before_rows in rows.items():
             self.assertEqual(self.all_values(self.rows('SELECT * FROM "' + table + '"')), before_rows, table)
 
-    def test_new_store_is_stamped_with_the_request_activity_version(self) -> None:
+    def test_new_store_is_stamped_with_the_attribution_inputs_version(self) -> None:
         _ = self.collect()
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 10)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 11)
 
     def test_codex_requests_record_wait_status_and_work(self) -> None:
         self.write_activity_rollout(self.codex_root / "2026/10/10/rollout-activity.jsonl")
@@ -551,7 +616,7 @@ class CollectTests(CollectorFixture):
         output = self.collect()
         self.assert_source_additions(output, "claude", 0)
         self.assert_source_additions(output, "codex", 0)
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 10)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 11)
         self.assertEqual([cast(str, row["name"]) for row in self.rows("PRAGMA table_info(turns)")][-2:],
                          ["activity", "wait_action"])
         after = self.rows("SELECT machine, family, agent_id, turn_key, input, output FROM turns "
@@ -565,21 +630,14 @@ class CollectTests(CollectorFixture):
         for family in ("claude", "codex"):
             self.assertEqual(self.cursor(self.source_path(family)), self.source_path(family).stat().st_size)
 
-    def test_waste_watch_failure_leaves_the_pass_successful(self) -> None:
-        result = self.cli_with_watch(FAILING_WATCH)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, "waste_watch: exit 1: fixture watch failure second line\n")
-        self.assertEqual(len(self.rows("SELECT * FROM turns")), 10)
-
     def test_claude_request_keys_keep_the_message_and_request_identity(self) -> None:
         _ = self.collect()
         self.assertEqual([json.loads(cast(str, row["turn_key"])) for row in self.turns("claude", SESSION)],
                          [["message-one", "request-one"], ["message-two", "request-two"],
                           ["message-three", "request-two"], ["message-one", "request-four"]])
 
-    def test_held_pass_lock_exits_without_opening_or_changing_the_store(self) -> None:
-        _ = self.collect()
-        before = self.db_path.read_bytes()
+    @contextmanager
+    def held_pass_lock(self) -> Generator[int]:
         holder = """
 import fcntl
 import sys
@@ -596,25 +654,31 @@ with open(sys.argv[1], 'a') as lock:
             try:
                 assert process.stdout is not None
                 self.assertEqual(process.stdout.readline(), "locked\n")
-                result = self.cli(db=self.db_path)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "usage collect: another pass is running\n")
-                self.assertEqual(result.stderr, "")
-                self.assertEqual(self.db_path.read_bytes(), before)
-                _ = self.db_path.write_bytes(b"fixture store must not be opened")
-                result = self.cli(db=self.db_path)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "usage collect: another pass is running\n")
-                self.assertEqual(result.stderr, "")
-                self.assertEqual(self.db_path.read_bytes(), b"fixture store must not be opened")
-                _ = self.db_path.write_bytes(before)
                 assert process.stdin is not None
+                yield process.stdin.fileno()
                 process.stdin.close()
                 self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
             finally:
                 if process.poll() is None:
                     process.terminate()
                     _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_held_pass_lock_exits_without_opening_or_changing_the_store(self) -> None:
+        _ = self.collect()
+        before = self.db_path.read_bytes()
+        with self.held_pass_lock():
+            result = self.cli(db=self.db_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "usage collect: another pass is running\n")
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(self.db_path.read_bytes(), before)
+            _ = self.db_path.write_bytes(b"fixture store must not be opened")
+            result = self.cli(db=self.db_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "usage collect: another pass is running\n")
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(self.db_path.read_bytes(), b"fixture store must not be opened")
+            _ = self.db_path.write_bytes(before)
         _ = self.collect()
 
     def test_pass_uses_wal_and_finishes_while_a_reader_holds_its_snapshot(self) -> None:
@@ -1238,12 +1302,15 @@ with open(sys.argv[1], 'a') as lock:
         self.assertTrue(result.stderr)
         self.assertEqual(len(self.rows("SELECT * FROM turns")), 10)
 
-    def test_no_mac_never_starts_ssh(self) -> None:
+    def install_ssh_guard(self) -> None:
         binary_directory = self.root / "bin"
         binary_directory.mkdir()
         ssh = binary_directory / "ssh"
         _ = ssh.write_text('#!/bin/sh\n: > "$HOME/ssh-called"\nexit 99\n', encoding="utf-8")
         ssh.chmod(0o700)
+
+    def test_no_mac_never_starts_ssh(self) -> None:
+        self.install_ssh_guard()
         output = self.collect()
         self.assertFalse((self.root / "ssh-called").exists())
         self.assertEqual({cast(str, row["machine"]) for row in self.rows("SELECT machine FROM turns")}, {"natedev"})

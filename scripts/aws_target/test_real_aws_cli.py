@@ -8,6 +8,7 @@ During collection, the process guard checks AWS commands that reach subprocess.
 from __future__ import annotations
 
 import ast
+from collections import deque
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -105,9 +106,6 @@ SCENARIOS = {
         'test_hana_nextest_uses_the_cheapest_offer_within_quota_and_settles',
         'test_results_and_resolution_precede_next_launch',
         'test_hana_quota_counts_pending_and_running_instances_with_scaler_reads',
-        'test_hana_books_the_uploaded_bundle_only_outside_the_home_region',
-        'test_archive_run_books_the_get_and_reports_the_archive_cost',
-        'test_archive_reports_the_result_after_the_worker_offers_multipart_links',
     ),
     'test_plan_identity.PlanIdentityTests': (
         'test_create_encrypts_one_key_and_repeat_keeps_the_matching_key',
@@ -420,17 +418,44 @@ def call_name(node: ast.expr) -> str:
     return ''
 
 
+type Scopes = tuple[tuple[str, set[str]], ...]
+type Selectors = tuple[tuple[str, Scopes], ...]
+
+
 def aws_calls(tree: ast.AST) -> Iterator[ast.Call]:
     builders = {'call', 'ec2_dry_run'}
-    nodes = list(ast.walk(tree))
+    calls: list[tuple[ast.Call, str]] = []
+    aliases: list[tuple[str, str]] = []
     assignments: list[tuple[str, ast.expr]] = []
-    for node in nodes:
-        if isinstance(node, ast.Assign):
+    # A selector can refer to a parameter of any enclosing function.
+    pending: deque[tuple[ast.AST, Scopes, Selectors]] = deque([(tree, (), ())])
+    while pending:
+        node, scopes, selectors = pending.popleft()
+        if isinstance(node, ast.FunctionDef):
+            scopes += ((node.name, {arg.arg for arg in node.args.args}),)
+        elif isinstance(node, ast.Name) and selectors:
+            for callee, owners in selectors:
+                aliases.extend((name, callee) for name, parameters in owners if node.id in parameters)
+        elif isinstance(node, ast.ImportFrom):
+            aliases.extend((alias.asname, alias.name) for alias in node.names if alias.asname)
+        elif isinstance(node, ast.Assign):
             assignments.extend((target.id, node.value) for target in node.targets if isinstance(target, ast.Name))
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             assignments.append((node.target.id, node.value))
-    imports = [alias for node in nodes if isinstance(node, ast.ImportFrom) for alias in node.names]
-    functions = [node for node in nodes if isinstance(node, ast.FunctionDef)]
+        elif isinstance(node, ast.Call):
+            callee = call_name(node.func)
+            calls.append((node, callee))
+            if scopes and callee and node.args:
+                count = 2 if literal(node.args[0]) == 'iam' else 1
+                pending.append((node.func, scopes, selectors))
+                for index, arg in enumerate(node.args):
+                    active = selectors + ((callee, scopes),) if index < count else selectors
+                    pending.append((arg, scopes, active))
+                pending.extend((keyword, scopes, selectors) for keyword in node.keywords)
+                continue
+        pending.extend((child, scopes, selectors) for child in ast.iter_child_nodes(node))
+
+    aliases.extend((target, call_name(value)) for target, value in assignments)
     commands: set[str] = set()
     def aws_arguments(node: ast.expr) -> bool:
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -438,36 +463,33 @@ def aws_calls(tree: ast.AST) -> Iterator[ast.Call]:
         return isinstance(node, ast.Name) and node.id in commands
 
     while True:
-        aliases = {target for target, value in assignments if call_name(value) in builders}
-        aliases.update(alias.asname for alias in imports if alias.asname and alias.name in builders)
-        for function in functions:
-            if function.name in builders:
-                continue
-            parameters = {argument.arg for argument in function.args.args}
-            for call in ast.walk(function):
-                if isinstance(call, ast.Call) and call_name(call.func) in builders:
-                    # A helper that takes the operation as input builds the command at both sites.
-                    selector_count = 2 if call.args and literal(call.args[0]) == 'iam' else 1
-                    selectors = {part.id for arg in call.args[:selector_count] for part in ast.walk(arg)
-                                 if isinstance(part, ast.Name)}
-                    if selectors & parameters:
-                        aliases.add(function.name)
+        discovered = {target for target, name in aliases if name in builders}
         argv_aliases = {target for target, value in assignments if aws_arguments(value)}
-        if aliases <= builders and argv_aliases <= commands:
+        if discovered <= builders and argv_aliases <= commands:
             break
-        builders.update(aliases)
+        builders.update(discovered)
         commands.update(argv_aliases)
 
-    for node in nodes:
-        if isinstance(node, ast.Call) and (call_name(node.func) in builders
-                                           or any(aws_arguments(arg) for arg in node.args)):
-            yield node
+    for call, name in calls:
+        if name in builders or any(aws_arguments(arg) for arg in call.args):
+            yield call
 
 
 def source_calls(root: Path = SOURCE) -> set[CallSite]:
-    return {CallSite(str(path.relative_to(root)), node.lineno, node.col_offset)
-            for path in root.rglob('*.py') if production_file(path)
-            for node in aws_calls(ast.parse(path.read_text(), filename=str(path)))}
+    sites: set[CallSite] = set()
+    for path in root.rglob('*.py'):
+        if not production_file(path):
+            continue
+        source = path.read_text()
+        tree = ast.parse(source, filename=str(path))
+        # Every call needs parentheses. Escapes and adjacent literals can spell aws in pieces.
+        if '(' not in source:
+            continue
+        if (source.isascii() and 'call' not in source and 'ec2_dry_run' not in source
+                and '\\' not in source and not all(letter in source for letter in 'aws')):
+            continue
+        sites.update(CallSite(str(path.relative_to(root)), node.lineno, node.col_offset) for node in aws_calls(tree))
+    return sites
 
 
 def fake_environment(root: Path, endpoint: str, path: str) -> dict[str, str]:

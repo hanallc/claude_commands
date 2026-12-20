@@ -45,7 +45,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import unit_labels
+from scripts.message import review_hold, unit_labels
 
 SCRIPTS = Path(__file__).parents[1]
 
@@ -87,6 +87,8 @@ NO_DIRECTOR = roster.NoDirector()
 def setUpModule() -> None:
     unittest.enterModuleContext(foreign_hostname())
     _ = unittest.enterModuleContext(mock.patch("scripts.message.failed_lookup.send_notice"))
+    # A delivery process can write to the shared fixture path after its test ends.
+    _ = unittest.enterModuleContext(mock.patch("scripts.message.review_hold.start_kept_delivery"))
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = unittest.enterModuleContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", root / "astra-runs"))
 
@@ -98,9 +100,9 @@ def write_roster_configuration(directory: Path) -> None:
 
 
 class RosterTests(unittest.TestCase):
-    # Each test gets the same root path, so the complete roster is built once and copied for each test.
+    # Each test copies the roster into a private directory.
     class_root: ClassVar[Path] = Path()
-    # The pane world state of the built roster; its own process folder is not part of the state.
+    built_root: ClassVar[Path] = Path()
     built_world: ClassVar[dict[str, object] | None] = None
     built_environment: ClassVar[dict[str, str]] = {}
 
@@ -133,9 +135,7 @@ class RosterTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
         # Fixture processes run as this test's own pid: never read the real account it runs on.
         _ = self.enterContext(mock.patch.object(account, "process_config_dir", return_value=None))
-        self.root = self.class_root / "root"
-        self.root.mkdir()
-        self.addCleanup(shutil.rmtree, self.root)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.class_root)))
         bind_private_run_roots(self, self.root / "private-runs")
         self.home = self.root / "home"
         self.sessions = self.root / "sessions"
@@ -349,14 +349,11 @@ class RosterTests(unittest.TestCase):
         self._publish_workers(run / unit_runs.STATE_FILE, entries)
 
     def _complete_roster(self) -> None:
-        """Build the complete roster in the first test; copy the built files and pane world in each later test.
-
-        The live session sockets are not part of the copy: each test writes the session files again.
-        The build also points the environment at its fixture account homes; each later test gets the same values.
-        """
+        """Reuse the roster files and pane state. Each test binds its own session sockets."""
         built = self.class_root / "built"
         private = ("process_directory", "process_cleanup")
         if self.built_world is None:
+            type(self).built_root = self.root
             before = dict(os.environ)
             self._build_complete_roster()
             type(self).built_environment = {name: value for name, value in os.environ.items()
@@ -366,12 +363,19 @@ class RosterTests(unittest.TestCase):
                 {name: value for name, value in cast(dict[str, object], vars(self.pane_world)).items()
                  if name not in private})
             return
-        # shutil.copy gives each file the time of this copy, as a new build gives it the time of this test.
-        _ = shutil.copytree(built, self.root, symlinks=True, copy_function=shutil.copy, dirs_exist_ok=True)
+        # Staff records and account settings contain absolute paths from the first test.
+        def copy_fixture(source: str, destination: str) -> str:
+            content = Path(source).read_bytes()
+            _ = Path(destination).write_bytes(content.replace(os.fsencode(self.built_root), os.fsencode(self.root)))
+            shutil.copymode(source, destination)
+            return destination
+
+        _ = shutil.copytree(built, self.root, symlinks=True, copy_function=copy_fixture, dirs_exist_ok=True)
         self.production_doc = self.root / "alpha-production.md"
         self.director_run = self.runs / "director-run"
         vars(self.pane_world).update(copy.deepcopy(self.built_world))
-        os.environ.update(self.built_environment)
+        os.environ.update({name: value.replace(str(self.built_root), str(self.root))
+                           for name, value in self.built_environment.items()})
         # A session socket lives only while its test runs, so each test binds its own.
         self._write_roster_sessions()
 
@@ -567,6 +571,8 @@ class RosterTests(unittest.TestCase):
                              session=roster.ClaudeSession(str(owner.current_session)))
         output, errors = io.StringIO(), io.StringIO()
         with (mock.patch.object(roster, "peer_roster", return_value=roster.Roster([peer_entry], [])) as peer,
+              # A detached worker can recreate the release inbox after cleanup.
+              mock.patch.object(review_hold, "start_kept_delivery") as start_delivery,
               mock.patch.object(send, "STATE", self.root / "send-state"),
               mock.patch.object(send, "remote", return_value=send.Result("sent", "fixture peer")) as deliver,
               mock.patch.object(send, "relay", side_effect=AssertionError("no local relay")),
@@ -583,6 +589,7 @@ class RosterTests(unittest.TestCase):
             with mock.patch.object(staff, "require_duty_holder", return_value=owner):
                 result = send.send(send.parse(["--to", "bad", "--from", "fixture-reviewer", "--text", "fixture text"]))
             self.assertEqual(result.outcome, "kept", result.detail)
+            start_delivery.assert_called()
             self.assertIn("bad: the production document is not recorded", errors.getvalue())
             peer.assert_called_once()
             deliver.assert_called_once()

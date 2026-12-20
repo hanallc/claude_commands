@@ -30,7 +30,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.review_links import console_paths
+from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -39,7 +39,7 @@ from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_de
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import list_records, unrouted_alert
+from scripts.production import list_records, producer_map, unrouted_alert
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
@@ -328,6 +328,35 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(row.summary.title, "New title")
         decode.assert_called_once()
 
+        def render(_query: str) -> bytes:
+            scan = the_list.list_projections(source_stamps=studio_cache.source_stamps())
+            return ",".join(row.summary.title for row in scan.rows).encode()
+
+        inputs = studio_cache.StudioInputs(staff.snapshot(), user_zone(), "", settings_page.SystemTheme())
+        cache = studio_cache.StudioPageCache(render, lambda: inputs)
+        original = path.read_bytes()
+        path.unlink()
+        _ = path.write_bytes(original)
+        restored = cache.read("")
+        with self.subTest(change="same bytes restored before validation"):
+            self.assertEqual(restored.body, b"New title")
+            self.assertTrue(cache.current(restored))
+            self.assertIs(cache.read(""), restored)
+        with self.subTest(change="new title"):
+            _ = path.write_bytes(original.replace(b"New title", b"Next title"))
+            self.assertFalse(cache.current(restored))
+            pending = cache.read("")
+            _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"Next title")
+        with self.subTest(change="validator rejects the revision"):
+            _ = path.write_bytes(b"invalid")
+            pending = cache.read("")
+            with redirect_stderr(io.StringIO()):
+                _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"")
+
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()
         with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):
@@ -352,6 +381,8 @@ class TheListTests(unittest.TestCase):
         def record(recipient: staff.StaffRow, text: str, *, urgent: bool = False, once_key: str = "",
                    accept_deferred: bool = False) -> None:
             del accept_deferred
+            self.assertTrue(text.startswith(f"URGENT: nate asked a question on List item {item.number} at "))
+            self.assertEqual(text.count(asked.question_id), 1)
             self.assertIn(f"answer {item.id} --keeper {MORTY.id} --question Q1", text)
             self.assertTrue(once_key)
             sent.append((recipient.id, urgent))
@@ -2944,7 +2975,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         command = ("update", "--source", "nate", "--id", item.id)
                     before = the_list.records(MORTY.id)
                     result = self.command(*command, "--" + option, over_limit)
-                    self.assertEqual(result, (1, "", f"the_list: --{option} limit is {limit} {unit}. "
+                    name = option.replace("-", "_")
+                    self.assertEqual(result, (1, "", f"the_list: {name}: --{option} limit is {limit} {unit}. "
                                                      + "write it for nate: two short sentences\n"))
                     self.assertEqual(the_list.records(MORTY.id), before)
                     code, output, error = self.command(*command, "--" + option, at_limit)
@@ -2986,17 +3018,145 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIn("done_when: Revise the list field draft.", errors)
             reader.side_effect = None
             reader.return_value = refused
+            # The item has its one refusal, so the fixed rule applies and the model gives no second review.
             code, _, errors = self.command(*command, "Read /tmp/proof.txt.")
             self.assertEqual(code, 1)
             self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertNotIn("Name the panel.", errors)
             self.assertEqual(list_records.load(MORTY.id, item.id), item)
-            status = "It opens on the left."
+            self.assertEqual(reader.call_count, 2)
+            status = "It opens on the right."
             self.assertEqual(self.command(*command, status), (0, "", ""))
             self.assertEqual(reader.call_count, 2)
             self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
-            code, _, errors = self.command(*command, "It opens on the right.")
+
+    def test_one_refusal_covers_all_fields_of_an_item(self) -> None:
+        """List 2474: after one refusal of an update or an add, no field gets a second refusal."""
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words.startswith("Accepted"):
+                return review.QuestionAccepted(words)
+            return review.QuestionReviewFailed(words, ("Name the check.",))
+
+        item = self.add()
+        update = ("update", "--source", "nate", "--id", item.id)
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
+        for name, command in (("update", update), ("add", add)):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", side_effect=answer) as reader):
+                first = (*command, "--title", "Accepted title", "--latest-status", "Accepted status.",
+                         "--next-step", "Check it.")
+                code, _, errors = self.command(*first)
+                self.assertEqual(code, 1)
+                self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+                self.assertNotIn("latest_status:", errors)
+                calls = reader.call_count
+                # The field that passed changes, and the refused field changes: neither gets a second refusal.
+                second = (*command, "--title", "Fix the check", "--latest-status", "The check runs.",
+                          "--next-step", "Check the page.")
+                code, _, errors = self.command(*second)
+                self.assertEqual((code, errors), (0, ""))
+                self.assertEqual(reader.call_count, calls)
+
+    def test_a_fixed_rule_refusal_is_the_one_refusal(self) -> None:
+        """List 2474: a sentence or length refusal also gives the review, and the next call that keeps the rules saves."""
+        limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+        four = "The fix is in. It is small. It merges today. You do nothing."
+        cases = (("sentences", four, "point-at-most-three-sentences"),
+                 ("length", "The fix is in. " + "x" * limit, "--latest-status limit is"))
+        refused = review.QuestionReviewFailed("", ("Name the fix.",))
+        for name, first, rule in cases:
+            with self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}):
+                item = self.add()
+                command = ("update", "--source", "nate", "--id", item.id, "--latest-status")
+                with patch.object(review, "review_question", return_value=refused) as reader:
+                    code, _, errors = self.command(*command, first)
+                    self.assertEqual(code, 1)
+                    self.assertIn(rule, errors)
+                    self.assertIn("Name the fix.", errors)
+                    self.assertEqual(list_records.load(MORTY.id, item.id), item)
+                    status = "The fix is in. It merges today. You do nothing."
+                    self.assertEqual(self.command(*command, status), (0, "", ""))
+                    reader.assert_called_once()
+                self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
+
+    def test_a_save_of_another_field_keeps_the_one_refusal_of_a_field(self) -> None:
+        """List 2474: an edited field is refused one time, also after a save of another field."""
+        item = self.add()
+        arguments = ("update", "--source", "nate", "--id", item.id)
+        status = "The page opens."
+
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words == status:
+                return review.QuestionAccepted(words)
+            return review.QuestionReviewFailed(words, ("Name the check.",))
+
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", side_effect=answer) as reader):
+            code, _, errors = self.command(*arguments, "--next-step", "Check it.")
             self.assertEqual(code, 1)
-            self.assertIn("latest_status: Revise the list field draft.", errors)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            # The item has its one refusal, so the status saves without a model review.
+            self.assertEqual(self.command(*arguments, "--latest-status", status), (0, "", ""))
+            step = "Check the page."
+            self.assertEqual(self.command(*arguments, "--next-step", step), (0, "", ""))
+            self.assertEqual(reader.call_count, 1)
+            code, _, errors = self.command(*arguments, "--next-step", "Check the page again.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft.", errors)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual((saved.latest_status, saved.next_step), (status, step))
+
+    def test_the_save_of_another_caller_keeps_the_one_refusal(self) -> None:
+        """List 2474: the refusal of a caller stays after another caller saves the same field."""
+        item = self.add()
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                code, _, errors = self.command("update", "--id", item.id, "--next-step", "Check it.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            reader.return_value = review.QuestionAccepted("Check the page.")
+            self.assertEqual(self.command("update", "--source", "nate", "--id", item.id,
+                                          "--next-step", "Check the page."), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+            reader.return_value = refused
+            step = "Check the page again."
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                self.assertEqual(self.command("update", "--id", item.id, "--next-step", step), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+        self.assertEqual(list_records.load(MORTY.id, item.id).next_step, step)
+
+    def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
+        """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
+        rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed("", ("Split the first sentence.",)))):
+            code, _, before = self.command(*first)
+            self.assertEqual(code, 1)
+            self.assertIn("Split the first sentence.", before)
+            code, _, after = self.command(*second)
+            self.assertEqual(code, 1)
+        return set(rules.findall(before)), set(rules.findall(after))
+
+    def test_a_second_refusal_names_no_new_rule(self) -> None:
+        """List 2474: a model refusal names the fixed rules, so the edit that breaks one is no new rule."""
+        three = "The fix and its test go in one change. It is small. It merges today."
+        four = "The fix goes in one change. Its test too. It is small. It merges today."
+        path = "Read config/accounts.conf for the delay."
+        item = self.add()
+        update = ("update", "--source", "nate", "--id", item.id, "--latest-status")
+        ask = ("ask", item.id, "--kind", "go", "--target", OWNER.id, "--what", "Merge the fix.", "--why")
+        add = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id, "--title", "Rename the delay",
+               "--next-step")
+        for name, first, second, rule in (("update", (*update, three), (*update, four), "point-at-most-three-sentences"),
+                                          ("ask", (*ask, three), (*ask, four), "point-at-most-three-sentences"),
+                                          ("add", (*add, "Read the delay."), (*add, path), "omit-file-path")):
+            with self.subTest(name):
+                before, after = self.second_refusal_rules(first, second)
+                self.assertIn(rule, after)
+                self.assertLessEqual(after, before)
 
     def test_list_fields_accept_edits_after_one_model_refusal(self) -> None:
         item = self.add()
@@ -3083,12 +3243,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         refused = review.QuestionReviewFailed("", ("Name the source.",))
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               patch.object(review, "review_question", return_value=refused) as reader):
+            # The limit refusal is the one refusal, so it also gives the review.
             code, _, error = self.command(*command, too_long)
             self.assertEqual(code, 1)
             self.assertIn("A title has 201 characters. The limit is 200.", error)
-            reader.assert_not_called()
-            code, _, error = self.command(*command, "Review the source")
-            self.assertEqual(code, 1)
             self.assertIn("Name the source.", error)
             code, _, error = self.command(*command, too_long)
             self.assertEqual(code, 1)
@@ -3860,8 +4018,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (working, "--eta", "Paused", "Use --mark Paused."),
             (working, "--eta", "Delivered", "A Working item needs an owner and an ETA. Set --owner and --eta."),
             (working, "--latest-status", "x" * (limit + 1),
-             f"--latest-status limit is {limit} characters. write it for nate: two short sentences"),
-            (working, "--next-step", "Read /tmp/proof.txt.", "Revise the list field draft. omit-file-path: /tmp/proof.txt"),
+             f"latest_status: --latest-status limit is {limit} characters. write it for nate: two short sentences"),
+            (working, "--next-step", "Read /tmp/proof.txt.", "next_step: Revise the list field draft. omit-file-path: /tmp/proof.txt"),
             (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
         )
         with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
@@ -4559,6 +4717,44 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 item = the_list.add(MORTY.id, "Which layout should the page use?", owner=RUNNER.id,
                                     source=list_records.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
                 self.assertEqual(the_list.original_question_link(list_records.load(MORTY.id, item.id)), key)
+
+    def test_link_finds_old_proposals_by_number_and_key(self) -> None:
+        from scripts.production import proposal_issue
+
+        folder = self.root / "rust/hanadocs/issues"
+        folder.mkdir(parents=True)
+        for status in ("open", "closed"):
+            for option in ("--review", "--review-key"):
+                with self.subTest(status=status, option=option):
+                    code, output, error = self.command("add", "--title", "Old proposal", "--item-type", "Proposal",
+                                                       "--owner", MORTY.id, "--source", "morty")
+                    self.assertEqual((code, error), (0, ""))
+                    identity = output.strip()
+                    number = "P" + identity[1:]
+                    path = folder / f"old proposal {number}.md"
+                    _ = path.write_text(f'---\nproposal_id: "{number}"\nstatus: open\ntags: [issue]\n---\n')
+                    key = f"proposal/{path}"
+                    if status == "closed":
+                        reason = "nate, Dec 20: closed and stored"
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(proposal_issue.main(["close", str(path), "--reason", reason]), 0)
+                        self.assertEqual(record_store.read_header(path)["reason"], [reason])
+                        self.assertEqual(self.command("close", "--id", identity, "--words", reason,
+                                                      "--source", "morty"), (0, "", ""))
+                    before = list_records.load(MORTY.id, identity)
+                    value = number if option == "--review" else key
+                    self.assertEqual(self.command("link", identity, option, value, "--source", "morty"), (0, "", ""))
+                    linked = list_records.load(MORTY.id, identity)
+                    self.assertEqual(linked.reviews, (key,))
+                    self.assertIs(linked.state, before.state)
+                    self.assertEqual(linked.closing_words, before.closing_words)
+
+    def test_link_refuses_an_unknown_proposal_key(self) -> None:
+        item = self.add()
+        key = f"proposal/{self.root}/rust/hanadocs/issues/missing.md"
+        self.assertEqual(self.command("link", item.id, "--review-key", key, "--source", "morty"),
+                         (1, "", f"the_list: unknown review key: {key}\n"))
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
 
     def test_link_keeps_a_closed_item_read_and_in_place(self) -> None:
         review = investigation.write_record(OWNER.id, "Old review", "Read the result.",
@@ -5379,7 +5575,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          (1, "", "the_list: No List item L999.\n"))
         self.assertEqual(new_item_answer.answer_text("Open the New item window.", ""), "Open the New item window.")
         self.assertEqual(self.command("answer", source.id, "--question", "Q1", "--text", "It is a new item.",
-                                      "--new-item", made.id), (0, f"answered {source.id} Q1\n", ""))
+                                      "--new-item", made.id), (0, f"answered {source.id}\n", ""))
         answer = list_records.load(MORTY.id, source.id).questions[0].answer
         assert answer is not None
         self.assertEqual(answer.text, f"It is a new item.\n\nNew item: {made.id}")
@@ -5416,7 +5612,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = list_question_delivery.ask_question(MORTY.id, answered.id, list_records.PageRequest("ask", "question", "Ready?"), status)
         self.assertEqual(self.command("answer", answered.id, "--question", "Q1", "--text", "Ready."),
-                         (0, f"answered {answered.id} Q1\n", ""))
+                         (0, f"answered {answered.id}\n", ""))
         answered = go(list_records.load(MORTY.id, answered.id))
         self.assertEqual(the_list.open_asks(answered), ())
         self.assertIsInstance(answered.unread_since, datetime)
@@ -5765,7 +5961,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         args = ("answer", item.id, "--question", "Q1", "--text")
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               using_console_reviewer(runner, self.root)):
-            self.assertEqual(self.command(*args, "Read /tmp/report.txt."), (0, f"answered {item.id} Q1\n", ""))
+            self.assertEqual(self.command(*args, "Read /tmp/report.txt."), (0, f"answered {item.id}\n", ""))
         self.assertEqual(len(runner.prompts), 2)
         answer = list_records.load(MORTY.id, item.id).questions[0].answer
         assert answer is not None
@@ -5775,7 +5971,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         path = list_records.folder(MORTY.id) / f"{item.id}.md"
         before = path.read_bytes()
-        for identity, text, error in (("Q2", "The check passed.", "Unknown question id Q2. This item has no open question."),
+        for identity, text, error in (("Q2", "The check passed.", "This item has no open question."),
                                       ("Q1", " \t ", "Enter an answer first.")):
             with self.subTest(identity=identity, text=text):
                 self.assertEqual(self.command("answer", item.id, "--question", identity, "--text", text),
@@ -5785,7 +5981,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = list_question_delivery.ask_question(MORTY.id, item.id, list_records.PageRequest("request-1", "question", "Which check passed?"), status)
         opened = list_records.load(MORTY.id, item.id)
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The check passed."),
-                         (0, f"answered {item.id} Q1\n", ""))
+                         (0, f"answered {item.id}\n", ""))
         answered = list_records.load(MORTY.id, item.id)
         answer = answered.questions[0].answer
         assert isinstance(answer, question_record.Answer)
@@ -5833,7 +6029,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(list_records.load(keeper, assigned.id), reassigned)
                 morty_item = list_records.load(MORTY.id, assigned.id)
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
-                    self.assertEqual(self.command(*args), (0, f"answered {assigned.id} Q1\n", ""))
+                    self.assertEqual(self.command(*args), (0, f"answered {assigned.id}\n", ""))
                 saved = list_records.load(keeper, assigned.id)
                 self.assertEqual(saved.log[-1].source, answerer.name)
                 self.assertEqual(saved.questions[0].recipient_id(keeper), keeper if legacy_question else OTHER.id)
@@ -5856,7 +6052,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
                     self.assertEqual(self.command("answer", item.id, "--question", "Q1",
                                                   "--text", "The check passed.", *route),
-                                     (0, f"answered {item.id} Q1\n", ""))
+                                     (0, f"answered {item.id}\n", ""))
                 saved = list_records.load(BOB.id, item.id)
                 self.assertEqual(saved.questions[0].recipient_id(BOB.id), OTHER.id)
                 answer = saved.questions[0].answer
@@ -5871,7 +6067,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = list_question_delivery.ask_question(MORTY.id, item.id, list_records.PageRequest("ask", "question", "Which checks passed?"), status)
         text = "First result\u2028Second result\u2029Third result"
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", text),
-                         (0, f"answered {item.id} Q1\n", ""))
+                         (0, f"answered {item.id}\n", ""))
         saved = list_records.load(MORTY.id, item.id)
         answer = saved.questions[0].answer
         assert isinstance(answer, question_record.Answer)
@@ -5890,7 +6086,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         first_open = list_records.load(MORTY.id, first.id)
         self.assertEqual(self.command("answer", second.id, "--question", "Q1", "--text", "The second check.",
                                       "--keeper", OTHER.id),
-                         (0, f"answered {second.id} Q1\n", ""))
+                         (0, f"answered {second.id}\n", ""))
         self.assertEqual(list_records.load(MORTY.id, first.id), first_open)
         saved = list_records.load(OTHER.id, second.id)
         answer = saved.questions[0].answer
@@ -5931,7 +6127,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 request = list_records.PageRequest("ask", "question", "Which check passed?")
                 sent = list_question_delivery.ask_question(MORTY.id, item.id, request, status)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
-                                 (0, f"answered {item.id} Q1\n", ""))
+                                 (0, f"answered {item.id}\n", ""))
                 pending = list_records.PageRequest("next", "question", "Which file changed?")
                 claimed = list_question_delivery.ask_question(MORTY.id, item.id, pending, status)
                 asked = list_records.load(MORTY.id, item.id)
@@ -5960,7 +6156,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(closed.log[-2].what, archived)
                     self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                                 (1, "", "the_list: Unknown question id Q2. This item has no open question.\n"))
+                                 (1, "", "the_list: This item has no open question.\n"))
                 self.assertIsInstance(list_question_delivery.ask_question(MORTY.id, item.id, pending, status),
                                       change_page.NoMessageDelivery)
                 with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
@@ -6072,7 +6268,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         answered_at = START + timedelta(minutes=1)
         with patch.object(the_list, "now", return_value=answered_at):
             self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check passed."),
-                             (0, f"answered {item.id} Q1\n", ""))
+                             (0, f"answered {item.id}\n", ""))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual(saved.state, list_records.ItemState.CLOSED)
         self.assertEqual(saved.updated, answered_at)
@@ -6128,15 +6324,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
         old = self.old_record("No type yet")
         self.assertIs(old.item_type, list_records.NoItemType.ABSENT)
         self.assertNotIn("\nitem_type:", (list_records.folder(MORTY.id) / f"{old.id}.md").read_text())
-        for kind, expected in (
-            (the_list.WorkItemKind.BUG, list_records.ItemType.BUG),
-            (the_list.WorkItemKind.ENHANCEMENT, list_records.ItemType.ENHANCEMENT),
-            (the_list.WorkItemKind.INVESTIGATION, list_records.ItemType.INVESTIGATION),
-            (the_list.WorkItemKind.PROPOSAL, list_records.ItemType.PROPOSAL),
-            (the_list.WorkItemKind.EFFICIENCY, list_records.ItemType.PROPOSAL),
+        for kind, expected, owner, unit in (
+            (the_list.WorkItemKind.BUG, list_records.ItemType.BUG, RUNNER, ""),
+            (the_list.WorkItemKind.ENHANCEMENT, list_records.ItemType.ENHANCEMENT, RUNNER, ""),
+            (the_list.WorkItemKind.INVESTIGATION, list_records.ItemType.INVESTIGATION, RUNNER, ""),
+            (the_list.WorkItemKind.PROPOSAL, list_records.ItemType.PROPOSAL, RUNNER, ""),
+            (the_list.WorkItemKind.EFFICIENCY, list_records.ItemType.PROPOSAL, RUNNER, ""),
+            (the_list.WorkItemKind.TASK, list_records.ItemType.TASK, BOB, ""),
+            (the_list.WorkItemKind.TASK, list_records.ItemType.TASK, OWNER, OWNER.name),
         ):
-            with self.subTest(conversion=kind):
-                key = f"submission/question/convert-{kind.value.lower()}"
+            with self.subTest(conversion=kind, owner=owner.name):
+                key = f"submission/question/convert-{kind.value.lower()}-{owner.name}"
                 exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
                     list_exchange.Direction.ANSWER_TO_NATE, "Which width?", START, list_exchange.Nate.USER, RUNNER.id,
                     list_exchange.ExchangeAnswer("Use 800 pixels.", START, list_exchange.AnswerRead.UNREAD))
@@ -6146,8 +6344,28 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 identity = f"L{row.number}"
                 question = the_list.mark_read(row.keeper, identity, source="nate")
                 self.assertIs(question.state, list_records.ItemState.CLOSED)
-                _ = the_list.make_work_item(row.keeper, identity, kind, source="nate")
+                if kind is the_list.WorkItemKind.TASK:
+                    retiring = replace(staff.snapshot(), pending_retire=(BOB.id,))
+                    for unavailable in (staff.StaffId("unknown"), BOB.id):
+                        with (patch.object(staff, "snapshot", return_value=retiring),
+                              self.assertRaisesRegex(list_records.ListError, "The assignee is unavailable")):
+                            _ = the_list.make_work_item(row.keeper, identity, kind, source=list_records.PAGE_SOURCE,
+                                                        assignment=the_list.TaskAssignment(unavailable, "missing"))
+                        self.assertEqual(list_records.load(row.keeper, identity), question)
+                    self.assertEqual(question.producer, MORTY.id)
+                    mapping = producer_map.ProducerMapSnapshot({OWNER.id: BOB.id})
+                    with patch.object(producer_map, "read_rows", return_value=mapping):
+                        _ = the_list.make_work_item(row.keeper, identity, kind, source=list_records.PAGE_SOURCE,
+                                                    assignment=the_list.TaskAssignment(owner.id, "assign"))
+                else:
+                    _ = the_list.make_work_item(row.keeper, identity, kind, source="nate")
                 converted = list_records.load(row.keeper, identity)
+                if kind is the_list.WorkItemKind.TASK:
+                    self.assertEqual((converted.owner, converted.producer, converted.unit), (owner.id, question.producer, unit))
+                    notice = the_list.feedback_requests(converted)["assign"]
+                    self.assertEqual(notice.recipient, owner.id)
+                    self.assertIn("You are the assignee.", notice.words)
+                    self.assertIn("Use 800 pixels.", notice.words)
                 self.assertEqual((converted.item_type, converted.state), (expected, list_records.ItemState.WORKING))
                 self.assertIs(converted.closed, list_records.NoTimestamp.UNSET)
                 self.assertEqual(converted.filed_exchanges, question.filed_exchanges)
@@ -6775,7 +6993,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         words = "The page check passed."
         with patch.object(the_list, "now", return_value=answered_at):
             self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", words),
-                             (0, f"answered {item.id} Q1\n", ""))
+                             (0, f"answered {item.id}\n", ""))
         saved = list_records.load(MORTY.id, item.id)
         self.assertIn(f'unread_since: {json.dumps(answered_at.isoformat())}\n', path.read_text())
         self.assertEqual(saved.log, (*closed.log, list_records.ItemChange(answered_at, list_records.QuestionAnswered("Q1"), "morty")))
@@ -6823,7 +7041,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((result, errors), (0, ""))
         self.assertIn(item.title, output)
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The browser check."),
-                         (0, f"answered {item.id} Q1\n", ""))
+                         (0, f"answered {item.id}\n", ""))
         answered = list_records.load(MORTY.id, item.id)
         returned = list_page.render(status.root, include_counts=False).decode()
         self.assertRegex(returned, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
@@ -7021,7 +7239,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = list_question_delivery.ask_question(MORTY.id, item.id, list_records.PageRequest("ask-again", "question", "Ready?"), status)
         check("receipt")
         self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Ready."),
-                         (0, "answered L1 Q1\n", ""))
+                         (0, "answered L1\n", ""))
         check("Answered", "Updated")
         _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("tell", "Read this."))
         check("feedback")

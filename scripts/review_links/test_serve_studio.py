@@ -9,7 +9,7 @@ from scripts.production import (
 from scripts.review_links import (
     console_paths, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_submissions,
     answer_sources, change_browser, change_page, console, image_store, images, list_page, review_actions,
-    review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page,
+    review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_cache, studio_page,
     test_review_page,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -69,6 +69,82 @@ DOCUMENT_NAVIGATION = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def test_studio_refresh_uses_each_tabs_render_as_the_delta_base(self) -> None:
+        keeper, first = self.list_keeper_item("Original first title")
+        _, second = self.list_keeper_item("Original second title")
+        path = studio_page.PAGE_PATH
+        cache = self.server.studio_cache
+        build_page = cache.build
+        now = time.monotonic()
+        clock = Mock(wraps=time, monotonic=lambda: now)
+
+        def slow_build(query: str) -> bytes:
+            nonlocal now
+            now += 5.19
+            return build_page(query)
+
+        timing = studio_page.RENDER_HEADER.lower()
+        with (patch.object(serve, "time", clock), patch.object(studio_cache, "time", clock),
+              patch.object(cache, "build", slow_build)):
+            initial = self.request(path, headers=DOCUMENT_NAVIGATION)
+            oldest = initial.headers["etag"]
+            self.assertEqual(initial.headers[timing], "5.190000,5.190000,1")
+            self.assertIn(b'data-render-seconds="5.190000"', initial.body)
+            for headers, status in ((DOCUMENT_NAVIGATION, 200), ({}, 200), ({"If-None-Match": oldest}, 304)):
+                with self.subTest(response=status, headers=headers):
+                    kept = self.request(path, headers=headers)
+                    self.assertEqual((kept.status, kept.headers["etag"]), (status, oldest))
+                    self.assertEqual(kept.headers[timing], "0.000000,5.190000,1")
+                    if headers == DOCUMENT_NAVIGATION:
+                        self.assertIn(b'data-render-seconds="0.000000" data-render-median="5.190000" '
+                                      + b'data-render-count="1"', kept.body)
+        with patch.object(self.server.studio_cache, "build", wraps=self.server.studio_cache.build) as build:
+            for target, reveal in ((first, ""), (second, "&reveal=1")):
+                with self.subTest(item=target.id):
+                    link = path + "?" + urlencode({"item": f"{keeper.id}/{target.id}"}) + reveal
+                    reply = self.request(link, headers=DOCUMENT_NAVIGATION)
+                    self.assertEqual((reply.status, reply.headers["etag"]), (200, oldest))
+                    build.assert_not_called()
+        _ = the_list.update(keeper.id, first.id, {"title": "Updated first title"}, source="morty")
+        prior = self.request(path).headers["etag"]
+        _ = the_list.update(keeper.id, second.id, {"title": "Updated second title"}, source="morty")
+        with (patch.object(serve, "time", clock), patch.object(studio_cache, "time", clock),
+              patch.object(cache, "build", slow_build)):
+            current = self.request(path).headers["etag"]
+        for base, changed in ((prior, 1), (oldest, 2), (prior, 1), (oldest, 2)):
+            with self.subTest(base=base):
+                reply = self.request(path, headers={"If-None-Match": base, studio_page.DELTA_HEADER: "1",
+                                                    "Accept-Encoding": "gzip"})
+                self.assertEqual((reply.status, reply.content_type, reply.headers["etag"]),
+                                 (200, studio_page.DELTA_MEDIA, current))
+                elapsed, median, count = reply.headers[timing].split(",")
+                self.assertLess(float(elapsed), 5.19)
+                self.assertEqual((median, count), ("5.190000", "3"))
+                delta = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(reply.body)))
+                self.assertEqual(delta["base"], base)
+                self.assertEqual(delta["rows"].count("<tbody data-list-item"), changed)
+                self.assertIn("Updated second title", delta["rows"])
+                self.assertEqual("Updated first title" in delta["rows"], base == oldest)
+
+        # Leave room for the current page and two prior bodies after the next edit.
+        page = self.server.studio_cache.read("")
+        limit = len(page.gzip_body) + 3 * len(page.body) + len(page.body) // 2
+        with patch.object(studio_cache, "render_byte_limit", return_value=limit):
+            _ = the_list.update(keeper.id, second.id, {"title": "Another second title"}, source="morty")
+            latest = self.request(path)
+            for base, media in ((oldest, latest.content_type), (prior, studio_page.DELTA_MEDIA)):
+                with self.subTest(after_eviction=base):
+                    reply = self.request(path, headers={"If-None-Match": base, studio_page.DELTA_HEADER: "1"})
+                    self.assertEqual((reply.status, reply.content_type, reply.headers["etag"]),
+                                     (200, media, latest.headers["etag"]))
+                    if base == oldest:
+                        self.assertEqual(reply.body, latest.body)
+                    else:
+                        patch_body = cast(studio_cache.StudioDeltaPayload, json.loads(reply.body))
+                        self.assertEqual(patch_body["base"], prior)
+                        self.assertIn("Another second title", patch_body["rows"])
+                        self.assertNotIn("Updated second title", patch_body["rows"])
 
     def test_saved_links_on_plain_http_without_fetch_metadata(self) -> None:
         _, key, row = self.filed_studio_team_question()

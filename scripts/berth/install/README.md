@@ -48,7 +48,7 @@ The command builds `cargo-berth`, installs it in
 `${CARGO_HOME:-$HOME/.cargo}/bin`, and restores the preceding engine if
 publication fails.
 
-As its last step, the command runs the installed-hook check, `berth.tests.check_installed_hooks` (4 tests).
+As its last step, the command runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` (4 tests), from the checkout root.
 The output shows each failed test.
 A failed check makes the command exit 1. The new engine stays installed.
 ## Registration

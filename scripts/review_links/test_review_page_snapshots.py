@@ -25,7 +25,7 @@ from scripts.lib import atomic_file, conf, urgency
 from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
@@ -115,7 +115,9 @@ class ReviewPageTests(ReviewPageFixture):
             self.assertIn('page-owner/C2', snapshot.records)
             self.assertEqual(review_save_bug.failed_sources(), set())
             self.assertEqual(send.call_count, 2)
-            send.assert_called_with('Review loads work again since 7:30 AM.', ANY)
+            first_key = cast(str, send.call_args_list[0].args[1])
+            self.assertRegex(first_key, r'^review-save-fault:load:[^:]+:0$')
+            send.assert_called_with('Review loads work again since 7:30 AM.', first_key.removesuffix(':0') + ':1')
 
     def test_snapshot_retires_a_bad_row_after_a_second_reader_reports_it(self) -> None:
         self.assert_shared_row_retires(snapshot_first=True)
@@ -358,21 +360,27 @@ class ReviewPageTests(ReviewPageFixture):
         shared_state = self.fixture.temporary / 'shared-state'
         shared_state.mkdir()
         self.enterContext(patch.dict(os.environ, {'SHOWRUNNER_STATE_DIR': str(shared_state / 'showrunner')}))
+        # The first build writes its range index, so it makes the watched state folder after it stamps it.
+        # Without this first build, the worker always builds again, and the check below fails when the worker is first.
+        review_page.ReviewSnapshotCache(self.root, start_worker=False).close()
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02, start_worker=False)
         self.addCleanup(cache.close)
         previous = cache.get()
+        self.assertEqual(previous.source_watch.moved(), {})
         checked = threading.Event()
         built = threading.Event()
         title = 'A question filed after the snapshot?'
         original = review_page.build_snapshot
-        source_stamp = review_page.source_stamp
-        last_source = next(reversed(previous.source_stamps))
+        moved = review_page.ReviewSourceWatch.moved
+        first_pass = True
 
-        def observe(path: Path) -> record_store.FileStamp:
-            stamp = source_stamp(path)
-            if path == last_source:
+        def observe(watch: review_page.ReviewSourceWatch) -> dict[Path, record_store.FileStamp]:
+            nonlocal first_pass
+            # The next scan starts only after the worker makes the first rebuild decision.
+            if not first_pass:
                 checked.set()
-            return stamp
+            first_pass = False
+            return moved(watch)
 
         def rebuild(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
             checked.set()
@@ -387,7 +395,7 @@ class ReviewPageTests(ReviewPageFixture):
                 self.assertFalse(unrelated.parent in previous.source_stamps, str(unrelated.parent))
                 _ = unrelated.write_text('{}\n')
         with (patch.object(review_page, 'build_snapshot', side_effect=rebuild) as builds,
-              patch.object(review_page, 'source_stamp', side_effect=observe)):
+              patch.object(review_page.ReviewSourceWatch, 'moved', observe)):
             cache.start()
             self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
             builds.assert_not_called()
@@ -943,7 +951,9 @@ class ReviewPageTests(ReviewPageFixture):
    if(!saved) bodyReads++;
    const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')].replace(studioDetailEnd,
     (recovered ? '<p>The saved question is now available.</p>' : '')+studioDetailEnd);
-   return Promise.resolve(new Response(body,{headers:{'X-Review-Version':version}}));
+   const answer=new Response(body,{headers:{'X-Review-Version':version}});
+   // A late unavailable body keeps its read in flight past the refresh, as on a loaded machine.
+   return unavailable ? new Promise(resolve=>setTimeout(()=>resolve(answer),200)) : Promise.resolve(answer);
   }
   return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
  };
@@ -976,8 +986,9 @@ class ReviewPageTests(ReviewPageFixture):
    await until(()=>!form.dataset.sending && !error()?.hidden,'The confirmed save did not report the display error.');
    unavailable=true;version='unavailable';
    await refresh();
-   await until(()=>bodyReads>=2,'The refresh did not request the unavailable body.');
-   await nextFrame();
+   // The next refresh can retry once the page marks the failed read.
+   await until(()=>bodyReads>=2 && content.querySelector('[data-list-item][data-body-loaded="failed"]'),
+    'The refresh did not mark the unavailable body.');
    check(detail()?.querySelector('form')===form && !detail()?.querySelector('[data-review-card-unavailable]') &&
     error().textContent==='Saved; the item could not refresh.',
     'The HTTP 200 error body leaves the shown form and saved message in place.');

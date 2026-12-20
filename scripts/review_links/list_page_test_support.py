@@ -373,21 +373,29 @@ class ListPageFixture(unittest.TestCase):
  const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const fetchPage=window.fetch;
  const titlePosts=[];
- let responseType,etag,requestedTag,requestedDelta,change;
+ let responseType,etag,requestedTag,requestedDelta,change,reportFirst;
+ const firstResponse=new Promise(resolve=>reportFirst=resolve);
  window.fetch=async(path,options)=>{
   if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
   const response=await fetchPage(path,options);
-  if(path===location.pathname && options?.method!=='POST'){
+  if(path===location.pathname && options?.method!=='POST' && !options?.headers?.['X-Studio-Rows']){
    responseType=response.headers.get('Content-Type');
    etag=response.headers.get('ETag');
    const headers=new Headers(options.headers);
    requestedTag=headers.get('If-None-Match');
    requestedDelta=headers.get(DELTA_HEADER);
    change=responseType===DELTA_MEDIA ? await response.clone().json() : null;
+   reportFirst(response.clone());
   }
   return response;
  };
  try{
+  check(!row(24),'The first response omits the last row.');
+  const bug=document.querySelector('[data-filter-row="type"] [data-filter-value="bug"]');
+  check(bug.dataset.filterCount==='1' && document.querySelector('[data-list-count]').textContent.startsWith('24 of 24'),
+   'The filters count all items before the other rows arrive.');
+  await wait(()=>row(24));
+  check(document.querySelectorAll('[data-list-item]').length===24,'All 24 rows arrive once.');
   const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
   card().querySelector('.list-toggle').click();
   await wait(words);
@@ -399,12 +407,24 @@ class ListPageFixture(unittest.TestCase):
   const top=headTop();
   check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
   const initial=document.querySelector('[data-list]');
+  const kept=row(4),original=row(3);
+  const nodes=()=>document.querySelectorAll('[data-list-item] *').length;
+  const initialNodes=nodes();
+  const initialTag=document.querySelector('[data-page-status]').dataset.studioEtag;
   refreshPage();
-  await wait(()=>!initial.isConnected);
+  const first=await firstResponse;
   await paint();
-  check(responseType.startsWith('text/html') && !requestedDelta && !requestedTag && etag,
-   'The first refresh reads a full page without a validator.');
+  check(first.status===304 && (await first.text())==='' && requestedDelta==='1' && requestedTag===initialTag && etag===initialTag,
+   'The first refresh validates the page without a body.');
+  check(initial.isConnected && original===row(3),'The unchanged response keeps the page.');
+  check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('?counts=1')),
+   'The first render needs no counts request.');
   const {titleRequest,titleToken}=card().dataset;
+  const tasks=[];
+  const observer=PerformanceObserver.supportedEntryTypes.includes('longtask') ?
+   new PerformanceObserver(list=>tasks.push(...list.getEntries())) : null;
+  observer?.observe({type:'longtask'});
+  const table=original.parentNode;
   let shown=etag;
   for(const [step,applied,number] of [
    ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
@@ -418,6 +438,9 @@ class ListPageFixture(unittest.TestCase):
    await paint();
    check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
     step+' receives a delta from the displayed ETag.');
+   const timing=document.querySelector('[data-status-render]');
+   check(timing.textContent==='render 0.07 s' && timing.title==='Median 5.15 s of the last 6 renders.',
+    step+' uses the delta header time and build history.');
    if(step==='remove') check(change?.removed.length===1 && change.removed[0].endsWith('/L'+number) && change.rows==='',
     'The removed row is the only change.');
    else check(change?.rows.match(/<tbody data-list-item/g)?.length===1 && change.rows.includes('data-number="'+number+'"'),
@@ -427,6 +450,14 @@ class ListPageFixture(unittest.TestCase):
    check(recordIsOpen(card()) && words()?.value==='Keep this Studio draft.' && document.activeElement===words(),
     step+' keeps the open card, draft and focus.');
    check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
+   check(row(4)===kept && !original.isConnected,step+' replaces only the changed rows.');
+   if(step==='change'){
+    tasks.push(...(observer?.takeRecords() ?? []));
+    observer?.disconnect();
+    check(tasks.every(task=>task.duration<=100),'No changed refresh task exceeds 100 ms.');
+    check(table===row(3).parentNode && initial.isConnected,'A title change keeps the table and the list in place.');
+    check(nodes()===initialNodes,'A title change keeps the node count stable.');
+   }
    shown=etag;
   }
   const filter=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
@@ -478,17 +509,20 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
+                                *, conditional: bool, seen: str) -> None:
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, conditional=conditional, seen=seen)
+                super().studio_response(page, delivery, request_started, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if content_type == studio_page.DELTA_MEDIA:
+                    headers[studio_page.RENDER_HEADER] = "0.07,5.15,6"
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
                         and self.is_page_load()):
                     content = content.replace(b'</body>', probe + b'</body>')

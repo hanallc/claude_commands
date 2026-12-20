@@ -28,6 +28,26 @@ The For you page shows the three sentences above Clear.
 When the action names a tab, the page shows its name above the command.
 Older actions without the three sentences show their reason.
 
+### Who requested the action
+
+`ForYouRow.__post_init__` resolves the sender and item for actions, refusal questions, rebuilds and Go requests.
+The page shares one staff snapshot and producer map. Count reads skip the producer map.
+`for_you_page.card` adds the same sender, item and time block after each layout builds its controls.
+
+Each card shows the requester above **Requested**. This includes refusal questions and Go requests.
+The console resolves a staff ID, a session ID or a unique name against staff records.
+
+- A producer request shows the producer.
+- A showrunner request shows the showrunner and producer.
+- A unit request shows the unit, showrunner and producer. A worker request starts at its unit.
+
+The unit’s producer mapping takes priority over the showrunner’s mapping.
+For a service or an unknown requester, **Requester** shows the saved name or **Not recorded**.
+The **Item** number opens the linked Studio item in a dialog.
+Studio shows open Go requests in its Go box. The sender line includes the mapped producer. The item link opens the request’s item.
+
+### Filing an action
+
 The filer prints the action key and the For you page URL.
 The filer never executes the stored command.
 The filer uses the requester and dedupe key to find an open action.
@@ -56,7 +76,9 @@ This closes each open card that has that refusal ID and records "work resumed".
 Use `resumed --all` to close all the unit's refusal cards.
 That command also covers refusals through the current time that the scan has yet to read.
 
-The unit files a card when the refusal stops work and it needs Nate.
+A refusal that stops work goes first to the unit's showrunner, which unblocks the unit (List 5663).
+The unit files a card only when the action itself waits for Nate and nothing else is left.
+The card waits in the Studio; no push goes with it.
 Run the following command from the staff session.
 
 ```sh
@@ -76,7 +98,7 @@ Review and the Studio question card, log row and answered card also keep the com
 The scan cuts a command after `refusal_command_chars` characters or `refusal_command_lines` lines in `config/stall_watch.conf`.
 The defaults are 2000 characters and 40 lines.
 A cut command shows "The command is cut. N more characters are not shown." below Refused command (with "1 more character is" for one), also when the section is closed.
-Below the card, For you shows the time of the request and the Close item.
+Below the answers, For you shows the requester, the linked item, the request time and **Close item**.
 Ask question and Later open the right control on the Studio card.
 Escape closes the dialog and restores focus to the control in For you.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
@@ -147,8 +169,8 @@ The CLI provides no completion command.
 
 `scripts/review_links/for_you.py` returns a `ForYouSnapshot` with typed `ForYouRow` values.
 It groups rebuild needs into one row per machine.
-Each rebuild card lists its open requests under Why.
-Each request shows its reason, requester and time.
+Each rebuild card shows the reasons and each distinct requester.
+A comparison without a request shows **Found by the system check**.
 An old time without a UTC offset uses UTC.
 An old request with no reason shows `No reason given`.
 The card uses the oldest open request for its age.
@@ -185,6 +207,9 @@ The navigation link keeps the saved locations of other pages.
 The For you page shows each open card.
 Copy writes the command to the clipboard and leaves the action open.
 The page names unavailable sources and shows Retry.
+When the List item of a refusal question cannot be read, the page names the item and the damage.
+The readable cards stay on the page, and the count is partial.
+All cards fill the page column.
 The shell keeps the For you frame until a pending Clear resolves.
 
 The shell uses `page_refresh_seconds` for timed reads.

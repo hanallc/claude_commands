@@ -223,6 +223,15 @@ When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `A
 While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
+When the cloud gate is off, `run_cloud` returns the off reason and skips cleanup of open gates while the record exists.
+`aws_trial.coordinate_trial` reports `key_refusal.REFUSED_REASON` and returns 1 before it sweeps expired trials when the record exists.
+While the record exists, `GateWorker.reconcile` raises `AwsUnavailable` with `key_refusal.REFUSED_REASON` before it enters `ledger_writer` or calls AWS.
+This check covers `--reconcile`, paired trial reservations and direct reconciliation after a service start failure.
+For `--reconcile`, `cloud_gate.main` prints the reason and exits with status 1.
+The Hana GPU route (`gpu_setup` and `gpu_step`) refuses the step with `key_refusal.REFUSED_REASON` before any AWS call.
+While the record exists, `request_assigned_gpu_cleanup` skips reconciliation and `start_service` refuses prepared GPU trials with `key_refusal.REFUSED_REASON`.
+At service entry, `gpu_size_trial.online_main` checks the record again for `--worker` and `--cleanup`.
+If the record exists, both commands report `key_refusal.REFUSED_REASON` and exit with status 1 before any AWS call.
 The record clears only after one child sees every AWS machine off and a later child sees one on.
 Set the AWS switches to `off` in `build_targets.conf`. After one controller tick, set one switch to `on`.
 An unusable `enabled` value does not count as off for this rule.
@@ -1847,7 +1856,9 @@ It keeps regional stacks and reports each CPU image it keeps outside the home re
 ### Deploy the CPU gate image
 
 Build the disposable image from this checkout on the deployment host.
-The build uses the same Nixpkgs revision and package outputs as the gate tool shell.
+The build uses the Nixpkgs revision of the running system on the deployment host.
+It reads `nixpkgsRevision` from `/run/current-system/sw/bin/nixos-version --json`.
+The build uses the same package outputs as the gate tool shell.
 The image adds the CPU gate profile and fonts to the headless NixOS Amazon image.
 
 ```sh

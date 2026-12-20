@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 
+from scripts.hana_shot.strip_scene import strip_scene
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -72,7 +73,7 @@ class StripSceneTests(unittest.TestCase):
         kept = tool(1, "hana.fixture") + tool(2, "hana.fixture")
         tools = (
             kept + tool(12, "hana.output") + tool(13, "hana_mimesis.screen_source")
-            + tool(14, "hana_mimesis.camera") + tool(15, "hana.assembly.screen")
+            + tool(14, "hana_mimesis.camera") + tool(15, "hana.fixture", owner=14)
             + tool(16, "hana.fixture", owner=15)
         )
         for label, inline_destination, inline_source, inline_state, inline_jack, comment in (
@@ -113,6 +114,100 @@ class StripSceneTests(unittest.TestCase):
                 self.assertIn("removed 5 tools", result.stdout)
                 expected_jacks = jack(dest, "Bare", inline=inline_jack, comment=comment) + kept_jack + bare_jack
                 self.assertEqual(copied.read_text(), scene(kept, expected_jacks))
+
+    def test_keeps_screen_members_and_disconnects_capture_and_output(self) -> None:
+        def member(number: int, definition: str, setting: str, switch: str) -> str:
+            return f"""\
+    {number}: (
+      components: {{
+        "hana_catalyst::assembly::OwnedByAssembly": (
+          assembly: (1),
+        ),
+        "hana_catalyst::identity::Tool<Fixture>": (
+          id: ({number}),
+          definition: "{definition}",
+          settings: (
+            {setting},
+            label: NeverSeen,
+          ),
+        ),
+        "hana_catalyst::switch::SwitchSlider": {switch},
+      }},
+    ),
+"""
+
+        def cable(dest: int, source: int, port: str) -> str:
+            address = endpoint(source, port="image", indent="", inline=True)
+            return jack(endpoint(dest, port=port, indent="", inline=True), f"Plugged(source: {address})", inline=True)
+
+        def bare(dest: int, port: str) -> str:
+            return jack(endpoint(dest, port=port, indent="", inline=True), "Bare", inline=True)
+
+        capture = "hana_mimesis.screen_source"
+        output = "hana.output"
+        kept = (tool(4, "hana.assembly.rounded_box", owner=1) + tool(5, "hana.shape", owner=4)
+                + tool(6, "hana.color", owner=4) + tool(1, "hana.assembly.screen") + tool(7, "hana.effects"))
+        connected = (member(2, capture, 'device: Selected((name: "Monitor"))', "On")
+                     + member(3, output, 'target: (\n              intent: Desired((id: (7))),\n            )', "On"))
+        disconnected = (member(2, capture, "device: Unselected", "Off")
+                        + member(3, output, "target: (\n              intent: Unbound,\n            )", "Off"))
+        outside = tool(8, "hana_mimesis.camera") + tool(9, output) + tool(10, capture)
+        untouched = cable(5, 6, "color") + cable(1, 5, "shape") + cable(7, 1, "screen")
+        original = scene(kept + connected + outside,
+                         cable(2, 6, "on") + cable(3, 6, "on") + cable(3, 5, "image") + cable(7, 2, "capture")
+                         + cable(7, 3, "output") + cable(7, 8, "camera") + cable(9, 10, "image") + untouched)
+        expected = scene(kept + disconnected,
+                         bare(2, "on") + bare(3, "on") + bare(3, "image") + bare(7, "capture")
+                         + bare(7, "output") + bare(7, "camera") + untouched)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            copied = root / "copy.ron"
+            result = self.run_strip(root / "saved.ron", copied, original)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(copied.read_bytes(), expected.encode())
+
+    def test_rejects_screen_capture_without_device(self) -> None:
+        tools = tool(1, "hana.assembly.screen") + tool(17, "hana_mimesis.screen_source", owner=1)
+        original = scene(tools, "")
+        message = "tool 17: missing device field"
+        with self.assertRaisesRegex(ValueError, message):
+            _ = strip_scene(original)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            copied = root / "copy.ron"
+            result = self.run_strip(root / "saved.ron", copied, original)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(message, result.stderr)
+            self.assertFalse(copied.exists())
+
+    def test_keeps_screens_without_capture_or_output(self) -> None:
+        tools = tool(1, "hana.assembly.screen") + tool(2, "hana.assembly.screen") + tool(3, "hana.shape", owner=2)
+        original = scene(tools, jack('(tool: (2), port: ("image"))',
+                                     'Plugged(source: (tool: (3), port: ("image")))', inline=True))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            copied = root / "copy.ron"
+            result = self.run_strip(root / "saved.ron", copied, original)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(copied.read_bytes(), original.encode())
+
+    def test_removes_the_outermost_assembly_that_owns_a_camera(self) -> None:
+        kept = tool(9, "hana.effects")
+        viewfinder = "hana.assembly.viewfinder"
+        for outer in (viewfinder, "hana.assembly.screen"):
+            with self.subTest(outer=outer), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                copied = root / "copy.ron"
+                nested = tool(2, viewfinder, owner=1) if outer != viewfinder else ""
+                camera = tool(3, "hana_mimesis.camera", owner=2 if nested else 1)
+                tools = camera + nested + tool(1, outer) + tool(4, "hana.shape", owner=1) + kept
+                dest = '(tool: (9), port: ("image"))'
+                jacks = (jack(dest, 'Plugged(source: (tool: (4), port: ("image")))', inline=True)
+                         + jack('(tool: (1), port: ("on"))', 'Plugged(source: (tool: (9), port: ("on")))', inline=True)
+                         + jack('(tool: (3), port: ("on"))', 'Plugged(source: (tool: (4), port: ("on")))', inline=True))
+                result = self.run_strip(root / "saved.ron", copied, scene(tools, jacks))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(copied.read_bytes(), scene(kept, jack(dest, "Bare", inline=True)).encode())
 
     def test_retains_jack_endpoints_that_survive(self) -> None:
         safe = endpoint(1, port="image", indent="", inline=True)

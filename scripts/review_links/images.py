@@ -1224,11 +1224,16 @@ def _saved_list_producer(list_records: ImageListRecords, saved: image_store.Imag
     return None
 
 
+def _answer_words(identity: str, action: str, feedback: str) -> str:
+    heading = f"Image {identity}: {ANSWERS[action]}"
+    return heading + "\n" + feedback if feedback else heading
+
+
 def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, round_id: str | None,
                     retry_key: str | None, shown_producer: staff.StaffId | ImageRecipientReading,
                     shown_recipients: tuple[staff.StaffId, ...] | ImageRecipientReading,
                     shown_receiver: str | ImageRecipientReading, owner_reference: image_store.ImageAnswers | None,
-                    *, check_only: bool
+                    *, check_only: bool, draft: _AnswerDraft | None = None
                     ) -> tuple[str, image_store.ImageAnswers]:
     """Save the words and route before delivery."""
     folder = directory / identity
@@ -1269,9 +1274,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
     if new_attempt:
         previous: set[str] = set()
         message = ""
-        words = f"Image {identity}: {ANSWERS[answer]}"
-        if feedback:
-            words += "\n" + feedback
+        words = _answer_words(identity, answer, feedback)
         if record is not None:
             # Keep the question round from before the answer store moved.
             legacy = folder / (".review-link-feedback-" + key.removeprefix("review:"))
@@ -1326,10 +1329,15 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                 if list_item is None:
                     prepare(owner)
                 else:
+                    if "words" not in attempt:
+                        if draft is None or not draft.matches(folder, saved, attempt, key.partition("/")[0]):
+                            # Empty recipients keep the attempt available for a retry with the original draft.
+                            return key, saved
+                        attempt["words"] = _answer_words(identity, draft.action, draft.words)
                     keeper = _linked_image_keeper(saved, list_item)
                     approved = attempt["message"].partition("\n")[0] == ANSWER_PREFIX + ANSWERS["approved"]
                     producer = the_list.save_image_answer(
-                        keeper, list_item, key.partition("/")[0], attempt.get("words", attempt["message"]),
+                        keeper, list_item, key.partition("/")[0], attempt["words"],
                         image_id=identity, approved=approved, prepare=prepare)
                     saved["list_keeper"] = keeper
             except _PictureRouteChanged:
@@ -1340,8 +1348,8 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                 owner_feedback = True
             except OSError as error:
                 raise AnswerNotSent(f"Could not save the answer on {list_item}: {error}. Try again.") from error
-        if owner_feedback:
-            heading, _, words = attempt.get("words", attempt["message"]).partition("\n")
+        if owner_feedback and "words" in attempt:
+            heading, _, words = attempt["words"].partition("\n")
             lines = [f"{ANSWER_PREFIX}Feedback on picture {identity}."]
             if record is None:
                 issue = "is unreadable" if picture is AnswerPictureIssue.UNREADABLE else "was removed"
@@ -1353,6 +1361,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
             elif heading.endswith(ANSWERS["approved"]):
                 lines.append(ANSWERS["approved"])
             attempt["message"] = "\n".join(lines)
+        if owner_feedback:
             attempt["owner_feedback"] = True
             producer = owner
         attempt["recipients"] = list(answer_recipients(owner, producer))
@@ -1616,9 +1625,11 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
     directory.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(directory / LOCK):
         try:
-            key, _ = _picture_answer(directory, identity, answer, feedback, round_id, retry_key,
-                                     shown_producer, shown_recipients, shown_receiver, owner_reference,
-                                     check_only=check_only)
+            key, saved = _picture_answer(directory, identity, answer, feedback, round_id, retry_key,
+                                         shown_producer, shown_recipients, shown_receiver, owner_reference,
+                                         check_only=check_only, draft=draft)
+            if not saved["attempts"][key]["recipients"]:
+                return ImageAnswerSent(pending=True)
         except OSError as error:
             raise AnswerNotSent(f"Could not save the picture answer: {error}. Try again.") from error
     with file_lock.exclusive(_answer_receipt(directory, identity, key).with_suffix(".lock"), wait=False) as claim:
@@ -2510,9 +2521,12 @@ def main(arguments: list[str]) -> int:
             for older in replaced:
                 print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
-            answer_question(review_link.review_root().resolve(), cast(str, args.id), cast(str, args.question),
+            root = review_link.review_root().resolve()
+            identity = cast(str, args.id)
+            picture = image_store.read_record(ImageReplyStore(images_root(root)).folder(identity))
+            answer_question(root, identity, cast(str, args.question),
                             new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item)))
-            print(f"answered {cast(str, args.id)} {cast(str, args.question)}")
+            print(f"answered {picture.get('list_item', picture['title'])}")
         elif cast(str, args.action) == "clean-links":
             result = _clean_links(review_link.review_root().resolve(), write=cast(bool, args.write))
             count = sum(len(row.deleted_pictures) for row in result.changes)

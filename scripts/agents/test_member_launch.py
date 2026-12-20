@@ -28,6 +28,7 @@ from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
+from scripts.lib.source_scan_test_support import repository_scan, selected_nodes
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
 from scripts.whoami import note_file
@@ -468,7 +469,8 @@ def _python_launch_lines(tree: ast.Module, path: str) -> tuple[set[int], dict[in
     assignments: list[ast.Assign] = []
     commands: list[ast.List | ast.Tuple | ast.Call] = []
     contexts: list[ast.Compare | ast.Subscript | ast.Call] = []
-    for node in ast.walk(tree):
+    for node in selected_nodes(tree, {ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom,
+                                      ast.Assign, ast.List, ast.Tuple, ast.Call, ast.Compare, ast.Subscript}):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.append(node)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -542,6 +544,7 @@ def codex_launch_bypasses(path: str, source: str) -> list[str]:
 
 
 class CodexCommandTests(unittest.TestCase):
+    @repository_scan()
     def test_one_module_builds_codex_start_arguments(self) -> None:
         """Check tracked production Python and sh, Bash, and Zsh scripts.
 
@@ -844,7 +847,7 @@ class ShellCodexLaunchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = target.write_bytes((source / relative).read_bytes())
         _ = (self.scripts / "agents/models_config.sh").write_text("""
-models_launch_configuration() { return 0; }
+_agents_resolve_task_from_table() { agents_resolve "$2"; }
 models_agent_environment() { return 0; }
 agents_resolve() { AGENT_FAMILY=codex; AGENT_MODEL=fixture; }
 agents_workers_home() { printf '%s\\n' "$HOME/workers"; }
@@ -1108,13 +1111,17 @@ gpt-test=medium,high
             home = self.root / ".claude1" if label == "claude1" else self.home
             return accounts.PreparedAccount({"CLAUDE_CONFIG_DIR": str(home)}, frozenset())
 
-        with patch.object(os, "execvpe", side_effect=run_fixture):
+        with (patch.object(os, "execvpe", side_effect=run_fixture),
+              patch.object(herdr, "repository_trust_key", side_effect=Path),
+              patch.object(herdr, "repository_root", side_effect=Path)):
             for source in ("account command", "bare shim", "unit folder", "prepared resume",
                            "relaunch child", "prepared Herdr pane", "showrunner pane", "producer pane",
                            "worker pane", "background worker", "own-pane resume"):
                 directory = self.root if source.endswith("pane") or source == "background worker" else self.unit
                 with self.subTest(source=source), redirect_stderr(io.StringIO()) as errors, chdir(directory):
                     starts = len(readings)
+                    target = self.home / ".claude.json"
+                    target.unlink(missing_ok=True)
                     if source == "account command":
                         _ = accounts.exec_account("claude1", arguments)
                     elif source == "bare shim":
@@ -1148,7 +1155,6 @@ gpt-test=medium,high
                         requested_home = str(self.root / ".claude1")
                         with (patch.object(stop_resume, "_pane_environment",
                                            return_value=([], {"CLAUDE_CONFIG_DIR": requested_home}, staff.NoCodeMode())),
-                              patch.object(herdr, "trust_claude_launch"),
                               patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
                               patch.object(accounts, "prepare_claude_launch", side_effect=prepare_account),
                               self.assertRaises(SystemExit) as stopped):
@@ -1192,6 +1198,9 @@ gpt-test=medium,high
                         _ = accounts.exec_prepared_agent("claude", str(self.program), resume,
                                                         {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")})
                     self.assertEqual(len(readings), starts + 1)
+                    if source != "background worker":
+                        self.assertIsInstance(herdr.claude_trust(Path.cwd(), target), herdr.Trusted)
+                        self.assertFalse((self.root / ".claude1/.claude.json").exists())
                     argv, home, key = readings[-1]
                     self.assertEqual(argv.count("--model"), 1)
                     self.assertEqual(argv.count("--effort"), 1)

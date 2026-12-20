@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 from typing import cast, override
 
+from scripts.direct.verify_doc_test_support import install_verify_answers
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, ASSIGNED_RUNNER_SETUP
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
@@ -307,3 +308,25 @@ if finished.exists() and not Path(os.environ["TEST_MAC_EVENTS"]).exists() and (a
         self.assertTrue(all(row["state"] == "local_noncompiling" for row in helpers), helpers)
         self.assertTrue(any("clippy" in cast(list[str], row["args"]) for row in self.mac_rows()))
         self.assert_removed()
+
+
+class StepSequenceFixture(VerifyStepRoutesFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # Only a matching scratch request can use the prepared tree. Keep the lease pipe open.
+        install_verify_answers(self.fixture.home, r'''
+if [[ $# == 7 && $1 == */copies/copies.py && $2 == hold && $3 == --repo && $4 == "$PACKAGE_ROOT" &&
+      $5 == --tree && $7 == --scratch && -d "$HOME/prepared-doc/.git" &&
+      $6 == "$(git -C "$HOME/prepared-doc" rev-parse 'HEAD^{tree}')" ]]; then
+    printf '%s\n' "$HOME/prepared-doc"
+    read -r || :
+    exit 0
+fi
+''')
+
+    def prepare_doc_checkout(self) -> None:
+        fixture = self.fixture
+        _ = subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--", str(fixture.root),
+                            str(fixture.home / "prepared-doc")], cwd=fixture.root, env=fixture.environment,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)

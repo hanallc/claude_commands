@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
@@ -77,9 +78,68 @@ def record_worker_assignments(test: unittest.TestCase) -> list[Callable[[], subp
 
 
 class RepairState(TypedDict):
+    rounds_completed: int
+    repair_round: int
     rounds: list[dict[str, object]]
     findings: list[dict[str, object]]
     in_flight: list[str]
+
+
+@final
+class RestoredImportTests(unittest.TestCase):
+    def test_uncertain_restore_skips_launch_imports(self) -> None:
+        probe = """
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv.pop(1))
+from scripts.direct import assign, progress_history
+from scripts.production import staff
+
+try:
+    with (patch.object(assign, "require_live_director"),
+          patch.object(assign, "recovery_options_allowed", return_value=True),
+          patch.object(progress_history.pass_recorder, "read_run_owner", return_value=None),
+          patch.object(staff, "authority_snapshot"),
+          patch.object(progress_history, "_recovery_worker", return_value=SimpleNamespace(parent=None)),
+          patch.object(staff, "assignment_delivery_evidence", return_value=None)):
+        raise SystemExit(assign.main())
+finally:
+    for name in ("scripts.production.worker", "scripts.herdr.worker_panes",
+                 "scripts.direct.phase_reservation", "scripts.worktree.worktree_records"):
+        if name in sys.modules:
+            print(name)
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder).resolve()
+            instance = str(uuid4())
+            phase = {"id": "review", "instance_id": str(uuid4())}
+            prompt = run / "prompt.txt"
+            write_text_atomic(prompt, "Changed prompt")
+            line = f"Read the unchanged prompt file {json.dumps(str(prompt))}. "
+            command = [sys.executable, "-I", "-c", probe, str(ROOT), "--role", "review",
+                       "--session-dir", str(run), "--resume-pass", instance, "--dispatch-id", instance]
+            for delivery, code, reason in (
+                ("started", worker.ExitCode.UNCERTAIN, "The recorder cannot prove that the assignment is unsent"),
+                ("prepared", worker.ExitCode.REFUSED, "The restored assignment artifacts differ from the verified revision"),
+            ):
+                with self.subTest(delivery=delivery):
+                    record: dict[str, object] = {
+                        "instance_id": instance, "phase": phase, "status": "active", "kind": "review",
+                        "worker_id": str(uuid4()), "team_slot": "review", "prompt_file": str(prompt),
+                        "delivery": {"line": line, "completion_id": instance},
+                        "assignment_delivery_states": {instance: delivery},
+                        "assignment_recovery": {"completion_id": instance,
+                            "artifact_hashes": {str(prompt): hashlib.sha256(b"Original prompt").hexdigest()}},
+                    }
+                    write_text_atomic(pass_record.state_path(run), json.dumps({
+                        "run_id": "restore", "open_phases": [phase], "pass": {"review": record},
+                    }))
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertEqual(result.stderr, f"assign.sh: {reason}\n")
+                    self.assertEqual(result.stdout, "")
 
 
 @final
@@ -1817,6 +1877,54 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(repaired["findings"][0]["state"], "fixed_pending_review")
         self.assertEqual(self.repair_state("8"), other)
         self.assertEqual(self.turn_starts, 1)
+
+    def test_compaction_failure_before_submission_refunds_the_fix_round(self) -> None:
+        before = self.repair_state()
+        self.start_repair()
+        current = self.native.opened("fix", "fix")
+        plan = worker.CompactionRequired(staff.CodexBackend(self.home), 0)
+        with (patch.dict(os.environ, {"UNIT_RESOLVES_ROUND": "1"}),
+              patch.object(worker, "_compaction_plan", return_value=plan),
+              patch.object(worker, "_detach_dispatch") as detach):
+            _ = self.successful("fix", "--to", "fix", execution=InProcessAssignment())
+        detach.assert_called_once()
+        passed = worker_panes.worker_pass(current.row, self.session_dir)
+        delivery = pass_record.dispatch_delivery(passed)
+        with patch.object(worker, "_compact_before_dispatch", side_effect=ValueError("compaction timeout")):
+            code = worker.finish_dispatch(self.native.fixture.parent.id, current.row.id, self.session_dir,
+                                          str(passed["instance_id"]), delivery.completion_id)
+        self.assertEqual(code, worker.ExitCode.REFUSED)
+        self.assertEqual(self.turn_starts, 0)
+        after = self.repair_state()
+        self.assertEqual(after["rounds_completed"], before["rounds_completed"])
+        self.assertEqual(after["repair_round"], before["repair_round"])
+        self.assertEqual(after["in_flight"], [])
+        self.assertEqual(after["findings"][0]["fix_attempts"], 0)
+        self.assertEqual(after["rounds"][-1]["outcome"], "abandoned")
+        self.assertEqual(after["rounds"][-1]["abandoned_reason"], "The fix prompt was not submitted.")
+        self.assertFalse(after["rounds"][-1]["edits_landed"])
+
+    def test_failed_completion_after_submission_keeps_the_fix_round(self) -> None:
+        self.start_repair()
+        self.native.agent.without_done = True
+        with patch.dict(os.environ, {"UNIT_RESOLVES_ROUND": "1"}):
+            _ = self.successful("fix", execution=InProcessAssignment())
+        self.assertEqual(self.turn_starts, 1)
+        row = self.native.agent.row(self.native.agent.submitted[0][0])
+        passed = worker_panes.worker_pass(row, self.session_dir)
+        delivery = pass_record.dispatch_delivery(passed)
+        self.assertIn(delivery.completion_id, pass_record.string_list(passed.get("confirmed_delivery_ids")))
+        reply = Path(delivery.reply_file)
+        write_text_atomic(reply, "The worker failed after submission.\n")
+        result = assign.complete_herdr(self.session_dir, row, passed, delivery.actions, reply,
+                                       owner=self.native.fixture.parent, completed=False)
+        self.assertIs(result, assign.CompletionApplied.APPLIED)
+        after = self.repair_state()
+        self.assertEqual(after["rounds_completed"], 1)
+        self.assertEqual(after["rounds"][-1]["outcome"], "abandoned")
+        self.assertTrue(after["rounds"][-1]["edits_landed"])
+        self.assertEqual(after["findings"][0]["fix_attempts"], 1)
+        self.assertEqual(after["findings"][0]["state"], "open")
 
     def test_a_failed_fix_abandons_the_round_without_refunding_the_attempt(self) -> None:
         self.start_repair()

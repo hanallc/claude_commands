@@ -352,7 +352,7 @@ This step runs at most once in each `parts.refusals.interval_seconds`, the caden
 It reads a completion plan that the natedev refusal pass writes, and it completes only the groups in that plan.
 It does nothing when the plan is unreadable or older than three refusal intervals.
 It never changes a group selection.
-The refresher writes no notes, sends no quota alerts, and runs neither the Codex pacer nor refusal moves.
+The refresher writes no notes, sends no quota alerts, and runs no refusal moves.
 Natedev owns those actions.
 Install the scripts before activating `modules/darwin/account-usage.nix`.
 
@@ -364,31 +364,44 @@ unavailable until a logged-in desktop refresh can read it.
 A readable credential entry without a token requires a session or manual login.
 
 Natedev's `agent-notes` job runs `scripts/maintenance/agent_notes_job.py`.
-Notes, quota warnings, the Codex pacer, refusal moves, crash recovery, phase-note
+Notes, quota warnings, refusal moves, crash recovery, phase-note
 pruning, login renewal reminders and the vault commit each run in a separate process.
 The job reads each interval and time limit from `config/agent_notes.conf` on every run.
 The other parts continue when one part runs slowly or fails.
-Quota warnings and the pacer read after the notes part exits.
+The quota check reads the notes after the notes process exits.
 The vault commit runs after the writers exit.
 A rerun skips completed parts until their next interval and retries failed parts.
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
-Notes reuse usage reports for less than ten minutes and keep their original reading times.
-Each notes pass counts sessions from the local roster only.
-Usage reports without credentials stay in `~/.local/state/agent-notes/timer-usage.json`.
+The notes part reads only numbered Codex homes such as `~/.codex1`.
+It starts no app-server for `~/.codex` and saves no report for that home.
+The shared sessions directory stays under `~/.codex`.
 
-An explicit refresh reads at once. A queued account move on the role-map host, a
-weekly or five-hour window at or below 10% remaining on an account in use,
-a passed window reset, or a changed login or account selection also requires a live read.
+The notes timer keeps the original reading times.
+Each pass counts sessions from the local roster only.
+The timer saves reports without credentials in `~/.local/state/agent-notes/timer-usage.json`.
+
+The notes timer subtracts two `parts.notes.interval_seconds` intervals from the `usage_stale_minutes` limit in `config/accounts.conf`.
+It reuses a reading only while its age is below that limit after subtraction.
+A reused reading never becomes stale before the next normal pass.
+The quota part uses the full age limit.
+The timer reads live usage on every pass if the notes limit is zero or less.
+The setting `usage_reuse.low_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
+
+The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
+For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.
+Claude moves use the weekly quota for all models or Fable, as the entry specifies.
+Workers moves use the mapped Codex account's weekly quota in both directions.
+An unknown source or reading, an unreadable queue, or a due reset requires a live read.
+The timer also reads live usage after a login or selection change, on explicit refresh, or when the cache is missing, damaged or expired.
+
 A new Claude refusal refreshes usage
 before placement when a new refusal needs a decision. It does not repeat the notes pass.
 An unchanged refusal already requested, cancelled, continued or assigned to a group
 does not refresh usage. A failed refusal refresh reports one line and keeps placement
 and the watchdog running with stored readings.
-The Codex blocked-command path keeps its own immediate live read. These exceptions
-keep moves and restarts on their existing cadence. A missing or damaged timer cache
-requires a live read.
+The Codex blocked-command path keeps its own immediate live read.
 
 For a readable Claude directory with a stored subscription type, the live usage pass
 uses its on-disk login and plan and sends the stored OAuth token to the usage endpoint.
@@ -860,7 +873,7 @@ The hold uses the rate shown on the Accounts page. The rate includes usage from 
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
 The window ends at the current time.
 The rate includes valid spans before and after a weekly reset. It excludes the refill span.
-The destination account’s rate excludes restart costs until `rate.restart_report_delay_minutes` (5 minutes by default) after the last moved session restarts.
+The destination account’s rate excludes restart costs until `rate.restart_usage_report_delay_minutes` (5 minutes by default) after the last moved session restarts.
 For a role that moved recently, the rate can use the last known rate from its prior account.
 The Accounts page can combine these two rates.
 The Claude expiry push uses the same rule for valid spans in the whole lookback.
