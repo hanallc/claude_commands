@@ -71,6 +71,62 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_blocked_need(self) -> None:
+        rule = self.rule("blocked")
+        self.set_tip(self.initial_tip)
+        identity = self.hold_finding(rule, 1)
+        ledger = self.ledger()
+        path = self.sources[1]
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+        ledger.ticket_assign("1", "main")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            for _ in range(2):
+                copy.finding_need(identity, path)
+                self.assertEqual(copy.finding_needs(identity), (path,))
+                self.assertEqual(copy.finding_needs(identity, acquired_only=True), ())
+
+        self.compare_ticket_writers(ledger, ("finding-need", "finding-need"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_legacy_waive(self) -> None:
+        rule = self.rule("legacy")
+        self.set_tip(self.initial_tip)
+        identity = self.hold_finding(rule, 1)
+        ledger = self.ledger()
+        with closing(sqlite3.connect(ledger.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='waived',waive_provenance='unrecorded' WHERE finding_id=?", (identity,))
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unrecorded"):
+                _ = copy.replace_held(identity, "correct")
+            person = style_ledger.WaiveUndoneBy("ana")
+            self.assertEqual(copy.replace_held(identity, "correct", person).waive_undo, person)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot replace"):
+                _ = copy.replace_held(identity, "again", person)
+
+        self.compare_ticket_writers(ledger, ("replace-held",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_decline_cells(self) -> None:
+        self.set_tip(self.initial_tip)
+        ledger = self.ledger()
+        rule = self.rule("cells")
+        ids = tuple(ledger.hold(rule, path, 1, "site", "rename", "old", "new", self.blob(rule), "outside").finding_id
+                    for path in self.sources[:2])
+        for path in self.sources[:2]:
+            self.record(rule, path, self.initial_tip, "held")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            for _ in range(2):
+                result = copy.decline_findings(ids, "Keep both", style_ledger.WaiveByPerson("ana"))
+                self.assertEqual(tuple(result), ids)
+                self.assertEqual(copy.latest_held_judgments(), {})
+            self.assertTrue(all(isinstance(item.state, style_ledger.Waived) for item in copy.named_held(ids)))
+
+        self.compare_ticket_writers(ledger, ("waive-held", "waive-held"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_waive(self) -> None:
         rule = self.rule("waive")
         self.set_tip(self.initial_tip)
