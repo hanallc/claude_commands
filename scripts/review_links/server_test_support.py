@@ -2,20 +2,86 @@
 from __future__ import annotations
 
 import os
+import socket
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import override
+from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links import serve
 
 
-class ReviewLinksTestServer(serve.ReviewLinksServer):
-    # The test removes the served folder after close, so close joins each request thread before its writes end.
+class OpenConnections:
+    """Track the sockets until the server closes their requests."""
+
+    def __init__(self) -> None:
+        self._sockets: set[socket.socket] = set()
+        self._lock: threading.Lock = threading.Lock()
+
+    def accept(self, connection: tuple[socket.socket, tuple[str, int]]) -> tuple[socket.socket, tuple[str, int]]:
+        with self._lock:
+            self._sockets.add(connection[0])
+        return connection
+
+    def remove(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+        if isinstance(request, socket.socket):
+            with self._lock:
+                self._sockets.discard(request)
+
+    def end_reads(self) -> None:
+        # Chrome can connect without sending a request. Let active handlers finish their replies.
+        with self._lock:
+            for request in self._sockets:
+                with suppress(OSError):
+                    request.shutdown(socket.SHUT_RD)
+
+
+class JoiningHTTPServer(ThreadingHTTPServer):
     daemon_threads: bool = False
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+        self.connections: OpenConnections = OpenConnections()
+        super().__init__(address, handler)
+
+    @override
+    def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
+        return self.connections.accept(cast(tuple[socket.socket, tuple[str, int]], super().get_request()))
+
+    @override
+    def close_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+        self.connections.remove(request)
+        super().close_request(request)
+
+    @override
+    def server_close(self) -> None:
+        self.connections.end_reads()
+        super().server_close()
+
+
+class ReviewLinksTestServer(serve.ReviewLinksServer):
+    daemon_threads: bool = False
+
+    def __init__(self, address: tuple[str, int], root: Path, *, initialize_review: bool = False) -> None:
+        self.connections: OpenConnections = OpenConnections()
+        super().__init__(address, root, initialize_review=initialize_review)
+
+    @override
+    def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
+        return self.connections.accept(cast(tuple[socket.socket, tuple[str, int]], super().get_request()))
+
+    @override
+    def close_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+        self.connections.remove(request)
+        super().close_request(request)
+
+    @override
+    def server_close(self) -> None:
+        self.connections.end_reads()
+        super().server_close()
 
     @override
     def service_actions(self) -> None:
