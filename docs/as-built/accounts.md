@@ -541,6 +541,12 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
+The completion pass checks for a live local batch with the same group and selection.
+The process ID and start time identify the owner.
+The completion pass logs the live owner once and leaves the members to that batch.
+A later pass can complete remaining members after the owner exits, even without an end mark.
+A manual move keeps priority over an automatic move.
+The row deadline does not limit the total time of the batch.
 An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
 It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
 It sends SIGKILL if the same job still holds the row after the grace period.
@@ -1093,7 +1099,7 @@ The role history sets the move time even if the role has no members or all resta
 A separate member move does not change the role move time.
 When a role moves, the page excludes restart costs from the destination account’s rate.
 The delay starts when the last moved session restarts.
-The key `rate.restart_report_delay_minutes` in `config/accounts.conf` sets the delay to 5 minutes by default.
+The key `rate.restart_usage_report_delay_minutes` in `config/accounts.conf` sets the delay to 5 minutes by default.
 The page uses the first weekly reading at or after the end of the delay as the baseline.
 The rate includes valid spans before and after a weekly reset.
 When the role map knows the source label, it writes `source_account` in `roles.jsonl`.
@@ -1256,7 +1262,15 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
-When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
+Claude calls the asynchronous `StopFailure` hook for a `rate_limit` error.
+On both machines, the hook reads only the event and starts a detached job.
+On the Mac, the job forwards the same command to natedev.
+On natedev, the job skips the refusal pass if another job holds the schedule lock.
+Otherwise, it runs the refusal pass immediately and records a successful pass in the usual schedule.
+The watcher checks the transcript and the group account before it starts a move.
+The first valid "hit your weekly limit" refusal on the current group account starts the head percent rule.
+The watcher starts the group batch before it records the next member’s refusal.
+Later refusals in the same group do not start another rule in that pass.
 The trigger does not require a fresh source reading or a completed hold.
 The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
 The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.
@@ -1448,7 +1462,19 @@ It refreshes only when the clean hash matches the staged blob.
 The guarded refresh checks the same input and staged hashes under Git's index lock.
 It preserves concurrent edits, staged content, unmerged entries, and executable-mode changes.
 A clean failure stops refresh and writes its diagnostic to the local error log.
-Promotion never hides an unrelated dirty setting.
+On both machines, promotion and `main_sync` merge `settings.json` and `.claude/settings.local.json` without stopping for different values.
+The merge compares each key with the previous commit and recurses into dictionaries.
+It preserves local values that the clean filter removes.
+If any version contains invalid JSON or lacks a top-level object, the update keeps the live file, logs the reason, and continues.
+
+1. If only one side changed a key, the merge takes that change.
+2. If both sides changed a single value, the live value wins. The log shows the file and key path once.
+3. If both sides changed a list, the merge starts with the update list.
+   It removes entries that Nate removed from the previous list.
+   It appends entries that Nate added if the update does not already contain them.
+
+The merge compares whole list entries.
+If Nate and the update change the same hook group, the result contains both groups.
 
 ## Runtime configuration and constraints
 

@@ -355,9 +355,15 @@ progress_history.py aggregate [--percent <N>]
 `review-trial` reports code and UX counts and review times for one phase instance.
 [Review regime records](review-regime-trial.md) define its sources, output, and checkpoint parser.
 
+`finish-phase --status stopped`, `finish-run --status stopped`, and `drop-phase` release stopped phase claims with `--keep-work`.
+Berth keeps the work on its branch. For ticket drops, the ledger handles the release after the recorder saves the drop.
+If Berth refuses the release, the recorder keeps the claim and prints the claim ID and reason on one stderr line.
+
+A completed phase keeps its active or pending claim. The recorder prints the claim ID and reason on one stderr line.
+
 `drop-phase` closes an open phase as stopped and records `phase_dropped` with the newest finished instance ID and reason.
 It refuses an unknown phase, a completed newest instance, or an empty reason.
-A repeat with the same reason changes nothing; a different reason adds a new event.
+A repeat with the same reason retries any outstanding release without a new event. A different reason adds a new event.
 The board shows no row for the dropped attempt.
 
 The recorder stores all open phases in `open_phases`.

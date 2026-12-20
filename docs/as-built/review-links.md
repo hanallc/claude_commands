@@ -1016,7 +1016,7 @@ Review opens old Bug filter links with All types selected.
 Only a Question filed through the dialog appears as a Response after an answer.
 The Response uses the Question's existing key, owner, exchanges and log.
 The Question stays in its native store during the complete exchange.
-Proposals show `<owner>/P<n>` and efficiencies show `<owner>/E<n>`, where the owner is the production's showrunner.
+Proposal and efficiency queues show titles. Reply commands keep the record IDs.
 Proposal filing stores the proposer's staff ID.
 Review resolves a legacy proposer name to a staff ID when exactly one live staff row has that name.
 Review keeps the stored reference when there is no match or more than one match.
@@ -1242,7 +1242,7 @@ Send confirms message delivery before it reports success.
 Screenshot capture can continue after the response.
 A retry with the same request ID resumes publication and delivery of the saved item.
 If the content matches, the retry returns the saved item.
-If the content changed or the screenshot cannot be verified, the dialog shows the saved item ID and keeps the edits.
+If the content changed or the screenshot cannot be verified, the dialog shows the List number or title and keeps the edits.
 The next Send uses a new request ID.
 When Back restores an open dialog, the dialog takes a new screenshot if the box is checked.
 Changing the type keeps the same capture.
@@ -1314,6 +1314,8 @@ In a short window, the body scrolls as one area.
 The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
+The producer and assignee notices show the List number or the title.
+The reply command keeps the native key so the answer reaches the correct record.
 The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
 This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
@@ -2219,7 +2221,7 @@ Each Review draft ID can file one Review item and one linked List row.
 An exact retry returns the saved item ID.
 The dialog closes after the retry unless it shows an attachment warning or the result requires acknowledgment.
 The reply includes the List number if the row exists.
-If a retry changes the saved draft, the window shows the saved item ID and preserves the new text.
+If a retry changes the saved draft, the window shows the List number or title and keeps the new text.
 A retry can use a new screenshot if the first screenshot expires before filing.
 After filing, an exact retry uses the saved screenshot identity and digest even if the preview expires.
 After Send, the List refreshes with the current filters.
@@ -2254,7 +2256,7 @@ Numeric reservations use the saved route or verified List evidence to identify t
 Only a complete absence check permits the Review-only fallback.
 A retired producer leaves a question filing pending when it still requires a List row.
 The server logs the reason it skipped the List row.
-The window keeps the dialog open and names the saved Review item if it could not file a List row.
+If the server cannot file a List row, the dialog stays open and shows the title.
 The command reports the same result.
 The command saves its draft ID, recipient ID, and assignee ID before the POST.
 The server replies before it prepares notices for List reports, proposals, and command filings.
@@ -4497,7 +4499,9 @@ A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
 Each report keeps its original evidence key in storage.
-`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+`change_review.py backfill-items` reports the list owner, change title, verdict and proposed List item from both tables.
+The report writes no files.
+The `--dry-run` table keeps the row keys for `--plan`.
 `backfill-items --write` saves each row's List item in its Item cell, in one list write per list.
 A matched row, or a row that `--matches` names, gets its item. An unmatched row with a closed verdict gets `before the List`.
 An unmatched open row gets a new open item. `--owner` sets the owner of a list with no routed owner.
@@ -4659,7 +4663,7 @@ Malformed proposals, incompatible states, and SSH failures raise `FeatureLogErro
 The server makes no separate proposal lookup.
 A Hana list uses a bare review ID, such as `C27`.
 Other feature-log review IDs retain their filename's showrunner name, such as `natedev/C27`.
-These stored IDs stay valid when the displayed ID names another responsible showrunner.
+These stored IDs stay valid when the `--row` argument names another responsible showrunner.
 A landing answer calls `land_review`, which lands the proposal with the verb that the proposal records (`add` or `supersede`).
 A returning answer calls `drop_review` with the saved verdict.
 An operation failure keeps the row open and sends the showrunner the row ID and the `FeatureLogError.diagnostic` text.

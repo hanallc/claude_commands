@@ -10,12 +10,12 @@ from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-class VerifyStepRoutesTests(VerifyStepRoutesFixture):
+class VerifyStepRoutesTests(StepSequenceFixture):
     def test_lint_formats_locally_and_judges_on_mac_without_fix_passes(self) -> None:
         result = self.run_verify("lint", "sample")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

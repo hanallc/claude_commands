@@ -284,20 +284,20 @@ Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/messa
 
 Send prints an outcome header and logs the full text in `$XDG_STATE_HOME/message/log.jsonl` (default directory `~/.local/state/message`).
 After Review creates `message/review-asks.jsonl`, Send also logs Review Asks there under the same lock (see [review-links.md](review-links.md)).
-Exclude every row with `kept_event` when you count send outcomes. Separate send attempts still count separately.
+Exclude rows with `kept_event` or the outcome `measured` when you count send outcomes. Count each send attempt separately.
+Send logs `Release inbox wait` and `Release worker past lifetime` as `measured`. These rows record timing and contain no message.
 
 | Line | Exit | Meaning |
 |---|---|---|
 | `SENT: <how>` | 0 | delivered; the outbox path reports `postmaster; verbatim` or `postmaster; NOT VERBATIM`, then `session:<id>` |
 | `SKIPPED: <why>` | 0 | key acknowledged, or inside its repeat window |
-| `KEPT: <why>` | 0 | Send saved the message for later delivery |
+| `KEPT: <why>` | 0 | Send saved the message for a batch, a pause continuation, a retry or a reader notice. This does not confirm delivery to the original recipient. |
 | `PENDING: <why>` | 5 | A previous send still needs confirmation |
 | `RETRY: <why>` | 6 | Another send holds the key |
 | `QUEUED: <why>` | 1 | a Claude recipient or staff member without a live transport; kept under its native session id |
 | `REFUSED: <why>` | 2 | `pushover.py` refused before sending; nothing kept |
 | `HELD: <why>` | 4 | a user push not sent: it failed review (revise and resend), or another sender's claim on a legacy hold is live |
 | `REPLACED: <why>` | 0 | a newer version replaced this user push; nothing was sent |
-| `KEPT: <why>` | 0 | The sender saved the message for recovery. |
 | `FAILED: <why>` | 3 | The sender could neither deliver nor keep the message. |
 
 The `--to user` outcomes in full, including `SENT: … rewritten:` and `sent despite failed review:`, are in `docs/as-built/message-clarity.md`.

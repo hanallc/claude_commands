@@ -85,7 +85,7 @@ Filing a question alone never sends a push.
 ### Outcomes and recovery
 
 - `SENT: <how>` (exit 0) means delivered; `SKIPPED: <why>` (exit 0) means acknowledged or inside the repeat window. `QUEUED: <why>` (exit 1) keeps a Claude message for later delivery; it has not arrived.
-- `KEPT: <why>` (exit 0) confirms storage for a producer batch or a pause continuation.
+- `KEPT: <why>` (exit 0) confirms storage. Send saved the message for a batch, a pause continuation, a retry or a reader notice. This does not confirm delivery to the original recipient.
 - `SENT: to the user, rewritten:` (exit 0) shows exactly what the user received on the following lines.
 - `HELD: not sent, failed review: <rules>` (exit 4): revise and resend. No other phone path is allowed; this push never goes out on expiry. Emergency blocked pushes and registered script pushes are sent despite review failure, named in `SENT` and the review log.
 - `REPLACED: <why>` (exit 0): a newer version replaced this push, and that version carries the message; nothing was sent. Use no other phone path.

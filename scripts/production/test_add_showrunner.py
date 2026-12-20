@@ -45,7 +45,7 @@ from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI, fixture
 from scripts.production import staff
 from scripts.production import completion_receipt
 from scripts.production.fake_unit_host import process as write_process
-from scripts.lib import models_registry, operation_deadline, script_prompts
+from scripts.lib import conf, models_registry, operation_deadline, script_prompts
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
@@ -129,6 +129,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         _ = use_test_tree(staff.showrunner_owner("top"))
         cases: tuple[tuple[str, herdr.PromptNotSubmitted | None, list[bool]], ...] = (
             ("ready", None, [True]),
+            ("closed", None, [True]),
             ("untyped", herdr.PromptNotSubmitted("fixture pane never became ready", state="not_sent"), [True, True]),
             ("typed", herdr.PromptNotSubmitted("fixture prompt typed without a receipt"), [True, False]),
             ("untrusted", None, [True]),
@@ -168,6 +169,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         arguments: list[str] = []
         environment: dict[str, str] = {}
         observed_attempts: list[bool] = []
+        first_turn = conf.read("direct").text("worker_first_turn_text")
+        ready = False
         native_process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(native), "fixture-start", environment)
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
@@ -182,13 +185,21 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertEqual(cast(object, tomllib.loads(agent_arguments[3])),
                              {"projects": {folder: {"trust_level": "trusted"}}})
             environment.update(accounts.configured_launch_environment(configured), HERDR_SESSION=host, HERDR_PANE_ID=pane)
-            arguments.extend(("codex", *configured.arguments()))
+            self.assertEqual(agent_arguments[-2:], ["--", first_turn])
+            arguments.extend(member_launch.codex_command(agent_arguments, settings=configured).argv)
             return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
 
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
+            if not ready and case != "ready":
+                raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
             entry = pane_launch.launch(pane, native, str(doc.parent), environment, arguments, kind="codex")
             entry.update(pid=pid, proc_start=native_process.started)
             return entry
+
+        def finish_turn(_pane: str, _timeout: int) -> herdr.ObservedAgentState:
+            nonlocal ready
+            ready = True
+            return herdr.ObservedAgentState(herdr.AgentStatus.IDLE)
 
         def native_arguments(_pid: int) -> list[str]:
             return arguments
@@ -210,6 +221,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as start,
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr.Herdr, "wait_turn_end", side_effect=finish_turn) as turn,
+              patch.object(herdr.Herdr, "prompt_terminal") as prompt,
               patch.object(herdr.Herdr, "command_terminal", return_value="fixture-terminal"),
               patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
               patch.object(herdr.Herdr, "native_session", return_value=native),
@@ -227,7 +240,21 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertIn("missing codex test account", refused.stderr)
             start.assert_not_called()
             _ = groups.write_text('{"test":{"codex":"codex9"}}')
-            result = self.run_command(name)
+            if case == "closed":
+                claim = add_showrunner.pending_codex_claim(read_new_production(doc, name))
+                claim.parent.mkdir(parents=True, exist_ok=True)
+                write_text_atomic(claim, json.dumps({
+                    "caller": "top", "resume": "", "home": str(home / ".codex2"), "profile": "codex:gpt-test:medium",
+                    "herdr_session": "agents", "pane": "w1:p0", "terminal": "old-terminal",
+                }))
+                with patch.object(herdr.Herdr, "pane_row", return_value=pane_reader.NoPane("w1:p0")) as lookup:
+                    result = self.run_command(name)
+                lookup.assert_called_once_with("w1:p0")
+                self.assertFalse(claim.exists())
+            else:
+                result = self.run_command(name)
+            prompt.assert_not_called()
+            turn.assert_called_once()
             if first_outcome is not None:
                 self.assertEqual(result.returncode, add_showrunner.SESSION_NOT_READY, result.stderr)
                 self.assertIn(first_outcome.reason, result.stderr)

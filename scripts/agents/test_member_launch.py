@@ -28,6 +28,7 @@ from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
+from scripts.lib.source_scan_test_support import repository_scan, selected_nodes
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
 from scripts.whoami import note_file
@@ -468,7 +469,8 @@ def _python_launch_lines(tree: ast.Module, path: str) -> tuple[set[int], dict[in
     assignments: list[ast.Assign] = []
     commands: list[ast.List | ast.Tuple | ast.Call] = []
     contexts: list[ast.Compare | ast.Subscript | ast.Call] = []
-    for node in ast.walk(tree):
+    for node in selected_nodes(tree, {ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom,
+                                      ast.Assign, ast.List, ast.Tuple, ast.Call, ast.Compare, ast.Subscript}):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.append(node)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -542,6 +544,7 @@ def codex_launch_bypasses(path: str, source: str) -> list[str]:
 
 
 class CodexCommandTests(unittest.TestCase):
+    @repository_scan()
     def test_one_module_builds_codex_start_arguments(self) -> None:
         """Check tracked production Python and sh, Bash, and Zsh scripts.
 
@@ -844,7 +847,7 @@ class ShellCodexLaunchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = target.write_bytes((source / relative).read_bytes())
         _ = (self.scripts / "agents/models_config.sh").write_text("""
-models_launch_configuration() { return 0; }
+_agents_resolve_task_from_table() { agents_resolve "$2"; }
 models_agent_environment() { return 0; }
 agents_resolve() { AGENT_FAMILY=codex; AGENT_MODEL=fixture; }
 agents_workers_home() { printf '%s\\n' "$HOME/workers"; }

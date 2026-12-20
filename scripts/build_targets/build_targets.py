@@ -29,8 +29,6 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
 
-from scripts.mac_test import command_capture
-from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -909,7 +907,7 @@ def command_recover_probe(args: CliArguments) -> int:
 
     from scripts.build_targets import target_config
     from scripts.copies import copies
-    from scripts.mac_test import eligibility, mac_test, offload
+    from scripts.mac_test import command_capture, eligibility, mac_test, offload
 
     with os.fdopen(args.recovery_fd):
         target = target_config.configured_ssh_target(args.target)
@@ -1302,7 +1300,7 @@ def _still_owns_cleanup_claim(path: Path, record: claim_state.RemoteJobClaim) ->
 def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: SubmittingSession) -> None:
     """Recover retained cleanup ownership without granting permission to execute."""
 
-    from scripts.copies import copies
+    from scripts.copies import copies, remote_copy_records
     from scripts.lib import conf, process_start as process_identity
     from scripts.mac_test import eligibility, mac_test, offload
 

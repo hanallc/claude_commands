@@ -1098,7 +1098,7 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     address = f"session:{target.current_session}"
                     result = subprocess.run(
                         session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script), urgent=False),
-                        capture_output=True, text=True, check=False,
+                        capture_output=True, text=True, check=False, env=session_send.notice_environment(),
                     )
                     if result.returncode:
                         raise ValueError(failure_detail(result))

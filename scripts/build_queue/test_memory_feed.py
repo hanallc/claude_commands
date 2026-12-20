@@ -75,13 +75,14 @@ from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.mac_test.claim_state import RepositoryScope
+from scripts.build_queue.test_memory_feed_render import page_proof_fixture
 from scripts.build_queue.memory_feed_test_support import (
     AWS_COST_TIME, FIXTURE_GUEST_START_LIMIT, FIXTURE_MACHINE, FeedStopped, GatePlacementStep,
     GatePlacementWaiter, MemoryFeedFixture, UNIT_LABELS_FOR, MergeFeedRows as _MergeFeedRows, captured_reading as captured_reading,
     fixture_published_view as fixture_published_view, gate_candidates, icons_as_names as icons_as_names,
-    leftover_step, node_executable as node_executable, page_proof_fixture, queued_reading as queued_reading,
+    leftover_step, node_executable as node_executable, queued_reading as queued_reading,
     report_fixture, reservation_reading as reservation_reading, setUpModule as setUpModule,
-    shared_chrome_debugger as shared_chrome_debugger, with_queue_priority, with_wait_reason,
+    with_queue_priority, with_wait_reason,
     write_outside_queue_fixture, write_user_slices,
 )
 
@@ -3871,7 +3872,7 @@ document.getElementById("result").textContent =
         # The holder outlives SIGTERM, so a group SIGTERM shows whether Chrome is in its group.
         holder_source = textwrap.dedent("""
             import signal, sys, unittest
-            from scripts.build_queue.test_memory_feed import shared_chrome_debugger
+            from scripts.build_queue.test_memory_feed_render import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
             address = shared_chrome_debugger(Holder)

@@ -4433,7 +4433,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
 
     def test_rate_excludes_the_restart_cost_of_a_role_move(self) -> None:
-        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\nrate.restart_report_delay_minutes=5\n")
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\nrate.restart_usage_report_delay_minutes=5\n")
         start = AT - timedelta(minutes=38)
         move_id = "a" * 32
         path = accounts.roles_history_file()
@@ -4455,7 +4455,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             markup = accounts_page.board(reading, role_arrivals=arrivals)
         self.assertIn(">2.1%</td>", markup.split('data-account-row="claude4"', 1)[1].split("</tr>", 1)[0])
 
-        _ = write_config_fixture(conf.path("accounts"), "rate.restart_report_delay_minutes=12\n")
+        _ = write_config_fixture(conf.path("accounts"), "rate.restart_usage_report_delay_minutes=12\n")
         arrivals = accounts.read_role_arrivals((move,), AT, account_config=conf.read("accounts"))
         self.assertEqual(arrivals[0].restart_until, start + duration + timedelta(minutes=12))
 

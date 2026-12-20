@@ -794,6 +794,10 @@ curl() {
                                     'overlap timing 503', 'saved guest', 'old summary',
                                     'image tools', 'image bwrap unavailable', 'image overlap'))
 
+    def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
+        self.production_boot_stubs(('', 'final log upload'), compressed=True)
+        self.production_boot_stubs(('',), candidate_change='old transfer', compressed=True)
+
     def test_transfer_failures_remove_signed_urls_from_boot_and_result(self) -> None:
         self.production_boot_stubs(('source download', 'timings download', 'final log upload',
                                     'paired request download'))
@@ -869,7 +873,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '') -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '',
+                              compressed: bool = False) -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -1084,7 +1089,12 @@ if name == 'curl':
             body = pathlib.Path(source).read_text()
         else:
             source = args[args.index('--data-binary') + 1]
-            body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
+            if destination.endswith('/result.json') and os.environ['EXPECT_GZIP'] == '1':
+                import gzip
+                assert source == '@-'
+                body = gzip.decompress(sys.stdin.buffer.read()).decode()
+            else:
+                body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
         if destination.endswith('/boot-error.json') and os.environ['FAIL_STAGE'] == 'source rejection upload':
             box = root / 'box'
             assert json.loads(body)['error'] in (box / 'gate.log').read_text()
@@ -1213,6 +1223,8 @@ esac
                          'log': 'https://fixture.invalid/artifacts/attempt/gate.log',
                          'result': 'https://fixture.invalid/artifacts/attempt/result.json',
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
+                if compressed:
+                    links['transfer_version'] = '2'
                 if failure == 'paired request download':
                     links['paired'] = 'true'
                 if failure == 'transient result upload' or deadline_stop == 'request lifetime':
@@ -1297,6 +1309,7 @@ esac
                             link.symlink_to(tool)
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
+                    'EXPECT_GZIP': '1' if compressed else '0',
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
                     'PATH': os.pathsep.join([str(tools), *inherited_path, *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
@@ -1673,6 +1686,18 @@ esac
         self.assertEqual(waited.stdout, '41.27\n')
         self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
         loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('processes=%s cpu_mhz=%s io_some_avg10=%s', loop)
+        self.assertEqual(loop.count('/proc/cpuinfo'), 1)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.CPU_MHZ_AWK)} /proc/cpuinfo 2>/dev/null || echo unavailable)"', loop)
+        for cpuinfo, expected in (
+            ('cpu MHz\t\t: 2800.500\ncpu MHz : 2600.250\n', 'min=2600.250 median=2700.375'),
+            ('cpu MHz : 3100\ncpu MHz : 2500\ncpu MHz : 2700\n', 'min=2500.000 median=2700.000'),
+            ('processor : 0\ncpu MHz : unknown\n', 'unavailable'),
+            ('cpu MHz : 2700 invalid\n', 'unavailable'),
+        ):
+            with self.subTest(cpuinfo=cpuinfo):
+                clock = subprocess.run(['awk', gate_box.CPU_MHZ_AWK], input=cpuinfo, capture_output=True, text=True, check=True)
+                self.assertEqual(clock.stdout.strip(), expected)
         self.assertIn('io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)"', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)

@@ -1277,9 +1277,9 @@ def recorded_passes(run: Path) -> list[dict[str, object]]:
 
 def submission_result(result: int) -> int:
     """Publish the named native submission outcome at the command boundary."""
-    from scripts.production import worker as staff_worker
+    from scripts.production.worker_codes import DispatchSubmission
 
-    if result is staff_worker.DispatchSubmission.SUBMITTED:
+    if result is DispatchSubmission.SUBMITTED:
         print("submitted")
     return result
 
@@ -1380,10 +1380,8 @@ def execute_retry_assignment(args: Arguments, env: dict[str, str], instance: uui
 
 
 def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
-    from scripts.direct import pass_record, phase_reservation, progress_history
-    from scripts.herdr import worker_panes
-    from scripts.production import worker
-    from scripts.worktree.worktree_records import resolve_saved_path
+    from scripts.direct import pass_record, progress_history
+    from scripts.production.worker_codes import DispatchSubmission, ExitCode
 
     run = Path(args.session_dir).expanduser().resolve()
     restored = progress_history.restored_assignment(run, args.resume_pass, args.dispatch_id)
@@ -1391,7 +1389,7 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
         refuse(restored.reason)
     if isinstance(restored, progress_history.UncertainDispatch):
         print(f"assign.sh: {restored.reason}", file=sys.stderr)
-        return worker.ExitCode.UNCERTAIN
+        return ExitCode.UNCERTAIN
     record = restored.record
     role = "impl" if args.role == "implement" else args.role
     phase = object_map(record.get("phase"))
@@ -1399,7 +1397,7 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
     if record.get("kind") != role or (args.phase and args.phase != phase_id):
         refuse("The requested role or phase differs from the restored assignment")
     if restored.delivery_state is pass_record.AssignmentDeliveryState.ACCEPTED:
-        return worker.DispatchSubmission.SUBMITTED
+        return DispatchSubmission.SUBMITTED
     delivery = pass_record.dispatch_delivery(record)
     launcher = pass_record.string_list(record.get("launcher_command"))
     command = [PYTHON, str(SCRIPTS / "../production/worker.py"), "assign", role, str(restored.prompt),
@@ -1419,9 +1417,14 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
     if saved.model or saved.effort:
         _, model, effort, _ = resolve_model(saved, role, env)
         command += ["--model", model, "--effort", effort]
+    from scripts.herdr import worker_panes
+
     worker_env = dict(env)
     _ = worker_env.pop(worker_panes.CLAIMED_WORKING_DIR_ENV, None)
     if role != "review" and phase_id != pass_record.AS_BUILT_PHASE:
+        from scripts.direct import phase_reservation
+        from scripts.worktree.worktree_records import resolve_saved_path
+
         directory = phase_reservation.phase_directory(run, phase_id)
         requested = resolve_saved_path(Path(saved.cwd or args.cwd).expanduser().absolute()).resolve()
         claimed = phase_reservation.claimed_launch_directory(directory, requested)
@@ -1432,16 +1435,16 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
 def main() -> int:
     require_live_director()
     args = parse_arguments()
-    # Help and argument errors exit before these imports.
-    from scripts.herdr import worker_panes
-    from scripts.whoami import quota_state
-
     if args.role in ("designer", "reviewer"):
         return execute_document_job(args, args.role)
     if args.resume_pass:
         return submission_result(execute_restored_assignment(args, dict(os.environ)))
+    from scripts.whoami import quota_state
+
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
+    from scripts.herdr import worker_panes
+
     env = dict(os.environ)
     if held := worker_panes.start_hold(lambda: assignment_launch_kind(args, env)):
         refuse(held.refusal())

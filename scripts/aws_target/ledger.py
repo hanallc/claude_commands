@@ -7651,6 +7651,10 @@ class _GateStartInputs:
     def pricing(self) -> tuple[tuple[Path, _SpendingFileVersion | _SpendingFileMissing], ...]:
         return tuple(row for row in self.publication[1:] if self.launch_pricing is None or row[0] != self.launch_path)
 
+    def without_ledger(self) -> _GateStartInputs:
+        """Drop the ledger file version, the first publication row, for a key that reads the ledger content."""
+        return replace(self, ledger=_SpendingFileMissing(), publication=self.publication[1:])
+
     def with_launch_pricing(self, launches: _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing,
                             bookings: Sequence[GateReservation], readings: Sequence[ChargeRead],
                             now: int) -> _GateStartInputs:
@@ -8885,6 +8889,37 @@ class GateSpendingSnapshot:
 
 
 @dataclass(frozen=True)
+class _AvailabilityKey:
+    """The inputs of saved availability totals: the ledger content without heartbeats, the other files and the history."""
+
+    ledger: str
+    inputs: _GateStartInputs
+    history: _GateHistoryVersion
+
+
+@dataclass(frozen=True)
+class _SpendingCheckKey:
+    """The inputs of saved spending check totals: the availability inputs and the bookings that the check adds."""
+
+    inputs: _AvailabilityKey
+    added: tuple[GateReservation, ...]
+
+
+def _heartbeat_free_digest(document: Mapping[str, object]) -> str:
+    """Digest the ledger without the record revision and each gate's instance_last_seen_at (L2074).
+
+    An open gate's heartbeat rewrites only these fields every few seconds, and no price or limit input reads them.
+    """
+    kept: dict[str, object] = {key: value for key, value in document.items() if key != 'revision'}
+    rows = document.get('gate_reservations')
+    if isinstance(rows, list):
+        kept['gate_reservations'] = [
+            {key: value for key, value in cast(Mapping[str, object], row).items() if key != 'instance_last_seen_at'}
+            if isinstance(row, dict) else row for row in cast(list[object], rows)]
+    return sha256(json.dumps(kept, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
 class _AvailabilityTotals:
     request: GateReservation
     until: int
@@ -8967,7 +9002,9 @@ class GateSpendingReader:
         self._ledger_rows: _LedgerRows = _LedgerRows()
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
-        self._availability_totals: tuple[_GateStartInputs, _GateHistoryVersion, _AvailabilityTotals] | None = None
+        self._availability_totals: tuple[_AvailabilityKey, _AvailabilityTotals] | None = None
+        self._spending_totals: tuple[_SpendingCheckKey, _AvailabilityTotals] | None = None
+        self._ledger_content: tuple[_SpendingFileVersion, str] | None = None
 
     @contextmanager
     def locked_snapshot(self) -> Generator[GateSpendingSnapshot]:
@@ -9222,9 +9259,38 @@ class GateSpendingReader:
                 tuple(row for saved in files.values() for row in saved.value.history))
 
     def gate_booking_refusal(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
-                             now: int | None = None, ledger_locked: bool = False) -> str:
+                             now: int | None = None, ledger_locked: bool = False,
+                             added: tuple[GateReservation, ...] | None = None) -> str:
+        """Price the request; a locked check that names the bookings it added keeps its totals over a heartbeat (L2074)."""
+        if added is not None and now is None and ledger_locked and snapshot.start_record is not None:
+            return self._kept_spending_refusal(snapshot, settings_path, request, added)
         return self._project_booking(snapshot, settings_path, request, save=False, checked_at=now,
                                      ledger_locked=ledger_locked).reason
+
+    def _kept_spending_refusal(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation,
+                               added: tuple[GateReservation, ...]) -> str:
+        inputs = self._book.gate_start_inputs(settings_path)
+        history_version = _GateHistoryVersion.read(self._book.directory / GATE_BOOKING_HISTORY_NAME)
+        if history_version is None or inputs.ledger != snapshot.version:
+            self._spending_totals = None
+            return self._project_booking(snapshot, settings_path, request, save=False, ledger_locked=True).reason
+        key = _SpendingCheckKey(
+            _AvailabilityKey(self._ledger_content_digest(inputs.ledger), inputs.without_ledger(), history_version), added)
+        saved = self._spending_totals
+        if (saved is not None and saved[0] == key and saved[1].matches(request)
+                and saved[1].price_settings == saved[1].price_settings.current()):
+            return saved[1].reason()
+        self._spending_totals = None
+        projection = self._project_booking(snapshot, settings_path, request, save=False, availability_inputs=inputs)
+        # The preview path skips the input checks of a full check, so a writer without the locks gives no answer.
+        if inputs != self._book.gate_start_inputs(settings_path) or history_version != _GateHistoryVersion.read(
+                self._book.directory / GATE_BOOKING_HISTORY_NAME):
+            raise SpendingInputsChanged('Cost files changed during the spending check')
+        totals = projection.availability_totals
+        if (totals is not None and totals.price_settings == totals.price_settings.current()
+                and isinstance(history_version.wal, _SpendingFileMissing)):
+            self._spending_totals = key, totals
+        return projection.reason
 
     def availability_booking_refusal(self, settings_path: Path, request: GateReservation) -> str:
         """Price the preview before taking the spending locks to validate it."""
@@ -9236,11 +9302,12 @@ class GateSpendingReader:
             history_version = _GateHistoryVersion.read(history)
             if history_version is None:
                 raise SpendingInputsChanged('Cost files changed during the spending check')
+        key = _AvailabilityKey(self._ledger_content_digest(inputs.ledger), inputs.without_ledger(), history_version)
         saved = self._availability_totals
         snapshot = None
-        if (saved is not None and saved[:2] == (inputs, history_version) and saved[2].matches(request)
-                and saved[2].price_settings == saved[2].price_settings.current()):
-            projection = _GateBookingProjection(saved[2].reason(), availability_totals=saved[2])
+        if (saved is not None and saved[0] == key and saved[1].matches(request)
+                and saved[1].price_settings == saved[1].price_settings.current()):
+            projection = _GateBookingProjection(saved[1].reason(), availability_totals=saved[1])
         else:
             self._availability_totals = None
             snapshot = self.read_snapshot()
@@ -9261,8 +9328,22 @@ class GateSpendingReader:
                 self._availability_totals = None
                 raise SpendingInputsChanged('Cost files changed during the spending check')
             if isinstance(history_version.wal, _SpendingFileMissing):
-                self._availability_totals = inputs, history_version, totals
+                self._availability_totals = key, totals
         return projection.reason
+
+    def _ledger_content_digest(self, version: _SpendingFileVersion | _SpendingFileMissing) -> str:
+        """Digest the ledger of this version without its heartbeat fields; read the file only when the version changes."""
+        if isinstance(version, _SpendingFileMissing):
+            return 'missing'
+        saved = self._ledger_content
+        if saved is not None and saved[0] == version:
+            return saved[1]
+        with self._book.path.open('rb') as stream:
+            if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version:
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            digest = _heartbeat_free_digest(mapping(cast(object, json.loads(stream.read()))))
+        self._ledger_content = version, digest
+        return digest
 
     def recheck_start_record(self, snapshot: GateSpendingSnapshot, settings_path: Path,
                              booking: GateReservation, now: int) -> _GateBookingProjection:

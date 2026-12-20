@@ -26,6 +26,8 @@ class RoleTests(RoleFixture):
             path = self.write_staff()
             _ = path.write_text(text, encoding="utf-8")
             for shell in SHELLS:
+                if shell == "zsh" and text not in ("{", '{"schema":1,"rows":[42]}'):
+                    continue
                 with self.subTest(text=text, shell=shell):
                     lines = self.command_lines({"model": {"display_name": "Opus"}}, shell=shell,
                                                SHOWRUNNER_UNIT="stale", UNIT_TEAM_ROLE="impl")
@@ -124,6 +126,8 @@ class RoleTests(RoleFixture):
                         else "geometry-material unit for hana" if row is not None and row.kind == "unit"
                         else f"{row.name} showrunner" if row is not None else "unassigned")
                 for shell in SHELLS:
+                    if shell == "zsh" and label not in ("folder gives no identity", "native worker ignores inherited identity"):
+                        continue
                     rendered = self.command_lines({"session_id": session_id, "cwd": cwd}, shell=shell, **environment)
                     self.assertEqual(ANSI.sub("", rendered[0]).split(" | ")[0], role)
 

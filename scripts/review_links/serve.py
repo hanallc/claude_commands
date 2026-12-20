@@ -56,7 +56,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart, pause_actions, refusal_answer_index, settings_zone
+from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -3842,8 +3842,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
-        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
-            self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
+        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
+            self.list_counts(include_counts=query != list_page.LINKS_QUERY, include_linked_reviews=query != list_page.COUNTS_QUERY)
             return
         if query == list_page.CLOSED_ROWS_QUERY:
             self.list_closed_rows()
@@ -3915,8 +3915,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.html_response(200, owned_document(report, "studio")
                                            if view is review_page.StudioReportView.PAGE else report)
                     return
-                page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
-                        else server.studio_document(query))
+                if server.mode is not ServerMode.LIVE:
+                    page = server.studio_document(query)
+                elif fields.keys() <= {"item", "reveal"} and len(fields.get("item", ())) == 1:
+                    # The browser opens a visible item. Hidden rows and deferred imports need their own render.
+                    page = server.studio_cache.read(studio_cache.START_QUERY)
+                    if not page.shows_item(fields["item"][0]):
+                        page = server.studio_cache.read(query)
+                else:
+                    page = server.studio_cache.read(query)
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
@@ -3942,6 +3949,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
         if seen:
             headers[list_page.DELIVERED_SEEN_HEADER] = seen
+        if (requested := self.headers.get("X-Studio-Rows")) is not None:
+            if not requested.strip() or requested.count(",") >= record_table.MAX_WINDOW_ROWS:
+                self.send_error(400)
+                return
+            if self.headers.get("If-Match") != page.etag or not isinstance(page.screen, studio_cache.StudioScreen):
+                self.send_error(412)
+                return
+            spans = page.screen.deferred
+            try:
+                indices = [int(value) for value in requested.split(",")]
+                if len(set(indices)) != len(indices) or min(indices) < 0 or max(indices) >= len(spans):
+                    raise ValueError
+            except ValueError:
+                self.send_error(400)
+                return
+            rows = b"".join(page.body[start:end] for start, end in (spans[i] for i in indices))
+            self.send_encoded_response(200, rows, "text/html; charset=utf-8", headers, b"")
+            return
         if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
             self.send_response(304)
             self.send_header("Cache-Control", "no-store")
@@ -3951,13 +3976,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
         if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
-                and isinstance(page.previous, studio_cache.PreviousStudioRender)
-                and self.headers.get("If-None-Match") == page.previous.etag
-                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page),
+                and (base := self.headers.get("If-None-Match"))
+                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page, base),
                                studio_cache.StudioDelta)):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
-        content = self.studio_picture_deletes(page.body)
+        body = page.body
+        if self.is_page_load() and isinstance(page.screen, studio_cache.StudioScreen):
+            body = page.screen.document(body)
+        content = self.studio_picture_deletes(body)
         # A page refresh reads the keys from the header, so only a navigation compresses the page again.
         if self.is_page_load():
             content = self.with_delivered_seen(content, seen)
@@ -5161,7 +5188,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.accounts_cache = AccountsPageCache()
             self.json_response(200, {"state": "saved"})
 
-    def list_counts(self, *, include_linked_reviews: bool) -> None:
+    def list_counts(self, *, include_counts: bool, include_linked_reviews: bool) -> None:
         """Serve the counts and any pending links after the List rows."""
         server = cast(ReviewLinksServer, self.server)
         live = server.mode is ServerMode.LIVE
@@ -5172,7 +5199,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         with server.staff_read_scope():
             try:
                 members = staff.snapshot()
-                content = list_page.counts_strip() if live else ""
+                content = list_page.counts_strip() if live and include_counts else ""
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
                 self.send_detail(self.path, b"", started, status=503)
@@ -6713,7 +6740,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Render the Studio page with its owner control."""
         live = self.mode is ServerMode.LIVE
         reviews = self.list_review_records()
-        content = list_page.render(self.root, include_counts=live, defer_counts=True,
+        content = list_page.render(self.root, include_counts=live, defer_links=True,
                                    status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    rows_from=list_page.StudioRows.PUBLISHED,
                                    source_stamps=studio_cache.source_stamps(),

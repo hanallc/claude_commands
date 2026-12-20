@@ -237,6 +237,26 @@ class WaitingRowsTests(unittest.TestCase):
         with waiting_rows.locked_journal(journal) as pending:
             self.assertEqual(pending.accepted["accounts"], {"move.next_percent": waiting_rows.AcceptedOrder(82)})
 
+    def test_restart_delay_rename_keeps_the_pending_value_and_host_order(self) -> None:
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        old = "rate.restart_report_delay_minutes"
+        current = "rate.restart_usage_report_delay_minutes"
+        _ = journal.write_text(json.dumps({
+            "last_order": 83,
+            "register": {"accounts": {old + ".mac": {"order": 82}, old: {"order": 83, "value": "12"}}},
+            "changes": [{"stem": "accounts", "key": old, "value": "12",
+                         "message": "Set the restart delay", "save_order": 83}],
+        }))
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.accepted["accounts"], {
+                current + ".mac": waiting_rows.AcceptedOrder(82),
+                current: waiting_rows.AcceptedSave(83, "12"),
+            })
+            self.assertEqual(pending.changes, [waiting_rows.WaitingChange(
+                "accounts", current, "12", "Set the restart delay", save_order=83)])
+        self.assertNotIn(old, journal.read_text())
+
     def test_journal_read_renames_the_aws_refresh_keys(self) -> None:
         journal = waiting_rows.journal_path()
         journal.parent.mkdir(parents=True, exist_ok=True)
@@ -667,10 +687,26 @@ class WaitingRowsTests(unittest.TestCase):
         tip = self.peer_change("settings.json", json.dumps(base, indent=2), json.dumps(target, indent=2))
         with redirect_stdout(io.StringIO()) as output:
             waiting_rows.move_to(self.checkout, tip, fast_forward=True)
-        self.assertNotIn("kept local settings edits:", output.getvalue())
+        self.assertNotIn("settings: kept", output.getvalue())
         expected = {"hooks": {"PreToolUse": [new, local]}, "tui": "fullscreen", "model": "local"}
         self.assertEqual(path.read_text(), json.dumps(expected, indent=2) + "\n")
         self.assertEqual(self.output("diff", "HEAD", "--", "settings.json"), "")
+
+    def test_a_move_keeps_invalid_live_settings_and_logs_a_notice(self) -> None:
+        path = self.checkout / "settings.json"
+        _ = path.write_text('{"enabled":false}\n')
+        self.run_git(self.checkout, "add", "settings.json")
+        self.run_git(self.checkout, "commit", "-qm", "add settings")
+        self.run_git(self.checkout, "push", "origin", "main")
+        self.run_git(self.peer, "pull", "--ff-only")
+        live = b'{"enabled":'
+        _ = path.write_bytes(live)
+        target = self.peer_change("settings.json", "false", "true")
+        with redirect_stdout(io.StringIO()) as output:
+            waiting_rows.move_to(self.checkout, target, fast_forward=True)
+        self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
+        self.assertEqual(path.read_bytes(), live)
+        self.assertIn("settings: kept settings.json because a version has invalid JSON", output.getvalue())
 
     def test_a_failed_ref_update_leaves_the_move_ready_to_retry(self) -> None:
         path = self.checkout / "config/example.conf"

@@ -415,6 +415,9 @@ The sender removes the identity file when the relay exits and retains the name.
 
 A native session or registered socket selects one conversation from the routing registry.
 A staff name or `staff:<id>` selects a staff member.
+For an ambiguous name, `send.py` exits with code 2. It sends and saves no message.
+For each matching staff row, it shows the path and `--to staff:<id>`.
+If the sender cannot read the staff file, it keeps the ordinary message for recovery.
 The sender uses the same owner check as the unit report.
 A reply goes first to the verified live relay.
 If the relay socket is unavailable, the sender checks the current staff session for the saved name.
@@ -834,7 +837,9 @@ Each receiver-rate flood also has one owner notice.
 The guard sends no phone push.
 Reading saved state drops old phone notices, regardless of their delivery status.
 Completed owner notices stay through the active episode.
-Exit 0 with `SENT:` proves delivery; durable `QUEUED:` or `KEPT:` owns its queued copy.
+Exit 0 with `SENT:` proves delivery. `QUEUED:` means the queue holds a copy.
+`KEPT:` means Send saved a copy for a batch, a pause, a retry or a reader notice.
+This does not confirm delivery to the original recipient.
 Abnormal termination, empty success and `SKIPPED:` remain unknown and retry until confirmed or the configured age limit.
 `notice_max_age_seconds` sets that limit to 86400 seconds after notice creation.
 Unfinished entries survive episode expiry and keep an inactive sender record alive.

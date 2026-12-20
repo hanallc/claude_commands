@@ -663,7 +663,6 @@ FIXTURE_CLAIM = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + '
 
 
 class MacLinuxRouteBase(unittest.TestCase):
-    bootstrap_cache: ClassVar[Path]
     dataclass_cache: ClassVar[Path]
     repository_template: ClassVar[Path]
     git_environment: ClassVar[dict[str, str]] = {
@@ -688,19 +687,7 @@ class MacLinuxRouteBase(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        cls.bootstrap_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-bytecode-'))).resolve()
         cls.dataclass_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-dataclass-'))).resolve()
-        _ = subprocess.run(
-            [sys.executable, '-I', '-X', f'pycache_prefix={cls.bootstrap_cache}', '-c',
-             'import sys\n'
-             + 'sys.path.insert(0, sys.argv[1])\n'
-             + 'from scripts.aws_target import gate_box, ledger\n'
-             + 'from scripts.lib.python_startup import sitecustomize\n'
-             + 'from scripts.build_targets import mac_linux\n'
-             + 'from scripts.copies import copies\n'
-             + 'from scripts.production import gate_modules, gate_routes\n'
-             + 'from scripts.test_times import gate_record\n',
-             str(CHECKOUT)], check=True, timeout=20)
         cls.repository_template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-repo-')))
         cls.prepare_repository_template()
 
@@ -722,7 +709,6 @@ class MacLinuxRouteBase(unittest.TestCase):
             for module in ('test_first.py', 'test_second.py'):
                 (repo / 'scripts/fixture' / module).touch()
             package_root = shlex.quote(str(CHECKOUT))
-            cache_option = shlex.quote(f'pycache_prefix={cls.bootstrap_cache}')
             python = shlex.quote(sys.executable)
             shim = """#!/usr/bin/env bash
 candidate="$PWD"
@@ -741,11 +727,11 @@ fi
                      + '    esac\n'
                      + 'fi\n')
             cls.executable(repo / 'scripts/lib/py', shim
-                            # Use the startup hook and a private dataclass code cache for the fixture guest.
+                            # Read the bytecode that the gate compiled. Keep the dataclass cache private.
                             + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
                             + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
                             + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(cls.dataclass_cache))}\n'
-                            + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
+                            + f'exec {python} -B "${{options[@]}}"'
                             + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$entry" "$@"\n')
             _ = shutil.copyfile(Path(mac_linux.__file__), repo / mac_linux.RUNNER_PATH)
 

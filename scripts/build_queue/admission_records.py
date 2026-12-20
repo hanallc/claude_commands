@@ -40,13 +40,15 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.production import hold_words, staff
-from scripts.production.staff import StaffId
+from scripts.agents.staff_record import StaffId
+from scripts.production import hold_words
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
 
 if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
+
+    from scripts.production import staff
 
 GIB = 1 << 30
 DIRECT_CARGO = LocalRequired("a direct cargo command runs where it starts")
@@ -942,6 +944,7 @@ def entry_covers(entry: PriorityEntry, unit: str, run: LiveBuildRun | NoLiveBuil
 
 def actor_asker(actor: str, members: QueueStaff) -> Asker:
     """Name the actor by its staff row, as a plain shell, or by its session id."""
+    from scripts.production import staff
     if actor == PLAIN_SHELL_ACTOR:
         return PlainShellAsker()
     if isinstance(members, staff.StaffSnapshot) and (member := members.by_member_reference(actor)):
@@ -1412,6 +1415,36 @@ def run_limit_text(wait: RunLimitWait) -> str:
         return f"the {wait.repository} lane on {wait.machine} is 0"
     held = f" ({', '.join(wait.holders)})" if wait.holders else ""
     return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}{held}"
+
+
+def wait_subject(snapshot: AdmissionWaitSnapshot) -> str:
+    """Name what a waiting step waits for. The first words of its wait line use it.
+
+    A lane, GPU slot, disk, folder, hold, start time or estimate wait names that wait. The memory queue order and a memory need say memory.
+    """
+    decision = snapshot.decision
+    cause = snapshot.head_reason.cause if isinstance(snapshot.head_reason, HeadAdmissionStatus) else snapshot.head_reason
+    if isinstance(decision.run_limit, RunLimitWait):
+        cause = decision.run_limit
+    elif isinstance(decision.gpu, GpuSlotWait):
+        cause = decision.gpu
+    if isinstance(cause, RunLimitWait):
+        if cause.limit == 0:
+            return f"the {cause.repository} lane on {cause.machine} (0)"
+        return f"a {cause.repository} lane on {cause.machine}"
+    if isinstance(cause, GpuSlotWait):
+        return "the GPU test slot"
+    if isinstance(cause, (BuildSpaceLow, BuildSpaceUnreadable)):
+        return "/build space"
+    if isinstance(cause, placement.CargoFolderWait):
+        return "the cargo folder"
+    if isinstance(cause, HomeHeld):
+        return "the natedev hold"
+    if isinstance(cause, StartSpacingWait):
+        return "the next start time"
+    if isinstance(cause, EstimateExpired):
+        return "a new estimate"
+    return "memory"
 
 
 def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
@@ -2466,6 +2499,7 @@ type QueueStaff = staff.StaffSnapshot | staff.StaffUnreadable | StaffLookupSkipp
 
 
 def queue_staff() -> QueueStaff:
+    from scripts.production import staff
     try:
         return staff.local_snapshot()
     except staff.StaffUnreadable as error:
@@ -2475,6 +2509,7 @@ def queue_staff() -> QueueStaff:
 def queue_caller(session_id: str, staff_id: str, exported_name: str, session_folder: str,
                  *, members: QueueStaff = NO_STAFF_LOOKUP, unit: str = "") -> QueueCaller:
     """Resolve the caller name and its unit for queue priority."""
+    from scripts.production import staff
     reference = session_id or staff_id
     staff_name = ""
     if isinstance(members, staff.StaffSnapshot) and reference and (member := members.by_member_reference(reference)):
@@ -2581,6 +2616,7 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
     Otherwise a desktop app scope or a login session scope with no agent above it gives TERMINAL_OWNER.
     Every other family, such as an agent family with no session, does not say who started it.
     """
+    from scripts.production import staff
     family: list[FamilyProcess] = []
     under_agent = False
     current = pid
@@ -2633,6 +2669,7 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
 def request_owner(worktree: str) -> QueueCaller | OwnerNotGiven:
     """Find who started a request, in this order: a session, a staff reference, a session name,
     a state-root script or a terminal, and last the recorded owner of the worktree."""
+    from scripts.production import staff
     session = staff.caller_identity()
     reference = os.environ.get("BUILDLOG_OWNER_STAFF_ID", "")
     exported = os.environ.get("CLAUDE_SESSION_NAME", "")
@@ -2681,6 +2718,7 @@ def checked_owner(owner: str) -> str:
 
 def precheck_copy_owner(owner: str) -> None:
     """Check current copy ownership without taking the staff slot."""
+    from scripts.production import staff
     try:
         staff.precheck_copy_owner(owner)
     except (staff.StaffRefused, staff.StaffUnreadable) as error:
@@ -2690,6 +2728,7 @@ def precheck_copy_owner(owner: str) -> None:
 @contextmanager
 def copy_owner_admission(owner: str) -> Generator[None]:
     """Check ownership and keep any acquired staff slot through publication."""
+    from scripts.production import staff
     try:
         with staff.copy_owner_admission(owner):
             yield
@@ -2700,6 +2739,7 @@ def copy_owner_admission(owner: str) -> Generator[None]:
 def recorded_owner(source: Path, *,
                    intent: copy_record.RemovalIntentAccess = copy_record.RemovalIntentAccess.RECOVER) -> str:
     """Use the standing checkout owner, copy owner or staff owner; empty when none is recorded."""
+    from scripts.production import staff
     for active in reversed(ACTIVE_GATES.get()):
         if active.tree == source.resolve():
             return active.owner
@@ -2764,6 +2804,7 @@ def default_owner(reference: str) -> Generator[None]:
     The name goes in CLAUDE_SESSION_NAME, and a staff unit also goes in BUILDLOG_UNIT when it is not set.
     The owner never goes in BUILDLOG_OWNER_STAFF_ID: a hold sends its restart notice to that staff member,
     and this owner did not start the run."""
+    from scripts.production import staff
     if not reference or owner_given(os.environ):
         yield
         return

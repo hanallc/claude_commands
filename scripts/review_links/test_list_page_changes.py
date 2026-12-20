@@ -833,7 +833,7 @@ class ListPageTests(ListPageFixture):
                         target = ['--row', 'C1', '--list', str(page.review_list)]
                         with redirect_stdout(output):
                             self.assertEqual(change_review.main(['show', *target]), 0)
-                        self.assertIn(f'Item: {item.id}', output.getvalue())
+                        self.assertEqual(output.getvalue().splitlines()[0], f'List {item.number} — Keep the List filters and scroll position')
                         output = io.StringIO()
                         with (redirect_stdout(output),
                               patch.object(change_review, 'production_doc', return_value=page.production)):

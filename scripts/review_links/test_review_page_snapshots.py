@@ -358,9 +358,13 @@ class ReviewPageTests(ReviewPageFixture):
         shared_state = self.fixture.temporary / 'shared-state'
         shared_state.mkdir()
         self.enterContext(patch.dict(os.environ, {'SHOWRUNNER_STATE_DIR': str(shared_state / 'showrunner')}))
+        # The first build writes its range index, so it makes the watched state folder after it stamps it.
+        # Without this first build, the worker always builds again, and the check below fails when the worker is first.
+        review_page.ReviewSnapshotCache(self.root, start_worker=False).close()
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02, start_worker=False)
         self.addCleanup(cache.close)
         previous = cache.get()
+        self.assertEqual(previous.source_watch.moved(), {})
         checked = threading.Event()
         built = threading.Event()
         title = 'A question filed after the snapshot?'
@@ -933,7 +937,7 @@ class ReviewPageTests(ReviewPageFixture):
  const error=()=>open()?.querySelector('[data-record-error]');
  const index=JSON.parse(content.querySelector('[data-review-index]').textContent);
  const firstLoad=FIRST_LOAD;
- let version=content.dataset.version,unavailable=firstLoad,recovered=false,bodyReads=0;
+ let version=content.dataset.version,unavailable=firstLoad,recovered=false,bodyReads=0,bodyTexts=0;
  window.fetch=(url,options)=>{
   const query=new URL(url,location.href).searchParams;
   if(options?.method==='POST') return Promise.resolve(Response.json({
@@ -943,7 +947,10 @@ class ReviewPageTests(ReviewPageFixture):
    if(!saved) bodyReads++;
    const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')].replace(studioDetailEnd,
     (recovered ? '<p>The saved question is now available.</p>' : '')+studioDetailEnd);
-   return Promise.resolve(new Response(body,{headers:{'X-Review-Version':version}}));
+   const answer=new Response(body,{headers:{'X-Review-Version':version}}),read=answer.text.bind(answer);
+   answer.text=()=>read().finally(()=>{if(!saved) bodyTexts++;});
+   // A late unavailable body keeps its read in flight past the refresh, as on a loaded machine.
+   return unavailable ? new Promise(resolve=>setTimeout(()=>resolve(answer),200)) : Promise.resolve(answer);
   }
   return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
  };
@@ -976,8 +983,8 @@ class ReviewPageTests(ReviewPageFixture):
    await until(()=>!form.dataset.sending && !error()?.hidden,'The confirmed save did not report the display error.');
    unavailable=true;version='unavailable';
    await refresh();
-   await until(()=>bodyReads>=2,'The refresh did not request the unavailable body.');
-   await nextFrame();
+   // A refresh joins a body read in flight, so wait until the page has read this body.
+   await until(()=>bodyTexts>=2,'The refresh did not read the unavailable body.');
    check(detail()?.querySelector('form')===form && !detail()?.querySelector('[data-review-card-unavailable]') &&
     error().textContent==='Saved; the item could not refresh.',
     'The HTTP 200 error body leaves the shown form and saved message in place.');

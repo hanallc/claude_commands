@@ -345,6 +345,12 @@ class HerdrReader:
         if deadline <= time.monotonic():
             raise HerdrLaunchRefused("deadline passed")
         context = f"herdr {' '.join(arguments[:2])}"
+        if "--pane" in arguments:
+            target = arguments.index("--pane") + 1
+            if target < len(arguments):
+                context += f" --pane {arguments[target]}"
+        elif len(arguments) > 2 and arguments[0] in ("pane", "agent") and not arguments[2].startswith("-"):
+            context += f" {arguments[2]}"
         try:
             result = run_program(self.argv(*arguments), timeout=min(PROGRAM_TIMEOUT_SECONDS, max(0.0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired as error:

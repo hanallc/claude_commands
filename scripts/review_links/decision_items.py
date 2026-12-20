@@ -238,9 +238,9 @@ def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) ->
             destination = file_item(decision, item, members)
         except (OSError, ValueError, list_records.ListError, staff.StaffRefused) as error:
             failed += 1
-            print(f"{item.id}: not moved to the List: {error}", file=sys.stderr)
+            print(f"{item.title}: not moved to the List: {error}", file=sys.stderr)
         else:
-            print(f"{item.id}: List item {destination.number}")
+            print(f"List {destination.number} · {item.title}")
     for destination, tag in ((destination, tag) for destination in moving.tag for tag in decision.tags):
         try:
             _ = the_list.add_tag(destination.keeper, f"L{destination.number}", tag, source=decision.source)

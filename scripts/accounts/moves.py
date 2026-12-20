@@ -2179,6 +2179,14 @@ def open_group_batches(group: role_map.ClaudeGroup) -> tuple[TrackedMove, ...]:
     return tuple(sorted(records, key=lambda record: record.progress.started, reverse=True))
 
 
+def running_group_batch(group: role_map.ClaudeGroup, selection: str) -> TrackedMove | None:
+    """Find the local owner of this selection, including a child without a user claim."""
+    return next((record for record in tracked_group_batches(group)
+                 if not record.progress.machine and record.remote_expires is None
+                 and record.progress.selection_id == selection and isinstance(record.ended, MoveNotEnded)
+                 and group_batch_live(record)), None)
+
+
 def group_batch_live(record: TrackedMove) -> bool:
     if record.remote_expires is not None:
         return record.remote_expires > datetime.now(timezone.utc)

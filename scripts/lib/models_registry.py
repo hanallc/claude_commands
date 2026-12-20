@@ -5,6 +5,11 @@ try:
 except FileNotFoundError:
     pass
 
+# The CLI validator imports this module by name. Use the same catalog in both paths.
+if __name__ == "__main__":
+    from scripts.lib.models_registry import main as registry_main
+    raise SystemExit(registry_main())
+
 import argparse
 import fcntl
 import hashlib
@@ -15,13 +20,14 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
 from functools import partial
 from importlib import import_module
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
@@ -976,6 +982,14 @@ def _select_role_profile(keys: tuple[str, ...], saved: Mapping[str, str], family
 def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Arguments) -> str:
     """Resolve the profile and tier for one shell launch from its snapshot."""
     task = arguments.task
+    if arguments.resolve_task and task.startswith("cli.") and not arguments.role_key:
+        tool = task[4:]
+        if not tool or "." in tool:
+            return ""
+        family = arguments.family or cli_family(tool, configuration)
+        pair = _cli_value(f"{tool}.{family}.model", configuration, require_saved_key=True)
+        tier = _cli_tier(tool, configuration) if family == "codex" else ""
+        return _shell_fields(dict(task=task, family=family, pair=pair, tier=tier, key=""), arguments, configuration)
     default_key = (arguments.role_default_key
                    or next((key for key, name in ROLE_READ_TASKS.items() if name == task), ""))
     if arguments.role_key:
@@ -1000,12 +1014,31 @@ def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Argu
             keys = (selected_key, default_key)
     else:
         keys = (default_key,) if default_key else ()
+    if arguments.resolve_task and not keys:
+        return ""
     saved = _role_settings(configuration)
     profile, key, active_family = _select_role_profile(keys, saved, arguments.family or "assigned")
     family, pair = (profile.family, profile.model_pair()) if profile is not None else ("", "")
     tier = _profile_launch_tier(saved, keys)
     fields = {"task": task, "family": family, "active_family": active_family, "pair": pair, "key": key, "tier": tier}
-    return "".join(f"_role_profile_{name}={shlex.quote(value)}\n" for name, value in fields.items())
+    return _shell_fields(fields, arguments, configuration)
+
+
+def _worker_window(configuration: LaunchModelConfiguration, task: str) -> str:
+    section, _, name = task.partition(".")
+    kind = name if section == "direct" else f"astra-{name}" if section == "design_roles" else ""
+    return " ".join(compact_window_arguments("worker", configuration=configuration, worker_kind=kind))
+
+
+def _shell_fields(fields: Mapping[str, str], arguments: Arguments, configuration: LaunchModelConfiguration) -> str:
+    assignments = "".join(f"_role_profile_{name}={shlex.quote(value)}\n" for name, value in fields.items())
+    if arguments.worker_window and fields["family"] == "claude":
+        # Bash reports window errors only after it accepts the model and account.
+        with redirect_stderr(StringIO()) as diagnostics:
+            window = _worker_window(configuration, arguments.task)
+        assignments += f"worker_window={shlex.quote(window)}\nwindow_diagnostics={shlex.quote(diagnostics.getvalue())}\n"
+    return assignments
+
 
 
 class ProfileEditScope(NamedTuple):
@@ -1629,18 +1662,18 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
             recorded = ""
         if recorded and recorded != autocompact.AUTO:
             return ["--autocompact", recorded]
-    from scripts.production import staff
-
-    if role == "worker":
-        if not worker_kind and member is not None and isinstance(member.role, staff.KnownWorkerRole):
+    if role == "worker" and not worker_kind and member is not None:
+        from scripts.production import staff
+        if isinstance(member.role, staff.KnownWorkerRole):
             worker_kind = member.role.value
-        if worker_kind in ("astra-designer", "astra-reviewer"):
-            role = registry_rows.parse_role_address(_role_task(worker_kind, "")[0]).role
-            member, instance = None, ""
+    if role == "worker" and worker_kind in ("astra-designer", "astra-reviewer"):
+        role = registry_rows.parse_role_address(_role_task(worker_kind, "")[0]).role
+        member, instance = None, ""
     keys = (registry_rows.RoleKey(role, (), "model").encoded(),)
     if profile_owner is not None:
         keys = _owner_profile_keys(role, worker_kind, profile_owner)
     elif member is not None and base_kind(member.kind) != "worker":
+        from scripts.production import staff
         if base_kind(member.kind) == "unit" and record is None:
             record = staff.initial_snapshot()
         if record is not None and base_kind(member.kind) == "unit" and isinstance(member.parent, staff.ReportsTo):
@@ -2670,6 +2703,8 @@ class Arguments(argparse.Namespace):
     additive_catalog: bool = False
     launch: bool = False
     no_role_projection: bool = False
+    worker_window: bool = False
+    resolve_task: bool = False
     launch_configuration_stdin: bool = False
     edit: bool = False
     family: str = ""
@@ -2697,6 +2732,8 @@ def main() -> int:
         "cli-set-family",
         "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins",
         "migration-reconcile", "migration-reader-revision"))
+    _ = parser.add_argument("--worker-window", action="store_true", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--resolve-task", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--launch", action="store_true")
     _ = parser.add_argument("--no-role-projection", action="store_true")
     _ = parser.add_argument("--launch-configuration-stdin", action="store_true")
@@ -2776,7 +2813,7 @@ def main() -> int:
                            else os.environ)
             configuration = LaunchModelConfiguration(*_snapshot(
                 environment, variable, arguments.registry, synchronize=arguments.launch))
-            resolve_role = (arguments.command == "role-profile" or bool(arguments.role_key)
+            resolve_role = (arguments.resolve_task or arguments.command == "role-profile" or bool(arguments.role_key)
                             or arguments.task in ROLE_READ_TASKS.values())
             profile = _shell_role_profile(configuration, arguments) if resolve_role else ""
             if arguments.launch:
@@ -2804,9 +2841,7 @@ def main() -> int:
         if arguments.command == "worker-window":
             configuration = LaunchModelConfiguration(*_snapshot(
                 os.environ, OPERATION_ENVIRONMENT[0], arguments.registry))
-            section, _, task = arguments.task.partition(".")
-            worker_kind = task if section == "direct" else f"astra-{task}" if section == "design_roles" else ""
-            print(" ".join(compact_window_arguments("worker", configuration=configuration, worker_kind=worker_kind)))
+            print(_worker_window(configuration, arguments.task))
             return 0
         if arguments.command == "shell":
             if arguments.edit:
@@ -2849,7 +2884,3 @@ def _print_cli_rows(arguments: Arguments, config: conf.ConfigRead) -> int:
                 raise conf.Unusable(value.reason)
             print(f"{task}={value.value}")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -41,6 +41,16 @@ from scripts.message.send_test_support import (
 
 @final
 class SendTests(SendFixture):
+    def test_kept_guides_explain_reader_storage_and_unconfirmed_delivery(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        for guide in ("commands/message.md", "docs/as-built/session-roster.md",
+                      "docs/as-built/build-followups-fn-length-hook.md"):
+            with self.subTest(guide=guide):
+                line, = [row for row in (root / guide).read_text().splitlines() if "`KEPT: <why>`" in row]
+                self.assertIn("reader notice", line)
+                self.assertIn("does not confirm delivery to the original recipient", line)
+
+
     def test_an_unreadable_group_archive_skips_only_its_queue_row(self) -> None:
         self.check_director_mailbox_archive("read")
 
@@ -1139,7 +1149,8 @@ class SendTests(SendFixture):
 
         self.session("fixture", "fixture")
         for release_path in ("timer", "stop", "reused", "handoff", "mac"):
-            with self.subTest(release=release_path):
+            # Inspect the queue before a background worker can claim the group.
+            with self.subTest(release=release_path), mock.patch.object(review_hold, "start_kept_delivery"):
                 previous = f"before-clear-{release_path}"
                 current = f"after-clear-{release_path}"
                 report = f"Report kept before clear and {release_path}."

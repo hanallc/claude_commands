@@ -191,6 +191,17 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIn(f"The assignment notice to {PRODUCER} could not be delivered.", message)
         self.assertIn(f"Pass the notice on to {PRODUCER}.", message)
 
+    def test_superseded_question_log_uses_the_list_number_or_title(self) -> None:
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        item = review_items.submission_item(saved, self.members)
+        scope = read_production(OWNER, self.members)
+        with patch.object(update_registration, "append_log") as log:
+            review_actions.log_superseded(item, "Changed.", scope=scope)
+            log.assert_called_once_with(scope, f"Review {item.title}: Changed.", None, False)
+            filed = replace(item, moved_report=list_destination.ListDestination(PRODUCER, 42))
+            review_actions.log_superseded(filed, "Changed.", scope=scope)
+            log.assert_called_with(scope, "Review List item 42: Changed.", None, False)
+
     def test_answered_new_item_projects_one_response_from_the_same_question(self) -> None:
         payload = request(submissions.SubmissionKind.QUESTION)
         saved = submissions.submit(payload)
@@ -1544,6 +1555,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         status = change_page.DeliveryStatus(self.root / "review")
         delivery = review_actions.prepare_submission_delivery(saved, saved.words, status)
         assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.message.splitlines()[0], 'New proposal “Check <result>” from Review.')
         token = submissions.submit(payload).reply_token
         self.assertTrue(token != original)
         self.assertTrue(change_page.reply_command(saved.key, token) in change_page.outbound_review_message(delivery).text)

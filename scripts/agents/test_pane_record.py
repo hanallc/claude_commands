@@ -131,11 +131,12 @@ class PaneRecordTests(unittest.TestCase):
             stale = {**entry, "staff_id": owner.id, "config_dir": copied}
             self.assertEqual(pane_launch.config_home(stale), current.home)
 
-    def start(self, pane: str, session_id: str, *flags: str, source: str = "startup") -> subprocess.CompletedProcess[str]:
+    def start(self, pane: str, session_id: str, *flags: str, source: str = "startup", process_cwd: str | None = None,
+              payload_cwd: str = "/work/alpha") -> subprocess.CompletedProcess[str]:
         """The hook under a process whose argv is `claude <flags>`, as a pane's Claude runs it."""
         command = [BASH, "-c", 'exec -a claude "$0" "$@"', sys.executable, str(self.root / "runner.py"),
                    sys.executable, str(HOOK), *flags]
-        payload = json.dumps({"session_id": session_id, "cwd": "/work/alpha", "source": source})
+        payload = json.dumps({"session_id": session_id, "cwd": payload_cwd, "source": source})
         environment = {**self.env, "HERDR_PANE_ID": pane}
         if environment.get("HERDR_ENV") != "1":
             return subprocess.run(command, input=payload, env=environment,
@@ -164,7 +165,7 @@ class PaneRecordTests(unittest.TestCase):
 
             with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as child:
-                served = executor.submit(serve, ClaudeForegroundSocket(session, pane, child.pid))
+                served = executor.submit(serve, ClaudeForegroundSocket(session, pane, child.pid, process_cwd))
                 stdout, stderr = child.communicate(input=payload, timeout=60)
                 served.result()
             return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
@@ -420,6 +421,12 @@ class PaneRecordTests(unittest.TestCase):
             "cwd": "/work/alpha", "name": "alpha", "model": "opus", "remote_control": True,
             "environment": {"ENABLE_TOOL_SEARCH": "true"},
             "flags_read": True, "ended": False, "kind": "claude"})
+
+    def test_hook_records_the_process_folder_after_a_shell_cd(self) -> None:
+        result = self.start("w1:p2", "019b3a40-4250-7000-8000-000000000102", "-n", "alpha",
+                            process_cwd="/work/alpha", payload_cwd="/tmp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.entries()["w1:p2"]["cwd"], "/work/alpha")
 
     def test_hook_preserves_staff_identity_for_restore_and_membership(self) -> None:
         self.env["STAFF_ID"] = "019b3a40-4250-7000-8000-000000000102"

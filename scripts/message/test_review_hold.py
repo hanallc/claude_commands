@@ -162,7 +162,7 @@ class ProducerBatchTests(unittest.TestCase):
         binaries.mkdir()
         FakeProducerTimers(self.root).install(binaries)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "CONF_DIR": str(config), "USER_ZONE": "UTC",
+            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"), "CONF_DIR": str(config), "USER_ZONE": "UTC",
             "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
         })))
         _ = self.enterContext(use_local_timer())
@@ -235,7 +235,7 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         refusal = self.root / "refuse-producer-timer"
         refusal.touch()
         self.clock = FIRST_AT + 20
-        with redirect_stderr(io.StringIO()) as errors:
+        with redirect_stderr(io.StringIO()) as errors, mock.patch.object(review_hold, "_start_release"):
             review_hold.record_user_prompt(BATCH_KEY, FIRST_AT + 20)
         self.assertIn("producer batch timer:", errors.getvalue())
         refusal.unlink()
@@ -564,6 +564,11 @@ class ClearReviewHoldTests(StaffTestCase):
 class ReleaseScopeTests(unittest.TestCase):
     """A release starts outside the caller's cgroup (rca 261215-1)."""
 
+    @override
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        _ = self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": directory}))
+
     def test_release_worker_does_not_inherit_the_callers_claude_account(self) -> None:
         with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
               mock.patch.object(process_stop, "user_scope_available", return_value=False),
@@ -588,8 +593,18 @@ class ReleaseScopeTests(unittest.TestCase):
               mock.patch.object(subprocess, "Popen") as launch):
             review_hold.start_kept_delivery(STAFF_ID)
         command = cast(list[str], launch.call_args.args[0])
-        self.assertEqual(command[:4], ["systemd-run", "--user", "--scope", "--quiet"])
-        self.assertEqual(command[command.index("--") + 1:][-2:], ["deliver-kept", STAFF_ID])
+        self.assertEqual(command[2:], ["release-worker", "start", "deliver-kept", STAFF_ID])
+        from scripts.message import send
+        with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
+              mock.patch.object(subprocess, "Popen") as scoped, mock.patch.object(send.socket, "socketpair") as sockets):
+            parent, child = mock.MagicMock(), mock.MagicMock()
+            parent.recv.return_value = b"R"
+            sockets.return_value = parent, child
+            send.hand_over_release_worker(0, startup=tuple(command[4:]))
+        launch_args = scoped.call_args.args[0]
+        self.assertEqual(launch_args[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertEqual(launch_args[-4:], ["release-worker", "confirm", "deliver-kept", STAFF_ID])
+        parent.sendall.assert_called_once_with(b"G")
 
     def test_a_kept_delivery_starts_directly_without_a_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=False),

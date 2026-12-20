@@ -4283,6 +4283,12 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
 
 
+def stage_group_completion(startup: moves.HandMoveWait, transition: GroupTransition, scope: ExitStack) -> None:
+    """Publish the owner before the watcher releases the selection lock."""
+    _stage_group_startup(startup, transition.move_id, move_origin_fields(transition.origin)["cause"])
+    _ = scope.push(partial(_finish_group_startup, startup))
+
+
 def _stage_group_startup(startup: moves.HandMoveWait, selection_id: str, cause: moves.MoveCause) -> None:
     with moves.group_admission_lock(startup.group):
         local = role_map.is_role_map_host()
@@ -7565,7 +7571,7 @@ def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime, *,
         selections = read_role_selections()
     except (OSError, UnicodeError):
         return ()
-    report_delay = timedelta(minutes=account_config.whole("rate.restart_report_delay_minutes"))
+    report_delay = timedelta(minutes=account_config.whole("rate.restart_usage_report_delay_minutes"))
     return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now, report_delay)
 
 
@@ -9249,7 +9255,7 @@ class DiagnosticStream(io.StringIO):
 
 
 _QUERY_LIMIT_SECONDS = r"[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?"
-_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info): no answer after ({_QUERY_LIMIT_SECONDS}) s")
+_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info)(?: --pane \S+)?: no answer after ({_QUERY_LIMIT_SECONDS}) s")
 _PANE_SCAN_TIMEOUT_REASON = re.compile(
     r"(?:The Herdr pane scan|The Herdr pane list query|A Herdr pane process query) reached its time limit of"
     + r" [0-9]+\.[0-9]{3} s\. Elapsed scan time was [0-9]+\.[0-9]{3} s\."

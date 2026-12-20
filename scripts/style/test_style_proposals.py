@@ -100,8 +100,9 @@ def prepare_stored_filing(root: Path, count: int) -> None:
             f"pub fn item_{index}_{line}() -> u32 {{ 0 }}" for line in range(384)) + "\n"
             for index in range(count) if not (fixture.repo / f"alpha/src/batch_{index}.rs").is_file()}
         with python_reader(), fixture.ledger() as ledger:
-            _ = fixture.commit_tip(ledger, files)
-            sites = tuple((path, 1, source.splitlines()[0]) for path, source in files.items())
+            # Only the first declaration anchors a finding. Store all 384 declarations at the measured tip.
+            sites = tuple((path, 1, source.partition("\n")[0]) for path, source in files.items())
+            _ = fixture.commit_tip(ledger, {path: text + "\n" for path, _, text in sites})
             _ = fixture.judge(ledger, sites, kind="restructure", before="return a constant", after="return the input")
             if len(fixture.file(ledger)) != 1:
                 raise AssertionError("The fixture must file one batch")

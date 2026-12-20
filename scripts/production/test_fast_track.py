@@ -146,12 +146,13 @@ class FastTrackTests(FastTrackFixture):
                    "from .bridge import VALUE\n",
                    "from scripts.production import add_unit\n",
                    "import scripts.production.add_unit\n")
-        for index, source in enumerate(sources):
+        files = {f"scripts/sample/entry{index}.py": source for index, source in enumerate(sources)}
+        for path, source in files.items():
+            self.write(self.unit, path, source)
+        result = self.fast_track(*files)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path, source in files.items():
             with self.subTest(source=source):
-                path = f"scripts/sample/entry{index}.py"
-                self.write(self.unit, path, source)
-                result = self.fast_track(path)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.git("show", f"main:{path}", cwd=self.origin), source.strip())
         self.assertEqual(self.observations("types"), [])
 

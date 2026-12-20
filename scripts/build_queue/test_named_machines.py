@@ -23,7 +23,8 @@ from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_client as client
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
-from scripts.build_queue import execution_identity, machine_pin_client, named_machines, placement
+from scripts.build_queue import admission_records, execution_identity, machine_pin_client, named_machines, placement
+from scripts.build_queue import queue_place
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
 from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac,
@@ -620,6 +621,32 @@ class RealReadingTests(unittest.TestCase):
                 mac, = (candidate for candidate in saved.candidates if candidate.destination.target == "mac")
                 self.assertEqual(isinstance(mac.eligibility, placement.AllowedHost), mac_allowed)
                 self.assertEqual(saved.selection, placement.ConfiguredOrder())
+
+    def assert_wrapper_step_stays_local(self, step: str, *argv: str) -> None:
+        """The Bash wait of a wrapper cargo step, as queue_place builds it, gets only natedev (L5641, bob 03:13).
+
+        The Mac is free and allowed for the repository, and the request is the check-once admit of the step.
+        """
+        self.mac_on()
+        local = self.fixture.request()
+        if not isinstance(local.profile, admission_records.StepProfile):
+            self.fail("the fixture step has no step profile")
+        local = replace(local, argv=("cargo", *argv), cwd=str(self.repository), profile=replace(local.profile, step=step))
+        request = queue_place.local_placement_request(local, self.repository)
+        self.assertEqual(self.refusals(request), [])
+        saved = self.fixture.server.placement_requests[request.episode]
+        self.assertEqual([candidate.destination.target for candidate in saved.constraints.candidates], ["natedev"])
+        # No new wait text: the step shows the route that an AdmitRequest shows.
+        self.assertEqual(saved.route, admission_records.DIRECT_CARGO)
+
+    def test_a_wrapper_build_step_never_gets_the_mac(self) -> None:
+        self.assert_wrapper_step_stays_local("build", "build")
+
+    def test_a_wrapper_test_step_never_gets_the_mac(self) -> None:
+        self.assert_wrapper_step_stays_local("nextest", "nextest", "run")
+
+    def test_a_wrapper_install_never_gets_the_mac(self) -> None:
+        self.assert_wrapper_step_stays_local("install", "install", "--path", ".")
 
     def test_a_step_the_queue_cannot_read_is_refused(self) -> None:
         request = self.step()

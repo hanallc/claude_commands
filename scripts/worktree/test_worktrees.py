@@ -507,6 +507,8 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(path))
         _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
         checkpoint = self.git(path, "rev-parse", "HEAD")
+        _ = self.git(path, "update-ref", "refs/remotes/origin/main", checkpoint)
+        self.environment["UNIT_HISTORY_DIR"] = str(run / "history")
         self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", checkpoint)))
         phase_reservation.committed(directory, checkpoint)
         snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())

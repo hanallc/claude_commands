@@ -150,7 +150,7 @@ START_MODULES: Final = (_ENTRY_MODULES - {"scripts.direct.progress_history"}) | 
     "scripts.build_targets.target_config", "scripts.copies", "scripts.copies.copies",
     "scripts.direct.runner_result", "scripts.lib.command_locks", "scripts.lib.process_lineage",
     "scripts.lib.process_stat", "scripts.lib.session_call", "scripts.lib.suite_runners", "scripts.lib.test_phase",
-    "scripts.mac_test", "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
+    "scripts.mac_test", "scripts.mac_test.claim_scope", "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
 })
 FINISH_MODULES: Final = _ENTRY_MODULES | {
     "scripts.build_hold.override_guard", "scripts.build_hold.shared_state_defaults",
@@ -1329,6 +1329,7 @@ class OrphanReapResult:
 
     run_ids: list[str] = field(default_factory=list)
     pending_completions: list[Path] = field(default_factory=list)
+    parked_stops: list[Path] = field(default_factory=list)
 
     def complete(self) -> None:
         for path in self.pending_completions:
@@ -1338,6 +1339,22 @@ class OrphanReapResult:
                     _send_result(path, record)
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot send the result: {error}", file=sys.stderr)
+        for path in self.parked_stops:
+            try:
+                record = _read_record_if_present(path)
+                if record:
+                    _recover_parked_stop(path, record)
+            except (Exception, SystemExit) as error:
+                print(f"detached_runs: {path.stem}: cannot end the stopped pass: {error}", file=sys.stderr)
+
+
+def _recover_parked_stop(path: Path, record: RunRecord) -> None:
+    """Older stops kept the pass open after the worker parked."""
+    from scripts.direct import progress_history
+
+    dispatch = progress_history.active_dispatch(staff.StaffId(record["staff_id"]), path.parent.parent)
+    if isinstance(dispatch, progress_history.ActiveDispatch) and dispatch.instance_id == record.get("pane_dispatch_id"):
+        _complete_stopped_run(path, record)
 
 
 def reap_orphan(path: Path) -> None:
@@ -1404,6 +1421,8 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
         if (only is not None and path != only) or (worker and raw.get("worker") != worker):
             continue
         if raw["status"] == "finished":
+            if raw.get("worker_park_confirmed") and _cancels_pass(raw):
+                result.parked_stops.append(path)
             # Remove the old jobs so the folder finisher can exit.
             for suffix in (".delivery-job", ".json", ".signaled"):
                 _remove_command_marker(queue / path.with_suffix(suffix).name)
@@ -1478,9 +1497,6 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> None:
             current = _read_record(path)
             if not _stopped_group_has_ended(current):
                 yield worker_panes.Kept("the command group has no confirmed end")
-                return
-            if current.get("worker_park_confirmed"):
-                yield worker_panes.Kept("the worker parked for this result")
                 return
             now = time.time()
             paths = _run_record_paths(runs)
@@ -2473,15 +2489,15 @@ def _cut_line(line: str) -> str:
 
 
 def _tail(path: Path, count: int, budget: int) -> list[str]:
-    """Keep the latest lines within the message budget. Collapse repeated memory waits."""
+    """Keep the latest lines within the message budget. Collapse repeated queue waits."""
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     collapsed: list[str] = []
     for line in lines:
-        if (collapsed and line.startswith("still waiting for memory")
-                and collapsed[-1].startswith("still waiting for memory")):
+        if (collapsed and line.startswith("still waiting for ")
+                and collapsed[-1].startswith("still waiting for ")):
             collapsed[-1] = line
         else:
             collapsed.append(line)
