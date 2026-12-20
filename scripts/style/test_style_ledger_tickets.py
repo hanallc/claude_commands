@@ -72,6 +72,42 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_handoff(self) -> None:
+        ledger = self.ledger()
+        tip = self.initial_tip
+        ledger.set_tip(tip, "main")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            _ = copy.reconcile("main", "main")
+            for _ in range(2):
+                copy.handoff_add(tip)
+            for _ in range(2):
+                copy.handoff_send(tip, "first")
+            for _ in range(2):
+                copy.handoff_reroute(tip, "second")
+            self.assertEqual(copy.pending_handoffs()[0]["sent_to"], "second")
+            for _ in range(2):
+                copy.handoff_merged(tip, tip)
+            self.assertEqual(copy.pending_handoffs(), ())
+            with self.assertRaisesRegex(style_ledger.LedgerError, "merged"):
+                copy.handoff_send(tip, "third")
+
+        self.compare_ticket_writers(ledger, ("handoff",) * 6, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_reconcile(self) -> None:
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.handoff_add(self.initial_tip)
+            _ = copy.reconcile("main", "main")
+            self.assertEqual(copy.pending_handoffs(), ())
+            self.assertEqual(copy.reconcile("main", "main"), ())
+
+        self.compare_ticket_writers(ledger, ("handoff",) * 4, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema(self) -> None:
         for version in (0, 51, 53):
             snapshots: list[tuple[tuple[object, ...], ...]] = []

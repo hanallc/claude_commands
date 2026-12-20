@@ -7102,10 +7102,25 @@ class Ledger:
         ).fetchall())
         return frozenset(path for (files,) in rows for path in cast(list[str], json.loads(files)))
 
+    def _write_handoff(self, change: dict[str, object]) -> None:
+        if not self._connection.in_transaction:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+        self._apply_rust_ticket("handoff", {"revision": self.revision(), "recorded_at": _now(), "change": change})
+
+    def _merge_handoff(self, checkpoint: str, commit: str) -> None:
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._write_handoff({"merge": (checkpoint, commit)})
+        else:
+            _ = self._connection.execute("UPDATE handoffs SET state='merged',merge_commit=?,updated_at=? WHERE checkpoint=?",
+                                         (commit, _now(), checkpoint))
+
     def handoff_add(self, checkpoint: str) -> None:
         checkpoint = _git(self.repo, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
-        now = _now()
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._write_handoff({"add": checkpoint})
+                return
+            now = _now()
             _ = self._connection.execute("INSERT INTO handoffs VALUES (?,'pending','','',?,?) ON CONFLICT(checkpoint) DO NOTHING", (checkpoint, now, now))
 
     def handoff_send(self, checkpoint: str, to: str) -> None:
@@ -7122,6 +7137,9 @@ class Ledger:
                 raise LedgerError(f"{checkpoint}: cannot send hand-off in state {state}")
             if not to:
                 raise LedgerError("hand-off send requires --to")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._write_handoff({"send": (checkpoint, to)})
+                return
             _ = self._connection.execute("UPDATE handoffs SET state='sent',sent_to=?,updated_at=? WHERE checkpoint=?", (to, _now(), checkpoint))
 
     def handoff_reroute(self, checkpoint: str, to: str) -> None:
@@ -7140,6 +7158,9 @@ class Ledger:
                 hint = "; use handoff send" if state == "pending" else ""
                 raise LedgerError(f"{checkpoint}: cannot reroute hand-off in state {state}{hint}")
             if sent_to != to:
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._write_handoff({"reroute": (checkpoint, to)})
+                    return
                 _ = self._connection.execute(
                     "UPDATE handoffs SET sent_to=?,updated_at=? WHERE checkpoint=?", (to, _now(), checkpoint),
                 )
@@ -7182,7 +7203,7 @@ class Ledger:
             # A pending row merges too: ancestry on the pushed branch point is the evidence, not the notice.
             if state not in ("pending", "sent"):
                 raise LedgerError(f"{checkpoint}: cannot become merged from {state}")
-            _ = self._connection.execute("UPDATE handoffs SET state='merged',merge_commit=?,updated_at=? WHERE checkpoint=?", (actual_merge, _now(), checkpoint))
+            self._merge_handoff(checkpoint, actual_merge)
 
     def pending_handoffs(self) -> tuple[dict[str, str], ...]:
         rows = cast(list[tuple[str, str, str, str, str, str]], self._connection.execute(
@@ -11099,14 +11120,16 @@ class Ledger:
                 self.set_tip(style_tip, style_branch)
             changes.append(f"style branch {style_branch}")
         with self._connection:
-            _ = self._connection.execute("INSERT INTO reconciliation VALUES (1,?) ON CONFLICT(id) DO UPDATE SET branch_point=excluded.branch_point", (branch_point,))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._write_handoff({"branch_point": branch_point})
+            else:
+                _ = self._connection.execute("INSERT INTO reconciliation VALUES (1,?) ON CONFLICT(id) DO UPDATE SET branch_point=excluded.branch_point", (branch_point,))
         with self.git_operation(f"reconcile {style_branch}"):
             for handoff in self.pending_handoffs():
                 checkpoint = handoff["checkpoint"]
                 if self._is_ancestor(checkpoint, branch_tip):
                     with self._connection:
-                        _ = self._connection.execute("UPDATE handoffs SET state='merged',merge_commit=?,updated_at=? WHERE checkpoint=?",
-                                                     (self._first_merge(checkpoint, branch_point), _now(), checkpoint))
+                        self._merge_handoff(checkpoint, self._first_merge(checkpoint, branch_point))
                     changes.append(f"hand-off {checkpoint}: {handoff['state']} -> merged")
         tickets = cast(list[tuple[str, str, str, str]], self._connection.execute(
             "SELECT id,branch,state,checkpoint FROM tickets WHERE state IN ('assigned','checkpointed') "
