@@ -1462,6 +1462,12 @@ def _missing_phase_checkout(directory: Path, root: Path, state: dict[str, object
     return StateRefused(f"{detail} After Berth confirms release, run `{command}`.")
 
 
+def holds_claim(phase_dir: Path) -> bool:
+    """Check whether the phase record holds a file claim. Refuse an unreadable record."""
+    path = phase_dir / STATE_FILE
+    return path.exists() and _object(_read_release_state(path)).get("kind") in HOLDS_RESERVATION
+
+
 def holds_ticket_claim(phase_dir: Path, ticket: str, reservation: str) -> bool:
     """Check whether this phase record still holds the exact ticket claim."""
     _, state = _read_located_phase_state(phase_dir)

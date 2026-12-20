@@ -37,7 +37,7 @@ from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 from scripts.production.development_roles import base_kind
 from scripts.agents import worker_lifecycle  # noqa: E402
 from scripts.direct import pass_record as pass_recorder
-from scripts.direct import phase_table, plan_history, recorder_state  # noqa: E402
+from scripts.direct import phase_paths, phase_table, plan_history, recorder_state, work_record  # noqa: E402
 from scripts.direct.pass_record import CompletionActions as CompletionActions, DispatchDelivery as DispatchDelivery
 from scripts.direct.pass_record import MatchedDispatch as MatchedDispatch, SCHEMA_VERSION as SCHEMA_VERSION
 from scripts.direct.pass_record import HookCompletion as HookCompletion, NoHookCompletion as NoHookCompletion
@@ -1395,6 +1395,8 @@ def _start_phase(args: argparse.Namespace) -> None:
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
     missing_from = _phase_missing_from_plan(state, phase_id, plan_doc)
+    work_order = pass_recorder.arg_string(args, "work_order_file")
+    kind, item = _work_identity(args, state, phase_id, plan_doc, work_order)
     if missing_from is not None:
         raise SystemExit(
             f"Phase {phase_id} has no heading in {missing_from}. Add "
@@ -1434,8 +1436,9 @@ def _start_phase(args: argparse.Namespace) -> None:
         "title": pass_recorder.arg_string(args, "phase_title", "Ad hoc work"),
         "started_at": started_at,
         "status": "active",
+        "kind": kind,
+        "item": item,
     }
-    work_order = pass_recorder.arg_string(args, "work_order_file")
     if work_order and isinstance(reference := state.get(unit_runs.OWNER_FIELD), str) and reference:
         owner = record.by_id(staff.StaffId(reference))
         if owner is not None and is_test_kind(owner.kind) and base_kind(owner.kind) in ("unit", "showrunner"):
@@ -1474,7 +1477,68 @@ def _finish_phase_start(session_dir: Path, state: dict[str, object], phase: dict
     if "start_event" in phase:
         del phase["start_event"]
         _write_state(session_dir, state)
+    _write_work_start(session_dir, phase)
     _refresh_phase_table(session_dir)
+
+
+def _work_identity(
+    args: argparse.Namespace, state: dict[str, object], phase_id: str, plan_doc: str, work_order: str,
+) -> tuple[work_record.WorkKind, str]:
+    """Say what the work is and which List item it serves."""
+    given = pass_recorder.optional_arg(args, "item")
+    if given:
+        try:
+            item = work_record.item_name(given)
+        except ValueError as error:
+            raise SystemExit(f"--item: {error}") from error
+    else:
+        text = ""
+        if work_order:
+            # The start event already reports an unreadable work order as zero lines.
+            with suppress(OSError, UnicodeDecodeError):
+                text = Path(work_order).expanduser().read_text(encoding="utf-8")
+        item = work_record.inferred_item(phase_id, text)
+    named = pass_recorder.optional_arg(args, "kind")
+    if named:
+        return work_record.WorkKind(named), item
+    plan = Path(plan_doc).expanduser() if plan_doc else _run_plan_path(state)
+    if plan is not None and _plan_lists_phase(plan, phase_id):
+        return work_record.WorkKind.PHASE, item
+    return (work_record.WorkKind.ITEM if item else work_record.WorkKind.TASK), item
+
+
+def _work_folder(session_dir: Path, phase_id: str) -> Path | None:
+    """The folder that holds this phase's work record, or None when this recorder keeps none."""
+    if not isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun) or not phase_paths.phase_directory_name(phase_id):
+        return None
+    return phase_paths.phase_directory(session_dir, phase_id)
+
+
+def _write_work_start(session_dir: Path, phase: dict[str, object]) -> None:
+    """Write the record of open work. A failed write keeps the phase start."""
+    phase_id = pass_recorder.string(phase.get("id"))
+    folder = _work_folder(session_dir, phase_id)
+    kind = pass_recorder.string(phase.get("kind"))
+    # A phase that opened before work records existed has no kind.
+    if folder is None or not kind:
+        return
+    try:
+        work_record.write(folder, work_record.WorkRecord(
+            work_record.WorkKind(kind), phase_id, pass_recorder.string(phase.get("item")),
+            pass_recorder.iso_time(pass_recorder.number(phase.get("started_at")))))
+    except (OSError, ValueError) as error:
+        print(f"work record: cannot write {folder / work_record.FILE}: {error}", file=sys.stderr)
+
+
+def _write_work_end(session_dir: Path, phase_id: str, ended_at: float) -> None:
+    """Write when the work ended. A failed write leaves the work open, so nothing removes it."""
+    folder = _work_folder(session_dir, phase_id)
+    if folder is None:
+        return
+    try:
+        work_record.write_end(folder, pass_recorder.iso_time(ended_at))
+    except (OSError, ValueError) as error:
+        print(f"work record: cannot write the end: {error}", file=sys.stderr)
 
 
 class LedgerRepairCause(TypedDict):
@@ -5830,7 +5894,7 @@ def _plan_lists_phase(plan: Path, phase_id: str) -> bool:
     """Return whether a numbered heading names `phase_id`."""
     try:
         phases = plan_history.plan_phases(plan)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False
     return any(phase_id == phase["id"] for phase in phases)
 
@@ -8162,6 +8226,8 @@ def _finish_phase(args: argparse.Namespace, *, defer_release: bool = False) -> I
             phase_reservation.finish_completed(phase_dir)
         elif phase["status"] == "stopped" and not defer_release:
             phase_reservation.release_stopped(phase_dir)
+    if phase["status"] == "completed":
+        _write_work_end(session_dir, pass_recorder.string(phase.get("id")), pass_recorder.number(phase.get("finished_at")))
     _refresh_phase_table(session_dir)
     return passes
 
@@ -8240,6 +8306,7 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
         _append_event(state, event)
         _checkpoint_file(state, event)
         _refresh_phase_table(session_dir)
+    _write_work_end(session_dir, phase_id, pass_recorder.now_epoch())
     if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun) and not getattr(args, "ledger_release", False):
         from scripts.direct import phase_reservation
 
@@ -8653,6 +8720,11 @@ def _build_parser() -> argparse.ArgumentParser:
                                  help="Read the phase heading from this plan in the phase worktree.")
     _ = start_phase.add_argument("--require-open-run", action="store_true")
     _ = start_phase.add_argument("--work-order-file", default="")
+    _ = start_phase.add_argument("--item", default="",
+                                 help="The List item of this work, such as L2899. "
+                                      + "The default is the item in the phase id or in the work order's List line.")
+    _ = start_phase.add_argument("--kind", choices=[kind.value for kind in work_record.WorkKind], default="",
+                                 help="What the work is. The default is a plan phase, then a List item, then a task.")
     _ = start_phase.add_argument("--started-at", default="")
     start_phase.set_defaults(handler=_start_phase)
 

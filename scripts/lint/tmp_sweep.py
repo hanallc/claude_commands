@@ -6,6 +6,11 @@ A KEEP file gives the reason to keep the data. The run keeps tmp/ as TMPDIR.
 A retired unit run has a recorded owner with no staff row. The sweep lists the whole folder as one retired-unit-run row.
 Open phases, staff run pointers, active workers, process use, recent changes and unsaved Git work keep the run.
 Each kind needs its own proof and approval in remove mode.
+The sweep also lists each whole folder of ended work (ended_work.py, List 5699) as one ended-work-folder row.
+It finds the folder by its work.json and reads no folder name. An item must be Closed; other work needs a recorded end.
+The row comes `work_folder.keep_days` days after that end, when nothing uses or keeps the folder.
+`tmp_sweep.py --work <List item or id>` prints the same judgment for one piece of work and removes nothing.
+Use three clean tmp sweep lists for `sweep.py prove ended-work-folder`.
 Use three clean tmp sweep lists for `sweep.py prove retired-unit-run`.
 Use the removal lists from three clean tmp sweep runs for `sweep.py prove ended-phase-data`.
 The first-run review reads the normal tmp sweep list.
@@ -133,7 +138,8 @@ from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.agents import remote
 from scripts.mac_test import nextest_log
-from scripts.direct import phase_reservation, recorder_state
+from scripts.direct import phase_paths, phase_reservation, recorder_state, work_record
+from scripts.lint import ended_work
 
 if TYPE_CHECKING:
     from scripts.production import staff
@@ -234,9 +240,11 @@ NO_END_RECENT = "no record proves its owner ended, and it changed in the last 7 
 NO_END_OLD = "no record proves its owner ended; unchanged for 7 days and unused"
 TASK_OPEN = "its task is open and it changed in the last 7 days"
 SMALL_IN_LIVE_SESSION = "under 1 GiB in a running session's folder"
-UNLISTED_REASONS = (RECENT, RECENT_WIDE, SMALL_IN_LIVE_SESSION, TASK_OPEN)
+UNLISTED_REASONS = (RECENT, RECENT_WIDE, SMALL_IN_LIVE_SESSION, TASK_OPEN,
+                    *(reason.value for reason in ended_work.WorkKeepReason if reason not in ended_work.FAULTS))
 UNREADABLE = "it cannot be read"
 PHASE_OPEN = "its phase is open"
+HOLDS_CLAIM = "it holds a file claim"
 WORKER_USES = "a live worker uses it"
 UNSAVED_WORK = "it holds unsaved git work"
 GIT_DEPTH = 3
@@ -303,6 +311,8 @@ class Roots:
     dataclass_code: tuple[str, ...] = ()
     # Memory roots; only an entry this user owns, with no MEMORY_SYSTEM_PREFIXES name, is judged.
     memory: tuple[str, ...] = ()
+    # Run folders of units with no run level. Their work folders are beside them.
+    units: tuple[str, ...] = ()
     verify_temp_name: re.Pattern[str] = field(default_factory=verify_temp_name, kw_only=True)
 
     def all(self) -> tuple[str, ...]:
@@ -453,7 +463,8 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
                  tuple(os.path.realpath(root) for root in session_temp_roots if os.path.isdir(root)),
                  tuple(dict.fromkeys(os.path.realpath(root) for root in copies)),
                  (dataclass_code_root(),) if live else (),
-                 tuple(dict.fromkeys(real for root in memory if os.path.isdir(real := os.path.realpath(root)))))
+                 tuple(dict.fromkeys(real for root in memory if os.path.isdir(real := os.path.realpath(root)))),
+                 tuple(os.path.realpath(unit) for unit in unit_runs.unit_folders()) if run_roots is None else ())
 
 
 def judged_memory(entry: os.DirEntry[str]) -> bool:
@@ -1396,6 +1407,7 @@ def run_folder_guards(roots: Roots, live: frozenset[str] | None,
 
     folders = [entry.path for root in roots.runs for entry in listing(root)
                if entry.is_dir(follow_symlinks=False)]
+    folders.extend(roots.units)
     try:
         if live is None:
             raise ValueError("session registry unreadable")
@@ -1678,7 +1690,9 @@ def temp_parents(roots: Roots, live: frozenset[str] | None) -> tuple[str, ...]:
     runs = tuple(temp for root in roots.runs for entry in listing(root)
                  if entry.is_dir(follow_symlinks=False) and os.path.isdir(temp := os.path.join(entry.path, RUN_TEMP_NAME))
                  and not os.path.islink(temp))
-    return sessions + runs
+    units = tuple(temp for unit in roots.units
+                  if os.path.isdir(temp := os.path.join(unit, RUN_TEMP_NAME)) and not os.path.islink(temp))
+    return sessions + runs + units
 
 
 @dataclass(frozen=True)
@@ -1708,6 +1722,9 @@ RETIRED_RUN_RULE = removal_proof.RemovalProof(
 ENDED_PHASE_DATA_REASON = "ended phase data"
 ENDED_PHASE_DATA_RULE = removal_proof.RemovalProof(
     "ended-phase-data", "ended-phase-data-removal-proof.json", frozenset({ENDED_PHASE_DATA_REASON}))
+ENDED_WORK_REASON = "ended work folder"
+ENDED_WORK_RULE = removal_proof.RemovalProof(
+    "ended-work-folder", "ended-work-folder-removal-proof.json", frozenset({ENDED_WORK_REASON}))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1724,6 +1741,12 @@ class RetiredRun(RunData):
     owner: str
 
 
+@dataclass(frozen=True, kw_only=True)
+class EndedWorkFolder(RunData):
+    """The whole folder of ended work."""
+    work: ended_work.WorkFolder
+
+
 def retired_run(path: Path, owner: str, now: float, paths: ProcessUsesKnown) -> KeptEntry | RunData:
     try:
         info = path.lstat()
@@ -1738,7 +1761,25 @@ def retired_run(path: Path, owner: str, now: float, paths: ProcessUsesKnown) -> 
             return KeptEntry(str(path), UNREADABLE)
     except (OSError, ValueError, recorder_state.OldRecorderState):
         return KeptEntry(str(path), UNREADABLE)
-    return idle_run_data(path, info, now, paths, owner)
+    idle = idle_run_data(path, now, paths)
+    if isinstance(idle, KeptEntry):
+        return idle
+    return RetiredRun(str(path), str(path.parent), idle.newest, idle.size, RETIRED_RUN_REASON, identity=info, owner=owner)
+
+
+def keep_marker(folder: Path, label: str) -> str:
+    """Why a KEEP file keeps the folder, or an empty string. An unreadable marker raises."""
+    try:
+        if not stat.S_ISREG((folder / "KEEP").lstat().st_mode):
+            raise ValueError(f"{folder}: KEEP is not a regular file")
+        descriptor = os.open(folder / "KEEP", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ""
+    with os.fdopen(descriptor, "rb") as marker:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"{folder}: KEEP is not a regular file")
+        reason = removal_guard.single_line(marker.read(4096).decode(errors="replace"))
+    return f"{label}: {reason}" if reason else label
 
 
 def phase_data(path: Path, now: float, paths: ProcessUsesKnown) -> KeptEntry | RunData:
@@ -1748,25 +1789,24 @@ def phase_data(path: Path, now: float, paths: ProcessUsesKnown) -> KeptEntry | R
         info = path.lstat()
         if not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
             return KeptEntry(name, "the phase output path is not a real directory")
-        try:
-            if not stat.S_ISREG((path / "KEEP").lstat().st_mode):
-                return KeptEntry(name, UNREADABLE)
-            descriptor = os.open(path / "KEEP", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            pass
-        else:
-            with os.fdopen(descriptor, "rb") as marker:
-                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                    return KeptEntry(name, UNREADABLE)
-                reason = removal_guard.single_line(marker.read(4096).decode(errors="replace"))
-                return KeptEntry(name, f"bulk/KEEP: {reason}" if reason else "bulk/KEEP")
+        if marker := keep_marker(path, "bulk/KEEP"):
+            return KeptEntry(name, marker)
     except (OSError, ValueError):
         return KeptEntry(name, UNREADABLE)
-    return idle_run_data(path, info, now, paths)
+    idle = idle_run_data(path, now, paths)
+    if isinstance(idle, KeptEntry):
+        return idle
+    return EndedPhaseData(name, str(path.parent), idle.newest, idle.size, ENDED_PHASE_DATA_REASON, identity=info)
 
 
-def idle_run_data(path: Path, info: os.stat_result, now: float, paths: ProcessUsesKnown,
-                  owner: str | None = None) -> KeptEntry | RunData:
+@dataclass(frozen=True)
+class IdleData:
+    newest: float
+    size: int
+
+
+def idle_run_data(path: Path, now: float, paths: ProcessUsesKnown) -> KeptEntry | IdleData:
+    """Check process use, recent changes and unsaved Git work."""
     name = str(path)
     if use := entry_uses(paths.paths, (str(path.parent),)).get(name):
         return KeptEntry(name, IN_USE, use)
@@ -1776,10 +1816,108 @@ def idle_run_data(path: Path, info: os.stat_result, now: float, paths: ProcessUs
     work = git_work(path)
     if work is not GitWork.SAVED:
         return KeptEntry(name, work.value)
-    newest, size = change
-    if owner is not None:
-        return RetiredRun(name, str(path.parent), newest, size, RETIRED_RUN_REASON, identity=info, owner=owner)
-    return EndedPhaseData(name, str(path.parent), newest, size, ENDED_PHASE_DATA_REASON, identity=info)
+    return IdleData(*change)
+
+
+@dataclass(frozen=True)
+class RunUse:
+    """What keeps run folders, and the workers that use folders."""
+
+    guarded: dict[str, RunKeepReason]
+    retired: dict[str, str]
+    workers: WorkerUse
+
+
+def read_run_use(roots: Roots, live: frozenset[str] | None, panes: PaneRunUse | PaneRunsUnreadable) -> RunUse:
+    from scripts.production import staff
+
+    if isinstance(panes, PaneRunsUnreadable):
+        raise staff.StaffUnreadable(panes.reason)
+    guarded, retired = run_folder_guards(roots, live, panes)
+    return RunUse(guarded, retired, worker_use(guarded, panes))
+
+
+def work_folders(roots: Roots) -> Iterator[ended_work.WorkFolder]:
+    """Each work folder with a record, in a run folder or beside a unit folder."""
+    for root in roots.runs:
+        for entry in listing(root):
+            if entry.is_dir(follow_symlinks=False):
+                yield from ended_work.run_work_folders(Path(entry.path))
+    for unit in roots.units:
+        yield from ended_work.unit_work_folders(Path(unit))
+
+
+def work_use(work: ended_work.WorkFolder, use: RunUse) -> str:
+    """Why an open phase, a worker, a running command or a file claim keeps a work folder."""
+    guard = use.guarded.get(str(work.run))
+    if guard in (RunKeepReason.UNENDED_WORKER, RunKeepReason.UNREADABLE_RECORD):
+        return guard.value
+    if any(Path(folder).is_relative_to(work.path) for folder in use.workers.folders):
+        return WORKER_USES
+    if use.workers.unreadable_records:
+        return UNREADABLE
+    record = work_record.read(work.path)
+    if not isinstance(record, work_record.WorkRecord):
+        return UNREADABLE
+    phase = phase_paths.phase_directory_name(record.id)
+    if phase in map(phase_paths.phase_directory_name, recorder_state.read_open_phase_ids(work.run)):
+        return PHASE_OPEN
+    return HOLDS_CLAIM if phase_reservation.holds_claim(work.path) else ""
+
+
+def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.WorkEnd], kept_for: int, use: RunUse,
+                      now: float, paths: ProcessUsesKnown) -> KeptEntry | RunData:
+    """Judge the whole folder of one piece of work. The timed sweep, the command by hand and the removal use this rule."""
+    path, name = work.path, str(work.path)
+    if reason := ended_work.keep_reason(path, items, now, kept_for):
+        return KeptEntry(name, reason.value)
+    try:
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
+            return KeptEntry(name, "the work folder is not a real directory")
+        if kept := (work_use(work, use) or keep_marker(path, "KEEP") or keep_marker(path / "bulk", "bulk/KEEP")):
+            return KeptEntry(name, kept)
+    except (OSError, ValueError, recorder_state.OldRecorderState):
+        return KeptEntry(name, UNREADABLE)
+    idle = idle_run_data(path, now, paths)
+    if isinstance(idle, KeptEntry):
+        return idle
+    return EndedWorkFolder(name, str(path.parent), idle.newest, idle.size, ENDED_WORK_REASON, identity=info, work=work)
+
+
+def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
+               paths: ProcessUsesKnown) -> Iterator[KeptEntry | RunData]:
+    """Judge each work folder. A retired run goes as one folder, so its work folders get no row."""
+    records = (work_record.read(work.path) for work in works)
+    items = ended_work.item_ends(record.item for record in records
+                                 if isinstance(record, work_record.WorkRecord) and record.item)
+    kept_for = ended_work.keep_seconds()
+    faults = {reason.value for reason in ended_work.FAULTS}
+    for work in works:
+        if str(work.run) in use.retired and work.path.is_relative_to(work.run):
+            continue
+        entry = ended_work_folder(work, items, kept_for, use, now, paths)
+        if isinstance(entry, KeptEntry) and entry.reason in faults:
+            print(f"tmp sweep: {entry.path}: {entry.reason}", file=sys.stderr)
+        yield entry
+
+
+def unit_phase_data(roots: Roots, use: RunUse, now: float, paths: ProcessUsesKnown,
+                    whole: Collection[str]) -> Iterator[KeptEntry | RunData]:
+    """Judge the output folder of each closed phase beside a unit folder. Skip the folders that go whole."""
+    for unit in roots.units:
+        if use.guarded.get(unit) not in (RunKeepReason.SESSION_WORKTREE, RunKeepReason.DIRECTOR):
+            continue
+        run = Path(unit)
+        try:
+            opened = {phase_paths.phase_directory(run, phase) for phase in recorder_state.read_open_phase_ids(run)}
+            folders = phase_paths.work_directories(run)
+        except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+            print(f"tmp sweep: {unit}: {error}", file=sys.stderr)
+            continue
+        for folder in folders:
+            if str(folder) not in whole and os.path.lexists(bulk := folder / "bulk"):
+                yield KeptEntry(str(bulk), PHASE_OPEN) if folder in opened else phase_data(bulk, now, paths)
 
 
 def judge_entries(roots: Roots, now: float, proc: str, *,
@@ -1799,7 +1937,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     if not roots.all():
         return
     # The scan keeps only paths under the roots' common folder (/tmp), which entry_uses then sorts.
-    prefix = os.path.join(os.path.commonpath(roots.all()), "")
+    prefix = os.path.join(os.path.commonpath((*roots.all(), *(os.path.dirname(unit) for unit in roots.units))), "")
     paths = process_uses_with_lsof(proc, prefix)
     if failure := process_scan_failure(paths):
         for root in roots.all():
@@ -1812,19 +1950,23 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     session_min_bytes = lint_settings.whole("tmp_sweep.session_entry_min_mib") << 20 if inner else 0
     try:
         pane_use = read_pane_runs() if isinstance(pane_use, ReadPaneRuns) else pane_use
-        if isinstance(pane_use, PaneRunsUnreadable):
-            raise staff.StaffUnreadable(pane_use.reason)
-        guarded, retired = run_folder_guards(roots, live, pane_use)
-        workers = worker_use(guarded, pane_use)
+        use = read_run_use(roots, live, pane_use)
     except (staff.StaffUnreadable, OSError, UnicodeError, ValueError) as error:
         print(f"tmp sweep: {error}", file=sys.stderr)
         pane_use = PaneRunsUnreadable(str(error))
-        retired = {}
-        guarded = {entry.path: RunKeepReason.UNREADABLE_RECORD for root in roots.runs
-                   for entry in listing(root)}
-        workers = WorkerUse(frozenset(), frozenset(), (str(staff.record_path()),))
+        folders = [entry.path for root in roots.runs for entry in listing(root)]
+        use = RunUse(dict.fromkeys((*folders, *roots.units), RunKeepReason.UNREADABLE_RECORD), {},
+                     WorkerUse(frozenset(), frozenset(), (str(staff.record_path()),)))
+    guarded, retired, workers = use.guarded, use.retired, use.workers
     for path in workers.unreadable_records:
         print(f"tmp sweep: {path}: {UNREADABLE}; keeping scratch and top-level /tmp/claude entries", file=sys.stderr)
+    # A folder of ended work gets one row, so no other rule lists a part of it.
+    whole: set[str] = set()
+    for entry in judge_work(tuple(work_folders(roots)), use, now, paths):
+        if isinstance(entry, EndedWorkFolder):
+            whole.add(entry.path)
+        yield entry
+    yield from unit_phase_data(roots, use, now, paths, whole)
     temp_live = None if live is None else live | workers.threads
     phase_parents: dict[str, list[str]] = {}
     unreadable_phases: set[str] = set()
@@ -1848,6 +1990,8 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     uses = entry_uses(paths.paths, judged + pairs)
     for root in judged:
         for entry in roots.entries(root, unreadable_copies=unreadable_copies):
+            if entry.path in whole:
+                continue
             reason = owner_reason(entry, root, roots, temp_live,
                                   record=pane_use.record if isinstance(pane_use, PaneRunUse) else pane_use,
                                   scratch_settings=scratch_settings)
@@ -2023,17 +2167,30 @@ def retired_run_guard(entry: RetiredRun, roots: Roots) -> str:
     return ""
 
 
-def remove_run_data(entry: EndedPhaseData | RetiredRun, now: float, proc: str, roots: Roots) -> str:
+def current_work(entry: EndedWorkFolder, now: float, paths: ProcessUsesKnown, roots: Roots) -> KeptEntry | RunData:
+    """Judge the folder again from new reads of its record, the List, the staff record and the config."""
+    try:
+        use = read_run_use(roots, running_session_ids(), read_pane_runs())
+    except (OSError, UnicodeError, ValueError) as error:
+        return KeptEntry(entry.path, removal_guard.single_line(error))
+    return next(judge_work((entry.work,), use, now, paths), KeptEntry(entry.path, "its run has retired"))
+
+
+def remove_run_data(entry: EndedPhaseData | RetiredRun | EndedWorkFolder, now: float, proc: str, roots: Roots) -> str:
     """Return the reason to keep the folder, or an empty string after removal."""
     path = Path(entry.path)
     if isinstance(entry, RetiredRun):
         kind = removal_approval.RemovalKind.RETIRED_UNIT_RUN
         rule = RETIRED_RUN_RULE
         run = path
+    elif isinstance(entry, EndedWorkFolder):
+        kind = removal_approval.RemovalKind.ENDED_WORK_FOLDER
+        rule = ENDED_WORK_RULE
+        run = entry.work.run
     else:
         kind = removal_approval.RemovalKind.ENDED_PHASE_DATA
         rule = ENDED_PHASE_DATA_RULE
-        run = path.parents[2]
+        run = phase_paths.run_directory(path.parent)
 
     def permission_fault() -> str:
         if not rule.proved():
@@ -2052,9 +2209,11 @@ def remove_run_data(entry: EndedPhaseData | RetiredRun, now: float, proc: str, r
             if reason := retired_run_guard(entry, roots):
                 raise ValueError(reason)
             current = retired_run(path, entry.owner, now, uses)
+        elif isinstance(entry, EndedWorkFolder):
+            current = current_work(entry, now, uses, roots)
         else:
             current = phase_data(path, now, uses)
-            if path.parent.name in (phase_reservation.phase_directory_name(name) for name in recorder_state.read_open_phase_ids(run)):
+            if path.parent in (phase_paths.phase_directory(run, name) for name in recorder_state.read_open_phase_ids(run)):
                 raise ValueError(PHASE_OPEN)
             if os.path.lexists(path / "KEEP"):
                 raise ValueError("bulk/KEEP")
@@ -2109,7 +2268,7 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
                              if isinstance(entry.maker, removal_guard.UnknownMaker) else entry.maker)
                     _ = plan.add_manual(removal_guard.Tool.TEMPORARY, path, Path(entry.root), entry.size,
                                         entry.reason, maker)
-            if (isinstance(entry, (EndedPhaseData, RetiredRun)) and not dry_run and isinstance(plan, removal_guard.RemovalList)
+            if (isinstance(entry, (EndedPhaseData, RetiredRun, EndedWorkFolder)) and not dry_run and isinstance(plan, removal_guard.RemovalList)
                     and sys.platform == "linux" and conf.read_or_repository("build_folders").text("removal.mode") == "remove"):
                 if not (reason := remove_run_data(entry, now, proc, roots)):
                     continue
@@ -2158,6 +2317,7 @@ def prune_dataclass_code(root: str, now: float, days: int, result: Sweep, *,
 class CleanupEndReason(Enum):
     CLOSED_PHASE = "its phase is closed and its run has no open run pointer; idle and unused"
     WORKERS_ENDED = "all pane workers stopped or closed; idle and unused"
+    WORK_ENDED = "its work ended; idle and unused"
     TASK_ENDED = "its scratch task ended; idle and unused"
     VERIFY_STOPPED = "its recorded verify.sh run stopped; idle and unused"
 
@@ -2178,6 +2338,8 @@ def cleanup_end_reason(entry: RemovableEntry, roots: Roots, now: float, proc: st
         scratch_settings = conf.read("scratch")
     if isinstance(entry, ClosedPhaseEntry):
         return CleanupEndReason.CLOSED_PHASE
+    if isinstance(entry, EndedWorkFolder):
+        return CleanupEndReason.WORK_ENDED
     try:
         for root in roots.runs:
             relative = Path(entry.path).relative_to(root) if Path(entry.path).is_relative_to(root) else Path()
@@ -2311,6 +2473,26 @@ def write_cleanup_plan(plan: Path, roots: Roots, now: float, proc: str, *,
     for row in rows:
         print(f"{row['action']} {row['path']}: {row['reason']}")
     print(f"tmp sweep: plan {plan}")
+    return 0
+
+
+def list_work(name: str, roots: Roots, now: float, proc: str) -> int:
+    """Print whether each folder of the named work can go, by the rule of the timed sweep. Remove nothing."""
+    works = [work for work in work_folders(roots) if work.is_named(name)]
+    if not works:
+        print(f"tmp sweep: no work folder names {name}", file=sys.stderr)
+        return 1
+    paths = process_uses_with_lsof(proc, tuple(str(work.path) for work in works))
+    if failure := process_scan_failure(paths):
+        print(f"tmp sweep: {failure}", file=sys.stderr)
+        return 1
+    assert isinstance(paths, ProcessUsesKnown)
+    use = read_run_use(roots, running_session_ids(), read_pane_runs())
+    for entry in judge_work(works, use, now, paths):
+        if isinstance(entry, KeptEntry):
+            print(f"keep {entry.path}: {entry.reason}" + (f": {entry.use}" if entry.use else ""))
+        else:
+            print(f"remove {entry.path}: {entry.reason} ({entry.size / GIB:.1f} GiB)")
     return 0
 
 
@@ -2566,14 +2748,16 @@ def stamp_is_recent(stamp: Path, moment: float, interval: float) -> bool:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) == 2 and argv[0] == "--plan":
+    if len(argv) == 2 and argv[0] in ("--plan", "--work"):
         try:
+            if argv[0] == "--work":
+                return list_work(argv[1], default_roots(), time.time(), PROC_DIR)
             return write_cleanup_plan(Path(argv[1]), default_roots(), time.time(), PROC_DIR)
         except (OSError, UnicodeError, ValueError) as error:
             print(f"tmp sweep: {error}", file=sys.stderr)
             return 1
     if any(arg != DRY_RUN_FLAG for arg in argv):
-        print(f"usage: tmp_sweep.py [{DRY_RUN_FLAG}] | --plan <new-plan.json>",
+        print(f"usage: tmp_sweep.py [{DRY_RUN_FLAG}] | --plan <new-plan.json> | --work <List item or id>",
               file=sys.stderr)
         return 2
     return run(DRY_RUN_FLAG in argv)

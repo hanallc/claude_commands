@@ -446,6 +446,15 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
 
 
+## work_folder.conf
+
+`scripts/lint/ended_work.py` reads this setting through `scripts/lib/conf.py` for each cleanup list.
+
+| Key | Meaning |
+| --- | --- |
+| `keep_days` | Days that the cleanup keeps a work folder after its work ended. |
+
+
 ## hana_shot.conf
 
 `scripts/hana_shot/hana_shot.py` reads these settings through `scripts/lib/conf.py`.
