@@ -812,13 +812,49 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[:11], replies[11:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_foreign_edit_splits_carry(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        kept, own = self.sources[:2]
+        for path in (kept, own):
+            self.record(rule, path, base, ticket="1")
+        _ = self.git("checkout", "-q", "-b", "foreign")
+        self.write(kept, "pub fn outside_change() {}\n")
+        _ = self.commit("Another branch changes the kept file")
+        _ = self.git("checkout", "-q", "main")
+        self.write(own, "pub fn ticket_change() {}\n")
+        _ = self.commit("The ticket changes the second file")
+        _ = self.git("merge", "--no-ff", "-q", "foreign", "-m", "Merge the outside edit")
+        checkpoint = self.git("rev-parse", "HEAD")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("1")
+            for _ in range(2):
+                evidence = copy.checkpoint_restamps(ticket, checkpoint)
+                assert isinstance(evidence, style_ledger.CheckpointRestamps)
+                self.assertEqual(len(evidence.carried), 1)
+                self.assertEqual(evidence.carried[0].judgment_id,
+                                 next(row.judgment_id for row in evidence.latest if row.path == own))
+            copy.ticket_checkpoint("1", checkpoint)
+            copy.ticket_checkpoint("1", checkpoint)
+            self.assertEqual({row.path: row.commit for row in copy.latest_ticket_judgments("1")},
+                             {kept: base, own: checkpoint})
+
+        self.compare_ticket_writers(seed, ("checkpoint",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_history_boundaries(self) -> None:
-        seed, _, restored, checkpoint = self.removed_by_another_ticket()
+        seed, rule, restored, checkpoint = self.removed_by_another_ticket()
         kept = self.sources[0]
         original = (self.repo / kept).read_text()
         _ = self.git("checkout", "-q", "-b", "outside", self.initial_tip)
-        self.write(kept, "pub fn outside() {}")
-        outside = self.commit("Change the first file outside the ticket")
+        peer = self.sources[2]
+        seed.ticket_add("5001", ticket_owner_id("other"), "read", "names", "crates/beta", [peer], [rule])
+        seed.ticket_assign("5001", "outside")
+        self.assertEqual(seed.ticket_base("5001"), self.initial_tip)
+        self.write(peer, "pub fn outside() {}")
+        outside = self.commit("Change the other crate outside the ticket")
+        self.record(rule, peer, outside, ticket="5001")
+        seed.ticket_checkpoint("5001", outside)
         _ = self.git("checkout", "-q", "main")
         self.write(kept, "pub fn temporary() {}")
         _ = self.commit("Change the first file")
@@ -827,8 +863,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = self.git("branch", "style-base", self.initial_tip)
         seed.set_tip(self.initial_tip, "style-base")
         with closing(sqlite3.connect(seed.database)) as db, db:
-            _ = db.execute("UPDATE tickets SET checkpoint=? WHERE id='8001'", (outside,))
-            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','8001')")
+            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','5001')")
 
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)

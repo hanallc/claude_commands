@@ -8514,27 +8514,46 @@ class Ledger:
                 else:
                     cells.setdefault((finding.rule, _finding_cell(definition, finding.path, tip)), (definition, []))[1].append(finding)
             held_by_others = still_held() & cells.keys()
-            reads = {cell: self.newest_held_judgment(*cell) for cell in cells}
-            if self._ticket_writer is not None and cells:
+            writer = self._ticket_writer
+            if writer is not None and cells:
                 requests = [{"rule": rule, "path": path, "scope": _cell_scope(definition, path, tip),
+                             "pin": definition.blob if definition.judgment_identity else "", "blob": tip.blobs.get(path, ""),
                              "members": [finding.rule_blob for finding in members], "shared": (rule, path) in held_by_others}
                             for (rule, path), (definition, members) in cells.items()]
-                result = self._ticket_coverage(decline={"cells": requests})
+
+                def select_cells() -> list[tuple[object, str]]:
+                    return cast(list[tuple[object, str]], _decision(writer, "finding-decline-cells", commit, requests))
+
+                answers = select_cells()
+
+                def judgments_changed() -> bool:
+                    return select_cells() != answers
+
+                reads = {cell: self._held_row(row) for cell, (row, _) in zip(cells, answers, strict=True)}
+                if any(answer == "compare" for _, answer in answers):
+                    result = self._ticket_coverage(decline={"cells": requests})
+                    choices = cast(list[str], result["decisions"])
+                else:
+                    choices = [answer for _, answer in answers]
                 decisions = {cell: self._decline_result(reads[cell], answer)
-                             for cell, answer in zip(cells, cast(list[str], result["decisions"]), strict=True)}
+                             for cell, answer in zip(cells, choices, strict=True)}
             else:
+                def judgments_changed() -> bool:
+                    return any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())
+
+                reads = {cell: self.newest_held_judgment(*cell) for cell in cells}
                 decisions = {cell: self.decline_outcome(reads[cell], cell[1], definition, tip, members, cell in held_by_others)
                              for cell, (definition, members) in cells.items()}
             with self._write_transaction(immediate=True):
                 if ((revision is not None and self.revision() != revision)
                         or tuple(self._held(finding_id) for finding_id in ids) != findings or self.synced_commit() != commit
                         or still_held() & cells.keys() != held_by_others
-                        or any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())):
+                        or judgments_changed()):
                     raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
                 now = _now()
                 if self._ticket_source is style_config.ReaderSource.RUST:
                     self._apply_rust_ticket("waive-held", {
-                        "revision": self.revision(), "identities": ids, "recorded_at": now,
+                        "revision": revision if revision is not None else self.revision(), "identities": ids, "recorded_at": now,
                         "provenance": provenance, "actor": by, "detail": words,
                         "judgments": [(read.judgment_id, _now()) for cell, read in reads.items()
                                       if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived)],
@@ -8557,25 +8576,27 @@ class Ledger:
 
     def newest_held_judgment(self, rule: str, path: str) -> NewestHeldJudgment | NoHeldJudgment:
         if self._ticket_writer is not None:
-            selected = cast(tuple[int, str, str, str, str, str, str, str, str, str, str, int] | None,
-                            _decision(self._ticket_writer, "finding-newest", rule, path))
-            if selected is None:
-                return NoHeldJudgment()
-            row = selected[:11]
-            newest = selected[11]
-        else:
-            rows = cast(list[tuple[int, str, str, str, str, str, str, str, str, str, str]], self._connection.execute(
-                'SELECT id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files FROM active_judgments '
-                + "WHERE rule=? AND path=? AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1",
-                (rule, path),
-            ).fetchall())
-            if not rows:
-                return NoHeldJudgment()
-            row = rows[0]
-            newest = cast(tuple[int], self._connection.execute(
-                "SELECT id FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
-                (rule, path),
-            ).fetchone())[0]
+            return self._held_row(_decision(self._ticket_writer, "finding-newest", rule, path))
+        rows = cast(list[tuple[int, str, str, str, str, str, str, str, str, str, str]], self._connection.execute(
+            'SELECT id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files FROM active_judgments '
+            + "WHERE rule=? AND path=? AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1",
+            (rule, path),
+        ).fetchall())
+        if not rows:
+            return NoHeldJudgment()
+        row = rows[0]
+        newest = cast(tuple[int], self._connection.execute(
+            "SELECT id FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
+            (rule, path),
+        ).fetchone())[0]
+        return self._held_row((*row, newest))
+
+    @staticmethod
+    def _held_row(selected: object) -> NewestHeldJudgment | NoHeldJudgment:
+        if selected is None:
+            return NoHeldJudgment()
+        row = cast(tuple[int, str, str, str, str, str, str, str, str, str, str, int], selected)
+        newest = row[11]
         inputs = Judgment(row[6], row[8], row[3], "held", CellInputScope(row[7]), DeclaredInputScope(row[9]), _read_files(row[10]))
         return NewestHeldJudgment(row[0], HeldJudgment(*row[1:7]), inputs, newest)
 
