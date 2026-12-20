@@ -536,6 +536,7 @@ class ForYouTests(unittest.TestCase):
         self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
 
     def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
+        _ = self.github_observation_folder()
         key = self.add_action("github-access")
         other = self.add_action("other")
         saved = self.store.get(key)
