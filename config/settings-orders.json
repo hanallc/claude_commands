@@ -8,6 +8,7 @@
   },
   "agent_notes": {
     "job.timeout_seconds": 61,
+    "parts.prune.interval_seconds": 145,
     "parts.quota.timeout_seconds": 60,
     "parts.vault_save.interval_seconds": 54
   },

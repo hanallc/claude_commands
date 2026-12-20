@@ -81,25 +81,48 @@ It prints unreadable evidence and continues.
 
 `scripts/lib/py scripts/usage/collect.py [--db PATH] [--machine NAME] [--claude-root DIR] [--codex-root DIR] [--agents-log FILE] [--no-mac] [--readings FILE] [--baseline-readings FILE] [--account-roles FILE] [--claude-repo DIR] [--production-docs DIR] [--durability full|off]`
 
-Defaults: `<state_dir()>/usage.db`, machine `natedev`, `~/.claude/projects`, `~/.codex/sessions`, `<state_dir()>/agents.jsonl`, the live readings log (`run_out.READINGS_LOG`), the baseline copy `~/.local/state/usage-model/workers-baseline/readings-2026-10-10.jsonl`, `accounts.roles_history_file()`, and the repository and production docs from `outcomes.default_sources()`. It prints one line per source, `<machine> <source>: <n> turns added; <state>` (or `outcomes added`), and exits 0 unless the store cannot be written or is refused.
+The timer `usage-collect.timer` in `/etc/nixos/modules/linux/usage-collect.nix` still starts the command without arguments each hour.
+The timer stays until the first NixOS rebuild after nate is home. This start does no work. Without arguments, the command prints
+`usage collect: the usage reports collect on request; this start does nothing`.
+It exits 0 without a lock or a database connection.
 
-**A pass**, in order:
+Four reports call `collect_now()` once before they read the default ledger at `~/.local/state/usage-model/usage.db`.
 
-1. Takes an exclusive, non-blocking `fcntl.flock` on `<db>.lock`. A second pass beside a running one prints `usage collect: another pass is running` and exits 0.
-2. `check_store_key_version(db)`: a store stamped 1 through 7 raises `StorePredatesFileNamedCodexKeys`, and `main` prints `collect: store version <n> predates file-named Codex keys; delete <db> and run the collector again to rebuild it` and exits 1. This check runs before any statement that writes.
-3. `PRAGMA synchronous=FULL` (`--durability off`, `LedgerDurability.DISPOSABLE`, sets `OFF` for a disposable test ledger; the default is `full`, `DURABLE`), `PRAGMA journal_mode=WAL`, the `SCHEMA` script, then `migrate_store(db)`. On a store below `STORE_VERSION` (10, `REQUEST_ACTIVITY_VERSION`) it adds the `activity` and `wait_action` columns missing from `turns` (`ADDED_TURN_COLUMNS`, below 10), renames stored `account_role_changes` rows with role `seats` to `workers` (`WORKER_ACCOUNT_ROLES_VERSION`, below 9), deletes every `cursors` row so the pass re-reads every local file and the next good Mac read every Mac file, and stamps `user_version` 10. A new store takes the same path and is stamped 10.
-4. `collect_local`: Claude transcripts, Codex rollouts and run-history files on this machine, then the role log and `reattribute`.
-5. `collect_mac` (or, under `--no-mac`, every Mac source stored as `skipped`).
-6. `outcomes.collect`: baseline readings, live readings, account role changes and checkpoints, natedev only.
-7. After a successful pass, `watch_waste(args)` starts `waste_watch.py --db <args.db>` under the pass lock.
-   It passes `--production-docs` when the caller supplies a folder.
-   The separate process prevents an import cycle through `usage_report`.
-   It reads stdin from `/dev/null` and has a five-minute timeout.
-   The watch sends only when the collector uses the default store.
-   Tests can select another script with `USAGE_WASTE_WATCH_SCRIPT`.
-   The collector prints the watch's stdout. It prints the watch's stderr on exit 0.
-   A watch failure gives one `waste_watch: <reason>` line on stderr. The pass still exits 0.
-   Only natedev runs the watch.
+- `usage_report.py` collects for metrics. The `list` command only lists metrics.
+- `phase_process.py` collects when the selected phases have a director.
+- `worker_usage.py` collects for daily reports and comparisons.
+- `context_economy.py` collects for reports, comparisons, changes, hourly rates and new saves.
+  The `trend` command and a request for an existing weekly save skip collection.
+
+An explicit `--db` or `--store` path skips collection. A different store under `USAGE_STATE_DIR` also skips collection.
+The report prints `usage: collecting new usage data first` on stderr.
+It waits for the exclusive lock on `<db>.lock`, then runs a pass with the default sources, including the Mac.
+The report omits the source lines from stdout.
+If the pass fails, the report prints one error line on stderr and reads the stored data.
+The report determines its exit status independently.
+
+With arguments, the command runs a manual pass. It prints one line per source with the count and state.
+If another pass holds the lock, the command prints `usage collect: another pass is running` and exits 0.
+The default machine is `natedev`. The collector uses these paths by default.
+
+- `<state_dir()>/usage.db` and `<state_dir()>/agents.jsonl`
+- `~/.claude/projects` and `~/.codex/sessions`
+- `run_out.READINGS_LOG` and `~/.local/state/usage-model/workers-baseline/readings-2026-10-10.jsonl`
+- `accounts.roles_history_file()` and the repository and production documents from `outcomes.default_sources()`
+
+**Pass sequence**
+
+1. The collector takes the exclusive lock on `<db>.lock`.
+2. `check_store_key_version` rejects versions 1 through 7 before any write. The manual command gives rebuild instructions and exits 1.
+3. The collector sets `synchronous=FULL` and `journal_mode=WAL`. Use `--durability off` only for a disposable ledger.
+4. The collector applies `SCHEMA` and calls `migrate_store`.
+   Below version 9, the migration renames stored `account_role_changes` rows with role `seats` to `workers`.
+   Below version 10, it adds missing `activity` and `wait_action` columns and clears all cursors.
+   This forces a full local read and a full read on the next successful Mac connection.
+   The migration sets `user_version` to 10.
+5. `collect_local` reads Claude transcripts, Codex rollouts, run history and the role log. It then calls `reattribute`.
+6. `collect_mac` reads Mac sources. With `--no-mac`, the collector marks each Mac source as `skipped`.
+7. `outcomes.collect` reads baseline readings, live readings, account role changes and checkpoints on natedev.
 
 **Reading a file.** `read_file(machine, path, family, previous) -> Iterator[Turn | Compaction | Opening | Edit | Folder | FileCursor]` is the one reader, used on natedev and on the Mac. `cursors(machine, path, offset)` holds each file's offset. A file whose size equals its cursor is skipped; a changed file is read from its start and yields only measurements at or past the cursor, then its new cursor; a file smaller than its cursor is read from zero; a line with no trailing newline waits for the next pass. Session files are read before `subagents/` files. Codex rollouts are parsed by `scripts/usage/rollouts.py` (`decode_rollout`, `token_usage`, `is_compaction`, `is_edit`, `KnownThreadOpening`).
 
@@ -109,6 +132,11 @@ Defaults: `<state_dir()>/usage.db`, machine `natedev`, `~/.claude/projects`, `~/
 - A Codex request's `turn_key` and a Codex edit's `edit_key` are `<session file name>:<byte offset>`, built only by `codex_key(file_name, offset)`. `CodexContext(machine, file_name)` has no default file name. Keys are text and are never read as numbers.
 
 **Agent identity.** In Python an agent is `ClaudeSession(machine, agent_id) | ClaudeSubagent(machine, parent_id, agent_id) | CodexThread(machine, agent_id)`; `parent_id` is `''` in SQL except for a subagent. The kind and machine come from which family's log, on which machine, holds the agent, never from the id's form. A subagent's parent comes from its transcript path, `<parent stem>/subagents/agent-<agent_id>.jsonl`.
+
+Two DISTINCT queries use the covering index `turns_agent_at` without reading the table.
+`known_sessions` selects Claude agent IDs with an empty `parent_id`.
+`reattribute` selects the family, parent ID and agent ID for one machine.
+Codex rows identify threads. A nonempty parent ID identifies a Claude subagent. Other Claude rows identify sessions.
 
 **Request activity** (`scripts/usage/activity.py`, standard library only, shipped to the Mac). Each request is `Working() | Waiting(action) | PostingStatus()`, decided from atoms of the request's items: a final answer or any work atom makes it work; else any wait atom makes it wait, named by the first; else any status atom makes it a status post; else work. A Codex request's items are the `response_item` lines before its `token_count` record (`CodexContext.evidence`, also in the replayed prefix); a Claude request's are the lines of one message key, so a multi-line message takes the merged result and the merge `UPDATE` replaces `activity` and `wait_action`. A re-read Codex row that conflicts sets them with an `UPDATE` and does not count as added.
 
@@ -161,7 +189,19 @@ The finish event sets both `state` and `finished_at`.
 `source_event` is the creating event's `event_id`.
 It identifies the source event in the history file, including a finding's title and detail.
 
-**Checkpoints** (`scripts/usage/outcomes.py`, natedev only). `git log --all --format=%H%x00%ct%x00%s` in every repository `outcomes.repositories(...)` returns. `checkpoint_subject` parses `checkpoint(<plan-slug>): phase <id> — <title>`; the phase id is everything between `phase ` and the first ` — ` and may contain spaces. Any other `checkpoint(` subject is stored with NULL slug and phase. `checkpoint_mapping` is recomputed for every checkpoint on every pass: among `phases` whose run's `plan_doc` stem equals the slug, with the same phase id, started at or before the commit, and still `open` or finished at or after it, the latest-started one makes `mapping = 'mapped'`; otherwise `unmapped` with NULL `machine`, `run_id`, `phase_instance_id`.
+**Checkpoints** (`scripts/usage/outcomes.py`, natedev only).
+The collector runs `git log --all --format=%H%x00%ct%x00%s` in each repository from `outcomes.repositories`.
+`checkpoint_subject` accepts `checkpoint(<plan-slug>): phase <id> — <title>`. The ID can contain spaces.
+Other `checkpoint(` subjects have a NULL slug and phase ID.
+Each pass reads `phases JOIN runs` once and groups the rows by phase ID in memory.
+For each checkpoint, the collector checks the group in descending start time, then ascending machine and phase instance ID.
+The first match must meet all three conditions.
+
+- The plan document name without `.md` matches the slug.
+- The phase started by the commit time.
+- The phase is open or finished at or after the commit time.
+
+A match sets `mapping` to `mapped`. Otherwise, the collector stores `unmapped` with NULL machine, run ID and phase instance ID.
 
 **Readings.** Each number is stored with its state: `not_reported` (key absent or null), `read` (finite, in range: `remaining` 0 to 100, `credits` 0 or more), `unreadable`; the number column is NULL unless `read`. In Python: `AmountNotReported | AmountRead | AmountUnreadable`. A live reading replaces a baseline reading with the same machine, account and time in either read order; a baseline reading never replaces a stored row.
 
@@ -239,7 +279,11 @@ The reader moves event tables from the earlier combined database into the durabl
 
 ### The Mac half
 
-The Mac is read on the Mac. `collect_mac` runs `python3 -c REMOTE_BOOTSTRAP` over `ssh -o BatchMode=yes natemccoy@mac` (`MAC_HOST`). It appends `; printf "\nrc=%s\n" "$?"`. `reader_payload` sends the sources of `scripts/usage/activity.py`, `agents_log.py`, `rollouts.py` and `collect.py`, in that order, and the stored Mac cursors on stdin; the bootstrap loads them under their module names and calls `read_mac(offsets)`. The Mac needs `python3` and no checkout, and nothing is written to its disk.
+SSH uses `BatchMode=yes`. The SSH configuration limits connection setup to 10 seconds.
+After three unanswered checks at 15-second intervals, SSH disconnects after about 45 seconds of silence.
+A responsive connection has no overall time limit.
+
+`collect_mac` runs `python3 -c REMOTE_BOOTSTRAP` over `ssh -o BatchMode=yes natemccoy@mac` (`MAC_HOST`). It appends `; printf "\nrc=%s\n" "$?"`. `reader_payload` sends the sources of `scripts/usage/activity.py`, `agents_log.py`, `rollouts.py` and `collect.py`, in that order, and the stored Mac cursors on stdin; the bootstrap loads them under their module names and calls `read_mac(offsets)`. The Mac needs `python3` and no checkout, and nothing is written to its disk.
 
 `read_mac` prints one JSON record per line: `manifest`; `agents.jsonl` as base64 `chunk` records; one `director` record per run-history director; `attribution_ready`; then per changed file a `file` record, one `measurement` per turn, compaction, opening, edit or folder (`kind` names which), one `outcome` per kept run-history event, and its `cursor`, or `problem` when the file cannot be read. Transcripts and run-history files never cross the link.
 
@@ -318,7 +362,7 @@ Roles with too few sessions share one `not judged` line. Other settings, model a
 By default only settings changes are listed; `--files` adds tracked file edits. `--detail` prints every measure with its sample counts.
 The `/context_economy` command does not print this report by default. It writes a short summary: one table per settings change, the other changes, a trust line and a next step. `--raw` prints the report unchanged.
 The verdicts describe observed movement, not proven cause.
-`hourly` reads natedev ledger rows, so it lags by up to one collection.
+`hourly` reads natedev ledger rows after collection.
 It uses the latest natedev row to set the report time.
 It shows active unit directors and weighted cost for the last `hourly_recent_hours` complete hours.
 Its normal and busy rows show the median and p75 of the `hourly_baseline_days` before those hours.
@@ -426,60 +470,11 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 
 ### Worker readout: `scripts/whoami/worker_usage.py`
 
-`scripts/lib/py scripts/whoami/worker_usage.py [--db PATH] (--daily [--t-live WHEN] | --before START END --after START END)` compares Codex usage per checkpointed phase before and after long-lived workers went live (`DEFAULT_T_LIVE` 2026-10-10T18:17Z). It is a view over the store: no rollout, ssh, git or readings file. Rows cover `family = 'codex'` threads on both machines (a thread is one `machine, parent_id, agent_id`). Columns: threads opened, weighted usage, before-first-edit share, compactions with compactions per active thread (a thread with any opening, turn, edit or compaction in the piece), checkpointed phases, account switches per week and credits per day.
+`scripts/lib/py scripts/whoami/worker_usage.py [--db PATH] (--daily [--t-live WHEN] | --before START END --after START END)` compares Codex usage per checkpointed phase before and after long-lived workers went live (`DEFAULT_T_LIVE` 2026-10-10T18:17Z). The comparison reads the ledger after collection. Rows cover `family = 'codex'` threads on both machines (a thread is one `machine, parent_id, agent_id`). Columns: threads opened, weighted usage, before-first-edit share, compactions with compactions per active thread (a thread with any opening, turn, edit or compaction in the piece), checkpointed phases, account switches per week and credits per day.
 
 - **Window pieces.** Each window is cut at every instant strictly inside it at which a dated weight entry starts for a model with Codex turns there; each piece is its own row, labelled with its UTC start (`After, from 2026-10-10 21:35Z`). Weights apply as grouped SQL: token classes are summed per weight entry and multiplied once. `Weighting:` names each weight version used; `Unweighted:` names each model with no entry and its turn count.
 - **Verdict.** `Weighted usage per checkpointed phase: before …; after …; <change>` compares the whole `Before` window with the last `After` piece, with notes for different weight versions, unweighted turns left out, and the Mac's freshness (`Mac as of <time>` or `Mac never read in full`). It is the last line, after the `Sources` block from `usage_report.sources(db, UTC)`.
 - **Switches.** A switch is a change of the account holding the `workers` role (`accounts.CODEX_ROLE`) in `account_role_changes`, read by `store_switch_history(db) -> RoleSwitchHistory(start, switches)`. Readings before the stored history begins still count reading-label changes. `credits_per_day` sums each account's own decreases.
-
-### Waste watch: `scripts/usage/waste_watch.py`
-
-`scripts/lib/py scripts/usage/waste_watch.py [--db PATH] [--production-docs DIR] [--dry-run] [--now ISO]` runs after each successful collector pass.
-It reads the store through `open_read_store` and `check_store_version`.
-The `thread_usage` query groups requests from the last two hours by thread.
-Each group includes the folder, latest role, weighted usage, waiting usage, and waiting actions.
-The context query orders requests by `(at, turn_key)` and compares `input + cache_read` with each request's model limit.
-The script prints nothing when no alert applies.
-
-- **Units.** The watch first resolves each folder through local staff membership.
-  It then checks staff unit worktrees from registered showrunners and the report's production scope, longest path first.
-  `--production-docs DIR` selects staff document paths for the report scope.
-  The watch uses `unknown` for a missing or unmatched folder.
-- **Wait alert**. A unit needs at least 1,000,000 weighted tokens from Codex workers in the window.
-  The watch reads `alert.max_wait_share` from `config/waste_watch.conf` once per pass.
-  If the limit is unusable, the watch reports the fault on stderr, skips wait alerts, sends context alerts, and exits with status 1.
-  The alert requires a waiting share above that limit, which ships at 10%.
-  Codex worker roles are `impl`, `test`, `fix`, `review`, `worker`, and unassigned.
-  Waiting by Claude sessions and other Codex roles stays visible in `wait_share`.
-  The classifier counts a Claude session's read of a completed background task as waiting.
-  On 2026-10-16 from 00:30 to 01:20 EDT, these reads gave two units a waiting share of 9–11% without worker polls.
-- **Context flag**: a Codex worker thread alerts after five consecutive requests exceed their models’ compaction limits.
-  Worker roles are `impl`, `test`, `fix`, `review`, `worker`, and unassigned.
-  Each request uses `turns.model`.
-  Unknown models and requests at or below the model limit interrupt a run.
-  A model change preserves a run when each request exceeds its model limit.
-  The script reads `models_cache.json` from `CODEX_HOME`, or `~/.codex` when `CODEX_HOME` is empty.
-  Codex 0.166.0 uses `context_window`, or `max_context_window` when `context_window` is absent.
-  Its default compaction limit is `window * 9 // 10`.
-  A cached `auto_compact_token_limit` can lower this limit.
-  The `effective_context_window_percent` value controls usable input space and does not change the compaction limit.
-  Source: [ModelInfo::auto_compact_token_limit](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/protocol/src/openai_models.rs#L522-L544).
-  The script silently omits models with unreadable required values.
-  The usage ledger cannot distinguish historical launch settings from pane settings.
-  The script therefore uses the model rule for all threads.
-  One unit alert can contain both context findings and waiting findings.
-- **Message**: the first line reports the waiting share or the context finding.
-  A waiting alert includes the window totals, three threads with the most waiting usage, and the most common waiting action.
-  Each context finding names the thread, model, limit, consecutive request count, and peak context size.
-  The message includes `usage_report.py wait_share --by unit,role --since <start>`.
-- **Delivery**: the registered showrunner (`showrunners.registered_showrunners()`) whose doc lists the unit, running ones first, through `send.py --to uds:<socket> --from usage-waste-watch --text` (`WASTE_WATCH_SEND` replaces the script path in tests). Exit 0 or 1 (queued) is delivered. No showrunner listing the unit, a stopped one or a failed lookup prints the alert to stdout with the reason; a failed send prints it too.
-- **Throttle**: at most one alert per unit per 6 hours, in `<state_dir()>/waste_watch.json` (unit → UTC time), written atomically after a delivery or a printed no-showrunner alert; a failed send is not recorded.
-- **Dry run**: `--dry-run`, and any store other than the default `collect.store_path()`, print each alert with its destination, send nothing, write no state and ignore the throttle. Tests and scratch stores therefore never send.
-- The watch skips showrunner discovery when no thread has a context flag and total worker waiting is at most the configured share of 1,000,000 tokens.
-
-### Timer
-
-The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usage-collect.nix` (`nate.jobs.usage-collect`, `intervalSeconds = 3600`, `TimeoutStartSec = "45min"`): `exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/usage/collect.py"` with the user's PATH, one hour after the last pass ended and one hour after login. The collector's only message is the waste watch's alert to a showrunner; its output, and any alert with no showrunner, goes to the journal. It takes effect at a NixOS rebuild.
 
 ### Key files
 
@@ -491,14 +486,12 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
 | `scripts/usage/collect.py` | Collector: schema, `STORE_VERSION`, keys, attribution, cursors, both halves of the Mac read, pass lock |
 | `scripts/usage/rollouts.py` | Codex rollout parser, standard library only, sent to the Mac |
 | `scripts/usage/activity.py` | Request activity classifier, standard library only, sent to the Mac |
-| `scripts/usage/waste_watch.py` | Wait-share and context alerts to a unit's showrunner, after each pass |
 | `scripts/usage/outcomes.py` | Checkpoints and their mapping, readings, baseline readings, account role changes; `default_sources`, `repositories` |
 | `scripts/usage/weights.py` | `MODEL_WEIGHTS`, `weights_at`, `sql_weights`, `register` |
 | `scripts/usage/usage_report.py` | Metric, dimension and outcome registries; `open_read_store`, `check_store_version`, `sources` |
 | `scripts/whoami/worker_usage.py` | Codex before/after worker readout over the store |
 | `scripts/lib/user_zone.py`, `config/user_zone.conf` | The zone report bounds and times are read in |
 | `scripts/direct/prepare_session.sh`, `scripts/direct/claude_worker.py`, `scripts/production/update_registration.py`, `scripts/direct/review.sh` | Role writers |
-| `/etc/nixos/modules/linux/usage-collect.nix` | Hourly timer |
 | `scripts/usage/test_*.py`, `scripts/whoami/test_worker_usage.py`, `scripts/usage/fixtures/` | Tests over invented logs; expected reports compared whole |
 
 ## Invariants
@@ -512,19 +505,19 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
 - `activity.py`, `agents_log.py`, `rollouts.py` and `collect.py` import only the standard library and each other at module level, because they run on the Mac from ssh stdin. Code the Mac runs lives in those four; `outcomes` is imported inside natedev-only functions. Nothing under `scripts/usage/` imports `scripts/whoami/worker_usage.py`.
 - Weights are applied on read, never stored. A model with no entry in force is in no weighted figure, gets no default weight, and is listed as unweighted. A new model needs its own `MODEL_WEIGHTS` entry before it counts.
 - Nothing runs a Python function per request over the full store: per-request work is SQL (`sql_weights`, `day_sql`).
-- Readers open the store read-only through `open_read_store`, in one snapshot, and write nothing.
+- After collection, reports read the ledger through a read-only connection.
 - Every figure reports its coverage: attribution shares, unweighted models, unrecorded lenses, unknown units and each source's state. A source not `ready` is listed first; a number is never presented as complete from partial data.
 - An outcome count is grouped to one row per group before it joins turns; a row-for-row join multiplies weighted sums.
 - Every stored time is UTC text ending `+00:00`; day arithmetic, dated weights and key order compare that text.
 - A Codex key is text, compared as text; no code reads a number out of it.
-- No Pushover and no `send.py --to user` from any of this. The waste watch writes only to a showrunner's session, and only for the default store. The collector fails quietly into its journal, and a watch failure never fails a pass.
+- The collector sends no alerts.
 - A change to a refusal's exit status or text changes its test in the same commit; a new refusal gets its own test.
 - A roster writer that changes an entry in place advances `revision`. The next revision is computed in `_advance_roster_revision` and `_write_roster_record`, which change together; the not-measured size is encoded in `command_compact` and read back in `_write_roster_record`, which also change together.
 
 ## Calibration / gotchas
 
 - **Store size and speed** (natedev, 2026-10-12): a full pass about 214 s, the next about 31 s, store about 600 MB. An additive report 2.3 to 2.8 s; a per-turn `TurnAggregate` metric 8 to 15 s; the worker readout about 2 s. A Python function called once per request costs minutes on 1.2 million requests.
-- **The Mac link** ran at 0.42 MB/s and at 6 MB/s on the same day. The Mac held 112 MB of Claude logs and 5.4 GB of Codex logs in 1,859 files (largest 754 MB): 5,522 Claude requests, 278,850 Codex requests, 1,660 compactions. A measurement is 477 bytes on the wire. A first full read took about 9 minutes at the slow speed; a pass with nothing new 8.8 s. A time limit on a pass must allow about 10 minutes for a first Mac read; the timer allows 45.
+- **The Mac link** ran at 0.42 MB/s and at 6 MB/s on the same day. The Mac held 112 MB of Claude logs and 5.4 GB of Codex logs in 1,859 files (largest 754 MB): 5,522 Claude requests, 278,850 Codex requests, 1,660 compactions. A measurement is 477 bytes on the wire. A first full read took about 9 minutes at the slow speed; a pass with nothing new 8.8 s.
 - **The Mac has no `agents.jsonl` yet.** Its role log reads `missing`, and Mac roles come from run history only.
 - **Token counts** outside 0..`MAX_SQLITE_INTEGER` (2**63-1) are never measurements: locally the line is skipped and its cursor advances; on the wire one ends the pass as a failed read.
 - **Listing** uses `os.scandir`, because Python 3.13 `Path.glob` hides listing errors. A nested folder that cannot be listed makes the source `partial`.
@@ -571,7 +564,7 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
   The `gpt-6.1-sol` cache window of 500,000 tokens gives a compaction limit of 450,000 tokens.
   Six hours between alerts limits repeated messages.
 
-- **SQLite, one store on natedev.** Metrics are joins of requests against roles and outcomes, and SQLite ships with Python. The store and the timer are on natedev because the Mac sleeps with its lid closed; a Mac that does not answer is caught up on the next hourly pass.
+- **SQLite on natedev.** SQLite joins requests with roles and outcomes. The next successful pass reads any missing Mac data.
 - **Roles recorded at assignment.** The log preserves role changes after a run folder disappears.
   Current run records do not store role history.
 - **A lens recorded, never inferred from a worker name.** Any worker runs any lens, so the name says nothing.

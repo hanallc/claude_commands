@@ -198,7 +198,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 (home / "sessions").symlink_to(rollout.parent, target_is_directory=True)
                 _ = rollout.write_text(json.dumps({
                     "type": "event_msg", "timestamp": (at + timedelta(seconds=1)).isoformat(),
-                    "payload": {"type": "user_message", "message": f"/showrunner:produce {doc}"},
+                    "payload": {"type": "user_message", "message": add_showrunner.opening_prompt(doc, "codex", False)},
                 }) + "\n")
                 foreground_pid += 1
                 foreground_started = "resumed-start"

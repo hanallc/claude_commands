@@ -1659,6 +1659,9 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                      skipped: frozenset[accounts.ClaudeGroup], state: WatchState,
                      refusals_of: Callable[[list[str]], SessionRefusals], stale_after: timedelta) -> list[str]:
     """A committed group choice is stable. Complete its off-target local members without choosing again."""
+    if not dry_run:
+        from scripts.agents import stop_resume
+        stop_resume.complete_late_resumes()
     trigger_started = monotonic()
     lines: list[str] = []
     eligible = _eligible_groups(selected_groups, skipped)
@@ -1839,6 +1842,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
     Each machine reads only its own registry, so it moves only the members that it runs.
     It writes no group selection. The move batch reads the current group account again under the row lock.
     """
+    from scripts.agents import stop_resume
+    stop_resume.complete_late_resumes()
     account_config = accounts.read_account_settings(account_config)
     with herdr.process_action():
         trigger_started = monotonic()

@@ -4,7 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,6 +135,10 @@ def journal_entry(value: object) -> object:
 
 
 def migrate_locked_journal(source: TextIO, path: Path) -> list[str]:
+    return update_locked_journal(source, path, journal_entry)
+
+
+def update_locked_journal(source: TextIO, path: Path, update: Callable[[object], object]) -> list[str]:
     """Keep a recovery image until conversion finishes, retaining the locked inode."""
     recovery = path.with_name(f".{path.name}.workers")
     _ = source.seek(0)
@@ -147,7 +151,7 @@ def migrate_locked_journal(source: TextIO, path: Path) -> list[str]:
         except ValueError:
             converted.append(line)
             continue
-        current = journal_entry(previous)
+        current = update(previous)
         if current != previous:
             converted.append(json.dumps(current, sort_keys=True) + ("\n" if line.endswith("\n") else ""))
             changed = True

@@ -1,5 +1,11 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""List idle scratch for manual removal.
+"""List idle scratch and remove approved data from closed phases.
+
+The sweep checks <run>/phases/<phase>/bulk/ separately from the phase notes.
+A KEEP file gives the reason to keep the data. The run keeps tmp/ as TMPDIR.
+Only the ended-phase-data proof and approval permit removal in remove mode.
+Use the removal lists from three clean tmp sweep runs for `sweep.py prove ended-phase-data`.
+The first-run review reads the normal tmp sweep list.
 
 Agents leave shots, traces, gate copies and scratch builds in /tmp/claude and in
 Claude Code's own /tmp/claude-<uid>/<project>/ folders, and nothing removed
@@ -9,7 +15,7 @@ which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) 
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
 It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
 The published list goes into nate's approval of each kind (List 2858). sweep.row_kind gives
-its rows the kind `scratch`, and the dataclass code rows the kind `dataclass-code`.
+phase output the kind `ended-phase-data`, dataclass code `dataclass-code` and other rows `scratch`.
 The sweep sends no notice and asks nobody. Nobody removes a listed entry by hand.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
 For hand cleanup use `tmp_sweep.py --plan <new-plan.json>` first; it lists every
@@ -114,7 +120,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
-from scripts.lib import build_folders, conf, copy_record, git_files, removal_guard, scratch, unit_runs
+from scripts.lib import build_folders, conf, copy_record, git_files, removal_approval, removal_guard, removal_proof, scratch, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
 from scripts.lib.scratch import delete_sweep_tree
@@ -1689,6 +1695,49 @@ class ClosedPhaseEntry(RemovableEntry):
     """The phase is closed under a director or session worktree guard."""
 
 
+ENDED_PHASE_DATA_REASON = "ended phase data"
+ENDED_PHASE_DATA_RULE = removal_proof.RemovalProof(
+    "ended-phase-data", "ended-phase-data-removal-proof.json", frozenset({ENDED_PHASE_DATA_REASON}))
+
+
+@dataclass(frozen=True, kw_only=True)
+class EndedPhaseData(RemovableEntry):
+    identity: os.stat_result
+
+
+def phase_data(path: Path, now: float, paths: ProcessUsesKnown) -> KeptEntry | EndedPhaseData:
+    """Check only the output folder. A note beside it does not change its idle time."""
+    name = str(path)
+    try:
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
+            return KeptEntry(name, "the phase output path is not a real directory")
+        try:
+            if not stat.S_ISREG((path / "KEEP").lstat().st_mode):
+                return KeptEntry(name, UNREADABLE)
+            descriptor = os.open(path / "KEEP", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(descriptor, "rb") as marker:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    return KeptEntry(name, UNREADABLE)
+                reason = removal_guard.single_line(marker.read(4096).decode(errors="replace"))
+                return KeptEntry(name, f"bulk/KEEP: {reason}" if reason else "bulk/KEEP")
+    except (OSError, ValueError):
+        return KeptEntry(name, UNREADABLE)
+    if use := entry_uses(paths.paths, (str(path.parent),)).get(name):
+        return KeptEntry(name, IN_USE, use)
+    change = last_change(name, Limit(now - IDLE_SECONDS, RECENT))
+    if isinstance(change, str):
+        return KeptEntry(name, change)
+    work = git_work(path)
+    if work is not GitWork.SAVED:
+        return KeptEntry(name, work.value)
+    newest, size = change
+    return EndedPhaseData(name, str(path.parent), newest, size, ENDED_PHASE_DATA_REASON, identity=info)
+
+
 def judge_entries(roots: Roots, now: float, proc: str, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -1785,6 +1834,11 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
                     reason = WORKER_USES
                 elif workers.unreadable_records and root in roots.scratch + roots.plain and reason is None:
                     reason = UNREADABLE
+            if root in phase_parents and entry.is_dir(follow_symlinks=False):
+                bulk = Path(entry.path) / "bulk"
+                if os.path.lexists(bulk):
+                    yield KeptEntry(str(bulk), reason) if reason else phase_data(bulk, now, paths)
+                    continue
             if reason is None and entry.path in uses:
                 yield KeptEntry(entry.path, IN_USE, uses[entry.path])
                 continue
@@ -1901,12 +1955,48 @@ def live_entry_use(path: Path) -> str:
                  if Path(name).is_relative_to(root) and (pid != os.getpid() or how == WORKS_IN)), "")
 
 
+def remove_phase_data(entry: EndedPhaseData, now: float, proc: str) -> str:
+    """Return the reason to keep the folder, or an empty string after removal."""
+    if not ENDED_PHASE_DATA_RULE.proved():
+        return "ended phase data needs the ended-phase-data proof record"
+    if fault := removal_approval.approval_fault(removal_approval.RemovalKind.ENDED_PHASE_DATA):
+        return fault
+    path = Path(entry.path)
+    phase = path.parent
+    run = phase.parent.parent
+
+    def recheck(_tree: build_folders.CheckedRemovalTree) -> None:
+        uses = process_uses_with_lsof(proc, (str(path),))
+        if failure := process_scan_failure(uses):
+            raise ValueError(failure)
+        assert isinstance(uses, ProcessUsesKnown)
+        current = phase_data(path, now, uses)
+        if isinstance(current, KeptEntry):
+            raise ValueError(current.reason)
+        if not os.path.samestat(current.identity, entry.identity):
+            raise ValueError("the phase output folder changed")
+        if phase.name in (phase_reservation.phase_directory_name(name) for name in recorder_state.read_open_phase_ids(run)):
+            raise ValueError(PHASE_OPEN)
+        if os.path.lexists(path / "KEEP"):
+            raise ValueError("bulk/KEEP")
+
+    try:
+        with build_folders.authorized_removal_parent(path, root=run.parent) as parent:
+            if not build_folders.remove_build_folder(path, parent=parent, expected=entry.identity, wait=False,
+                                                     temporary=False, transient_lock=True, before_stage=recheck):
+                return "the phase output folder changed or is busy"
+    except (OSError, ValueError) as error:
+        return removal_guard.single_line(error)
+    print(f"tmp sweep: removed {path} ({ENDED_PHASE_DATA_REASON})")
+    return ""
+
+
 def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     plan: removal_guard.RemovalList | removal_guard.ListMode = removal_guard.ListMode.PRINT_ONLY,
 ) -> Sweep:
-    """Assess idle entries without removing them."""
+    """List idle entries and remove only approved phase output in remove mode."""
     result = Sweep()
     unreadable_paths: set[Path] = set()
 
@@ -1934,6 +2024,11 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
                              if isinstance(entry.maker, removal_guard.UnknownMaker) else entry.maker)
                     _ = plan.add_manual(removal_guard.Tool.TEMPORARY, path, Path(entry.root), entry.size,
                                         entry.reason, maker)
+            if (isinstance(entry, EndedPhaseData) and not dry_run and isinstance(plan, removal_guard.RemovalList)
+                    and sys.platform == "linux" and conf.read_or_repository("build_folders").text("removal.mode") == "remove"):
+                if not (reason := remove_phase_data(entry, now, proc)):
+                    continue
+                result.keep(entry.path, reason)
         except OSError as error:
             result.failed.append(FailedEntry(path=entry.path, error=str(error)))
             continue
@@ -2230,7 +2325,7 @@ def logged_at(line: str) -> float:
 
 
 def summary(result: Sweep) -> str:
-    """The sweep removes nothing. It lists entries for review."""
+    """Summarize the review and keep reasons."""
     kept = "; ".join(f"{reason} {len(paths)}" for reason, paths in sorted(result.kept.items()))
     return (f"tmp sweep: review {len(result.review)} entries ({result.review_bytes / GIB:.1f} GiB),"
             + f" kept {sum(len(paths) for paths in result.kept.values())}: {kept or 'none'}")

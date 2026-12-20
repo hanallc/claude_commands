@@ -10,6 +10,7 @@ except FileNotFoundError:
 import argparse
 import base64
 from bisect import bisect_right
+from contextlib import redirect_stdout
 import fcntl
 import json
 import hashlib
@@ -1047,11 +1048,11 @@ def save_job_usage(db: sqlite3.Connection, machine: str, receipt: JobUsageReceip
 
 
 def reattribute(db: sqlite3.Connection, machine: str, resolver: RoleResolver) -> None:
-    agents = db.execute("SELECT DISTINCT family, kind, parent_id, agent_id FROM turns WHERE machine = ?", (machine,))
+    agents = db.execute("SELECT DISTINCT family, parent_id, agent_id FROM turns WHERE machine = ?", (machine,))
     for agent_row in cast(Iterable[sqlite3.Row], agents):
-        family, kind, parent_id, agent_id = cast(tuple[str, str, str, str], tuple(agent_row))
+        family, parent_id, agent_id = cast(tuple[str, str, str], tuple(agent_row))
         agent = (CodexThread(machine, agent_id) if family == "codex" else
-                 ClaudeSubagent(machine, parent_id, agent_id) if kind == "subagent" else
+                 ClaudeSubagent(machine, parent_id, agent_id) if parent_id else
                  ClaudeSession(machine, agent_id))
         history = (*resolver.log.assignments.get(agent_id, ()),
                    *(resolver.log.assignments.get(agent_id[:8], ())
@@ -1277,7 +1278,7 @@ def collect_file(db: sqlite3.Connection, machine: str, path: str, local_path: Pa
 def known_sessions(db: sqlite3.Connection, machine: str, paths: Iterable[Path]) -> set[str]:
     sessions = {uncompressed_path(path).stem for path in paths if path.parent.name != "subagents"}
     rows = db.execute("SELECT DISTINCT agent_id FROM turns " +
-                      "WHERE machine = ? AND family = 'claude' AND kind = 'session'", (machine,))
+                      "WHERE machine = ? AND family = 'claude' AND parent_id = ''", (machine,))
     sessions.update(cast(str, row[0]) for row in cast(Iterable[sqlite3.Row], rows))
     return sessions
 
@@ -2294,40 +2295,45 @@ class CommandLine(argparse.Namespace):
         self.durability = LedgerDurability.DURABLE
 
 
-WASTE_WATCH_TIMEOUT_SECONDS = 300
+def _default_arguments() -> CommandLine:
+    # Only local passes need the outcomes module.
+    from scripts.usage import outcomes
+
+    defaults = outcomes.default_paths()
+    return CommandLine(defaults.readings, defaults.baseline_readings, defaults.account_roles,
+                       defaults.claude_repo, defaults.production_docs)
 
 
-def watch_waste(args: CommandLine) -> None:
-    """Run waste_watch.py as its own process after a good pass; its failure never fails the pass.
-
-    `USAGE_WASTE_WATCH_SCRIPT` names another script, for tests. A failure prints one
-    `waste_watch: <reason>` stderr line in place of the watch's own stderr.
-    """
-    script = os.environ.get("USAGE_WASTE_WATCH_SCRIPT") or str(Path(__file__).with_name("waste_watch.py"))
-    command = [str(Path(__file__).resolve().parents[1] / "lib/py"), script, "--db", str(args.db)]
-    if isinstance(args.production_docs, Path):
-        command.extend(("--production-docs", str(args.production_docs)))
+def collect_now() -> None:
+    """Wait for the pass lock and refresh the ledger before a report reads it."""
+    print("usage: collecting new usage data first", file=sys.stderr)
     try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                timeout=WASTE_WATCH_TIMEOUT_SECONDS, check=False)
-    except subprocess.TimeoutExpired:
-        reason = f"timed out after {WASTE_WATCH_TIMEOUT_SECONDS} s"
-    except OSError as error:
-        reason = " ".join(str(error).split()) or type(error).__name__
-    else:
-        _ = sys.stdout.write(result.stdout)
-        if result.returncode == 0:
-            _ = sys.stderr.write(result.stderr)
-            return
-        detail = " ".join(line.strip().removeprefix("waste_watch: ")
-                          for line in result.stderr.splitlines() if line.strip())
-        reason = f"exit {result.returncode}" + (f": {detail}" if detail else "")
-    print(f"waste_watch: {reason}", file=sys.stderr)
+        args = _default_arguments()
+        args.db.parent.mkdir(parents=True, exist_ok=True)
+        with Path(str(args.db) + ".lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            with redirect_stdout(None):
+                status = collect_pass(args)
+        if status:
+            print(f"usage: collection failed with status {status}. Reading stored data.", file=sys.stderr)
+    except Exception as error:
+        reason = " ".join(str(error).splitlines())
+        print(f"usage: collection failed. Reading stored data. {reason}", file=sys.stderr)
+
+
+@dataclass(frozen=True)
+class DefaultStore:
+    def for_report(self) -> Path:
+        path = store_path()
+        if path == Path.home() / ".local/state/usage-model/usage.db":
+            collect_now()
+        return path
 
 
 def main(argv: Sequence[str] = ()) -> int:
-    # The Mac has only the four shipped modules; local sources never run there.
-    from scripts.usage import outcomes
+    if not argv:
+        print("usage collect: the usage reports collect on request; this start does nothing")
+        return 0
 
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--db", type=Path)
@@ -2343,25 +2349,16 @@ def main(argv: Sequence[str] = ()) -> int:
     _ = parser.add_argument("--production-docs", type=Path)
     _ = parser.add_argument("--durability", type=LedgerDurability, choices=list(LedgerDurability),
                             help="full (default) syncs commits; off is for disposable ledgers")
-    defaults = outcomes.default_paths()
-    args = parser.parse_args(argv, namespace=CommandLine(defaults.readings, defaults.baseline_readings, defaults.account_roles,
-                                                       defaults.claude_repo, defaults.production_docs))
+    args = parser.parse_args(argv, namespace=_default_arguments())
     try:
         args.db.parent.mkdir(parents=True, exist_ok=True)
-        lock = Path(str(args.db) + ".lock").open("a")
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-            print("usage collect: another pass is running")
-            return 0
-        try:
-            status = collect_pass(args)
-            if status == 0:
-                watch_waste(args)
-            return status
-        finally:
-            lock.close()
+        with Path(str(args.db) + ".lock").open("a") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("usage collect: another pass is running")
+                return 0
+            return collect_pass(args)
     except StorePredatesFileNamedCodexKeys as error:
         print(f"collect: store version {error.version} predates file-named Codex keys; "
               + f"delete {args.db} and run the collector again to rebuild it", file=sys.stderr)

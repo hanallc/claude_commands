@@ -82,6 +82,31 @@ PREPARE_SESSION_ENVIRONMENT = herdr.prepare_session_environment
 
 
 class ProfileSwitchPaneTests(unittest.TestCase):
+    def test_producer_move_uses_the_destination_command(self) -> None:
+        member = staff.StaffRow(staff.StaffId(fixture_runtime_id("producer")), "producer", "dwight", staff.STAFF_ROOT,
+                                current_session=staff.native_id(fixture_runtime_id("dwight")))
+        client = herdr.Herdr("fixture")
+        pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
+        at = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for family in ("claude", "codex"):
+                account = (accounts.CodexWorkersAccount("codex1", root) if family == "codex"
+                           else accounts.NamedAccount("claude1", root))
+                launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings(family, "model", "high", ""),
+                    account, root, "workspace", "dwight", {}, (), restart.DirectorSwitchAdmission(),
+                    restart.SavedProfileDestination(pane, member.current_session))
+                with (self.subTest(family=family), patch.object(restart, "export_profile_work", return_value={"run": ""}),
+                      patch.object(client, "command_terminal", return_value=pane.terminal),
+                      patch.object(restart, "_codex_profile_prompt", return_value=herdr.PromptSubmitted(at)) as codex,
+                      patch.object(client, "submit_opening_prompt", return_value=herdr.PromptSubmitted(at)) as claude):
+                    _ = restart.resume_profile_work(launch, member, pane.pane, member, "claude", "move", at, client)
+                    if family == "codex":
+                        self.assertIn("Resume the producer with $producer-produce.", cast(str, codex.call_args.args[4]))
+                    else:
+                        text = cast(herdr.OpeningPrompt, claude.call_args.args[1]).text
+                        self.assertIn("Resume the producer with /producer:produce.", text)
+
     def test_profile_switch_opens_a_new_pane_when_the_label_matches(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

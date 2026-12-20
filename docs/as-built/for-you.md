@@ -76,7 +76,9 @@ This closes each open card that has that refusal ID and records "work resumed".
 Use `resumed --all` to close all the unit's refusal cards.
 That command also covers refusals through the current time that the scan has yet to read.
 
-The unit files a card when the refusal stops work and it needs Nate.
+A refusal that stops work goes first to the unit's showrunner, which unblocks the unit (List 5663).
+The unit files a card only when the action itself waits for Nate and nothing else is left.
+The card waits in the Studio; no push goes with it.
 Run the following command from the staff session.
 
 ```sh

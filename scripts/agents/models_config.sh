@@ -243,9 +243,10 @@ agents_set_role_profile() {
     _models_table_load "$assignments"
 }
 
-# Rewrite the candidate before the existing registry writer saves it.
+# Copy the registry before applying edits, including for a CLI-only change.
 _models_apply_role_edits() {
     local candidate="$1" edits="$2" section="${3:-roles}"
+    models_registry_text > "$candidate" || { rm -f "$candidate"; return 1; }
     [[ -n "$edits" ]] || return 0
     if ! "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../lib/package_root.py" "$candidate" "$edits" "$section" <<'PYTHON'
 import sys
@@ -746,6 +747,8 @@ _agents_resolve_claude_account() {
     _models_registry_read _agents_resolve_claude_account_from_table "$@"
 }
 
+# agent_exec.sh reads AGENT_CLAUDE_ACCOUNT.
+# shellcheck disable=SC2034
 _agents_resolve_claude_account_from_table() {
     local task="$1" family="$2" function account
 
@@ -1013,7 +1016,6 @@ _agents_set_worker_default_family() {
     _agents_validate_pair direct.impl "$family" "${_role_profile_pair%:}" || return 1
     [[ "$_role_profile_pair" == *:* ]] || _role_profile_pair+=:
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "worker.model=$family:$_role_profile_pair" || return $?
     models_registry_store "$candidate" "set direct assignment to $family"
 }
@@ -1053,7 +1055,6 @@ _agents_save_role_edits() {
         return 1
     fi
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "$edits" || return $?
     models_registry_store "$candidate" "$reason"
 }
@@ -1072,6 +1073,8 @@ _agents_set_model() {
     fi
     _agents_role_profile_edits "$family" "$function" "$agent" role_edits || return 1
     _agents_save_role_edits "$role_edits" "/default_models ${function:+$function }$agent" || return $?
+    # default_models.sh reads the selected family.
+    # shellcheck disable=SC2034
     AGENT_SWEEP_FAMILY="$family"
 }
 
@@ -1079,6 +1082,8 @@ agents_set_row() {
     models_registry_edit _agents_set_row "$@"
 }
 
+# default_models.sh reads the AGENT_ROW_* results.
+# shellcheck disable=SC2034
 _agents_set_row() {
     local task="$1" pair="$2" function="${1%%.*}" subtask="${1#*.}" family active key reason
     family="$(_agents_agent_families_inline "${pair%%:*}")"
@@ -1170,7 +1175,6 @@ _agents_set_service_tier() {
         return 1
     fi
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "$role_edits" service_tiers || return $?
     _models_registry_store_with_cli "$candidate" "/default_models ${scope:+$scope }$tier" "$action" "${cli_changes[@]}"
 }
