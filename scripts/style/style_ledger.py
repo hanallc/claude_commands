@@ -10685,24 +10685,37 @@ class Ledger:
                         return anchors[finding.finding_id]
                     return self._coordinate_commit(finding)
 
-                _ = self._connection.executemany(
-                    "UPDATE held_findings SET path=?,line=?,followed_from=?,followed_from_line=?,followed_from_commit=?,followed_at=?,updated_at=? WHERE finding_id=?",
-                    [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, item.finding.finding_id)
-                     for item in moves] + [(site.path, site.line, finding.path, finding.line, coordinate_commit(finding), at, now, finding.finding_id)
-                                         for finding, site in follows],
-                )
-                # A person's reading was of an old build, so the new build clears it. A rename follows to its new
-                # declaration, in its own file too, so reopen checks that site and its line reads at the tip.
-                _ = self._connection.executemany(
-                    "UPDATE held_findings SET state='built',person_read_by='',path=?,line=?,followed_from=?,followed_from_line=?,"
-                    + "followed_from_commit=?,followed_at=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
-                    [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, now, item.finding.finding_id)
-                     for item in renames],
-                )
-                _ = self._connection.executemany(
-                    "UPDATE held_findings SET state='withdrawn',declaration_gone_at=?,updated_at=? WHERE finding_id=?",
-                    [(at, now, item.finding.finding_id) for item in removals],
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    def relocation(original: HeldFinding, path: str, line: int) -> dict[str, object]:
+                        return {"identity": original.finding_id, "path": path, "line": line, "from_path": original.path,
+                                "from_line": original.line, "from_commit": coordinate_commit(original)}
+
+                    self._apply_rust_ticket("follow", {
+                        "revision": self.revision(), "recorded_at": now, "tip": at,
+                        "moves": [relocation(item.finding, item.path, item.line) for item in moves]
+                        + [relocation(finding, site.path, site.line) for finding, site in follows],
+                        "renames": [relocation(item.finding, item.path, item.line) for item in renames],
+                        "removals": [item.finding.finding_id for item in removals],
+                    })
+                else:
+                    _ = self._connection.executemany(
+                        "UPDATE held_findings SET path=?,line=?,followed_from=?,followed_from_line=?,followed_from_commit=?,followed_at=?,updated_at=? WHERE finding_id=?",
+                        [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, item.finding.finding_id)
+                         for item in moves] + [(site.path, site.line, finding.path, finding.line, coordinate_commit(finding), at, now, finding.finding_id)
+                                             for finding, site in follows],
+                    )
+                    # A person's reading was of an old build, so the new build clears it. A rename follows to its new
+                    # declaration, in its own file too, so reopen checks that site and its line reads at the tip.
+                    _ = self._connection.executemany(
+                        "UPDATE held_findings SET state='built',person_read_by='',path=?,line=?,followed_from=?,followed_from_line=?,"
+                        + "followed_from_commit=?,followed_at=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
+                        [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, now, item.finding.finding_id)
+                         for item in renames],
+                    )
+                    _ = self._connection.executemany(
+                        "UPDATE held_findings SET state='withdrawn',declaration_gone_at=?,updated_at=? WHERE finding_id=?",
+                        [(at, now, item.finding.finding_id) for item in removals],
+                    )
                 for id, previous in reservations.items():
                     self._check_publication_mutation(id)
                     self._refresh_reservation(self._ticket(id), previous)

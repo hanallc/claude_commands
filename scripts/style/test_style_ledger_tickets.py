@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
+from scripts.style.ledger_test_support import PARENT, PARENT_FILE
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
@@ -69,6 +70,22 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 snapshots.append(sorted(line for line in self.ledger_contents(ledger)
                                         if line.startswith("INSERT INTO") and '"ledger_revision"' not in line))
         self.assertEqual(snapshots[0], snapshots[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_follow(self) -> None:
+        ledger = self.ledger()
+        identity = self.renamed_parent(ledger)
+        _ = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            outcome, = self.follow_approved(copy, [identity])
+            self.assertIsInstance(outcome, style_ledger.DeclarationRenamed)
+            first = self.built_time(copy, identity)
+            self.assertTrue(first)
+            _ = self.follow_approved(copy, [identity])
+            self.assertEqual(self.built_time(copy, identity), first)
+
+        self.compare_ticket_writers(ledger, ("follow",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_fold(self) -> None:
