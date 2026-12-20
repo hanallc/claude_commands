@@ -386,7 +386,6 @@ The notes timer subtracts two `parts.notes.interval_seconds` intervals from the 
 It reuses a reading only while its age is below that limit after subtraction.
 A reused reading never becomes stale before the next normal pass.
 The quota part uses the full age limit.
-The default notes limit is 360 seconds.
 The timer reads live usage on every pass if the notes limit is zero or less.
 The setting `usage_reuse.low_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
 

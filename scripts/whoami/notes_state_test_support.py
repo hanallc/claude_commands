@@ -20,6 +20,8 @@ def private_notes_state(root: Path) -> Generator[None]:
         config = stack.enter_context(scratch_accounts_config())
         _ = (config / "models.conf").write_text("[roles]\n", encoding="utf-8")
         _ = write_config_fixture(config / "machines.conf")
+        _ = write_config_fixture(config / "agent_notes.conf",
+            "parts.notes.interval_seconds=120\nparts.notes.timeout_seconds=60\nusage_reuse.low_percent=10\n")
         _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": ""})))
         for module, name, path in (
             (agent_notes, "READINGS_LOG", root / "readings.jsonl"),
