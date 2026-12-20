@@ -92,6 +92,17 @@ class WorkFolderTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = phase_paths.phase_directory(self.run_folder, "/")
 
+    def test_a_saved_path_from_before_a_move_names_the_present_file(self) -> None:
+        for saved, present in (("/session/phases/run/saved/phases/48/reply.md", f"{self.unit}/L2899/reply.md"),
+                               ("/tmp/claude/unit/saved/phases/49/prompts/a.txt", f"{self.unit}/L2899/reviewer/prompts/a.txt")):
+            self.assertEqual(phase_paths.current_path(self.run_folder, saved), present)
+        # Finished work stayed in the old folder. Another run and a present path do not change.
+        for saved in ("/session/demo/run/saved/phases/6/reply.md", "/session/demo/run/other/phases/48/reply.md",
+                      f"{self.unit}/L2899/reply.md", ""):
+            self.assertEqual(phase_paths.current_path(self.run_folder, saved), saved)
+        old = self.unit / session_folder.RUN / "saved"
+        self.assertEqual(phase_paths.current_path(old, f"{old}/phases/48/reply.md"), f"{old}/phases/48/reply.md")
+
     def test_a_run_lists_only_its_work_folders(self) -> None:
         self.assertEqual(phase_paths.work_directories(self.run_folder), (self.unit / "L2899", self.unit / "L2899/reviewer"))
         status = self.unit / "L2899/impl_status_0"

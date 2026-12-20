@@ -42,7 +42,7 @@ from typing import Literal, Protocol, TextIO, cast, final
 from scripts.agents import detached_runs, pane_record, remote, shutdown_record, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
-from scripts.direct import progress_history, recorder_state
+from scripts.direct import phase_paths, progress_history, recorder_state
 from scripts.herdr import worker_panes
 from scripts.herdr.worker_panes import (
     NoTranscriptTurn as NoTranscriptTurn, TranscriptCursor as TranscriptCursor, transcript_stream as transcript_stream,
@@ -4154,7 +4154,7 @@ def _dispatch_fields(run: str, entry: dict[str, object]) -> dict[str, object]:
     return {"dispatch_id": entry.get("instance_id", entry.get("pass_instance_id", "")),
             "run_path": run,
             "completion_state": entry.get("status", "active" if entry.get("event_type") == "pass_started" else "unknown"),
-            "reply_path": reply}
+            "reply_path": phase_paths.current_path(Path(run), reply)}
 
 
 @dataclass(frozen=True)

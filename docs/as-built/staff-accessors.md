@@ -357,6 +357,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/assign_claude_test_support.py` | read | staff.json path |
 | `scripts/direct/assign_launcher_test_support.py` | write | by_id, local_snapshot, rename, set_worktree |
 | `scripts/direct/claude_worker.py` | read | runtime_id |
+| `scripts/direct/end_old_phases.py` | read | initial_snapshot, StaffRow, OpenRun |
 | `scripts/direct/end_session.sh` | write | clear-run (shell); reads the current pointer through unit_runs.open_run |
 | `scripts/direct/move_to_unit_folder.py` | read and write | initial_snapshot, StaffRow, OpenRun, set_run |
 | `scripts/direct/pass_record.py` | read | StaffRow, StaffSnapshot, StaffId, SessionHome, WorktreeUnfilled, ReportsTo, initial_snapshot, by_id |
