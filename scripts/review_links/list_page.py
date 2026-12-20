@@ -11063,7 +11063,10 @@ function applyListSnapshot(fresh){
  const linked=tableView.linkedItem;
  const missingLink=linked && !rowIn(content,linked);
  const freshOwnersChanged=fresh.dataset.ownerLabels!==content.dataset.ownerLabels;
- const patch=fresh.studioUpdates?.every(([old])=>old) && !fresh.querySelector('[data-closed-row]') &&
+ // A changed open item needs a fresh list to restore its linked cards and review focus.
+ const patch=fresh.studioUpdates?.every(([old])=>old && (old!==tableView.openItem ||
+  !recordDetails(old)?.querySelector('[data-studio-change]>details[open],[data-list-review-card]'))) &&
+  !fresh.querySelector('[data-closed-row]') &&
   fresh.dataset.closedVersion===content.dataset.closedVersion;
  const top=content.querySelector('.page-top'),nextTop=fresh.querySelector('.page-top');
  const controls=top.querySelector('[data-page-top-controls]');
