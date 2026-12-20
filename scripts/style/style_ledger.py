@@ -4959,7 +4959,7 @@ class Ledger:
                 read = self._yielded_findings(ticket, findings, path)
             else:
                 plan = self._ticket_read("yield_path", id=id, path=path)
-                if plan.get("revision") != {"revision": revision}:
+                if plan.get("revision") != revision:
                     raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
                 read = (FindingYield(tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"]))),
                                      style_reader.json_text(plan["commit"])) if "commit" in plan else FileYield())
@@ -5028,7 +5028,7 @@ class Ledger:
                 paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
             else:
                 plan = self._ticket_read("yield_findings", id=id, named=identities)
-                if (plan.get("revision") != {"revision": revision} or plan.get("tip") != tip
+                if (plan.get("revision") != revision or plan.get("tip") != tip
                         or plan.get("base") != ticket["base"] or plan.get("named") != list(named)):
                     raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
                 paths = {key: tuple(map(style_reader.json_text, style_reader.json_list(value)))
@@ -5135,7 +5135,7 @@ class Ledger:
                 result = self._ticket_read("share_checkpoint", ids=members)
                 with self._connection:
                     _ = self._connection.execute("BEGIN IMMEDIATE")
-                    if result["revision"] != {"revision": self.revision()}:
+                    if result["revision"] != self.revision():
                         raise ChangedBeforeLock("workspace tickets changed before sharing the checkpoint")
                     if result["members"] != list(members):
                         raise LedgerError("unexpected workspace proof group")
@@ -5174,7 +5174,7 @@ class Ledger:
     def _rust_binding_renames(self, ticket: TicketRecord, paths: Sequence[str],
                               commit: str) -> dict[str, tuple[BindingRename, ...]]:
         result = self._ticket_read("binding_renames", id=ticket["id"], paths=paths, commit=commit)
-        if result["revision"] != {"revision": self.revision()} or self._ticket(ticket["id"]) != ticket:
+        if result["revision"] != self.revision() or self._ticket(ticket["id"]) != ticket:
             raise ChangedBeforeLock("ticket changed during the binding proof")
         groups = style_reader.json_object(result["renames"])
         return {path: tuple(BindingRename(style_reader.json_integer(row["line"]), style_reader.json_text(row["text"]),
@@ -5210,7 +5210,7 @@ class Ledger:
             reply = self._ticket_read(operation, locked=False, id=id, policy=str(policy), **inputs)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if reply["revision"] != {"revision": self.revision()}:
+                if reply["revision"] != self.revision():
                     raise ChangedBeforeLock(f"{id}: the ticket changed before release")
                 ticket = self._ticket(id)
                 self._check_publication_mutation(id)
@@ -6856,7 +6856,7 @@ class Ledger:
                 "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
                 + "WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
             ).fetchall())
-            if reply["revision"] != {"revision": self.revision()} or ids != [identity for identity, in current]:
+            if reply["revision"] != self.revision() or ids != [identity for identity, in current]:
                 raise ChangedBeforeLock("the merged findings changed before the recheck")
             if ids:
                 self._write_build_change(_now(), effect)
@@ -8530,7 +8530,7 @@ class Ledger:
         if self._ticket_writer is None:
             return self._unfold_plan()
         reply = self._ticket_read("unfold", locked=locked)
-        if reply["revision"] != {"revision": self.revision()}:
+        if reply["revision"] != self.revision():
             raise LedgerError("the ledger changed during the unfold check")
         counts = tuple(UnfoldedRule(text(row["rule"]), number(row["restored_unfiled"]),
                                    number(row["restored_filed"]), number(row["folds_kept"]),
@@ -8600,7 +8600,7 @@ class Ledger:
             if self._ticket_writer is not None and not self._rule_checkouts:
                 if locked:
                     reply = self._ticket_read("fold", id=finding.finding_id, locked=True)
-                    if reply["revision"] != {"revision": self.revision()}:
+                    if reply["revision"] != self.revision():
                         raise LedgerError("the ledger changed during the fold check")
                 else:
                     # Only this connection sees the new finding. The child reads Git and the catalog only.
@@ -11485,7 +11485,7 @@ class Ledger:
             findings = rows() if ids else ()
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if (reply["revision"] != {"revision": self.revision()}
+                if (reply["revision"] != self.revision()
                         or (ids and (len(findings) != len(ids) or rows() != findings))):
                     raise ChangedBeforeLock("the findings changed before the build update")
                 now = _now()
@@ -12113,7 +12113,7 @@ class Ledger:
                 "checkout": str(checkout), "current": asdict(observation),
                 "previous": asdict(previous) if isinstance(previous, ListedSiteObservation) else None,
             }})
-            if reply["revision"] != {"revision": self.revision()}:
+            if reply["revision"] != self.revision():
                 raise ChangedBeforeLock("the listed rules changed during refresh")
             if reply["status"] in ("matching", "legacy", "empty"):
                 return None
@@ -12162,7 +12162,7 @@ class Ledger:
     def _rust_site_groups(self, rules: Sequence[str], tip: RepositoryTip) -> dict[str, list[ListedSite]]:
         def read() -> dict[str, list[ListedSite]]:
             reply = self._ticket_read("candidates", decision={"listed_sites": {"tip": tip.commit, "rules": rules}})
-            if reply["revision"] != {"revision": self.revision()}:
+            if reply["revision"] != self.revision():
                 raise ChangedBeforeLock("the listed sites changed during the read")
             groups: dict[str, list[ListedSite]] = {rule: [] for rule in rules}
             for rule, path, crate, line, source in map(json_list, json_list(reply["sites"])):
