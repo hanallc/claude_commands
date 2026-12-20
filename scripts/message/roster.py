@@ -12,7 +12,7 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -1339,29 +1339,41 @@ def _unit_workers(
     return entries, worker_threads
 
 
-def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
-                       worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
-                       participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
-    """Use the proved foreground Codex process for pane roster entries."""
+@dataclass(frozen=True)
+class CodexPane:
+    place: HerdrPlace
+    status: str
+    cwd: str
+    pid: int
+    started: str
+    thread: CodexThread | NoCodexThread
+    home: Path | None
+
+    def account(self) -> AccountLabel | AccountUnread:
+        if self.home is not None:
+            return _codex_home_account(self.home)
+        if self.pid:
+            return _process_account(self.pid, "codex")
+        return AccountUnread("foreground Codex owner is unknown")
+
+
+def codex_panes(problems: list[str], productions: Iterable[str] = ()) -> Iterator[CodexPane]:
+    """Read foreground threads and homes without reading account files."""
     from scripts.herdr import pane_reader, herdr
 
-    membership = staff.initial_snapshot() if membership is None else membership
-    entries: list[RosterEntry] = []
-    problems: list[str] = []
     try:
         sessions = herdr.live_sessions()
     except herdr_types.HerdrMissing as error:
         for production in productions:
             _problem(problems, f"unit hosts for {production} were not read", error)
-        return Roster(entries, problems)
+        return
     except herdr_types.HerdrFailure as error:
         _problem(problems, "herdr sessions", error)
         for production in productions:
             _problem(problems, f"unit hosts for {production} were not read", error)
-        return Roster(entries, problems)
+        return
     from scripts.herdr import worker_panes
 
-    worker_ids = frozenset(worker_threads)
     for session in sessions:
         name = session["name"]
         client = herdr.Herdr(name)
@@ -1375,13 +1387,15 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
                 continue
             pane = agent["pane_id"]
             thread: CodexThread | NoCodexThread = NoCodexThread()
-            attribution: AccountLabel | AccountUnread = AccountUnread("foreground Codex owner is unknown")
+            pid, started = 0, ""
+            home: Path | None = None
             status, cwd = "unknown", ""
             try:
                 info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
                                          "roster pane process info")
                 owner = pane_reader.foreground_pane_owner(info)
                 if isinstance(owner, pane_reader.ProvedCodexForeground):
+                    pid = owner.pid
                     status = str(agent["agent_status"])
                     cwd = owner.cwd if isinstance(owner.cwd, str) else ""
                     report = agent["agent_session"]
@@ -1390,31 +1404,45 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
                                if isinstance(report, herdr.ReportedAgentSession) else client.pane_row(pane))
                         native = pane_reader.read_foreground_pane_owner(owner, {} if isinstance(row, pane_reader.NoPane) else row)
                     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-                        attribution = _process_account(owner.pid, "codex")
+                        pass
                     else:
                         thread = CodexThread(native.current_identity)
-                        home = native.environment.get("CODEX_HOME")
-                        attribution = _codex_home_account(Path(home) if home is not None else Path.home() / ".codex")
+                        started = native.started
+                        home = Path(native.environment.get("CODEX_HOME", str(Path.home() / ".codex")))
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
                 pass
-            if isinstance(thread, CodexThread):
-                if thread.thread_id in worker_ids:
-                    continue
-                if isinstance(participants, MessageParticipants) and thread.thread_id not in participants.native_ids:
-                    continue
-            elif isinstance(participants, MessageParticipants):
+            yield CodexPane(HerdrPlace(name, pane), status, cwd, pid, started, thread, home)
+
+
+def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
+                       worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
+                       participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
+    """Use the proved foreground Codex process for pane roster entries."""
+    membership = staff.initial_snapshot() if membership is None else membership
+    entries: list[RosterEntry] = []
+    problems: list[str] = []
+    worker_ids = frozenset(worker_threads)
+    for observed in codex_panes(problems, productions):
+        thread = observed.thread
+        attribution = observed.account()
+        if isinstance(thread, CodexThread):
+            if thread.thread_id in worker_ids:
                 continue
-            entries.append(RosterEntry(
-                machine=machine, kind="codex", role="freestanding",
-                name=(member.name if isinstance(thread, CodexThread)
-                      and (member := membership.by_current_session(thread.thread_id)) is not None else ""),
-                status=status,
-                reach=(Messageable(f"codex:{thread.thread_id}") if isinstance(thread, CodexThread)
-                       else CannotReceiveMessages("interactive Codex in a herdr pane")),
-                thread=thread, pane=HerdrPlace(name, pane), cwd=cwd,
-                showrunner=NoShowrunner(), director=NoDirector(), assignment=NotAWorker(),
-                account=attribution,
-            ))
+            if isinstance(participants, MessageParticipants) and thread.thread_id not in participants.native_ids:
+                continue
+        elif isinstance(participants, MessageParticipants):
+            continue
+        entries.append(RosterEntry(
+            machine=machine, kind="codex", role="freestanding",
+            name=(member.name if isinstance(thread, CodexThread)
+                  and (member := membership.by_current_session(thread.thread_id)) is not None else ""),
+            status=observed.status,
+            reach=(Messageable(f"codex:{thread.thread_id}") if isinstance(thread, CodexThread)
+                   else CannotReceiveMessages("interactive Codex in a herdr pane")),
+            thread=thread, pane=observed.place, cwd=observed.cwd,
+            showrunner=NoShowrunner(), director=NoDirector(), assignment=NotAWorker(),
+            account=attribution,
+        ))
     return Roster(entries, problems)
 
 
