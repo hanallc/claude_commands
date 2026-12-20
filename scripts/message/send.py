@@ -11761,9 +11761,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             return EXIT["failed"]
         key = f"missing-recipient:{role}:" + (entry["key"] or "").removeprefix("missing-recipient:pending:")
         result = queue_reader_notice(reader, membership, key, target, entry["from"], entry["reason"], entry["text"])
-    elif entry.get("after_stop") and not worker_expired:
-        # A later pass cannot accept the result for the stopped pass.
-        return EXIT["failed"]
+    elif entry.get("after_stop"):
+        result = Result("retry", "The worker started the run after its pass stopped.")
     elif worker_expired:
         result = Result("retry", "The worker prompt reached its retry deadline.")
     elif entry.get("socket_reply") and now() >= datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
@@ -11901,7 +11900,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if isinstance(result, DeliveryLimitReached):
             copies = limit
         exhausted = copies >= limit or worker_expired
-        if not exhausted and not isinstance(result, KeptRecipientOffline):
+        if not exhausted and not entry.get("after_stop") and not isinstance(result, KeptRecipientOffline):
             return EXIT["failed"]
         if not keys[0].startswith("producer-batch:") and not handoff:
             parent = hand_off_kept(member, entry, receipt, copies if exhausted else 0)

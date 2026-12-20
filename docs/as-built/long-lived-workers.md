@@ -802,7 +802,9 @@ The sender restores a confirmed parked pane and requests delivery before it clos
 The worker can still act on the stop message after the recorder closes the pass.
 If the worker starts a run before its next pass, the run record saves `after_stop`.
 The queue keeps that result for the director. Neither the worker nor the `pending` command receives it.
-At the existing retry deadline, the sender uses the director handoff even if another pass has started.
+The recorder keeps the stop across phase changes until the worker starts another pass.
+The sender sends the result to the director immediately, even if another pass has started.
+If delivery fails, the usual retry deadline applies.
 A worker that stops its own command keeps its pass active.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.

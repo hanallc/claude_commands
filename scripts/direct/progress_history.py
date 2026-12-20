@@ -855,10 +855,7 @@ def active_dispatch(worker_id: staff.StaffId, run: Path, *,
         recorder_state.require_current_shape(pass_recorder.state_path(run), state)
         matches = [item for item in pass_recorder.open_passes(state).values() if item.get("worker_id") == worker_id]
         if not matches:
-            previous = (item for item in pass_recorder.pass_slots(state).values() if item.get("worker_id") == worker_id)
-            latest = max(previous, key=lambda item: pass_recorder.number(item.get("started_at")), default={})
-            completion = pass_recorder.hook_completion(latest)
-            return NoActiveDispatch(after_stop=isinstance(completion, HookCompletion) and completion.outcome == "stopped")
+            return NoActiveDispatch(after_stop=worker_id in pass_recorder.string_list(state.get("stopped_worker_ids")))
         if len(matches) != 1:
             return ActiveDispatchUnavailable(f"worker {worker_id}: multiple active passes")
         instance = pass_recorder.string(matches[0].get("instance_id"))
@@ -1867,8 +1864,12 @@ def _start_pass(args: argparse.Namespace,
     if previous := slots.get(team_slot):
         pass_recorder.retain_replaced_pass(state, previous)
     slots[team_slot] = current_pass
-    _write_state(session_dir, state)
     worker_id = staff.StaffId(pass_recorder.optional_arg(args, "worker_id"))
+    stopped = pass_recorder.string_list(state.get("stopped_worker_ids"))
+    if worker_id in stopped:
+        stopped.remove(worker_id)
+        state["stopped_worker_ids"] = stopped
+    _write_state(session_dir, state)
     if worker_id and pass_kind in staff.WORKER_ROLES:
         role = staff.KnownWorkerRole(pass_kind)
         try:
@@ -3141,6 +3142,10 @@ def _stage_stopped_pass(state: dict[str, object], passed: dict[str, object], wor
     notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
     notices[instance_id] = {**asdict(notice), "receipt": receipt}
     state["stopped_pass_notices"] = notices
+    # A phase change clears pass slots. Keep the worker ID until its next pass.
+    stopped = pass_recorder.string_list(state.get("stopped_worker_ids"))
+    if worker.id not in stopped:
+        state["stopped_worker_ids"] = [*stopped, worker.id]
     return notice
 
 

@@ -2635,7 +2635,7 @@ def command_start(args: argparse.Namespace) -> int:
                 print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {supervisor_log}",
                       file=sys.stderr)
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
-        destination = ("the director receives the result at the retry deadline" if record.get("after_stop")
+        destination = ("the result goes directly to the director" if record.get("after_stop")
                        else "its result arrives as your next message")
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); {destination}", flush=True)
     finally:

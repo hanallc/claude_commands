@@ -4626,6 +4626,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn(later.stem, text)
         self.assertIn("Result: PASS (exit 0)", text)
         self.assertFalse(send.read_queue(send.queue_path(owner)))
+        new_pass = progress_history.begin_dispatch(
+            self.run_dir, slot=row.name, phase="41" if change_phase else "40", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=["private-launcher"],
+            prompt=self.fixture.root / "assignment.txt", kind="impl", lens="")
+        progress_history.complete_dispatch(self.run_dir, row.name, new_pass)
+        self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch())
 
     def stopped_diagnostic_fixture(self, *, end_worker: bool = False) -> StoppedDiagnosticFixture:
         agent = test_worker.DispatchAgent(self.fixture)
