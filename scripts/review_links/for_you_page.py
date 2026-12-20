@@ -136,7 +136,10 @@ def _requested_time(row: ForYouRow, zone: tzinfo | None) -> str:
     asked = for_you.requested_at(row, zone or user_zone())
     if asked is None:
         return "Not recorded"
-    return f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
+    stamp = f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
+    if time.time() - asked.moment.timestamp() >= for_you.OLD_REQUEST_AGE.total_seconds():
+        return f'<span class="old-request">{stamp}</span>'
+    return stamp
 
 
 def _metadata(row: ForYouRow, names: staff_names.StaffNames, targets: Mapping[int, item_links.ItemLinkTarget],
@@ -360,6 +363,7 @@ padding:24px;border-radius:12px;border:1px solid var(--line);background:var(--ca
 .for-you-requesters dt{color:var(--ink-3)}
 .for-you-requesters dd{margin:0;overflow-wrap:anywhere}
 .for-you-requesters dd:last-child{color:var(--ink-3);white-space:nowrap}
+.for-you-requesters .old-request{color:var(--warning)}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;

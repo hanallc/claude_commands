@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
@@ -249,6 +249,9 @@ def action_row(record: UserAction, requester: str, *, requesters: Requesters | N
                      occurrence=f"{record.key}/{record.clear_revision()}",
                      decision=None if service else record.decision, tab="" if service else record.tab,
                      item=record.item, requesters=requesters)
+
+
+OLD_REQUEST_AGE = timedelta(days=1)
 
 
 @dataclass(frozen=True)

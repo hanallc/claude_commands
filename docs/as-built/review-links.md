@@ -687,6 +687,7 @@ The entry opens `/console/?page=for-you`.
 The console loads `/console/for-you.html` in its page frame.
 Each open card shows the title, reason, machine, working directory, and command.
 The **Requested** row shows the original request time or **Not recorded**.
+The time turns gold at 24 hours on the next refresh. The page keeps unchanged cards in place.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
 The close line names the check or says the user clears the card when it is done.
