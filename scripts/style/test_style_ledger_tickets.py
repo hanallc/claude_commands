@@ -52,12 +52,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         """Run the same operations on two copies. Only the random revision differs."""
         snapshots: list[list[str]] = []
         write = style_reader.TicketWriter.write
+        recorded_at = datetime.now(timezone.utc).isoformat()
         for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
             database = self.root / f"{source.value}.sqlite"
             with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
                 original.backup(copy)
             with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                  mock.patch.object(style_ledger, "_now", return_value="2026-01-01T00:00:00+00:00"),
+                  mock.patch.object(style_ledger, "_now", return_value=recorded_at),
                   mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
                   closing(style_ledger.Ledger(self.repo, database)) as ledger):
                 before = ledger.revision()
