@@ -552,7 +552,7 @@ The sweep also reads old six-character shell suffixes until 2026-12-03.
 `inherited_temporary_parent()` exposes that same rule to callers that retain their own folder creation.
 `ExplicitBuildParent` retains an explicit parent.
 `SystemTemporaryParent` uses the short system parent for socket and index folders.
-`UnitRunParent` reads the current root from `unit_runs.run_roots()`.
+`UnitRunParent` uses the run root in the director's session folder, from `unit_runs.new_run_root()`.
 The gate checks the checkout’s `test-runs` parent before admission.
 
 Shell callers use these forms:

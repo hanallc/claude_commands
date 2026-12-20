@@ -28,7 +28,7 @@ per-run JSONL files under:
 ```
 
 The live session cache remains in
-`<run root>/<run-id>/progress_history_state.json`. The run root is `/session/<name>/run` for a run made in a session folder, else `/tmp/claude/unit` (`/tmp/claude/delegate` for a run started before the folder rename). Deleting `/tmp`
+`<run root>/<run-id>/progress_history_state.json`. The run root of a new run is `/session/<name>/run`. Readers also find older runs under `/tmp/claude/unit` and `/tmp/claude/delegate`. Deleting `/tmp`
 does not remove the durable event stream.
 
 The guard refuses old recorder state with a root `phase_last_percent` key.
