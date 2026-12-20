@@ -4091,8 +4091,8 @@ class SendTests(SendFixture):
                 self.assertEqual(identity, third)
             return 0
 
-        def confirm(*_args: object, stdout: socket.socket, **_kwargs: object) -> None:
-            channel = self.enterContext(stdout.dup())
+        def confirm(*_args: object, stdout: int, **_kwargs: object) -> None:
+            channel = self.enterContext(socket.fromfd(stdout, socket.AF_UNIX, socket.SOCK_STREAM))
             channel.settimeout(1)
             channel.sendall(b"R")
             channels.append(channel)
