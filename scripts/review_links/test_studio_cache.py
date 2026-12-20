@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import cast
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
@@ -28,7 +27,7 @@ class Inputs:
     """Hold the non-List inputs that a test changes."""
 
     def __init__(self) -> None:
-        self.members: staff.StaffSnapshot = cast(staff.StaffSnapshot, object())
+        self.members: staff.StaffSnapshot = staff.StaffSnapshot(())
         self.zone: ZoneInfo = ZONE
         self.reviews: str = "first version"
 
@@ -698,7 +697,9 @@ class StudioPageCacheTests(unittest.TestCase):
 
     def test_a_staff_zone_or_review_change_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
-        changes = (lambda: setattr(case.inputs, "members", object()),
+        member = staff.StaffRow(staff.StaffId("keeper"), "producer", "morty", staff.StaffRoot(),
+                                current_session=staff.StaffId("session"))
+        changes = (lambda: setattr(case.inputs, "members", staff.StaffSnapshot((member,))),
                    lambda: setattr(case.inputs, "zone", ZoneInfo("Europe/Berlin")),
                    lambda: setattr(case.inputs, "reviews", "second version"))
         with periods(60):

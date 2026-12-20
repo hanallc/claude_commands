@@ -35,6 +35,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal, NamedTuple, cast, override
+from weakref import ref
 from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 # Detect file changes before the first stamp, including changes during imports.
@@ -6176,12 +6177,6 @@ class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
             return list_page.LinkedReviewRead.FROM_DISK
         return snapshot.records
 
-    def linked_version(self) -> str:
-        """Name the published records. A rebuild with no change keeps the same version."""
-        with self._condition:
-            snapshot = self._snapshot
-        return "" if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot.list_version
-
 
 @dataclass(frozen=True)
 class StaffSnapshotUnloaded:
@@ -6560,7 +6555,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
                 self.studio_cache.watch = self.source_watcher.subscribe()
-                self.review_cache.on_review_version = self.studio_cache.wake_worker
+                self.review_cache.on_review_publication = self.studio_cache.wake_worker
                 self.studio_cache.input_paths = (
                     conf.path("review_links"), conf.path("user_zone"), self.store_folder / settings_page.THEME_FILE,
                     *((staff.record_path(),) if staff.is_owner() else ()),
@@ -6804,11 +6799,21 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def studio_document(self, query: str) -> bytes:
         """Render the Studio page with its owner control."""
         live = self.mode is ServerMode.LIVE
-        reviews = self.list_review_records()
+        sources = studio_cache.source_stamps()
+        reviews: list_page.ImmediateReviewRecords
+        if sources is not None and sources.inputs is not None:
+            publication = sources.inputs.publication
+            reviews = list_page.LinkedReviewRead.FROM_DISK if publication is None else publication
+        else:
+            reviews = self.list_review_records()
+        if sources is not None and isinstance(reviews, review_page.ReviewCardRecords):
+            reads = review_page.StudioReviewReads(ref(reviews))
+            sources.reviews = reads.current
+            reviews = replace(reviews, studio_reads=reads)
         content = list_page.render(self.root, include_counts=live, defer_links=True,
                                    status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    rows_from=list_page.StudioRows.PUBLISHED,
-                                   source_stamps=studio_cache.source_stamps(),
+                                   source_stamps=sources,
                                    held_unlinks=self.send_holds.sequence_unlinks(),
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if reviews is list_page.LinkedReviewRead.FROM_DISK
@@ -6826,8 +6831,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def studio_inputs_for(self, members: staff.StaffSnapshot) -> studio_cache.StudioInputs:
         unlinks = self.send_holds.sequence_unlinks()
         held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
-        version = repr((self.list_review_version(), held_ids))
-        return studio_cache.StudioInputs(members, user_zone(), version, settings_page.theme(self.store_folder))
+        records = self.list_review_records()
+        publication = records if isinstance(records, review_page.ReviewCardRecords) else None
+        return studio_cache.StudioInputs(members, user_zone(), repr((publication is not None, held_ids)),
+                                         settings_page.theme(self.store_folder), publication)
 
     def studio_watch_inputs(self) -> studio_cache.StudioInputs:
         """Check the local staff stamp before reading staff for the Studio worker."""
@@ -6844,13 +6851,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if not isinstance(kept, StudioWatchStaff) or (path, stamp) != (kept.path, kept.stamp):
             kept = self._studio_watch_staff = StudioWatchStaff(path, stamp, staff.snapshot())
         return self.studio_inputs_for(kept.members)
-
-    def list_review_version(self) -> str:
-        """Name the Review records that a Studio render reads; empty while it reads them from disk."""
-        cache = self.review_cache
-        if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
-            return cache.linked_version()
-        return ""
 
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
