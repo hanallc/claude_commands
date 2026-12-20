@@ -4,7 +4,7 @@
 # Usage: prepare_session.sh
 #
 # prepare_run.py continues the open run, or uses <session root>/<name>/unit.
-# Before the session root exists, the folder is a unique one under /tmp/claude/unit/.
+# A run requires the director's session folder at <session root>/<name>.
 # Stores the run pointer in the director's staff row.
 # end_session.sh clears the run pointer when the run ends.
 
@@ -18,10 +18,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # The unit uses this folder after preparation exits.
 SESSION_DIR="$("${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/prepare_run.py")"
-if [[ -z "${SESSION_DIR}" ]]; then
-  SESSION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-  SESSION_DIR="$("${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/build_folders.py" stable --unit-root --name "${SESSION_ID}")"
-fi
 
 DIRECTOR_SESSION_ID="${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}"
 if [[ -n "${DIRECTOR_SESSION_ID}" ]]; then

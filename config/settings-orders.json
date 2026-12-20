@@ -3,6 +3,7 @@
     "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
     "github_unlock_days": 133,
+    "github_unlock_remote_read_minutes": 147,
     "login_sitting_interval_days": 25,
     "move.next_percent": 82,
     "usage_stale_minutes": 146

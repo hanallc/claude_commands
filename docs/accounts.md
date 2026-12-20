@@ -345,9 +345,8 @@ A second caller prints `already claimed by <id>` and exits with code 0.
 After the read, it checks whether an account needs renewal.
 When renewal is due, it starts a detached `agent_notes.py renew-logins` process.
 The usage job does not wait for the renewal probe.
-A separate renewal lock prevents concurrent probes.
-A second renewal caller prints `already claimed by <id>` and exits with code 0.
-A busy renewal lock permits usage reads.
+The renewal process waits for the shared probe lock.
+The usage job can still read usage.
 Renewal tries each expired local Claude account at most once per hour.
 A renewal error prints one diagnostic and preserves the usage messages and saved readings.
 Then it completes the Mac's own group members that are off the current group selection.
@@ -476,7 +475,7 @@ When the first argument is `update`, the launcher uses the shared `~/.codex` ins
 
 Configured groups select accounts for Claude unit, showrunner, and producer launches.
 Until the producers group has a selection, Claude producers use the showrunners account.
-Codex producers use the workers account.
+Codex showrunners, unit directors and producers use the workers account.
 Set a group with `agents move units|showrunners|producers claudeN`.
 An unconfigured group refuses with that command.
 Explicit launch overrides must name the configured account.
@@ -663,6 +662,8 @@ If the GitHub keys are cold, run `github-warmup`, then run the wizard again.
 4. **Rebuild** — Approve the Linux aliases and the rebuild on natedev.
 5. **Check** — The wizard checks the Codex home.
 
+The wizard never shows a token or a secret. A step that the user refuses stays open; the wizard does not do it another way.
+
 A new Codex account stays spare until you run `accounts.py swap workers codexN`.
 
 ### Manual setup on a Mac
@@ -749,6 +750,8 @@ Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py role worker
 
 A swap reads both usage windows and the credits before it changes the role.
 An unknown usage reading prints one anomaly and permits the move.
+A Codex swap also moves active local Codex showrunners, unit directors and producers unless they are paused.
+Each session resumes the same thread on the target account.
 Pane workers move under their worker locks.
 A worker already on the target account is not moved, and its pane stays as it is.
 A move changes only the account. The worker keeps its family and the model, effort and tier of its saved launch.
@@ -787,6 +790,7 @@ A worker interrupted during its turn adds `, interrupted and resumed`.
 Each failure keeps its worker name and reason; other workers continue and the selected role stays changed.
 `swap workers --dry-run` uses `Workers would move` without stopping workers or changing roles and history.
 `move workers <target> --dry-run` lists idle panes that would close, workers that would resume, and refusals with each reason.
+The preview lists each eligible Codex showrunner, unit director and producer with its target account.
 A kept pane adds `kept open: <reason>;` before its resume preview.
 It adds one count line for workers with nothing to move.
 For Codex, both preview and move require the target to match the workers role.
@@ -923,13 +927,17 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-The natedev refusal watcher and the Mac usage refresher check local Claude accounts after saving usage.
+The quota pass and the refusal watcher on natedev check local Claude accounts.
+The Mac usage refresher starts the same renewal process.
+One lock permits one probe at a time on each machine.
+Each caller reads saved usage and attempts after it takes the lock.
 They start a quiet probe for a missing or expired login token at most once an hour per account.
 The probe has a 120 s limit.
 A successful probe reads usage again.
-The refusal watcher probes before it locks the move log and checks due moves.
-Dry runs skip probes.
-Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
+On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
+The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
+Test roles and dry runs skip probes.
+All three callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
 Status asks you to start a session when the login token is missing or expired and no probe result is available.

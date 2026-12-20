@@ -3092,7 +3092,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                     validation.attempt if not isinstance(validation, NoDelivery) else '',
                     fault_words=feedback if outcome == 'not works' else '')
             cleanup = replace(change_review.PendingVerdictCleanup.for_row(status.root, page.review_list, row_id),
-                              verdict=verdict, feature_review=review, require_git_commit=defer_verdict_cleanup or bool(review),
+                              verdict=verdict, feature_review=review,
                               list_target=list_target, superseded_wait=superseded)
             destination = file_work(current)
             try:
@@ -4183,6 +4183,11 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
                 with change_review.checked_review_write(listing, status.root, lambda: None):
                     if any(ownership.row_file == path for ownership in status.request_attempts.values()):
                         continue
+                    if cleanup.work is not change_review.VerdictWork.CLOSEOUT:
+                        if cleanup.work is not change_review.VerdictWork.SCRATCH:
+                            cleanup.retry_commit()
+                        if cleanup.work is change_review.VerdictWork.COMMIT:
+                            continue
                     try:
                         snapshot = change_review.review_snapshot(listing)
                     except (OSError, ValueError, change_review.ChangeReviewError) as error:
@@ -4200,8 +4205,9 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
                         intent.unlink(missing_ok=True)
                         continue
                     try:
-                        cleanup.confirm_durability()
-                        apply_saved_linked_verdict(cleanup, status)
+                        if cleanup.work is change_review.VerdictWork.CLOSEOUT:
+                            cleanup.confirm_durability()
+                            apply_saved_linked_verdict(cleanup, status)
                     except change_review.VerdictDurabilityUnconfirmed as error:
                         unready.add(path)
                         print(f"review-links recovery {intent.name}: {error}", file=sys.stderr)

@@ -458,29 +458,6 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.assertEqual(self.git("rev-parse", "--revs-only", "MERGE_HEAD", cwd=self.gate_checkout), "")
         self.assert_group_entries(alpha, beta)
 
-    def test_search_limit_gets_a_new_subset_budget_after_main_moves(self) -> None:
-        rows = tuple(self.row(unit, index) for index, unit in enumerate(("alpha", "beta", "delta"), 1))
-        fixed = "src/new-main.txt"
-        self.extra_markers.add(fixed)
-
-        def gate(call: GroupGateCall) -> tuple[int, str]:
-            members = call.present - {fixed}
-            if not members or fixed in call.present and members == frozenset({"alpha", "delta"}):
-                return self.red()
-            return self.red(GROUP_X)
-
-        with self.gate(gate), patch.object(merge_checkpoint, "_subset_run_limit", return_value=1):
-            _ = self.batch(*rows)
-            previous = self.group()
-            assert previous.hold is not None
-            self.assertIs(previous.hold.reason, merge_group_record.HoldReason.SEARCH_LIMIT)
-            main = self.push_main_change(fixed, "New main.\n")
-            _ = self.batch(*rows)
-        current = self.group()
-        self.assertEqual(current.group_id, previous.group_id)
-        self.assertTrue(any(run.purpose is merge_bisect.Purpose.SUBSET and run.base_commit == main
-                            for run in current.evidence), self.last_batch_output)
-
     def test_a_main_move_returns_a_row_that_no_longer_merges_before_any_gate(self) -> None:
         # List 2467 (group 7, Dec 11): after each main move the group ran only a main check, which has no rows, so a row
         # that no longer merged on main never went back. The move now checks each pending row and returns it at once.

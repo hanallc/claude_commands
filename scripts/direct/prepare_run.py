@@ -2,7 +2,7 @@
 """Print the run folder that this director uses: its open run, else the unit folder in its session folder.
 
 prepare_session.sh stores the printed folder as the run pointer. A stop at any step leaves the folder readable,
-and the next call continues. With no session root it prints nothing, and prepare_session.sh uses the former root.
+and the next call continues. Without the director's session folder it refuses, and the open run stays.
 """
 from __future__ import annotations
 try:
@@ -48,15 +48,15 @@ def _set_other_run_aside(run: Path, owner: str) -> None:
             recorder_state.set_ended_run_aside(run)
 
 
-def prepare(session_id: str) -> Path | None:
-    """Find or make the run folder. None means that the machine has no session root."""
+def prepare(session_id: str) -> Path:
+    """Find or make the run folder in the director's session folder."""
+    folder = session_folder.caller_folder()
+    if folder is None:
+        raise PrepareRefused("a run requires the director's session folder")
     record = staff.initial_snapshot()
     row = record.by_current_session(session_id) if session_id else None
     if row is not None and (run := _continued_run(row)) is not None:
         return run
-    folder = session_folder.caller_folder()
-    if folder is None:
-        return None
     run = folder / session_folder.UNIT
     for other in staff.initial_snapshot().rows:
         if (row is None or other.id != row.id) and unit_runs.points_to_run(other, run):
@@ -74,8 +74,7 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 2
-    if run is not None:
-        print(run)
+    print(run)
     return 0
 
 

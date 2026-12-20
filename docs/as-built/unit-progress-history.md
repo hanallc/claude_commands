@@ -437,10 +437,10 @@ process `TZ` is not read.
 calls, per invocation so the agent subprocess never inherits it. The recorder
 rejects an unowned call, because a hand-written pass forges one that never ran
 and `findings.py gate` counts passes to decide whether a phase is converging.
-The single exception is a launcher the unit director killed, whose pass stays
-open: `finish-pass --status canceled --orphaned-launcher` closes it, and only
-that status, and only while a pass is open. A review with lens `ux` records
-no pass: the unit director's `UX review` activity carries that time. Code review
+The exception is a launcher that the unit director killed or that ended before
+its prompt arrived. Its pass stays open:
+`finish-pass --status canceled --orphaned-launcher` closes it, and only that
+status, and only while a pass is open. A review with lens `ux` records no pass: the unit director's `UX review` activity carries that time. Code review
 uses the unit's `review` or `review2` slot. Review evidence records `arm: own`;
 earlier `arm: pool` records remain readable. No recorded review differs from a
 recorded review with zero findings.

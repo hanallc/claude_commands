@@ -1,7 +1,7 @@
 """Shared fixtures for checkpoint run tests."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import dataclass
@@ -33,7 +33,7 @@ import zoneinfo
 
 from scripts.agents import pane_record, remote
 from scripts.agents.remote import local_machine
-from scripts.build_queue import admission_client, admission_wire, placement
+from scripts.build_queue import admission_client, admission_wire, first_step, placement
 from scripts.build_targets import gate_targets
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr import pane_launch
@@ -449,6 +449,29 @@ class GroupGateCall(NamedTuple):
     promoted: str
 
 
+class AdmittedVerifyStep:
+    """A held first verify step that the queue admits at once, for fixtures with no build queue."""
+
+    def wait(self, leave: Callable[[], bool]) -> None:
+        del leave
+
+    def handoff(self) -> dict[str, str]:
+        return {}
+
+    def adopted(self) -> None:
+        pass
+
+    def returned(self) -> None:
+        pass
+
+
+@contextmanager
+def admitted_verify_step(command: Sequence[str], source: Path,
+                         environment: Mapping[str, str]) -> Generator[AdmittedVerifyStep]:
+    del command, source, environment
+    yield AdmittedVerifyStep()
+
+
 class GroupBatchFixture(MergeCheckpointFixture):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -467,6 +490,8 @@ class GroupBatchFixture(MergeCheckpointFixture):
         _ = self.enterContext(fsync_skipped())
         super().setUp()
         self.reload_part = self.enterContext(patch.object(merge_checkpoint, "_exec_next_group_part"))
+        # A search run with a verify command first waits for the build queue, which the fixture does not run.
+        _ = self.enterContext(patch.object(first_step, "held_verify_step", side_effect=admitted_verify_step))
         self.review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
         self.env.update(GATE_STATE_DIR=str(self.root / "group-state"), BUILDLOG_DIR=str(self.root / "buildlog"))
         self.promotions: str = str(self.promote)

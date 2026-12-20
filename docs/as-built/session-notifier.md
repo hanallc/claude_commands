@@ -245,7 +245,7 @@ A row without a run produces no health check.
 - **Run folders and staff.** A unit has one run folder, `/session/<name>/unit/`, and one folder beside it for each piece of work
   (user, 2026-12-20, List 5699). The recorder state in that folder holds the run id of the current start.
   A new start moves the state of the ended run to `unit/ended_runs/<run id>.json`.
-  Before the session root exists, a run goes in `/tmp/claude/unit/<run id>/`.
+  Without the director's session folder, `prepare_session.sh` exits 2 and starts no run.
   An older open run stays in `/session/<name>/run/<run id>/` until it ends.
   `scripts/lib/unit_runs.py` reads all run roots at each call, the former `delegate` root included.
   The director's staff row stores the open run in `run`.
