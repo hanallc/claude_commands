@@ -81,6 +81,63 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.execute("DROP TRIGGER fail_write")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_sequence(self) -> None:
+        rule = self.rule("sequence")
+        blob = self.blob(rule)
+        paths = list(self.sources[:2])
+        issue = self.root / "decision.md"
+        for path in paths:
+            self.write(path, "pub enum Outcome { Old }\n")
+        start = self.commit("Declare the original variants")
+        for path in paths:
+            self.write(path, "pub enum Outcome { New }\n")
+        checkpoint = self.commit("Apply the approved changes")
+        _ = self.git("switch", "-c", "review", start)
+        seed = self.ledger()
+        seed.set_tip(start, "main")
+        snapshots: list[tuple[str, ...]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            # Give both trigger sets the same sequence of revision values.
+            connection = cast(sqlite3.Connection, getattr(copy, "_connection"))
+            revisions = iter(range(1, 10000))
+            connection.create_function("random", 0, lambda: next(revisions))
+            copy.ticket_add("1", ticket_owner_id("judge"), "read", "names", "crates/alpha", paths, [rule])
+            copy.ticket_assign("1", "review")
+            self.assertEqual(copy.ticket_base("1"), start)
+            ids: list[str] = []
+            for path in paths:
+                held = copy.hold(rule, path, 1, "required change", "rename", "Outcome::Old", "Outcome::New", blob, "1")
+                copy.record(rule, path, start, blob, "held", ticket="1", worker="judge",
+                            input_scope=style_ledger.DeclaredInputScope.RULE)
+                copy.file_held(held.finding_id, issue)
+                ids.append(held.finding_id)
+            copy.ticket_checkpoint("1", start)
+            self.assertEqual(copy.ticket_merge("1"), ())
+            copy.ticket_add("2", ticket_owner_id("names"), "proposal", "names", "crates/alpha", paths, [rule],
+                            proposal=str(issue), finding_ids=tuple(ids))
+            copy.ticket_assign("2", "main")
+            copy.set_tip(checkpoint, "main")
+            copy.ticket_checkpoint("2", checkpoint)
+            self.assertEqual(copy.ticket_merge("2"), ())
+            self.assertTrue(all(isinstance(row.state, style_ledger.Built) for row in copy.named_held(ids)))
+            copy.handoff_add(checkpoint)
+            copy.handoff_send(checkpoint, "receiver")
+            duplicate = style_ledger.BareDuplicate(ids[1], ids[0], issue)
+            copy.withdraw_duplicates((duplicate,))
+            self.assertIsInstance(copy.named_held((ids[1],))[0].state, style_ledger.Withdrawn)
+            snapshots.append(tuple(sorted(row for row in self.ledger_contents(copy) if row.startswith("INSERT INTO"))))
+            copy.withdraw_duplicates((duplicate,))
+            self.assertEqual(tuple(sorted(row for row in self.ledger_contents(copy) if row.startswith("INSERT INTO"))),
+                             snapshots[-1])
+
+        assign = ("add", "berth-worktrees-table", "berth-save-worktree", "assign")
+        actions = assign + ("base", "reservation") + ("hold", "generation", "record", "file-held") * 2
+        actions += ("checkpoint", "merge") + assign + ("set-tip", "checkpoint", "merge", "handoff", "handoff", "duplicate")
+        self.compare_ticket_writers(seed, actions, exercise)
+        self.assertEqual(snapshots[0], snapshots[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_claims(self) -> None:
         rule = self.rule("claims")
         ledger = self.ledger()
