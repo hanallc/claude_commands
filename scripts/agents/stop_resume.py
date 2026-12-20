@@ -101,6 +101,7 @@ class RowStarter(Protocol):
     def session_launch(self, identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]: ...
     def producer_resume(self, row: StaffRow, entry: pane_record.PaneLaunch, *,
                         configuration: models_registry.LaunchModelConfiguration | None = None,
+                        observed: models_registry.LaunchSettings | None = None,
                         mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
                         ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]: ...
     def producer_arguments(self, name: str, settings: models_registry.LaunchSettings,
@@ -2628,6 +2629,33 @@ def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
     return unresolved
 
 
+@dataclass(frozen=True)
+class ProducerCast:
+    identity: str
+    settings: models_registry.LaunchSettings
+    home: Path
+    account: str
+
+
+_cast_profile: ContextVar[ProducerCast | None] = ContextVar("producer_cast", default=None)
+
+
+def cast_profile(identity: str) -> ProducerCast | None:
+    profile = _cast_profile.get()
+    return profile if profile is not None and profile.identity == identity else None
+
+
+def resume_cast(row: StaffRow, profile: ProducerCast, client: herdr.Herdr) -> ResumeResult:
+    """Keep the observed launch settings for this conversation during the shared resume."""
+    token = _cast_profile.set(profile)
+    try:
+        command = command_for_family("/producer:produce", profile.settings.kind)
+        return resume(str(row.id), why=f"you are now producer {row.name}. Run {command} and continue your work",
+                      client=client)
+    finally:
+        _cast_profile.reset(token)
+
+
 def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
                      configuration: models_registry.LaunchModelConfiguration | None = None,
                      mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
@@ -2639,6 +2667,8 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
     current = names.resume(entry)
     if row is not None and base_kind(row.kind) == "producer":
         restart = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
+        if profile := cast_profile(row.current_session):
+            return restart.producer_resume(row, current, configuration=configuration, mode=mode, observed=profile.settings)[2]
         return restart.producer_resume(row, current, configuration=configuration, mode=mode)[2]
     return pane_record.resume_arguments(current, record=names.tab_record, configuration=configuration, mode=mode)
 
@@ -3619,7 +3649,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         configuration = None
         if row is not None and base_kind(row.kind) == "producer":
             configuration = models_registry.launch_snapshot()
-            if is_test_kind(row.kind):
+            if observed := cast_profile(identity):
+                kind = observed.settings.kind
+            elif is_test_kind(row.kind):
                 kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration).kind
             else:
                 kind = models_registry.producer_launch_settings(configuration=configuration).kind
@@ -3706,7 +3738,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         else:
             print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
         configured = codex_launch
-        if isinstance(configured, member_launch.LaunchWithoutStaff) and row is not None and row.kind != "session":
+        if observed := cast_profile(identity):
+            configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(observed.account, kind),
+                member_launch.ModelId(observed.settings.model), member_launch.Effort(observed.settings.effort), observed.home)
+        elif isinstance(configured, member_launch.LaunchWithoutStaff) and row is not None and row.kind != "session":
             if is_test_kind(row.kind) and configuration is not None:
                 configured = member_launch.configured_launch(row.id, worker_family=kind, configuration=configuration)
             else:

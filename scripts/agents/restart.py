@@ -581,9 +581,11 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
     work = export_profile_work(launch)
     command = ""
     if base_kind(published.kind) == "unit":
-        command = f"Resume the unit with {staff.unit_command(published)}."
+        unit = command_for_family(staff.unit_command(published), launch.settings.kind)
+        command = f"Resume the unit with {unit}."
     elif base_kind(published.kind) == "showrunner" and isinstance(published.doc, staff.LiveDoc):
-        command = f"Resume the production with /showrunner:produce {published.doc.path} resume."
+        produce = command_for_family("/showrunner:produce", launch.settings.kind)
+        command = f"Resume the production with {produce} {published.doc.path} resume."
     elif base_kind(published.kind) == "producer":
         produce = command_for_family("/producer:produce", launch.settings.kind)
         command = f"Resume the producer with {produce}."
@@ -1608,11 +1610,12 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
 
 def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
                     configuration: models_registry.LaunchModelConfiguration | None = None,
+                    observed: models_registry.LaunchSettings | None = None,
                     mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Keep saved launch options with the producer's current model settings; a Claude producer runs with Remote Control."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
+    settings = observed or models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
     if settings.kind == "claude":
         entry = entry.copy()
         entry["remote_control"] = True

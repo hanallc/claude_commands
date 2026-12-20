@@ -38,6 +38,7 @@ def _usage() -> str:
   agents remove-stray NAME SESSION
   agents transfer NAME
   agents add-producer NAME [--job TEXT]
+  agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]
   agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS]   (example: {example})
 """
 
@@ -1014,6 +1015,12 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
+    command = commands.add_parser("cast", description="Make a live session a producer. Keep its conversation and account.")
+    _ = command.add_argument("session", metavar="SESSION", help="Herdr tab name or native session ID")
+    _ = command.add_argument("role", choices=("producer",))
+    _ = command.add_argument("producer", metavar="NAME", nargs="?", default="", help="The tab name is the default. An ID needs NAME.")
+    _ = command.add_argument("--job", default="", help="Job for the producer README")
+    _ = command.add_argument("--dry-run", action="store_true", help="Show the request without changes")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
     _ = command.add_argument("--job", default="")
@@ -1372,7 +1379,7 @@ def main(argv: list[str] | None = None) -> int:
             return set_model.report_error(error)
     locks = ExitStack()
     try:
-        if options.command in ("resume", "restart", "add-producer", "transfer", "move", "clone") and not options.dry_run:
+        if options.command in ("resume", "restart", "add-producer", "cast", "transfer", "move", "clone") and not options.dry_run:
             locks.enter_context(herdr.reboot_lock())
         if options.command == "clone":
             from scripts.agents import clone_session
@@ -1386,6 +1393,10 @@ def main(argv: list[str] | None = None) -> int:
             return remove_stray_producer(options.producer, options.session)
         if options.command == "transfer":
             return producer_transfer.transfer(options.producer)
+        if options.command == "cast":
+            from scripts.agents import cast as cast_command
+
+            return cast_command.run(options.session, options.producer, job=options.job, dry_run=options.dry_run)
         if options.command == "add-producer":
             return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":
