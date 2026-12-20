@@ -40,7 +40,7 @@ It lists an entry after lint.conf `dataclass_code_days` days without a change.
 
 An entry is one top-level file, folder or link under a root: /tmp/claude,
 /tmp/claude/delegate, /tmp/claude/unit, or a -<project>/ folder of each /tmp/claude-<uid>
-and /session/<name>/claude-<uid> folder this user owns, or a scratch root of scripts/lib/scratch.py
+and /session/<name>/unit/tmp/claude-<uid> folder this user owns, or a scratch root of scripts/lib/scratch.py
 (build_folders.conf roots.scratch, and /tmp/claude/scratch, which natedev used before /build),
 where each task's folder is an entry. The sweep checks each entry after its deadline or
 after `tmp_sweep.task_idle_seconds` seconds without a change.
@@ -129,7 +129,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
-from scripts.lib import build_folders, conf, copy_record, git_files, removal_approval, removal_guard, removal_proof, scratch, unit_runs
+from scripts.lib import build_folders, conf, copy_record, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
 from scripts.lib.scratch import delete_sweep_tree
@@ -157,7 +157,7 @@ SYSTEM_TEMP_ROOT = "/tmp"
 MEMORY_ROOT = "/dev/shm"
 # Names that system libraries keep in memory: LTTng wait files and POSIX semaphores.
 MEMORY_SYSTEM_PREFIXES = ("lttng-ust-wait-", "sem.")
-# The hook can use the former session root. A run uses its RUN_TEMP_NAME folder.
+# The hook can use the former session root. A run and a session use the RUN_TEMP_NAME folder of their run folder.
 class SessionTemporaryRoot(Protocol):
     ROOT: str
 
@@ -166,10 +166,11 @@ class SessionTemporaryRoot(Protocol):
 
 _session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
 SESSION_TEMP_ROOT = _session_temp.ROOT
-RUN_TEMP_NAME = unit_runs.RUN_TEMP_NAME
+RUN_TEMP_NAME = session_folder.TEMP
 # Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
-# natedev also keeps session scratch in /session/<name>/claude-<uid>, with the same layout below it.
+# natedev keeps session scratch in /session/<name>/unit/tmp/claude-<uid>, with the same layout below it.
+# A session that started before List 5699 keeps it in /session/<name>/claude-<uid>.
 SESSION_ROOT = "/session"
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 IDLE_AND_UNUSED = "idle and unused"
@@ -311,7 +312,8 @@ class Roots:
     dataclass_code: tuple[str, ...] = ()
     # Memory roots; only an entry this user owns, with no MEMORY_SYSTEM_PREFIXES name, is judged.
     memory: tuple[str, ...] = ()
-    # Run folders of units with no run level. Their work folders are beside them.
+    # The `unit` folder of each session: its temporary folder, and the run folder of a unit with no run level.
+    # The work folders of that unit are beside it.
     units: tuple[str, ...] = ()
     verify_temp_name: re.Pattern[str] = field(default_factory=verify_temp_name, kw_only=True)
 
@@ -464,7 +466,7 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
                  tuple(dict.fromkeys(os.path.realpath(root) for root in copies)),
                  (dataclass_code_root(),) if live else (),
                  tuple(dict.fromkeys(real for root in memory if os.path.isdir(real := os.path.realpath(root)))),
-                 tuple(os.path.realpath(unit) for unit in unit_runs.unit_folders()) if run_roots is None else ())
+                 tuple(os.path.realpath(unit) for unit in unit_runs.session_unit_folders()) if run_roots is None else ())
 
 
 def judged_memory(entry: os.DirEntry[str]) -> bool:
@@ -478,10 +480,11 @@ def judged_memory(entry: os.DirEntry[str]) -> bool:
 
 
 def session_scratch_roots() -> tuple[str, ...]:
-    """Each /tmp/claude-<uid> and /session/<name>/claude-<uid> folder this user owns. A missing or
-    unreadable parent holds none."""
+    """Each claude-<uid> folder this user owns in /tmp, in /session/<name>/unit/tmp and in /session/<name>.
+    A missing or unreadable parent holds none."""
     owned: list[str] = []
-    for parent in (SYSTEM_TEMP_ROOT, *(entry.path for entry in listing(SESSION_ROOT))):
+    sessions = [entry.path for entry in listing(SESSION_ROOT)]
+    for parent in (SYSTEM_TEMP_ROOT, *sessions, *(str(session_folder.temp_folder(Path(path))) for path in sessions)):
         for entry in listing(parent):
             if not entry.name.startswith(SESSION_SCRATCH_PREFIX) or not entry.name[len(SESSION_SCRATCH_PREFIX):].isdigit():
                 continue
@@ -1988,6 +1991,8 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     pairs = tuple(str(pair) for root in roots.copies
                   for pair in scratch.legacy_copy_pairs(Path(root), unreadable=unreadable_copies))
     uses = entry_uses(paths.paths, judged + pairs)
+    # A temporary folder holds the Claude scratch tree whose project folders are roots.
+    scratch_trees = frozenset(map(os.path.dirname, roots.projects))
     for root in judged:
         for entry in roots.entries(root, unreadable_copies=unreadable_copies):
             if entry.path in whole:
@@ -1995,8 +2000,11 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
             reason = owner_reason(entry, root, roots, temp_live,
                                   record=pane_use.record if isinstance(pane_use, PaneRunUse) else pane_use,
                                   scratch_settings=scratch_settings)
+            if entry.path in scratch_trees:
+                reason = ROOT
             landed_remote_check = False
-            if root in roots.copies and reason is None:
+            task_in_temp = root in temps and os.path.lexists(os.path.join(entry.path, copy_record.RECORD))
+            if (root in roots.copies or task_in_temp) and reason is None:
                 state = scratch.lifetime(Path(entry.path), now, scratch_settings=scratch_settings,
                                          intent=scratch.RemovalIntentAccess.READ_ONLY)
                 landed_remote_check = isinstance(state, scratch.LandedRemoteCheckNeeded) and inspection is scratch.RemoteInspection.ADVERTISE

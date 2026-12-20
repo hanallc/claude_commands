@@ -171,10 +171,9 @@ class ClaudeStartTests(unittest.TestCase):
                 launch_environment = cast(dict[str, str], call.kwargs["env"])
                 self.assertEqual(worker_environment.get("CONF_DIR"), loaded.env.get("CONF_DIR"))
                 self.assertEqual(launch_environment.get("CONF_DIR"), loaded.env.get("CONF_DIR"))
-                folder = Path(launch_environment["TMPDIR"])
-                self.assertEqual(folder.parent, session_root)
-                self.assertEqual(worker_environment["TMPDIR"], str(folder))
-                self.assertEqual(worker_environment["CLAUDE_SESSION_FOLDER"], folder.name)
+                folder = session_root / worker_environment["CLAUDE_SESSION_FOLDER"]
+                self.assertEqual(launch_environment["TMPDIR"], str(session_folder.temp_folder(folder)))
+                self.assertEqual(worker_environment["TMPDIR"], launch_environment["TMPDIR"])
                 identity = arguments[arguments.index("--session-id") + 1]
                 self.assertEqual(session_folder.read_record(folder), {"owner": member.id, "session_id": identity})
 

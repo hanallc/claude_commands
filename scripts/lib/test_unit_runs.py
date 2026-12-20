@@ -76,7 +76,8 @@ class UnitRunsTest(StaffTestCase):
     def test_a_unit_folder_is_a_run_folder_beside_old_runs(self) -> None:
         sessions = self.root / "session"
         old, unit = sessions / "demo/run/first", sessions / "demo/unit"
-        for run in (old, unit, sessions / "demo/L2899"):
+        # A session that is no unit has only its temporary folder in `unit`.
+        for run in (old, unit, unit / "tmp", sessions / "demo/L2899", sessions / "producer/unit/tmp"):
             run.mkdir(parents=True)
         self.write_json(unit / unit_runs.STATE_FILE, {"run_id": "second"})
         _ = (unit / unit_runs.HEARTBEAT).write_text("", encoding="utf-8")
