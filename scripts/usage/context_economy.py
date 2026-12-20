@@ -485,7 +485,7 @@ def comparison_measurements(report: Report) -> ComparisonMeasurements:
         return ComparisonMeasurements(report.groups, {
             role: {name: SampleMean(summary.n, summary.mean) for name, summary in quantities.items()}
             for role, quantities in report.role_quantities.items()
-        }, "No machine split: stored totals may include Mac data; shown unchanged and not isolated to natedev.")
+        }, "The saved totals lack machine labels and can include earlier Mac data. This report shows the original totals.")
     groups = [group for group in report.groups if group.machine == ROLE_MAP_HOST]
     roles: dict[str, dict[str, SampleMean]] = {}
     for group in groups:

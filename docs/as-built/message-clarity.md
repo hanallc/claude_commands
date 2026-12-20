@@ -232,6 +232,17 @@ A retry checks the current conversation and sends the saved group after a confir
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
+Send records each new reservation as a `release` in `message/batch-events.jsonl`.
+The `key` field links the release to the first `relay`, `queue`, `resume`, `codex-queue` or `codex-pane` event.
+The `time` field uses UTC with fractional seconds. An urgent replacement names the old key in `replaces`.
+Exclude that old key from the count of missing arrivals.
+Codex records daemon or pane acceptance, including acceptance that a later check confirms.
+A queue read counts when the reader takes the body. A pause transfer waits for acceptance of the snapshot.
+A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
+For a direct batch relay, `keys.json` retains the session and receipt text in `batch_transport` after the pending claim ends.
+A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
+Send reports the separate file or both write errors. The timing records do not control delivery.
+
 After an unconfirmed Claude relay, Send checks the producer transcript from each saved offset for the corresponding batch receipt.
 A match for any copy confirms the group.
 Send skips malformed complete lines. It waits for a final line without a newline.
@@ -770,19 +781,15 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- `nightly.unassigned` shows `Nightly check failed: no fix assigned` when a daily type check failure on `main` stays unassigned through the assignment window.
-  The check must run in `claude-nightly.service` with `--nightly-report`.
-  The text gives the assignment window, the type result, and the tests result.
-  The tests result says `not part of this check`.
-  Each failed result has its own key, `nightly-result:<id>`.
-  Silence can still deliver saved `nightly.result` pushes.
-  Successful checks and assigned failures send no result push.
-  The gate reports failed or incomplete full nightly results to the production owner.
+- The gate assigns failed scheduled type checks on `main` to a unit.
+  It sends `nightly.unassigned` only if it cannot assign a unit within `nightly_assign_minutes`.
+  The key is `nightly-result:<result ID>`.
+  Silence can deliver saved `nightly.result` pushes.
 - `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
   It uses the key `nightly-result`. Silence keeps the newest push for each key.
   The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
-  Both push texts use sender `nightly` and need `note`.
-  The gate reads `nightly_result_push` from `gate.conf` before it sends either push. Use `off` to disable the gate's pushes.
+  This push uses sender `nightly` and need `note`.
+  Set `nightly_result_push` to `off` in `gate.conf` to disable both gate pushes.
 - The user approved `session.needs_go` on 2026-11-24. Its need is `decision`.
   The title is `{session} waits for your go`.
   The text shows `Session: {session}` and `Action: Press Go on List item {item}: {what}` above the standard footer.

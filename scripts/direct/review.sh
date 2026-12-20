@@ -24,7 +24,7 @@
 #
 #   --phase <id> names the phase this review belongs to: start-pass stamps the
 #   pass with it, and every per-pass file below is written to
-#   <session_dir>/phases/<id>/ instead of <session_dir>, so two phases reviewing
+#   the phase's own folder instead of <session_dir>, so two phases reviewing
 #   at once never overwrite each other. heartbeat.log stays run-wide.
 #
 # Produces (every name below takes a `_<lens>` suffix when a lens is given):
@@ -104,13 +104,7 @@ PYSTART
 # never write the same pass's findings, status or log. Run-wide files stay in the session.
 ARTIFACT_DIR="${SESSION_DIR}"
 if [[ -n "${PHASE_ID}" ]]; then
-  # The directory keeps only the id's letters, digits, `.`, `_` and `-`: `ad hoc` is `adhoc`.
-  PHASE_DIR_NAME="${PHASE_ID//[^[:alnum:]._-]/}"
-  if [[ -z "${PHASE_DIR_NAME}" || "${PHASE_DIR_NAME}" == . || "${PHASE_DIR_NAME}" == .. ]]; then
-    echo "ERROR: phase id names no directory: ${PHASE_ID}" >&2
-    exit 2
-  fi
-  ARTIFACT_DIR="${SESSION_DIR}/phases/${PHASE_DIR_NAME}"
+  ARTIFACT_DIR="$("${BASH_SOURCE[0]%/*}/../lib/py" "${BASH_SOURCE[0]%/*}/phase_paths.py" "${SESSION_DIR}" "${PHASE_ID}")" || exit 2
 fi
 if [[ -n "${STYLE_SINCE}" && ( -z "${PHASE_ID}" || -n "${9:-}" ) ]]; then
   echo "ERROR: --style-since requires --phase and a final-diff dispatch (no early review)." >&2

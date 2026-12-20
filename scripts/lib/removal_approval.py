@@ -40,6 +40,7 @@ class RemovalKind(Enum):
     OUTSIDE = "outside"
     RETIRED_UNIT_RUN = "retired-unit-run"
     ENDED_PHASE_DATA = "ended-phase-data"
+    ENDED_WORK_FOLDER = "ended-work-folder"
     SCRATCH = "scratch"
     DATACLASS_CODE = "dataclass-code"
 
@@ -59,6 +60,7 @@ KIND_WORDS = {
     RemovalKind.OUTSIDE: "folders outside the model",
     RemovalKind.RETIRED_UNIT_RUN: "retired unit runs",
     RemovalKind.ENDED_PHASE_DATA: "ended phase data",
+    RemovalKind.ENDED_WORK_FOLDER: "folders of ended work",
     RemovalKind.SCRATCH: "idle agent scratch folders",
     RemovalKind.DATACLASS_CODE: "expired dataclass code cache files",
 }

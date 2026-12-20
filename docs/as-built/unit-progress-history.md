@@ -28,7 +28,7 @@ per-run JSONL files under:
 ```
 
 The live session cache remains in
-`<run root>/<run-id>/progress_history_state.json`. The run root is `/session/<name>/run` for a run made in a session folder, else `/tmp/claude/unit` (`/tmp/claude/delegate` for a run started before the folder rename). Deleting `/tmp`
+`<run root>/<run-id>/progress_history_state.json`. The run root of a new run is `/session/<name>/run`. Readers also find older runs under `/tmp/claude/unit` and `/tmp/claude/delegate`. Deleting `/tmp`
 does not remove the durable event stream.
 
 The guard refuses old recorder state with a root `phase_last_percent` key.
@@ -422,10 +422,10 @@ process `TZ` is not read.
 calls, per invocation so the agent subprocess never inherits it. The recorder
 rejects an unowned call, because a hand-written pass forges one that never ran
 and `findings.py gate` counts passes to decide whether a phase is converging.
-The single exception is a launcher the unit director killed, whose pass stays
-open: `finish-pass --status canceled --orphaned-launcher` closes it, and only
-that status, and only while a pass is open. A review with lens `ux` records
-no pass: the unit director's `UX review` activity carries that time. Code review
+The exception is a launcher that the unit director killed or that ended before
+its prompt arrived. Its pass stays open:
+`finish-pass --status canceled --orphaned-launcher` closes it, and only that
+status, and only while a pass is open. A review with lens `ux` records no pass: the unit director's `UX review` activity carries that time. Code review
 uses the unit's `review` or `review2` slot. Review evidence records `arm: own`;
 earlier `arm: pool` records remain readable. No recorded review differs from a
 recorded review with zero findings.

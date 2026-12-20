@@ -12,15 +12,16 @@ The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/n
 The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
 Keep the same type, assignee, and session for the edit.
 The fixed text rules apply on each call. The command keeps the requester's words. It uses the first line as the title for the model and includes that line once.
-A Bug or Enhancement skips the text check and the title limit. The requester's words are its description.
+A Bug, Enhancement or Feature skips the text check and the title limit. The requester's words are its description.
+Use `enhancement` to change an existing thing. Use `feature` for a new thing.
 The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
 
 ## Title
 
-A Bug or Enhancement has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
-The producer then writes a short summary title that starts with "Fix:".
+A Bug, Enhancement or Feature has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
+For a Bug or Enhancement, the producer then writes a short summary title that starts with "Fix:".
 For the other types, the producer then writes a short summary title in plain words.
 For the other types, a title states the work to do. Put results and details in the status.
 Use the first line for the title. The default limit is 200 characters.
@@ -30,7 +31,7 @@ For a Scheduled item, use the instruction as the title.
 
 1. With no arguments, run the CLI with no arguments. It shows the usage and exits 5. Show its output as is and stop.
 2. Split the arguments into the type, the assignee, the description and the extra. Keep the requester's words as written.
-   A Bug or Enhancement that nate asks for needs a mockup first. Keep the words "no mockup" if nate uses them.
+   A Bug, Enhancement or Feature that nate asks for needs a mockup first. Keep the words "no mockup" if nate uses them.
    For `scheduled`, put the instruction, `Start`, and optional `Repeat` in the description.
    For other types, put the final time or order in the extra.
 3. Run the CLI with each part as a separate quoted argument.

@@ -667,6 +667,11 @@ class WorkerResumeTests(unittest.TestCase):
 NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
 
 
+def saved_move_progress() -> moves.MoveProgress:
+    path, = (moves.store_file().parent / "move-progress").glob("*.json")
+    return moves.read_tracked_move(path.stem).progress
+
+
 @final
 class StopResumeTests(unittest.TestCase):
     def test_producer_opening_matches_the_confirmation_for_each_family(self) -> None:
@@ -9459,6 +9464,8 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
                     else:
                         entry, = queued_messages
+                        if "initial_receipt" not in entry:
+                            self.fail("The queued message has no initial receipt.")
                         self.assertEqual(entry["initial_receipt"]["session"], identity)
                         self.assertEqual(entry["text"], deliveries[0][1].text)
                         wake.assert_called_once_with(f"session:{identity}")
@@ -9466,6 +9473,8 @@ class StopResumeTests(unittest.TestCase):
                             f"{identity}: prompt anomaly: resume message kept: {reason}; delivery unconfirmed"])
                 elif isinstance(transport, send.UncertainRelayDelivery):
                     entry, = queued_messages
+                    if "initial_receipt" not in entry:
+                        self.fail("The queued message has no initial receipt.")
                     self.assertEqual(entry["initial_receipt"]["session"], identity)
                     self.assertEqual(entry["text"], deliveries[0][1].text)
                     wake.assert_called_once_with(f"session:{identity}")
@@ -9804,7 +9813,7 @@ class StopResumeTests(unittest.TestCase):
             call(broken, "", "claude4", 0.0, requester="", why="fixture", failure="prompt retirement failed"),
             call(down, "", "claude4", 0.0, requester="", why="fixture", failure="launch failed"),
         ])
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         failed = next(row.state for row in progress.members if row.member.reference == broken)
         assert isinstance(failed, moves.MemberMoveFailed)
         self.assertEqual(failed.reason, "prompt retirement failed")
@@ -9819,7 +9828,7 @@ class StopResumeTests(unittest.TestCase):
               redirect_stderr(io.StringIO()) as errors):
             result = stop_resume.move(identity, "claude4", why="fixture")
         self.assertEqual(result, up)
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         self.assertIsInstance(progress.members[0].state, moves.MemberMoved)
         self.assertIn(f"{identity}: could not record the move: cleanup failed", errors.getvalue())
 
@@ -9832,7 +9841,7 @@ class StopResumeTests(unittest.TestCase):
               redirect_stderr(io.StringIO()) as errors):
             result = stop_resume.move(identity, "claude4", why="fixture")
         self.assertEqual(result, up)
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         self.assertIsInstance(progress.members[0].state, moves.MemberMoved)
         self.assertIn(f"{identity}: could not record the move: journal failed", errors.getvalue())
 
@@ -10286,7 +10295,7 @@ class StopResumeTests(unittest.TestCase):
             identity = args[args.index("--resume") + 1]
             with lock:
                 self.assertIn(identity, stopped)
-            progress, = moves.read_move_progress(recover=False)
+            progress = saved_move_progress()
             row = next(item for item in progress.members if item.member.reference == identity)
             assert isinstance(row.state, moves.MemberMoving)
             self.assertTrue(row.state.stopped)
@@ -11350,7 +11359,7 @@ class MoveNowTests(unittest.TestCase):
                     self.assertEqual([(row["move_id"], row["kind"]) for row in moves.read_moves()],
                                      [(request_row["move_id"], "requested"), (request_row["move_id"], "confirmed")])
                 relay.assert_called_once_with(identity, message)
-                saved, = moves.read_move_progress(recover=False)
+                saved = saved_move_progress()
                 self.assertIs(saved.members[0].resume_message, expected)
                 return
             if detached:
@@ -11360,7 +11369,7 @@ class MoveNowTests(unittest.TestCase):
             else:
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
         watch.assert_called_once()
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         member, = progress.members
         self.assertIs(member.resume_message, expected)
         if proof == "target":

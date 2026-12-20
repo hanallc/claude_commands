@@ -33,7 +33,7 @@ from scripts.production import (
     unit_move, staff, unit_config, worker, change_review, production_admission, production_lifecycle,
     update_registration,
 )
-from scripts.production.admission_test_support import finished_move_receipt
+from scripts.production.admission_test_support import finished_move_receipt, write_legacy_receipt
 from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
@@ -835,7 +835,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         git_environment = shared_fixture_git_environment(self.root.parent)
         self.env.update({key: value for key, value in git_environment.items() if key.startswith("GIT_")})
         with mock.patch.dict(os.environ, self.env, clear=True):
-            _ = production_admission.capture_rollout_inventory([self.production_row().id])
+            write_legacy_receipt(self.production_row().id)
 
     def test_same_name_repairs_a_log_named_for_another_showrunner(self) -> None:
         row = self.production_row()
@@ -959,7 +959,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
 
     def test_retry_after_doc_move_updates_the_live_doc_on_the_same_staff_id(self) -> None:
         cases = tuple(("legacy", stage) for stage in ("complete", "before staff", "after staff",
-                                                      "before move", "atomic source save", "interrupted capture"))
+                                                      "before move", "atomic source save", "missing receipt"))
         with saved_fixture(self.root) as restore:
             for form, stage in (*cases, ("legacy alias", "after staff")):
                 with self.subTest(form=form, stage=stage):
@@ -1016,32 +1016,17 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         machine = remote.local_machine()
         folder = production_admission.admission_folder()
         receipt = folder / f"{owner.id}.json"
-        inventory = folder / "rollout-inventory.json"
-        if form in ("new", "legacy alias") or stage == "interrupted capture":
+        if form in ("new", "legacy alias") or stage == "missing receipt":
             receipt.unlink()
-            inventory.unlink()
         if form == "legacy alias":
             alias = source.parent / "alias" / ".." / source.name
             (source.parent / "alias").mkdir()
             owner = staff.set_doc(owner.id, staff.LiveDoc(machine, alias))
+            write_legacy_receipt(owner.id)
             form = "legacy"
-        frozen = b""
-        if stage == "interrupted capture":
-            def stop_capture(path: Path, content: str) -> bool:
-                if path == receipt:
-                    raise OSError("Stopped before publishing the receipt")
-                return atomic_file.create_text_atomic(path, content)
-
-            with (mock.patch.object(production_admission, "create_text_atomic", side_effect=stop_capture),
-                  self.assertRaisesRegex(OSError, "Stopped before publishing the receipt")):
-                _ = production_admission.capture_rollout_inventory([owner.id])
-            self.assertTrue(inventory.is_file())
-            self.assertFalse(receipt.exists())
+        if stage == "missing receipt":
             self.check_rename_refuses_without_receipt(owner, destination)
             return
-        if form in ("legacy", "migrated"):
-            inventory = production_admission.capture_rollout_inventory([owner.id])
-            frozen = inventory.read_bytes()
         if form != "legacy":
             _ = self.git("switch", "-c", "main")
             integration = self.root / "integration"
@@ -1109,8 +1094,6 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertEqual(destination.read_bytes(), content)
         self.check_renamed_document_admission(renamed)
 
-        if form in ("legacy", "migrated"):
-            self.assertEqual(production_admission.capture_rollout_inventory([owner.id]).read_bytes(), frozen)
         unrelated = self.checkout / "docs/plans/unrelated.md"
         self.write(unrelated, self.production_doc())
         for rejected in (staff.LiveDoc(machine, unrelated),
@@ -1119,10 +1102,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = staff.set_doc(owner.id, rejected)
             self.assertEqual(staff.by_id(owner.id), renamed)
         uncaptured = fixture_member("showrunner", name="uncaptured", doc=staff.LiveDoc(machine, unrelated))
-        # After the inventory capture, a document with no receipt is a new production.
-        captured = form in ("legacy", "migrated")
-        refusal = "new productions require Merge checkout" if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
-        with self.assertRaisesRegex(Refusal, refusal):
+        with self.assertRaisesRegex(Refusal, "this showrunner has no admission receipt"):
             production_admission.require_admission(read_production(uncaptured))
 
     def check_rename_refuses_without_receipt(self, owner: staff.StaffRow, destination: Path) -> None:
@@ -2409,7 +2389,7 @@ class UnitRenameTests(UnitRenameFixture):
                             doc=staff.LiveDoc("natedev", document),
                             showrunner_log=staff.ShowrunnerLog(Path("production.log")))
                         with mock.patch.dict(os.environ, self.env, clear=True):
-                            _ = production_admission.capture_rollout_inventory([promoted.id])
+                            write_legacy_receipt(promoted.id)
                         new_document = document.with_name("omega.md")
                         moved = self.invoke(["rename", str(promoted.id), "omega", "--to-doc", str(new_document),
                                              "--to-branch", "promoted-omega"])

@@ -20,7 +20,10 @@ from scripts.berth.work_order import PHASE_ID as PHASE_ID
 from scripts.lib import conf, unit_runs
 from scripts.production import session_staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
-from scripts.direct.recorder_state import STATE_FILENAME as STATE_FILENAME  # noqa: E402
+from scripts.direct.recorder_state import (  # noqa: E402
+    STATE_FILENAME as STATE_FILENAME,
+    run_events_path as run_events_path,
+)
 
 
 # How far the percentage beside an ETA is assumed to be off when no calibration
@@ -216,11 +219,6 @@ def read_run_events(path: Path) -> list[dict[str, object]]:
 
 def history_root() -> Path:
     return unit_runs.history_root()
-
-
-def run_events_path(session_dir: Path) -> Path:
-    """The events file of the run that uses this session folder."""
-    return history_root() / "runs" / f"{session_dir.name}.jsonl"
 
 
 def resolve_plan_path(working_dir: Path, value: str) -> Path:

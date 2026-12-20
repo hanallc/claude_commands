@@ -1972,8 +1972,6 @@ class GroupStopRequest:
     revision: str
     requested: datetime
     restored_account: str | None = None
-    restored_at: datetime | None = None
-    restored_explicit: bool | None = None
 
 
 def _group_stop_path(group: role_map.ClaudeGroup) -> Path:
@@ -2046,13 +2044,6 @@ def finish_group_restore(group: role_map.ClaudeGroup, revision: str, restored_ac
         request = _json_object(requests[cast(str, restore["selection"])])
         request["revision"] = revision
         request["restored_account"] = restored_account
-        request["restored_at"] = datetime.now(timezone.utc).isoformat()
-        try:
-            previous = decode_previous_group_selection(group, restore)
-        except (KeyError, ValueError):
-            _ = request.pop("restored_explicit", None)
-        else:
-            request["restored_explicit"] = isinstance(previous, PreviousExplicitSelection)
     write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
 
 
@@ -2089,18 +2080,13 @@ def group_stop_request(group: role_map.ClaudeGroup, batch_id: str, move_id: str)
     if not isinstance(source, str) or not isinstance(revision, str):
         raise ValueError("invalid group stop request")
     restored_account = fields.get("restored_account")
-    restore_fields = fields
     if move_id and move_id != batch_id and not revision and move_id in requests:
-        restore_fields = _json_object(requests[move_id])
-        revision = restore_fields.get("revision", "")
-        restored_account = restore_fields.get("restored_account")
+        selection_request = _json_object(requests[move_id])
+        revision = selection_request.get("revision", "")
+        restored_account = selection_request.get("restored_account")
     if not isinstance(revision, str) or restored_account is not None and not isinstance(restored_account, str):
         raise ValueError("invalid group stop restore result")
-    restored_at = restore_fields.get("restored_at")
-    explicit = restore_fields.get("restored_explicit")
-    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account,
-                            _progress_time(restored_at) if isinstance(restored_at, str) else None,
-                            explicit if isinstance(explicit, bool) else None)
+    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account)
 
 
 def completion_paused(group: role_map.ClaudeGroup, groups: role_map.StoredGroupSelections) -> bool:
@@ -3340,18 +3326,18 @@ def _set_late_receipt(batch: str, late: LateResume, receipt: MoveResumeMessage) 
         return True
 
 
-def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
-    """Read progress without sending any messages."""
-    return _recover_moves(recover, None)
+def read_move_progress() -> tuple[MoveProgress, ...]:
+    """Recover move results without sending messages."""
+    return _recover_moves(None)
 
 
 def complete_late_resumes(deliver: Callable[[str, str], MoveResumeMessage]) -> None:
     """Only a completion pass can claim and deliver a late message."""
-    _ = _recover_moves(True, deliver)
+    _ = _recover_moves(deliver)
 
 
-def _recover_moves(recover: bool, deliver: Callable[[str, str], MoveResumeMessage] | None) -> tuple[MoveProgress, ...]:
-    """Read recorded batches. Recover results from live sessions when requested."""
+def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> tuple[MoveProgress, ...]:
+    """Read recorded batches. Recover results from live sessions."""
     directory = _progress_folder()
     tracked: list[TrackedMove] = []
     records: list[MoveProgress] = []
@@ -3359,9 +3345,6 @@ def _recover_moves(recover: bool, deliver: Callable[[str, str], MoveResumeMessag
         try:
             record = read_tracked_move(path.stem)
             if deliver is not None and not any(row.late_resume for row in record.progress.members):
-                continue
-            if not recover:
-                records.append(record.progress)
                 continue
             progress = visible_move_progress(record)
             if isinstance(record.ended, datetime):
@@ -3375,8 +3358,6 @@ def _recover_moves(recover: bool, deliver: Callable[[str, str], MoveResumeMessag
             continue
         tracked.append(record)
         records.append(progress)
-    if not recover:
-        return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
     candidates = [index for index, progress in enumerate(records) if _can_recover(progress)]
     routes = recorded_move_routes({records[index].machine for index in candidates})
     local_indexes = [index for index in candidates if isinstance(routes.get(records[index].machine), LocalMoveRoute)]

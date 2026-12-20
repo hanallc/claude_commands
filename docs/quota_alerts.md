@@ -82,27 +82,15 @@ natedev uses only its own fresh weekly reading for the prepared move and the sto
 If the Mac detects zero first, the next fresh zero on natedev triggers the check.
 natedev checks the local reading again before each stop.
 natedev stops verified Claude processes on the exhausted account unless a move covers them.
-natedev stops its local processes first.
-It sends the Mac the account home, login, zero reading time, and protected sessions through the account command transport.
-Both machines need the request format that includes the zero reading time.
-A committed selection away from the exhausted account protects the Mac members of that group.
-An active move claim also protects its members.
-The Mac checks the home and applies the stop. It returns a JSON report.
-Before each signal, the Mac reads the saved weekly usage for that login.
-A newer reading with weekly allowance causes the Mac to refuse the signal and report the reason.
-The Mac checks the weekly window and its age before it uses the reading.
-If the Mac gives no confirmation, natedev records the stop as incomplete and retries on the next eligible pass.
-Both stops skip processes with an authentication, provider, or network override.
-They use the same variable names as the Mac token relay, including `CLAUDE_CODE_USE_FOUNDRY`.
-They check only whether each variable is present.
+A group move protects its members when it selects another account or holds an active claim.
+natedev skips processes with an authentication, provider, or network override.
+It checks only for the presence of the variables that the Mac token relay uses, including `CLAUDE_CODE_USE_FOUNDRY`.
 
-natedev holds the group selection claims until the SSH process for the request exits.
-At the local time limit, natedev ends and reaps SSH before it releases the claims.
+natedev holds the group selection claims during the local stop.
 If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
 If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
-natedev checks the credit policy again before each stop request.
-Each machine checks the login before it sends signals.
-Both systems check `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
+natedev checks the credit policy and the login again before the stop.
+It checks `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
 Linux pins the process with a pidfd.
 Linux excludes processes that no longer exist or belong to another user.
 For an unreadable process, Linux uses the executable link to identify Claude or another program.
@@ -113,16 +101,8 @@ Linux excludes processes that it identifies as another program.
 For Claude or an unknown identity, Linux reports the process as unverified if its home matches or the home check fails.
 An unreadable or invalid environment also causes Linux to report the process as unverified.
 A readable environment with no home excludes the process.
-The Mac verifies the executable with `proc_pidpath` and rejects a full `KERN_PROCARGS2` buffer.
-For Node-based Claude, the Mac resolves the script path in the process arguments.
-That path must match a verified Claude Code script.
-The Mac checks executable candidates from `CLAUDE_BIN`, `~/.local/bin`, each PATH directory, and global npm locations.
-The same resolver checks candidates in launch order when a worker starts.
-The Mac checks the start time and signals the verified PID version.
 The local pass records the process lifetimes before it sends SIGKILL.
-Before each signal, the Mac checks its SSH input for EOF without a wait.
 natedev logs each reported signal.
-The Mac uses kqueue to confirm each exit.
 natedev retains unresolved local lifetimes for a later pass.
 Claude stops do not start Codex worker cleanup.
 
@@ -131,18 +111,6 @@ Accepted limits for linked implicit homes
 - The stop cannot detect a separate mount of `.claude.json` in the process.
 - The stop skips a session if its alternate `.claude.json` names a different login from the linked directory.
   Restart refuses that layout, and no tool creates it.
-
-Accepted limits for Mac stops
-
-- A Node process with the matching account home can pass the check if its script symlink now resolves to Claude.
-- A move can claim a member during the SSH EOF delay or between the EOF check and the signal.
-- The Mac stop misses workers that use an assignment-only `CLAUDE_BIN` outside known install locations.
-  The natedev stop and launch refusal still apply.
-- The Mac can stop an unrelated Node script at the Claude package path if it uses the account's config home.
-  Only our tools write to that path and home.
-- If the Mac clock moves backward after it saves a positive reading, the Mac discards it as future-dated.
-  natedev can stop workers based on the older zero.
-  Both clocks use NTP.
 
 ## Claude login reminders
 
@@ -245,6 +213,8 @@ One log line says `workers wait for <label>'s 5-hour reset at <time>`.
 Exactly 20 minutes, a passed reset, or an unknown window or reset causes a move.
 The picker excludes the refusing home and chooses the Codex account with room whose weekly reset is soonest, including credits.
 The workers role changes through `swap workers`.
+Each Codex swap also moves active local Codex showrunners, unit directors and producers unless they are paused.
+Each resumes the same thread on the new account.
 A pane move stops a live agent, then resumes its conversation in the same pane.
 An active or refused pass receives one resume message; an idle worker receives no text.
 The log says `workers moved from <old> to <new>: <old> refused (<window> limit until <reset>)`.
