@@ -246,6 +246,52 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(seed, ("tip-done",) * 2 + ("split",) * 3, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_decisions(self) -> None:
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            replies.append([])
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for tip in (self.initial_tip, "not-a-commit", self.initial_tip):
+                    result = self.cli("set-tip", "--tip", tip, success=tip == self.initial_tip)
+                    self.assertEqual(result.returncode, 0 if tip == self.initial_tip else 2)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            self._check_writer_rollback(copy, "UPDATE ON sync", lambda: copy.set_tip(self.initial_tip))
+            self.assertFalse(copy.selection_version()[2])
+            with copy.selection_write():
+                self.assertTrue(copy.selection_version()[2])
+                self.assertEqual(copy.selection_revision(), copy.revision())
+            with self.assertRaises(style_ledger.LedgerError) as refusal, copy.git_operation("outer"), copy.git_operation("inner read"):
+                raise self.git_read_failure()
+            self.assertEqual(str(refusal.exception), "outer (read): git rev-parse failed (exit 128)")
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("DELETE FROM ledger_revision")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "ledger_revision: missing row 1"):
+                _ = copy.selection_revision()
+            with self.assertRaisesRegex(style_ledger.LedgerError, "the ledger has no revision"):
+                _ = copy.revision()
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("INSERT INTO ledger_revision VALUES (1,1)")
+            split = style_ledger.RecordedSplit(3, 2, 1, 0, "2026-12-20T00:00:00+00:00")
+            for checks in range(4):
+                clock = iter([0.0] * checks + [60.0])
+                deadline = style_ledger.SplitDeadline(60, 1, lambda: next(clock))
+                before = self.ledger_contents(copy)
+                with self.assertRaisesRegex(style_ledger.SplitTimedOut, "time limit of 1 min reached"):
+                    style_ledger.record_split_at(copy.database, "names", split, deadline=deadline)
+                self.assertEqual(self.ledger_contents(copy), before)
+            with closing(sqlite3.connect(copy.database)) as peer:
+                _ = peer.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(style_ledger.SplitTimedOut, "time limit of 1 min reached"):
+                    style_ledger.record_split_at(copy.database, "names", split,
+                                                 deadline=style_ledger.SplitDeadline(0.001, 1, lambda: 0.0))
+
+        self.compare_ticket_writers(seed, ("set-tip",) * 3 + ("split",), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_sync(self) -> None:
         first, _second = self.fixed_style_units()
         unit = str(first.id)

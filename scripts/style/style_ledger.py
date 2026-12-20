@@ -3353,6 +3353,15 @@ class TipFacts(StrEnum):
     ON_DEMAND = "on demand"
 
 
+def _decision(writer: style_reader.TicketWriter, action: str, *inputs: object) -> object:
+    row = cast(tuple[str], writer.connection.execute(
+        "SELECT style_ticket_write(?,?)", ("decide-" + action, json.dumps(inputs))).fetchone())
+    reply = cast(dict[str, object], json.loads(row[0]))
+    if "refused" in reply:
+        raise LedgerError(str(reply["refused"]))
+    return reply["result"]
+
+
 class Ledger:
     def __init__(self, repo: Path, database: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO_GIT_READ_CACHE,
                  access: LedgerAccess = LedgerAccess.READ_WRITE,
@@ -3575,15 +3584,26 @@ class Ledger:
     @contextmanager
     def selection_effect(self) -> Generator[None]:
         """Roll back the ledger writes of a failed effect during a selection write."""
-        if self._publishing_selection:
+        if self._ticket_writer is not None:
+            with self._write_transaction(effect=True):
+                yield
+        elif self._publishing_selection:
             with self._write_transaction():
                 yield
         else:
             yield
 
     @contextmanager
-    def _write_transaction(self, *, immediate: bool = False) -> Generator[None]:
-        if not self._publishing_selection:
+    def _write_transaction(self, *, immediate: bool = False, effect: bool = False) -> Generator[None]:
+        savepoint = self._publishing_selection
+        if self._ticket_writer is not None:
+            mode = _decision(self._ticket_writer, "transaction", savepoint, immediate, effect)
+            if mode == "outside":
+                yield
+                return
+            savepoint = mode == "savepoint"
+            immediate = mode == "immediate"
+        if not savepoint:
             with self._connection:
                 if immediate:
                     _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -3601,6 +3621,8 @@ class Ledger:
 
     def selection_revision(self) -> int | None:
         """Read the revision on the connection that publishes the selection."""
+        if self._ticket_writer is not None:
+            return cast(int | None, _decision(self._ticket_writer, "revision", True))
         if self._connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_revision'"
         ).fetchone() is None:
@@ -3618,6 +3640,13 @@ class Ledger:
         try:
             yield
         except GitReadFailed as error:
+            if self._ticket_writer is not None:
+                try:
+                    error.operations = tuple(cast(list[str], _decision(
+                        self._ticket_writer, "git-error", self._git_operation_depth, context, error.operations, str(error))))
+                except LedgerError as refusal:
+                    raise refusal from error
+                raise
             if self._git_operation_depth > 1:
                 error.operations = (context, *error.operations)
                 raise
@@ -3674,6 +3703,8 @@ class Ledger:
 
     def revision(self) -> int:
         """Read the current revision of the ledger."""
+        if self._ticket_writer is not None:
+            return cast(int, _decision(self._ticket_writer, "revision", False))
         row = cast(tuple[int] | None, self._connection.execute(
             "SELECT revision FROM ledger_revision WHERE id=1").fetchone())
         if row is None:
@@ -4190,8 +4221,11 @@ class Ledger:
 
     def set_tip(self, tip: str, style_branch: str | None = None) -> None:
         commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
-        if style_branch is not None:
+        if self._ticket_writer is not None:
+            style_branch = cast(str | None, _decision(self._ticket_writer, "sync", commit, style_branch, False))
+        elif style_branch is not None:
             style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
+        if style_branch is not None:
             _check_ref_format(self.repo, style_branch)
         # The sites exist before the tip is visible, so the write lock holds only the sync row.
         self._catalog = self._load_rules()
@@ -4213,6 +4247,11 @@ class Ledger:
 
     def ensure_synced_tip(self, tip: str, style_branch: str) -> None:
         """Initialize a production at its style branch tip without rewriting an exact match."""
+        if self._ticket_writer is not None:
+            branch = cast(str | None, _decision(self._ticket_writer, "sync", tip, style_branch, True))
+            if branch is not None:
+                self.set_tip(tip, branch)
+            return
         style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
         sync = cast(list[tuple[str, str]], self._connection.execute("SELECT tip,style_branch FROM sync WHERE id=1").fetchall())
         if not sync or sync[0] != (tip, style_branch):
@@ -7438,6 +7477,10 @@ class Ledger:
 
     def selection_version(self) -> tuple[int, int, bool]:
         """Identify local writes, external commits, and transaction boundaries."""
+        if self._ticket_writer is not None:
+            version, changes, writing = cast(tuple[int, int, bool], _decision(
+                self._ticket_writer, "version", self._refill_changes))
+            return version, changes, writing
         return (cast(tuple[int], self._connection.execute("PRAGMA data_version").fetchone())[0],
                 self._connection.total_changes - self._refill_changes, self._connection.in_transaction)
 
@@ -12376,21 +12419,31 @@ def record_split_at(database: Path, unit: str, split: RecordedSplit, *, deadline
     _ = deadline.remaining_seconds()
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0)) as connection:
         writer = _split_writer(connection)
-        remaining = deadline.remaining_seconds()
-        busy_ms = int(1000 * min(BUSY_TIMEOUT_SECONDS, remaining))
+        def budget() -> tuple[int, bool]:
+            if writer is None:
+                remaining = deadline.remaining_seconds()
+                return int(1000 * min(BUSY_TIMEOUT_SECONDS, remaining)), remaining <= BUSY_TIMEOUT_SECONDS
+            try:
+                milliseconds, limited = cast(tuple[float, bool], _decision(
+                    writer, "split", deadline.at - deadline.clock(), BUSY_TIMEOUT_SECONDS, f"{deadline.timeout_minutes:g}"))
+            except LedgerError as error:
+                raise SplitTimedOut(str(error)) from error
+            return int(milliseconds), limited
+
+        busy_ms, limited = budget()
         _ = connection.execute(f"PRAGMA busy_timeout = {busy_ms}")
         # The ledger uses rollback journaling. An exclusive lock covers both the write and commit.
         try:
             _ = connection.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as error:
             # SQLite rounds the busy timeout to milliseconds.
-            if remaining <= BUSY_TIMEOUT_SECONDS and error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+            if limited and error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
                 raise deadline.timeout_error() from error
             raise
-        _ = deadline.remaining_seconds()
+        _ = budget()
         _ = connection.execute("PRAGMA busy_timeout = 0")
         _upsert_split(connection, unit, split, writer)
-        _ = deadline.remaining_seconds()
+        _ = budget()
         connection.commit()
 
 
