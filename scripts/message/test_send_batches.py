@@ -1743,6 +1743,75 @@ class SendTests(SendFixture):
         self.assertEqual(self.log()[-1]["detail"], "director unavailable")
         self.assertEqual(self.kept_entries(member), [entry])
 
+    def test_worker_retries_two_busy_message_locks_before_timer_renewal(self) -> None:
+        due = self.producer_batch() + timedelta(minutes=1)
+        self.assertEqual(self.send_producer("Contended report.").outcome, "kept")
+        timer, = FakeProducerTimers(self.root).active_callbacks()
+        key = review_hold.BatchRecipientKey("recipient")
+        shared = send.STATE / ".lock"
+        order = send.new_queue_order
+        acquire = file_lock.exclusive_within
+        with ExitStack() as holder, mock.patch.object(send, "now", return_value=due) as clock:
+            def contend() -> send.QueueOrder:
+                if clock.return_value < due + timedelta(seconds=3):
+                    self.assertIs(holder.enter_context(file_lock.exclusive(shared, wait=False)), file_lock.LockResult.ACQUIRED)
+                return order()
+
+            def unlock(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+                if path == shared and seconds > 0 and clock.return_value < due + timedelta(seconds=3):
+                    with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as available:
+                        self.assertTrue(available)
+                    self.assertGreaterEqual(seconds, 1.5)
+                    clock.return_value += timedelta(seconds=1.5)
+                    holder.close()
+                return acquire(path, seconds)
+
+            with (mock.patch.object(send, "new_queue_order", side_effect=contend) as attempts,
+                  mock.patch.object(file_lock, "exclusive_within", side_effect=unlock),
+                  send.recipient_release_budget()):
+                send.release_inbox_batch(key, timer.callback, timer.unit)
+            self.assertEqual(attempts.call_count, 3)
+            self.assertLess(clock.return_value - due, timedelta(minutes=1))
+        delivered, = self.relayed
+        self.assertIn("Contended report.", self.batch_text(delivered))
+
+    def test_kept_batch_retries_before_one_minute_after_transport_timeout(self) -> None:
+        self.check_batch_timeout(late_receipt=False)
+
+    def test_kept_batch_checks_the_late_receipt_before_resubmission(self) -> None:
+        self.check_batch_timeout(late_receipt=True)
+
+    def check_batch_timeout(self, *, late_receipt: bool) -> None:
+        self.session("recipient", "Recipient")
+        owner = staff.StaffId("session:recipient")
+        at = send.now()
+        message = send.Message(owner, "send.py", "Group", "Report.", "producer-batch:timeout",
+                               review_batch=True, once_per_key=True)
+        retries: dict[staff.StaffId, float] = {}
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "report_late_kept", return_value=None),
+              mock.patch.object(send, "relay_transcript_received", return_value=False) as received):
+            send.enqueue(message, "timeout", at, recipient=send.StableRecipient(owner), kept_after_busy=True,
+                         attempted=True, initial_receipt=send.relay_body_receipt(message, "recipient", at.isoformat()))
+
+            def transport(_entry: send.QueuedMessage, _receipt: str) -> send.Result:
+                if clock.return_value == at:
+                    clock.return_value += timedelta(seconds=10)
+                    return send.UncertainRelayDelivery("failed", "timeout")
+                return send.Result("sent", "accepted")
+
+            with mock.patch.object(send, "_send_kept", side_effect=transport) as submit:
+                send.release_kept(owner, retries)
+                self.assertLess(retries[owner] - at.timestamp(), 60)
+                clock.return_value = datetime.fromtimestamp(retries[owner], timezone.utc)
+                received.return_value = late_receipt
+                send.release_kept(owner, retries)
+                send.release_kept(owner, retries)
+                self.assertEqual(submit.call_count, 1 if late_receipt else 2)
+                self.assertNotIn(owner, retries)
+                self.assertFalse(send.read_queue(send.queue_path(owner)))
+
     def test_producer_release_keeps_the_batch_when_queue_order_cannot_take_shared_state(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Retry this report.").outcome, "kept")
