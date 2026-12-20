@@ -42,8 +42,7 @@ def save_profile(row: registry_rows.RowChange) -> models_registry.LaunchModelCon
     current = models_registry.current_launch_snapshot()
     if registry_rows.values(current.text).get((row.section, row.key)) == row.replacement.partition("=")[2]:
         return current
-    after = registry_rows.replay(current.text, [row], False)
-    result = models_registry.save_registry(current.path, current.text, after, f"Set the profile for {row.key}")
+    result = models_registry.apply_cast_profile(current, row)
     if result.publication == models_registry.RegistryPublication.DEFERRED:
         print(f"The {row.key} row is live now. The running merge publishes it to main.")
     elif result.publication == models_registry.RegistryPublication.UNCONFIRMED:
