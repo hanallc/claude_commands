@@ -71,6 +71,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_hold(self) -> None:
+        rule = self.rule("hold")
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        path, need = self.sources[:2]
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+        ledger.ticket_assign("1", "main")
+        _ = ledger.ticket_base("1")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            first = copy.hold(rule, path, 1, "site", "rename", "old", "new", self.blob(rule), "outside")
+            for _ in range(2):
+                held = copy.hold(rule, path, 1, "site", "rename", "old", "new", self.blob(rule), "1")
+                self.assertEqual((held.finding_id, held.ticket), (first.finding_id, "1"))
+                copy.finding_need(held.finding_id, need)
+                self.assertEqual(copy.finding_needs(held.finding_id, acquired_only=True), (need,))
+
+        self.compare_ticket_writers(ledger, ("hold", "hold", "finding-need", "hold"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_retry(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")

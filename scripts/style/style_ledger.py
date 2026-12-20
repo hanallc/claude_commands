@@ -4690,19 +4690,34 @@ class Ledger:
             try:
                 self._check_reservation_overlap(ticket, TicketReservation(frozenset({entry})), include_same_unit=True)
             except TicketPathOverlap:
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("finding-need", {
+                        "revision": self.revision(), "identity": finding_id, "path": path,
+                        "blocked": True, "recorded_at": _now(),
+                    })
+                    return
                 _ = self._connection.execute("DELETE FROM finding_needs WHERE finding_id=? AND path=?", (finding_id, path))
                 _ = self._connection.execute("INSERT OR IGNORE INTO blocked_finding_needs VALUES (?,?)", (finding_id, path))
                 return
             if path in self.finding_needs(finding_id, acquired_only=True):
                 return
+            updated = None
             if not isinstance(ticket, NoBuildTicket) and ticket["state"] in ("assigned", "checkpointed"):
                 plan = self.open_ticket_reservation(ticket)
-                self._save_reservation(ticket["id"], replace(plan, entries=plan.entries | {entry}))
-            _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE finding_id=? AND path=?",
-                                         (finding_id, path))
-            _ = self._connection.execute(
-                "INSERT OR IGNORE INTO finding_needs VALUES (?,?,?)", (finding_id, path, _now()),
-            )
+                updated = replace(plan, entries=plan.entries | {entry})
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("finding-need", {
+                    "revision": self.revision(), "identity": finding_id, "path": path, "blocked": False,
+                    "recorded_at": _now(), "plan": self._reservation_json(updated) if updated else None,
+                })
+            else:
+                if updated and not isinstance(ticket, NoBuildTicket):
+                    self._save_reservation(ticket["id"], updated)
+                _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE finding_id=? AND path=?",
+                                             (finding_id, path))
+                _ = self._connection.execute(
+                    "INSERT OR IGNORE INTO finding_needs VALUES (?,?,?)", (finding_id, path, _now()),
+                )
             if not isinstance(ticket, NoBuildTicket):
                 self._check_ticket_pipelines(ticket["unit"])
 
@@ -7193,17 +7208,38 @@ class Ledger:
             judging = self._judging_ticket(ticket)
             # A new judgment reads its ticket's base, including when it takes over an existing finding.
             anchor = judging[0][1] if judging else ""
-            judgment_values: tuple[str | int, ...]
-            if anchor:
-                take_over = ("UPDATE held_findings SET ticket=?,anchor_commit=?,path=?,line=?,text=?,"
-                             + "followed_from='',followed_from_line=0,followed_at='',followed_from_commit='',updated_at=? "
-                             + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?")
-                judgment_values = (ticket, anchor, path, line, text)
-            else:
-                # An untracked hold supplies no source revision; keep the proved followed coordinate.
-                take_over = ("UPDATE held_findings SET ticket=?,updated_at=? "
-                             + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?")
-                judgment_values = (ticket,)
+
+            def write_hold(identity: str, *, new: bool = False) -> HeldFinding:
+                now = _now()
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("hold", {
+                        "identity": identity, "revision": self.revision(), "ticket": ticket, "anchor": anchor,
+                        "path": path, "line": line, "text": text, "recorded_at": now,
+                        "change": {"new": {"rule": rule, "rule_blob": rule_blob, "kind": kind,
+                                           "before": before, "after": after}} if new else "take_over",
+                    })
+                elif new:
+                    _ = self._connection.execute(
+                        "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
+                        + "proposal,created_at,updated_at,anchor_commit) VALUES (?,?,?,?,?,?,?,?,?,?,'unfiled','',?,?,?)",
+                        (identity, rule, path, line, text, kind, before, after, rule_blob, ticket, now, now, anchor),
+                    )
+                elif anchor:
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET ticket=?,anchor_commit=?,path=?,line=?,text=?,"
+                        + "followed_from='',followed_from_line=0,followed_at='',followed_from_commit='',updated_at=? "
+                        + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?",
+                        (ticket, anchor, path, line, text, now, identity, ticket),
+                    )
+                else:
+                    # Keep the proved coordinate when the ticket has no source revision.
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET ticket=?,updated_at=? "
+                        + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?",
+                        (ticket, now, identity, ticket),
+                    )
+                return held_site(identity)
+
             while True:
                 rows = cast(list[tuple[str, str, str, str, int]], self._connection.execute(
                     "SELECT h.finding_id,h.kind,h.before,h.after,EXISTS "
@@ -7219,8 +7255,7 @@ class Ledger:
                     finding_ids = (_finding_id((*site, *change, same[0])),
                                    _finding_id((*site, *change, same[0], "replacement")))
                     continue
-                _ = self._connection.execute(take_over, (*judgment_values, _now(), same[0], ticket))
-                return held_site(same[0])
+                return write_hold(same[0])
             # A followed finding keeps the id of its first site. A ticket that reads its new file holds the same change
             # again, so that change returns the followed finding, the one with the nearest line.
             followed = cast(list[tuple[str, int]], self._connection.execute(
@@ -7229,20 +7264,11 @@ class Ledger:
             ).fetchall())
             if followed:
                 nearest = min(followed, key=lambda row: (abs(row[1] - line), row[0]))[0]
-                _ = self._connection.execute(take_over, (*judgment_values, _now(), nearest, ticket))
-                return held_site(nearest)
+                return write_hold(nearest)
             free = [finding_id for finding_id in finding_ids if finding_id not in changes]
             if not free:
                 raise LedgerError(f"{rule}: other changes hold both finding ids of {path}:{line}")
-            now = _now()
-            _ = self._connection.execute(
-                "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
-                + "proposal,created_at,updated_at,anchor_commit) VALUES (?,?,?,?,?,?,?,?,?,?,'unfiled','',?,?,?)",
-                (free[0], rule, path, line, text, kind, before, after, rule_blob, ticket, now, now,
-                 anchor),
-            )
-            # Every return reads its row before the commit, so a write after the commit cannot change what it returns.
-            return held_site(free[0])
+            return write_hold(free[0], new=True)
 
     def selection_version(self) -> tuple[int, int, bool]:
         """Identify local writes, external commits, and transaction boundaries."""
