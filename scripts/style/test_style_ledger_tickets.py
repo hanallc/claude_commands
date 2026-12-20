@@ -1127,6 +1127,22 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         ledger.ticket_assign("1", "main")
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            with closing(sqlite3.connect(copy.database)) as db:
+                with db:
+                    _ = db.execute("UPDATE held_findings SET build_ticket='1' WHERE finding_id=?", (identity,))
+                    _ = db.execute("INSERT INTO ticket_publications VALUES ('1','main','a','b','[]','','')")
+                before = self.ledger_contents(copy)
+                with self.assertRaisesRegex(style_ledger.LedgerError, "1: publication is pending"):
+                    copy.finding_need(identity, path)
+                self.assertEqual(self.ledger_contents(copy), before)
+                with db:
+                    _ = db.execute("DELETE FROM ticket_publications")
+                    _ = db.execute("UPDATE held_findings SET build_ticket='' WHERE finding_id=?", (identity,))
+                    _ = db.execute("UPDATE ticket_reservations SET ticket='missing' WHERE ticket='1'")
+                with self.assertRaisesRegex(style_ledger.LedgerError, "1: missing saved reservation"):
+                    copy.finding_need(identity, path)
+                with db:
+                    _ = db.execute("UPDATE ticket_reservations SET ticket='1' WHERE ticket='missing'")
             ticket = copy.ticket_get("1")
             ticket["finding_ids"] = [identity]
             copy.check_blocked_needs(ticket)
