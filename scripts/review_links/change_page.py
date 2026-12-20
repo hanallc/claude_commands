@@ -2736,10 +2736,12 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
         if (wait := send_result.handoff_wait(header)) is not None:
-            if accept_handoff:
+            # Keep the queue receipt for callers that track the queued state.
+            if accept_handoff or header.outcome == "queued":
                 return outcome, error
-            if wait is not send_result.HandoffWait.QUEUED:
-                return UnprovedDelivery("The message is still held.", held=True, kept=header.outcome == "kept"), error
+            if not staff_delivery or wait is not send_result.HandoffWait.QUEUED:
+                kept = not staff_delivery or header.outcome == "kept"
+                return UnprovedDelivery("The message is still held.", held=True, kept=kept), error
         detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
         if header.outcome == "failed" and relay_failed(detail):
             raise FinalSendFailure(detail)

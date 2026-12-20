@@ -2785,6 +2785,37 @@ class ChangePageTests(unittest.TestCase):
         delivery = review_actions.prepare_submission_delivery(review_submissions.submit(request), request.words, status)
         self.check_kept_review_message(delivery, status)
 
+    def test_recovery_accepts_a_skipped_submission_only_with_proof_of_handoff(self) -> None:
+        recipient = fixture_member("producer", name="bob")
+        kind = new_item_dialog.SubmissionKind.BUG
+        for wait in ("batch", "resume", "queued", ""):
+            with self.subTest(wait=wait):
+                request = new_item_dialog.NewItemRequest(f"r1-{uuid4().hex}-{kind}-{recipient.id}", kind,
+                                                        recipient.id, "Check the build.", new_item_dialog.NoEvidence())
+                status = change_page.DeliveryStatus(self.root)
+                delivery = review_actions.prepare_submission_delivery(
+                    review_submissions.submit(request), request.words, status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                output = "SKIPPED: A previous send used this key."
+                if wait:
+                    output += f"\nSEND_HANDOFF: {wait}"
+                skipped = subprocess.CompletedProcess([], 0, output, "")
+                sent = subprocess.CompletedProcess([], 0, "SENT: accepted", "")
+                with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(subprocess, "run", side_effect=[skipped, sent]) as run):
+                    change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+                    change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+                command = cast(list[str], run.call_args_list[0].args[0])
+                self.assertIn(f"session:{recipient.current_session}", command)
+                failure = status.failed_delivery(delivery.page, delivery.row)
+                if wait:
+                    self.assertIsInstance(failure, change_page.NoFailedDelivery)
+                    run.assert_called_once()
+                else:
+                    self.assertIsInstance(failure, change_page.FailedDelivery)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertIn("Change review delivery needs attention", str(run.call_args))
+
     def test_kept_feedback_sends_no_alert_or_second_copy(self) -> None:
         key = self.file_user_question(asker=fixture_member("producer", name="bob"))
         item, = review_items.read(self.root, members=staff.snapshot(), reply_target=key)
