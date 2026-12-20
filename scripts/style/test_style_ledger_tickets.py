@@ -24,7 +24,7 @@ from dataclasses import replace
 from typing import cast, final
 from unittest import mock
 from scripts.style import approved_renames, rules
-from scripts.style import refill_cells, refill_facts
+from scripts.style import refill_cells, refill_facts, refill_findings, refill_inputs
 from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.style import style_reader
@@ -328,6 +328,18 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 return edits.of(finding)
 
             self._check_writer_rollback(copy, "INSERT ON refill_findings", read)
+            def change_source() -> refill_findings.FindingFootprint:
+                with closing(sqlite3.connect(copy.database)) as peer, peer:
+                    _ = peer.execute("UPDATE refill_tables SET version=version+1 WHERE source_table='held_findings'")
+                return refill_findings.FindingFootprint(("stale.rs",), ())
+
+            _ = copy.finding_footprint(finding, "race", (), change_source)
+            self.assertIsInstance(copy.stored_finding_footprint(finding, "race", ()), refill_inputs.UnstoredFact)
+            for kind, after, suffix in (("restructure", "Extract helpers into part.rs", "part.rs"),
+                                        ("rename", "Rename a.rs to moved.rs", "moved.rs")):
+                changed = replace(finding, kind=cast(style_ledger.FindingKind, kind), after=after)
+                edits = style_plan.EditedFiles(self.repo, copy, style_plan.NoUnitBranch())
+                self.assertIn(str(Path(finding.path).with_name(suffix)), edits.of(changed))
             results.extend((read(), read()))
             self.assertIn("docs/reference.md", results[-1])
             self.assertIn(self.sources[2], results[-1])
@@ -360,6 +372,22 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         crate="alpha", family="names", tier="C") for index in range(32)])
                     self.assertEqual(sum("lookup-cells" in call for call in calls), int(rust))
                 self.assertEqual(results[-1], results[-2])
+                for transaction in (False, True):
+                    if transaction:
+                        _ = db.execute("BEGIN IMMEDIATE")
+                    reader = refill_cells.JudgmentCells(facts, "synced")
+                    calls.clear()
+                    for _scan in range(2):
+                        for index in range(32):
+                            self.assertEqual(reader.result(
+                                "rule", f"{index}.rs", lambda _: "identity", lambda _: True,
+                                lambda: ("stale", ""), lambda: refill_cells.CellDependencies(()),
+                                crate="alpha", family="names", tier="C"), ("open", ""))
+                    reads = [sql for sql in calls if "FROM refill_cells" in sql]
+                    self.assertEqual(len(reads), 1 if rust and not transaction else 64)
+                    if transaction:
+                        self.assertTrue(all("consumer_key=?" in sql or "consumer_key='" in sql for sql in reads))
+                        db.rollback()
                 observed = refill_cells.JudgmentCells(facts, "synced")
 
                 def read() -> tuple[refill_cells.CellState, str]:
@@ -377,6 +405,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = db.execute("BEGIN IMMEDIATE")
                 _ = db.execute("UPDATE refill_cells SET dirty_version=1 WHERE path='0.rs'")
                 self.assertEqual(read(), ("open", ""))
+                _ = db.execute("SAVEPOINT nested")
+                _ = db.execute("UPDATE refill_cells SET verdict='held' WHERE path IN ('0.rs','1.rs')")
+                self.assertEqual(read(), ("open", "held"))
+                _ = db.execute("ROLLBACK TO nested")
+                self.assertEqual(observed.result(
+                    "rule", "1.rs", lambda _: "identity", lambda _: True,
+                    lambda: ("stale", ""), lambda: refill_cells.CellDependencies(()),
+                    crate="alpha", family="names", tier="C"), ("open", ""))
                 db.rollback()
                 self.assertEqual(read(), ("open", "clean"))
         self.assertEqual(results[:2], results[2:])
@@ -415,6 +451,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_writer_membership(self) -> None:
         rule = self.rule("membership", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
         seed = self.ledger()
+        self.write(self.sources[0], "fn value() {}\n" * 2048)
         self.write("docs/readme.md", "Second tip\n")
         second = self.commit("Change the tip")
         differences: list[str] = []
@@ -431,6 +468,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             differences.append(log.read_text()[offset:])
             self.assertEqual(differences[-1].count("  rust only "), 2)
             self.assertIn("  python only ", differences[-1])
+            self.assertGreaterEqual(differences[-1].count("  python only "), 2048)
 
         with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
             self.compare_ticket_writers(seed, ("listed-sites",) + ("listed-sites", "set-tip") * 2, exercise)
@@ -1010,7 +1048,7 @@ import os, sys
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
-from scripts.style import refill_cells, refill_facts
+from scripts.style import refill_cells, refill_facts, refill_findings, refill_inputs
 from scripts.style import style_config, style_ledger, style_reader
 with (patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource(sys.argv[4])),
       patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_READER_BINARY"])),
