@@ -17,6 +17,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import remote as staff_remote
+from scripts.lib.fork_command_test_support import serve_commands, shell_request
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
@@ -255,18 +256,7 @@ class ProtectedDeletionTests(unittest.TestCase):
         def serve() -> int:
             _ = os.dup2(stdin, 0)
             sys.stdin = open(0, encoding="utf-8", closefd=False)
-            packet = bytearray()
-            while block := server.recv(65536):
-                packet.extend(block)
-                if not packet.endswith(b"\0\0"):
-                    continue
-                folder, mask, count, *fields = os.fsdecode(bytes(packet[:-2])).split("\0")
-                packet.clear()
-                argv = [value.removeprefix("arg:") for value in fields[:int(count)]]
-                environment = dict(entry.split("=", 1) for entry in fields[int(count):])
-                _ = os.umask(int(mask, 8))
-                result = forked_worktrees(argv, Path(folder), environment, TEST_HANG_GUARD_SECS)
-                server.sendall(f"{result.stdout}\0{result.stderr}\0{result.returncode}\0".encode())
+            serve_commands(server, forked_worktrees)
             return 0
 
         reader = self.root / "worktree-command"
@@ -275,19 +265,7 @@ set -eu
 [[ "$1" == */worktree/worktrees.py ]] || exec {shlex.quote(sys.executable)} "$@"
 # Remove the startup path that lib/py adds for a new interpreter.
 if [[ "$PYTHONPATH" == *:* ]]; then export PYTHONPATH="${{PYTHONPATH#*:}}"; else unset PYTHONPATH; fi
-{{
-    printf '%s\0%s\0%s\0' "$PWD" "$(umask)" "$#"
-    printf 'arg:%s\0' "$@"
-    env -0
-    printf '\0'
-}} >&{fd}
-IFS= read -r -d '' out <&{fd}
-IFS= read -r -d '' err <&{fd}
-IFS= read -r -d '' status <&{fd}
-printf '%s' "$out"
-printf '%s' "$err" >&2
-exit "$status"
-""")
+{shell_request(fd)}""")
         reader.chmod(0o700)
         _ = children.start(serve, close_fds=(fd,))
         server.close()
