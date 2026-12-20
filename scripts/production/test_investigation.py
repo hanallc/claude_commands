@@ -89,6 +89,59 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(self.command("remove", "--id", "I999"),
                          (1, "", f"investigation: I999: no investigation for owner {OWNER.id}\n"))
 
+    def linked_report(self, requester: list_records.ListRequester,
+                      state: list_records.ItemState = list_records.ItemState.NEW) -> tuple[str, str]:
+        report = investigation.write_record(LIST_KEEPER.id, "Check the build", "Why did the check fail?",
+                                            waiting_why="The owner checks the result.")
+
+        def file(item: investigation.Investigation) -> list_destination.ListDestination:
+            evidence = the_list.report_from_investigation(
+                item, list_records.ReportKind.INVESTIGATION, investigation.investigation_record_key(item))
+            return the_list.file_report(LIST_KEEPER.id, evidence, item.title, owner=LIST_KEEPER.id,
+                                        producer=LIST_KEEPER.id, unit="", source=OWNER.name,
+                                        requested_by=requester, state=state)
+
+        saved = investigation.file_on_list(investigation.review_record_path(LIST_KEEPER.id, report.id), file)
+        assert isinstance(saved.list_destination, list_destination.ListDestination)
+        return saved.id, f"L{saved.list_destination.number}"
+
+    def test_remove_refuses_to_change_protected_filings(self) -> None:
+        _ = self.enterContext(patch.object(staff, "runtime_id", return_value=OWNER.current_session))
+        new = list_records.ItemState.NEW
+        cases = (
+            (list_records.RequestedBy.NATE, new, "only the requester"),
+            (OTHER.id, new, "only the requester"),
+            (list_records.SessionRequester("session-without-staff" + new_item_dialog.NO_STAFF_ROW), new, "only the requester"),
+            (OWNER.id, list_records.ItemState.WORKING, "only a New item"),
+            (OWNER.id, new, "nate wrote"),
+        )
+        for requester, state, reason in cases:
+            with self.subTest(requester=requester, state=state):
+                identity, number = self.linked_report(requester, state)
+                if reason == "nate wrote":
+                    _ = the_list.update(LIST_KEEPER.id, number, {"title": "Check the second build"},
+                                        source=list_records.PAGE_SOURCE)
+                paths = (investigation.review_record_path(LIST_KEEPER.id, identity),
+                         list_records.item_store(LIST_KEEPER.id).path(number))
+                before = [path.read_bytes() for path in paths]
+                code, output, error = self.command("remove", "--owner", LIST_KEEPER.id, "--id", identity)
+                self.assertEqual((code, output, len(error.splitlines())), (1, "", 1))
+                self.assertIn(reason, error)
+                self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_remove_resumes_after_review_write_fails(self) -> None:
+        _ = self.enterContext(patch.object(staff, "runtime_id", return_value=OWNER.current_session))
+        identity, number = self.linked_report(OWNER.id)
+        args = ("remove", "--owner", LIST_KEEPER.id, "--id", identity)
+        with patch.object(investigation.Investigations, "write", side_effect=OSError("Review write failed")):
+            self.assertEqual(self.command(*args), (1, "", "investigation: Review write failed\n"))
+        self.assertEqual(investigation.load(LIST_KEEPER.id, identity).id, identity)
+        closed = list_records.load(LIST_KEEPER.id, number)
+        self.assertEqual(closed.state, list_records.ItemState.CLOSED)
+        self.assertEqual(self.command(*args), (0, f"{identity} removed from Review. {number} closed.\n", ""))
+        self.assertEqual(list_records.load(LIST_KEEPER.id, number), closed)
+        self.assertEqual(investigation.records(LIST_KEEPER.id, include_read=True), [])
+
     def test_answer_saves_a_refused_draft_in_its_simple_form(self) -> None:
         """List 2495: an Investigation answer is never refused. A failed draft saves in its simple form."""
         report = investigation.write_record(OWNER.id, "Find the cause", "Why did it stop?", waiting_why="The owner answers.")
