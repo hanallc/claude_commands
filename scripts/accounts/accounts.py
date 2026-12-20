@@ -3800,7 +3800,7 @@ class _MoveSettings:
     producer: models_registry.LaunchSettings | InvalidProducerSettings | None = None
     configuration: models_registry.LaunchModelConfiguration | None = None
     configuration_failed: bool = False
-    failed_sessions: set[str] = field(default_factory=set)
+    failed_staff_ids: set[staff.StaffId] = field(default_factory=set)
 
 
 _scoped_settings: ContextVar[_MoveSettings] = ContextVar("scoped_settings")
@@ -3864,10 +3864,10 @@ def _eligible_session_rows(membership: staff.StaffSnapshot, rows: Sequence[staff
         elif (isinstance(owner, staff.LegacyOwner)
                 and (not isinstance(row.doc, staff.LiveDoc) or row.doc.machine == machine)
                 and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)):
-            if row.kind == "producer":
+            if base_kind(row.kind) == "producer":
                 settings = producer_settings()
             else:
-                if scope.configuration_failed or row.current_session in scope.failed_sessions:
+                if scope.configuration_failed or row.id in scope.failed_staff_ids:
                     continue
                 try:
                     if scope.configuration is None:
@@ -3878,7 +3878,7 @@ def _eligible_session_rows(membership: staff.StaffSnapshot, rows: Sequence[staff
                         scope.configuration_failed = True
                         account_anomaly(f"showrunners and units: {error}")
                     else:
-                        scope.failed_sessions.add(row.current_session)
+                        scope.failed_staff_ids.add(row.id)
                         account_anomaly(f"{row.name} ({row.current_session}): {error}")
                     continue
                 if settings.kind == family:
@@ -4991,7 +4991,7 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
     lines: list[str] = []
     nothing = 0
     for row in rows:
-        if row.kind != "worker":
+        if base_kind(row.kind) != "worker":
             lines.append(f"{row.name} ({row.id}): would stop and resume the same conversation on {target}")
             continue
         try:
@@ -5022,8 +5022,9 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
     from scripts.production import staff
 
     try:
-        if row.kind != "worker":
-            if (row.kind == "producer" and not user_command
+        kind = base_kind(row.kind)
+        if kind != "worker":
+            if (kind == "producer" and not user_command
                     and isinstance(owner := staff.resolve_owner(record, row.id), staff.StaffOwner)
                     and not _producer_recovery_keeps_family(owner)):
                 return SessionMoveRefused(row.id, "a family change requires an operator", 0)
