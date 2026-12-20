@@ -2283,10 +2283,12 @@ class PlacementTests(unittest.TestCase):
                              getattr(service.HostEvidenceWorker, "_probe"))
 
             def observe(worker: service.HostEvidenceWorker, key: placement.HostEvidenceKey, subscription: object) -> bool:
+                # The loop can read the dispatch before the patch; count only this probe's reading (L2832).
+                started = time.monotonic()
                 keep_running = run_probe(worker, key, subscription)
                 with worker.lock:
                     observed = worker.dispatch_observations.get(attempt)
-                    if keep_running and observed is not None:
+                    if keep_running and observed is not None and observed.observed_monotonic >= started:
                         if isinstance(observed.result, placement.DispatchPathSettled):
                             settled_read.set()
                         else:
