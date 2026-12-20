@@ -1050,7 +1050,9 @@ The usage report carries both counts. The store omits each unavailable count.
 Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
-At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+With credits off, natedev uses only its own fresh weekly reading to decide when to move or stop Claude.
+At zero, natedev checks prepared group moves before it stops Claude.
+The Mac still checks its own usage before each signal and refuses the signal if a newer reading shows allowance.
 The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
 It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
