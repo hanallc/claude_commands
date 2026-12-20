@@ -4197,8 +4197,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     retries: dict[staff.StaffId, float] = {}
                     with patch.object(send, "now", return_value=limit):
                         send.release_kept(row.id, retries)
-                    second.assert_called_once()
-                    self.assertEqual(first.call_args.args[2], second.call_args.args[2])
+                    second.assert_called_once_with(ANY, ANY, parked["kept_receipt"], 0)
                     self.assertNotIn(row.id, retries)
                 if outcome is send.DirectorHandoff.ACCEPTED:
                     self.assertFalse(send.read_queue(queue))

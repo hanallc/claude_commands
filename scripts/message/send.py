@@ -11934,7 +11934,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     park = False
     if worker_result and result.outcome in ("kept", "queued"):
         accepted = False
-    if worker_result and isinstance(result, CanceledRunResult):
+    if worker_result and isinstance(result, CanceledRunResult) and entry.get("result_director_accepted"):
         accepted = True
         event = "removed"
     elif worker_result and not accepted:
@@ -11945,7 +11945,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         # After escalation only a resume can trigger another worker attempt.
         park = accepted = True
         event = "parked"
-        if not entry.get("result_escalated"):
+        # A previous handoff attempt can fail. Only acceptance stops the next handoff.
+        if not entry.get("result_director_accepted"):
             if hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
                 event = "handoff"
             else:
