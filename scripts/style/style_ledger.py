@@ -5671,13 +5671,17 @@ class Ledger:
 
     def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str) -> frozenset[str]:
         """Read ticket_changed_paths for a ticket with a base, with a style tip the caller already resolved."""
-        peers = cast(list[tuple[str]], self._connection.execute(
-            "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer "
-            + "ON peer.id=CASE WHEN p.ticket=? THEN p.predecessor ELSE p.ticket END "
-            + "WHERE (p.ticket=? OR p.predecessor=?) AND peer.checkpoint<>''",
-            (ticket["id"], ticket["id"], ticket["id"]),
-        ).fetchall())
-        imported = {checkpoint for (checkpoint,) in peers if self._is_ancestor(checkpoint, end)}
+        if self._ticket_writer is not None:
+            checkpoints = cast(list[str], _decision(self._ticket_writer, "reservation-peers", ticket["id"]))
+            imported = {commit for commit in checkpoints if self._is_ancestor(commit, end)}
+        else:
+            peers = cast(list[tuple[str]], self._connection.execute(
+                "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer "
+                + "ON peer.id=CASE WHEN p.ticket=? THEN p.predecessor ELSE p.ticket END "
+                + "WHERE (p.ticket=? OR p.predecessor=?) AND peer.checkpoint<>''",
+                (ticket["id"], ticket["id"], ticket["id"]),
+            ).fetchall())
+            imported = {checkpoint for (checkpoint,) in peers if self._is_ancestor(checkpoint, end)}
         revisions = (end, f"^{ticket['base']}", *(f"^{commit}" for commit in sorted(imported)),
                      *((f"^{style_tip}",) if style_tip else ()))
         paths = _git_bytes(self.repo, "log", "--no-merges", "--name-only", "--no-renames", "-z",

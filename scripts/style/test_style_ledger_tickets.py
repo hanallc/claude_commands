@@ -1434,6 +1434,38 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_paths(self) -> None:
+        rule = self.rule("paths")
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip)
+        for identity in ("1", "2"):
+            seed.ticket_add(identity, ticket_owner_id("names"), "read", "names", ".", [self.sources[0]], [rule])
+        self.write(self.sources[1], "fn imported() {}\n")
+        peer = self.commit("Change the peer file")
+        path = self.sources[0]
+        original = (self.repo / path).read_text()
+        self.write(path, "fn own() {}\n")
+        _ = self.commit("Change the ticket file")
+        self.write(path, original)
+        end = self.commit("Restore the ticket file")
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET checkpoint=? WHERE id='2'", (peer,))
+            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','2')")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("1")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "1: changed paths require a ticket base"):
+                _ = copy.ticket_changed_paths(ticket, end)
+            ticket["base"] = self.initial_tip
+            for _ in range(2):
+                self.assertEqual(copy.ticket_changed_paths(ticket, end), {path})
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(end))
+            self.assertEqual(copy.ticket_changed_paths(ticket, end), {path})
+            copy.tip_done(end)
+
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_reservations(self) -> None:
         first, second = self.fixed_style_units()
         rule = self.rule("reserved")
