@@ -108,8 +108,8 @@ message text as one JSON line in STATE/log.jsonl:
                  This does not confirm delivery to the original recipient.
   REFUSED: why   rejected before delivery; not kept              exit 2
   HELD: not sent, failed review; revise and resend, no fallback     exit 4
-        The detail gives the record command and the Go steps for an auto-mode
-        refusal, or the template for paid credit use.
+        The detail gives the record command and the showrunner step for an
+        auto-mode refusal, or the template for paid credit use.
         For a Go request, open the ask with the_list.py ask.
         Then send session.needs_go with the List item number.
   HELD: repeat guard: copy N held; owner notice queued             exit 4
@@ -247,12 +247,15 @@ NEEDS_GO_STEPS = ("Open the ask first with " + NEEDS_GO_ASK.format(item="<item n
                   + ". Then send the template with the item number. " + NEEDS_GO_CALL
                   + '. If the item has several Go boxes, add --value "ask=<ask id>".')
 NEEDS_GO_HELD = "not sent: this push asks for a Go. " + NEEDS_GO_STEPS
+# A refusal that stops work goes to the showrunner, which unblocks the unit; nate gets no push (List 5663).
+REFUSAL_STOPS_WORK = ("If the refused step stops work, send the block to your showrunner with send.py --urgent. "
+                      + "A refusal sends no push, and no session.needs_go.")
 # Registered pushes a session or script sends with --text-id; `send.py --help` lists them.
 SESSION_TEMPLATES = {
     "decision.choices": "a decision with structured choices and a recommendation; see review.py show decision.choices.",
     AUTO_MODE_TEXT: ("auto mode refused a command. send.py opens its root cause case and sends no push: "
                      + "a session that continues its work sends the user nothing. " + AUTO_MODE_CALL
-                     + ". If the refused step stops work, ask for a Go. " + NEEDS_GO_STEPS),
+                     + ". " + REFUSAL_STOPS_WORK),
     PAID_CREDITS_TEXT: ("an account now spends paid credits; a script with no Claude session names itself with --from. "
                         + PAID_CREDITS_CALL),
     PAID_CREDITS_QUEUED_TEXT: ("an account now spends paid credits and the user queued a workers move; workers wait for"
@@ -263,10 +266,9 @@ SESSION_TEMPLATES = {
 AUTO_MODE_REPORT = re.compile(r"\bauto[\s-]mode\b", re.IGNORECASE)
 AUTO_MODE_REFUSAL = re.compile(r"\b(refused|denied|stopped)\b", re.IGNORECASE)
 AUTO_MODE_HELD = ("not sent: an auto-mode refusal sends no push. Record it with " + AUTO_MODE_CALL
-                  + ". If the refused step stops work, ask for a Go. " + NEEDS_GO_STEPS)
+                  + ". " + REFUSAL_STOPS_WORK)
 # A refused command opens its root cause case and sends no push (List 659).
-AUTO_MODE_RECORDED = ("no push: the root cause case of the refused command is open. "
-                      + "If the refused step stops work, ask for a Go. " + NEEDS_GO_STEPS)
+AUTO_MODE_RECORDED = "no push: the root cause case of the refused command is open. " + REFUSAL_STOPS_WORK
 PERMISSION_MODE = "auto"
 # Exec preserves this PID: Claude's cc-socks/<pid>.sock belongs to the recorded process.
 # Publish before Claude starts, so even an immediate reply can resolve its sender.
@@ -2392,6 +2394,9 @@ def log_kept_locked(item: QueuedMessage, event: str, detail: str) -> None:
     if not active_kept(item) or "kept_id" not in item:
         return
     outcome: Outcome = "sent" if event in ("delivered", "handoff") else "skipped" if event == "removed" else "kept"
+    if event == "handoff" and item["reason"] == RUN_RESULT:
+        outcome = "kept"
+        detail = "The director took the run result. The worker did not confirm delivery."
     try:
         entry: LogEntry = {"time": now().isoformat(), "machine": machine(), "from": item["from"], "to": item["to"],
                            "key": item["key"], "summary": item["summary"], "text": item["text"],
@@ -9338,7 +9343,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
                         acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE,
-                        announcement: bool = False, retry_worker: bool = False, handoff_key: str = "",
+                        announcement: bool = False, retry_worker: bool = False, retry_unknown: bool = False,
+                        handoff_key: str = "",
                         ) -> Result:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import pane_reader, herdr, worker_panes
@@ -9359,11 +9365,13 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
     if not reason:
         state = next((item for item in worker_panes.observe(holder.id, membership) if item.row.id == worker.id), None)
         if isinstance(state, worker_panes.OpenWorker):
+            status = state.status
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
             # The prompt still checks the worker's native identity when the status is unknown.
             open_with_unknown_status = announcement and state.status is herdr.AgentStatus.UNKNOWN
 
             def check_message_status() -> None:
+                nonlocal status
                 if not open_with_unknown_status:
                     status = prompt_client.readiness(state.pane)["agent_status"]
                     if status not in ordinary_states:
@@ -9411,6 +9419,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                             + "The message may already have arrived. Do not resend it.")
             else:
                 reason = f"worker is {state.status.value}"
+            if retry_unknown and status is herdr.AgentStatus.UNKNOWN:
+                return Result("retry", reason)
         elif state is None:
             reason = "worker observation is unavailable"
         elif isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
@@ -11445,6 +11455,8 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
     if sends:
         heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
                    f"Check with {row.name} before you act; do not do the work twice.")
+    elif entry["reason"] == RUN_RESULT:
+        heading = f"The retry deadline for {row.name} passed without a confirmed run result."
     else:
         heading = f"The session for {row.name} is not live."
     text = f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
@@ -13118,7 +13130,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                                       if options.kept_entry and "kept_receipt" in options.kept_entry
                                                       else key if key and options.once_per_key else ""),
                                          retry_worker=(options.kept_entry is not None
-                                                       and options.kept_entry["reason"] == WORKER_UNCONFIRMED))
+                                                       and options.kept_entry["reason"] == WORKER_UNCONFIRMED),
+                                         retry_unknown=(options.kept_entry is not None
+                                                        and options.kept_entry["reason"] == RUN_RESULT))
             if (isinstance(result, WorkerMessageUnconfirmed)
                     and _can_keep_transport(options, message, pause_delivery)):
                 if (no_notice := reply_without_notice(message, started, membership)) is not None:

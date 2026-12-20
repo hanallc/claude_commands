@@ -63,6 +63,24 @@ from scripts.review_links.review_links_test_support import (
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
+    def test_missing_proposal_card_opens_the_linked_list_item(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Old proposal", owner=keeper.id, source="nate", changes={})
+        _ = the_list.close(keeper.id, item.id, "Closed and stored", source="nate")
+        key = f"proposal/{self.root}/issues/old proposal.md"
+        _ = the_list.link(keeper.id, item.id, [key], source="morty")
+        destination = studio_page.PAGE_PATH + page_frame.list_item_fragment(keeper.id, item.number) + "&reveal=1"
+        card = review_page.card_url(key)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            for headers in (dict[str, str](), {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}):
+                reply = self.request(card, headers=headers)
+                self.assertEqual((reply.status, reply.headers.get("location")), (303, destination))
+            plain = self.request(card, headers={"Accept": "text/html"})
+            self.assertEqual(plain.status, 200)
+            self.assertIn(f'data-saved-link="{html.escape(destination)}"'.encode(), plain.body)
+            self.assertEqual(self.request(card, headers={"Sec-Fetch-Dest": "iframe"}).status, 404)
+            self.assertEqual(self.request(review_page.card_url(key + ".missing")).status, 404)
+
     def test_quota_clear_changes_the_nav_until_an_escalation_or_reset(self) -> None:
         from scripts.accounts import accounts
 

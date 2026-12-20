@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
+import select
 import sys
+import threading
 import time
 
 from scripts.statusline import render_cache
@@ -35,6 +36,11 @@ URI = "ui://local-statusline/footer"
 STATE = "com.openai/codex-statusline-state"
 # The render time limit in statusline.conf, the config file that statusline.sh reads.
 RENDER_TIMEOUT_KEY = "codex.render_timeout"
+# The reply waits and the retry delay of the background render, also in statusline.conf.
+REPLY_WAIT_KEY = "codex.reply_wait_ms"
+FIRST_WAIT_KEY = "codex.first_wait_ms"
+RETRY_DELAY_KEY = "codex.retry_delay"
+UNAVAILABLE: dict[str, object] = {"type": "text", "children": ["Status line unavailable"]}
 # The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
 SAVED_KEYS: dict[tuple[str, str], str] = {}
 # The last footer of each session and folder, with the inputs that made it. A read with the same inputs reuses it.
@@ -153,37 +159,106 @@ def styled_row(row: str) -> dict[str, object]:
     return {"type": "text", "props": {"preserveWhitespace": True}, "children": children}
 
 
-def render_timeout() -> int:
-    """Read the render time limit from the config folder of statusline.sh."""
+def config_number(key: str) -> int:
+    """Read one positive whole number from the config folder of statusline.sh."""
     folder = os.environ.get("CONF_DIR") or os.path.join(STATUSLINE, "../../config")
     with open(os.path.join(folder, "statusline.conf"), encoding="utf-8") as config:
         for line in config:
             name, separator, value = line.rstrip("\n").partition("=")
-            if separator and name == RENDER_TIMEOUT_KEY and value.isdecimal() and int(value) > 0:
+            if separator and name == key and value.isdecimal() and int(value) > 0:
                 return int(value)
-    raise ValueError(f"statusline.conf has no valid {RENDER_TIMEOUT_KEY}")
+    raise ValueError(f"statusline.conf has no valid {key}")
 
 
-def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", STATUSLINE],
-        input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
-        timeout=render_timeout(), check=False,
-    )
+def render_timeout() -> int:
+    return config_number(RENDER_TIMEOUT_KEY)
+
+
+class Waits:
+    """The reply waits in seconds: with a last good footer, before the first footer, and after a failed render."""
+
+    __slots__: tuple[str, ...] = ("reply", "first", "retry")
+
+    def __init__(self, reply: float, first: float, retry: float) -> None:
+        self.reply: float = reply
+        self.first: float = first
+        self.retry: float = retry
+
+
+def reply_waits() -> Waits:
+    return Waits(config_number(REPLY_WAIT_KEY) / 1000, config_number(FIRST_WAIT_KEY) / 1000,
+                 config_number(RETRY_DELAY_KEY))
+
+
+class RenderFailed(Exception):
+    """statusline.sh ended with an error status or ran past its time limit."""
+
+
+class Finished:
+    """The exit status and the output of one statusline.sh run."""
+
+    __slots__: tuple[str, ...] = ("returncode", "stdout")
+
+    def __init__(self, returncode: int, stdout: str) -> None:
+        self.returncode: int = returncode
+        self.stdout: str = stdout
+
+
+def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: int) -> Finished:
+    """Run statusline.sh in the folder, with the key pipe open in the shell.
+
+    List 2924: os.posix_spawnp and select replace the subprocess module, which costs about 1 MB in the provider.
+    """
+    deadline = time.monotonic() + render_timeout()
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    os.set_inheritable(key_write, True)
+    try:
+        pid = os.posix_spawnp("sh", [
+            "sh", "-c", 'cd "$2" || exit; statusline=$1; . "$statusline/statusline.sh"', "sh", STATUSLINE, folder,
+        ], env, file_actions=[
+            (os.POSIX_SPAWN_DUP2, stdin_read, 0), (os.POSIX_SPAWN_DUP2, stdout_write, 1),
+            (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+        ])
+    finally:
+        os.set_inheritable(key_write, False)
+        os.close(stdin_read)
+        os.close(stdout_write)
+    try:
+        # The payload is far smaller than a pipe buffer, so the write cannot wait for the shell.
+        with os.fdopen(stdin_write, "wb") as stdin:
+            _ = stdin.write(payload.encode())
+    except BrokenPipeError:
+        pass
+    output = bytearray()
+    with os.fdopen(stdout_read, "rb", buffering=0) as stdout:
+        while (remaining := deadline - time.monotonic()) > 0 and select.select([stdout], [], [], remaining)[0]:
+            chunk = stdout.read(65536)
+            if not chunk:
+                break
+            output += chunk
+        else:
+            os.kill(pid, 9)
+            _ = os.waitpid(pid, 0)
+            raise RenderFailed("statusline.sh ran past codex.render_timeout")
+    return Finished(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output.decode(errors="replace"))
+
+
+def footer_reader(payload: FooterPayload) -> tuple[str, str]:
+    """The displayed thread and folder identify the live reader of this MCP connection."""
+    folder = payload["cwd"]
+    return payload["session_id"], folder if os.path.isdir(folder) else os.getcwd()
 
 
 def render(state: dict[str, object]) -> dict[str, object]:
     """Reuse the saved rows when they hold; else statusline.sh reads and saves them, as for the Claude footer."""
     payload = footer_payload(state)
     account_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-    folder = payload["cwd"]
-    if not os.path.isdir(folder):
-        folder = os.getcwd()
+    reader = footer_reader(payload)
+    folder = reader[1]
     env = {name: value for name, value in os.environ.items()
            if name not in ("CONF_READ_LOG", "STATUSLINE_FIELDS", "STATUSLINE_KEY_FD")}
     env.update(STATUSLINE_CODEX_HOME=account_home, PWD=folder)
-    reader = (payload["session_id"], folder)
-    # The displayed thread and folder identify the live reader of this MCP connection.
     if reader not in SAVED_KEYS:
         SAVED_KEYS.clear()
         LAST_FOOTERS.clear()
@@ -209,13 +284,80 @@ def render(state: dict[str, object]) -> dict[str, object]:
     if key:
         SAVED_KEYS[reader] = key
     if result.returncode:
-        return {"type": "text", "children": ["Status line unavailable"]}
+        raise RenderFailed(result.returncode)
     tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [
         styled_row(row) for row in result.stdout.rstrip("\n").split("\n")
     ]}
     if inputs:
         LAST_FOOTERS[reader] = (inputs, tree)
     return tree
+
+
+class FooterRefresh:
+    """Render footers in one background thread, so that a read never waits longer than its reply wait.
+
+    L5670: a render can run up to codex.render_timeout. Codex stops its reads after its own time limit, so a slow
+    render must not hold the reply. A read gets the newest footer of its reader; a failed render keeps that footer.
+    """
+
+    def __init__(self) -> None:
+        self.changed: threading.Condition = threading.Condition()
+        self.pending: tuple[int, dict[str, object], Waits] | None = None
+        self.asked: int = 0
+        self.finished: int = 0
+        self.good: tuple[tuple[str, str], dict[str, object]] | None = None
+        self.retry_at: float = 0.0
+        self.worker: threading.Thread | None = None
+
+    def footer(self, reader: tuple[str, str]) -> dict[str, object] | None:
+        return self.good[1] if self.good is not None and self.good[0] == reader else None
+
+    def read(self, state: dict[str, object]) -> dict[str, object]:
+        waits = reply_waits()
+        reader = footer_reader(footer_payload(state))
+        with self.changed:
+            self.asked += 1
+            ticket = self.asked
+            self.pending = (ticket, state, waits)
+            if self.worker is None:
+                self.worker = threading.Thread(target=self.run, name="footer-render", daemon=True)
+                self.worker.start()
+            self.changed.notify_all()
+            # A render that waits for its retry time cannot finish within the wait.
+            if time.monotonic() >= self.retry_at:
+                wait = waits.reply if self.footer(reader) is not None else waits.first
+                _ = self.changed.wait_for(lambda: self.finished >= ticket, timeout=wait)
+            tree = self.footer(reader)
+        return tree if tree is not None else UNAVAILABLE
+
+    def next_state(self) -> tuple[int, dict[str, object], Waits]:
+        with self.changed:
+            while True:
+                _ = self.changed.wait_for(lambda: self.pending is not None)
+                delay = self.retry_at - time.monotonic()
+                if delay <= 0 and self.pending is not None:
+                    pending, self.pending = self.pending, None
+                    return pending
+                _ = self.changed.wait(max(delay, 0))
+
+    def run(self) -> None:
+        while True:
+            ticket, state, waits = self.next_state()
+            try:
+                tree: dict[str, object] | None = render(state)
+            except (OSError, ValueError, RenderFailed):
+                tree = None
+            with self.changed:
+                if tree is None:
+                    self.retry_at = time.monotonic() + waits.retry
+                else:
+                    self.good = (footer_reader(footer_payload(state)), tree)
+                    self.retry_at = 0.0
+                self.finished = ticket
+                self.changed.notify_all()
+
+
+FOOTERS = FooterRefresh()
 
 
 def respond(method: str, params: dict[str, object]) -> dict[str, object]:
@@ -238,9 +380,9 @@ def respond(method: str, params: dict[str, object]) -> dict[str, object]:
             return {"resourceTemplates": []}
         case "resources/read" if params.get("uri") == URI:
             try:
-                tree = render(fields(fields(params.get("_meta")).get(STATE)))
-            except (OSError, ValueError, subprocess.SubprocessError):
-                tree = {"type": "text", "children": ["Status line unavailable"]}
+                tree = FOOTERS.read(fields(fields(params.get("_meta")).get(STATE)))
+            except (OSError, ValueError):
+                tree = UNAVAILABLE
             return {"contents": [{"uri": URI, "mimeType": "application/json", "text": json.dumps(tree)}]}
         case "resources/read" | "tools/call":
             raise ValueError("Unknown resource or tool")

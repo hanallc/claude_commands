@@ -28,7 +28,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.production import record_store
+from scripts.production import record_store, the_list
 from scripts.production.staff import StaffSnapshot
 from scripts.review_links import record_table, settings_page, studio_page
 
@@ -421,10 +421,10 @@ def _install_hook() -> None:
 
 
 @contextmanager
-def recorded_reads() -> Generator[ReadStamps]:
+def recorded_reads() -> Generator[the_list.ListProjectionSources]:
     """Record the stamp of each file and folder that this thread reads in the block."""
     _install_hook()
-    stamps: ReadStamps = {}
+    stamps = the_list.ListProjectionSources()
     _reads.stamps = stamps
     try:
         yield stamps
@@ -622,6 +622,7 @@ class StudioPage:
     render_seconds: float
     screen: StudioScreen | NoStudioDelta = NoStudioDelta.ROWS_UNAVAILABLE
     history: tuple[PreviousStudioRender, ...] = ()
+    pending: tuple[the_list.PendingListRevision, ...] = ()
 
     @property
     def previous(self) -> PreviousStudioRender | NoPreviousStudioRender:
@@ -637,7 +638,8 @@ class StudioPage:
         return row is not None and not row[0].endswith(b' hidden>')
 
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
-        return self.inputs.same(inputs) and all(stamp(path) == saved for path, saved in self.stamps.items())
+        return (self.inputs.same(inputs) and not any(revision.rejected() for revision in self.pending)
+                and all(stamp(path) == saved for path, saved in self.stamps.items()))
 
     @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
@@ -936,7 +938,7 @@ class StudioPageCache:
             # A navigation has no measured viewport yet. Use the table's minimum window.
             screen = _screen(body, record_table.MIN_WINDOW_ROWS)
             page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag, inputs, stamps,
-                              started, time.monotonic() - started, screen)
+                              started, time.monotonic() - started, screen, pending=tuple(stamps.pending))
             if self.report is not None:
                 cpu_seconds = time.thread_time() - cpu
                 with self._lock:

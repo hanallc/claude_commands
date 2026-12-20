@@ -703,6 +703,10 @@ A run that the worker canceled before receipt sends no result.
 The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
 The sender restores the pane if the worker parked for this run.
 The sender does not wait for idle or a transcript receipt.
+If an open worker pane has unknown status, the queue keeps the result. This check uses no delivery copy.
+The release timer retries the worker until the existing deadline. An idle worker receives the result once.
+At the deadline, the director takes the result. The log records this handoff as `kept`.
+Ordinary messages still go directly to the holder when the worker status is unknown.
 If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
 For a stopped or closed worker, `send.py` routes the message to the holder.
 The run record saves only the outcome line from `send.py`.

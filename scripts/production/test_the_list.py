@@ -30,7 +30,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.review_links import console_paths
+from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -327,6 +327,35 @@ class TheListTests(unittest.TestCase):
         row, = scan.rows
         self.assertEqual(row.summary.title, "New title")
         decode.assert_called_once()
+
+        def render(_query: str) -> bytes:
+            scan = the_list.list_projections(source_stamps=studio_cache.source_stamps())
+            return ",".join(row.summary.title for row in scan.rows).encode()
+
+        inputs = studio_cache.StudioInputs(staff.snapshot(), user_zone(), "", settings_page.SystemTheme())
+        cache = studio_cache.StudioPageCache(render, lambda: inputs)
+        original = path.read_bytes()
+        path.unlink()
+        _ = path.write_bytes(original)
+        restored = cache.read("")
+        with self.subTest(change="same bytes restored before validation"):
+            self.assertEqual(restored.body, b"New title")
+            self.assertTrue(cache.current(restored))
+            self.assertIs(cache.read(""), restored)
+        with self.subTest(change="new title"):
+            _ = path.write_bytes(original.replace(b"New title", b"Next title"))
+            self.assertFalse(cache.current(restored))
+            pending = cache.read("")
+            _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"Next title")
+        with self.subTest(change="validator rejects the revision"):
+            _ = path.write_bytes(b"invalid")
+            pending = cache.read("")
+            with redirect_stderr(io.StringIO()):
+                _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"")
 
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()
@@ -3077,6 +3106,27 @@ the_list.fire_scheduled(timedelta(minutes=2))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual((saved.latest_status, saved.next_step), (status, step))
 
+    def test_the_save_of_another_caller_keeps_the_one_refusal(self) -> None:
+        """List 2474: the refusal of a caller stays after another caller saves the same field."""
+        item = self.add()
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                code, _, errors = self.command("update", "--id", item.id, "--next-step", "Check it.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            reader.return_value = review.QuestionAccepted("Check the page.")
+            self.assertEqual(self.command("update", "--source", "nate", "--id", item.id,
+                                          "--next-step", "Check the page."), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+            reader.return_value = refused
+            step = "Check the page again."
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                self.assertEqual(self.command("update", "--id", item.id, "--next-step", step), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+        self.assertEqual(list_records.load(MORTY.id, item.id).next_step, step)
+
     def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
         """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
         rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")
@@ -4667,6 +4717,44 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 item = the_list.add(MORTY.id, "Which layout should the page use?", owner=RUNNER.id,
                                     source=list_records.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
                 self.assertEqual(the_list.original_question_link(list_records.load(MORTY.id, item.id)), key)
+
+    def test_link_finds_old_proposals_by_number_and_key(self) -> None:
+        from scripts.production import proposal_issue
+
+        folder = self.root / "rust/hanadocs/issues"
+        folder.mkdir(parents=True)
+        for status in ("open", "closed"):
+            for option in ("--review", "--review-key"):
+                with self.subTest(status=status, option=option):
+                    code, output, error = self.command("add", "--title", "Old proposal", "--item-type", "Proposal",
+                                                       "--owner", MORTY.id, "--source", "morty")
+                    self.assertEqual((code, error), (0, ""))
+                    identity = output.strip()
+                    number = "P" + identity[1:]
+                    path = folder / f"old proposal {number}.md"
+                    _ = path.write_text(f'---\nproposal_id: "{number}"\nstatus: open\ntags: [issue]\n---\n')
+                    key = f"proposal/{path}"
+                    if status == "closed":
+                        reason = "nate, Dec 20: closed and stored"
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(proposal_issue.main(["close", str(path), "--reason", reason]), 0)
+                        self.assertEqual(record_store.read_header(path)["reason"], [reason])
+                        self.assertEqual(self.command("close", "--id", identity, "--words", reason,
+                                                      "--source", "morty"), (0, "", ""))
+                    before = list_records.load(MORTY.id, identity)
+                    value = number if option == "--review" else key
+                    self.assertEqual(self.command("link", identity, option, value, "--source", "morty"), (0, "", ""))
+                    linked = list_records.load(MORTY.id, identity)
+                    self.assertEqual(linked.reviews, (key,))
+                    self.assertIs(linked.state, before.state)
+                    self.assertEqual(linked.closing_words, before.closing_words)
+
+    def test_link_refuses_an_unknown_proposal_key(self) -> None:
+        item = self.add()
+        key = f"proposal/{self.root}/rust/hanadocs/issues/missing.md"
+        self.assertEqual(self.command("link", item.id, "--review-key", key, "--source", "morty"),
+                         (1, "", f"the_list: unknown review key: {key}\n"))
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
 
     def test_link_keeps_a_closed_item_read_and_in_place(self) -> None:
         review = investigation.write_record(OWNER.id, "Old review", "Read the result.",

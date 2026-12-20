@@ -48,6 +48,7 @@ from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.herdr import pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
 from scripts.message import review_hold, send, send_later
@@ -2944,6 +2945,178 @@ sys.exit(1)
                 self.assertFalse(path.with_suffix(detached_runs.PENDING_STOP_SUFFIX).exists())
                 self.assertIn(f"{path} is not a run record", errors.getvalue())
                 self.assertEqual(path.read_bytes(), original)
+
+    def reserve_temp(self, path: Path) -> Path:
+        with detached_runs.record_lock(path):
+            record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+            detached_runs.prepare_command_temp(path, record)
+        return path.with_suffix("") / "tmp"
+
+    def test_private_temp_recovery_requires_an_empty_group(self) -> None:
+        path = self.record(["fixture"])
+        self.update_record(path, pid=DEAD_PID, shell_waiter=True, command_group=DEAD_PID)
+        folder = self.reserve_temp(path)
+        (folder / "data").touch()
+        with (patch.object(detached_runs, "_supervisor_alive", return_value=False),
+              patch.object(detached_runs, "_group_is_live", return_value=True) as live):
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+            self.assertTrue((folder / "data").is_file())
+            live.return_value = False
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+            self.assertFalse(folder.parent.exists())
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+
+    def test_private_temp_prune_refuses_a_replacement(self) -> None:
+        path = self.finished_run("old", pid=DEAD_PID)
+        folder = self.reserve_temp(path)
+        original = folder.rename(self.root / "original")
+        folder.mkdir()
+        (folder / "data").touch()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertIn("identity changed", errors.getvalue())
+        self.assertTrue((folder / "data").exists())
+        self.assertTrue(path.exists())
+        _ = folder.rename(self.root / "replacement")
+        _ = original.rename(folder)
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertFalse(folder.parent.exists())
+
+    def test_private_temp_cleanup_stays_inside_reservation(self) -> None:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.skipTest("The cleanup test needs Bubblewrap (bwrap)")
+        external = self.root / "external"
+        outside = external / "outside"
+        outside.mkdir(parents=True)
+        _ = (outside / "keep").write_text("original")
+        linked = self.finished_run("linked", pid=DEAD_PID)
+        link = self.reserve_temp(linked)
+        link.rmdir()
+        link.symlink_to(outside, target_is_directory=True)
+        changed = self.finished_run("changed", pid=DEAD_PID)
+        reserved = self.reserve_temp(changed)
+        self.update_record(changed, temp_folder=str(outside))
+        child = self.finished_run("child", pid=DEAD_PID)
+        private = self.reserve_temp(child)
+        self.update_record(child, command=[
+            "/bin/sh", "-ec", 'touch "$TMPDIR/private"; export TMPDIR="$1"; echo child > "$TMPDIR/data"',
+            "child", str(outside),
+        ])
+        script = """
+import json, os, subprocess, sys
+from pathlib import Path
+from scripts.agents import detached_runs
+path = Path(sys.argv[1])
+environment = os.environ.copy()
+command = detached_runs.command_to_exec(json.loads(path.read_text()), path, environment, [])
+subprocess.run(command, env=environment, check=True)
+print(detached_runs.prune_finished(path.parent))
+"""
+        # Bind the parent so that the test can detect removal of the outside folder itself.
+        command = [bwrap, "--ro-bind", "/", "/", "--bind", str(external), str(external),
+                   "--bind", str(self.session), str(self.session)]
+        for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
+            if log := os.environ.get(name):
+                folder = str(Path(log).absolute().parent)
+                command.extend(["--bind", folder, folder])
+        result = subprocess.run([*command, "--", sys.executable, "-c", script, str(child)],
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "['child']")
+        self.assertIn(str(linked), result.stderr)
+        self.assertIn(str(changed), result.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(reserved.is_dir())
+        self.assertFalse(private.parent.exists())
+        self.assertEqual((outside / "keep").read_text(), "original")
+        self.assertEqual((outside / "data").read_text(), "child\n")
+
+    def test_private_temp_reservation_failure(self) -> None:
+        path = self.record(["fixture"])
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=OSError("fixture")),
+              self.assertRaisesRegex(OSError, "fixture")):
+            _ = self.reserve_temp(path)
+        parent = path.with_suffix("")
+        self.assertFalse(parent.exists())
+        parent.mkdir()
+        (parent / "data").touch()
+        with self.assertRaises(FileExistsError):
+            _ = self.reserve_temp(path)
+        self.assertTrue((parent / "data").is_file())
+
+    def test_private_temp_at_launch_and_normal_exit(self) -> None:
+        script = """
+import os, stat, tempfile
+from pathlib import Path
+root = Path(os.environ["UNIT_DETACHED_RECORD"]).with_suffix("") / "tmp"
+for key in ("TMPDIR", "TEMP", "TMP"):
+    print(os.environ.get(key))
+print(oct(stat.S_IMODE(root.stat().st_mode)) if root.is_dir() else "missing")
+if root.is_dir():
+    Path(tempfile.mkdtemp(dir=root), "data").touch()
+"""
+        for inherited in (False, True):
+            with self.subTest(inherited=inherited):
+                path = self.record([sys.executable, "-c", script], run_id=f"normal-{inherited}")
+                folder = path.with_suffix("") / "tmp"
+                with patch.dict(os.environ):
+                    for key in ("TMPDIR", "TEMP", "TMP"):
+                        if inherited:
+                            os.environ[key] = str(self.root)
+                        else:
+                            _ = os.environ.pop(key, None)
+                    record = self.supervise(path)
+                self.assertEqual(record.get("exit_code"), 0)
+                self.assertFalse(folder.exists())
+                self.assertEqual(Path(record["log"]).read_text().splitlines(), [str(folder)] * 3 + ["0o700"])
+
+    def test_private_temp_preserves_the_child_selected_folder(self) -> None:
+        selected = self.root / "selected"
+        script = """
+import os, sys
+from pathlib import Path
+private = Path(os.environ["TMPDIR"])
+selected = Path(sys.argv[1])
+selected.mkdir()
+os.environ["TMPDIR"] = str(selected)
+(selected / "data").touch()
+(private / "link").symlink_to(selected, target_is_directory=True)
+print(private)
+"""
+        path = self.record([sys.executable, "-c", script, str(selected)])
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 0)
+        self.assertTrue((selected / "data").is_file())
+        folder = path.with_suffix("") / "tmp"
+        self.assertFalse(folder.exists())
+        self.assertEqual(Path(record["log"]).read_text().strip(), str(folder))
+
+    def test_private_temp_of_a_nested_run(self) -> None:
+        inner = self.record(["printenv", "TMPDIR"], run_id="inner")
+        script = """
+import os, sys
+from pathlib import Path
+from scripts.agents.detached_wait_test_support import run_and_finish
+from scripts.message import review_hold
+review_hold.request_kept_delivery = lambda identity: None
+folder = Path(os.environ["TMPDIR"])
+marker = folder / "outer"
+marker.touch()
+print(folder)
+assert run_and_finish(Path(sys.argv[1])) == 0
+assert marker.is_file()
+"""
+        outer = self.record([sys.executable, "-c", script, str(inner)], run_id="outer")
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            record = self.supervise(outer)
+        self.assertEqual(record.get("exit_code"), 0, Path(record["log"]).read_text())
+        for path in (inner, outer):
+            with self.subTest(run=path.stem):
+                folder = path.with_suffix("") / "tmp"
+                self.assertFalse(folder.exists())
+                self.assertEqual(path.with_suffix(".log").read_text().strip(), str(folder))
 
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
         command = ["printenv", "BUILDLOG_OWNER_STAFF_ID"]
