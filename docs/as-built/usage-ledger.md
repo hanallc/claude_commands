@@ -119,7 +119,8 @@ The default machine is `natedev`. The collector uses these paths by default.
    Below version 9, the migration renames stored `account_role_changes` rows with role `seats` to `workers`.
    Below version 10, it adds missing `activity` and `wait_action` columns and clears all cursors.
    The collector then reads the local files from the start.
-   The migration sets `user_version` to 10.
+   Below version 11, the migration adds missing agents from `turns` to `attribution_inputs` with empty signatures.
+   It keeps version 10 cursors and sets `user_version` to 11.
 5. `collect_local` reads Claude transcripts, Codex rollouts, run history and the role log. It then calls `reattribute`.
 6. `outcomes.collect` reads baseline readings, live readings, account role changes and checkpoints on natedev.
 
@@ -132,9 +133,9 @@ The default machine is `natedev`. The collector uses these paths by default.
 
 **Agent identity.** In Python an agent is `ClaudeSession(machine, agent_id) | ClaudeSubagent(machine, parent_id, agent_id) | CodexThread(machine, agent_id)`; `parent_id` is `''` in SQL except for a subagent. The kind and machine come from which family's log, on which machine, holds the agent, never from the id's form. A subagent's parent comes from its transcript path, `<parent stem>/subagents/agent-<agent_id>.jsonl`.
 
-Two DISTINCT queries use the covering index `turns_agent_at` without reading the table.
+The collector reads agent identities from the primary key index on `attribution_inputs`.
 `known_sessions` selects Claude agent IDs with an empty `parent_id`.
-`reattribute` selects the family, parent ID and agent ID for one machine.
+`reattribute` selects the family, parent ID, agent ID and role signature for one machine.
 Codex rows identify threads. A nonempty parent ID identifies a Claude subagent. Other Claude rows identify sessions.
 
 **Request activity** (`scripts/usage/activity.py`). Each request is `Working() | Waiting(action) | PostingStatus()`, decided from atoms of the request's items: a final answer or any work atom makes it work; else any wait atom makes it wait, named by the first; else any status atom makes it a status post; else work. A Codex request's items are the `response_item` lines before its `token_count` record (`CodexContext.evidence`, also in the replayed prefix); a Claude request's are the lines of one message key, so a multi-line message takes the merged result and the merge `UPDATE` replaces `activity` and `wait_action`. A re-read Codex row that conflicts sets them with an `UPDATE` and does not count as added.
@@ -145,7 +146,7 @@ Codex rows identify threads. A nonempty parent ID identifies a Claude subagent. 
 
 **Token classes.** Claude: `input`, `cache_write_5m`, `cache_write_1h` (cache creation beyond the two `ephemeral_*` classes counts as 5-minute), `cache_read`, `output`. Codex: uncached input is `input`, cached input is `cache_read`, cache writes are 0. `before_first_edit` is 1 until the agent's first `Edit`, `Write` or `NotebookEdit` call (Claude) or the first record `is_edit` accepts (Codex), and the message holding that call is 0.
 
-### Store: `<state_dir()>/usage.db`, `PRAGMA user_version` 10
+### Store: `<state_dir()>/usage.db`, `PRAGMA user_version` 11
 
 Every stored time is UTC ISO-8601 text ending `+00:00`.
 
@@ -214,7 +215,15 @@ A match sets `mapping` to `mapped`. Otherwise, the collector stores `unmapped` w
 - The whole log, with its prefix merge, is used only for a Claude session whose 8-hex prefix matches exactly one known session and has a recorded `worker` history. Every other identity is looked up by exact id.
 - A `review` role with no lens is `lens_state = 'unrecorded'`.
 
-`reattribute` re-resolves every stored turn of the machine on every pass, so a late role-log line corrects earlier turns without adding rows. An `unreadable` role log leaves stored attribution as it was.
+The collector saves the first valid director record per agent and run file in `director_starts`.
+It uses a separate `director:` cursor to read complete lines from each local file.
+It combines the records in sorted file order and removes duplicate assignments.
+
+Each turn writer registers new agents and their role signatures in `attribution_inputs`.
+`known_sessions` combines Claude session paths with registered Claude sessions that have no parent.
+`reattribute` checks each registered agent and reads its turns only when the signature changes.
+An empty signature forces one check.
+An unreadable role log leaves stored attribution unchanged.
 
 ### Staff attribution and its effect on live data
 

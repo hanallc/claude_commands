@@ -42,21 +42,6 @@ def wait_action(value: RequestActivity) -> str | None:
     return value.action if isinstance(value, Waiting) else None
 
 
-def decode_activity(activity: object, action: object) -> RequestActivity:
-    """Read a stored or transmitted pair strictly; raise ValueError for any other pair."""
-    if activity == "wait":
-        if not isinstance(action, str) or not action:
-            raise ValueError("a waiting request needs its action")
-        return Waiting(action)
-    if action is not None:
-        raise ValueError("only a waiting request carries an action")
-    if activity == "work":
-        return Working()
-    if activity == "status":
-        return PostingStatus()
-    raise ValueError("unknown request activity")
-
-
 @dataclass(frozen=True)
 class WorkAtom:
     pass
