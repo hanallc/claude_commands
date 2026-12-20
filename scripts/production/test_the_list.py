@@ -30,7 +30,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.review_links import console_paths
+from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -327,6 +327,35 @@ class TheListTests(unittest.TestCase):
         row, = scan.rows
         self.assertEqual(row.summary.title, "New title")
         decode.assert_called_once()
+
+        def render(_query: str) -> bytes:
+            scan = the_list.list_projections(source_stamps=studio_cache.source_stamps())
+            return ",".join(row.summary.title for row in scan.rows).encode()
+
+        inputs = studio_cache.StudioInputs(staff.snapshot(), user_zone(), "", settings_page.SystemTheme())
+        cache = studio_cache.StudioPageCache(render, lambda: inputs)
+        original = path.read_bytes()
+        path.unlink()
+        _ = path.write_bytes(original)
+        restored = cache.read("")
+        with self.subTest(change="same bytes restored before validation"):
+            self.assertEqual(restored.body, b"New title")
+            self.assertTrue(cache.current(restored))
+            self.assertIs(cache.read(""), restored)
+        with self.subTest(change="new title"):
+            _ = path.write_bytes(original.replace(b"New title", b"Next title"))
+            self.assertFalse(cache.current(restored))
+            pending = cache.read("")
+            _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"Next title")
+        with self.subTest(change="validator rejects the revision"):
+            _ = path.write_bytes(b"invalid")
+            pending = cache.read("")
+            with redirect_stderr(io.StringIO()):
+                _ = the_list.refresh_list_projections()
+            self.assertFalse(cache.current(pending))
+            self.assertEqual(cache.read("").body, b"")
 
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()
