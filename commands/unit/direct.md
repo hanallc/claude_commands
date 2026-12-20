@@ -258,7 +258,11 @@ The closed list:
   Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
   Use `resumed --all` when all work continues.
-  File a For you question when a refusal stops work and you need Nate.
+  When a refusal stops work, send the block to your showrunner with `send.py --to <showrunner> --urgent`.
+  Name the refused action, the reason and the work that waits. Your showrunner unblocks you.
+  A refusal sends no user push: no `session.needs_go` and no `alert.blocked` (nate, 2026-12-20, List 5663).
+  Never retry a refused action or route around it (nate, 2026-10-05).
+  File a For you question only when your showrunner says that the action waits for Nate.
   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
   Use `--question` for the decision Nate must make. End it with a question mark.
   Use `--action` for what the unit tried and `--why` for why it tried it.
@@ -267,13 +271,10 @@ The closed list:
   that each pass the safety check (nate, 2026-12-03).
   Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   It opens the root cause case and sends no push: the user gets nothing while work continues.
-  If a refusal stops work and needs a Go, ask for it in the Studio.
-  If you have no showrunner, have the item's producer open the Go ask with
+  If you have no showrunner and a refusal stops work, file the For you question.
+  For a Go, have the item's producer open the ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
-  Then send `send.py --to user --text-id session.needs_go
-  --value "session=<session>" --value "item=N"`.
-  Use the number in place of `N`.
-  If the item has several Go boxes, add `--value "ask=<ask id>"`.
+  The ask waits in the Studio. Send no push for it.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one
   on its key is skipped: first `send.py retire --to user --from <sender> --key <key>`.

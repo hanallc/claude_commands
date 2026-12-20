@@ -2272,14 +2272,6 @@ def _exhausted_codex_accounts(state: State, readings: CodexAlertPassReadings,
     return due
 
 
-def _freshest_claude_weekly(local: usage_store.StoredUsage, mac: usage_store.StoredUsage,
-                           now: datetime, stale_after: timedelta) -> refusals.FreshReading | refusals.NoReading:
-    readings = (refusals.usage_reading_with_age("claude", usage, now, stale_after) for usage in (local, mac))
-    # Prefer a reading above zero when the observation times are equal.
-    return max((reading for reading in readings if isinstance(reading, refusals.FreshReading)),
-               default=refusals.NoReading(), key=lambda reading: (reading.weekly.at, reading.weekly.left != 0))
-
-
 class ClaudeStopReadingChanged(Enum):
     CHANGED = "the stop no longer has the weekly reading that authorized it"
 
@@ -2289,7 +2281,6 @@ class ExhaustedClaudeAccount:
     login: str
     label: str
     source: refusals.FreshReading
-    mac_usage: usage_store.StoredUsage
     stale_after: timedelta
 
     def current_reset(self, now: datetime) -> (
@@ -2298,7 +2289,7 @@ class ExhaustedClaudeAccount:
         credits = agent_accounts.claude_credits_setting(self.label)
         if not isinstance(credits, agent_accounts.CreditsOff):
             return refusals.NoClaudeWeeklyCreditBlock()
-        newest = _freshest_claude_weekly(usage_store.load().get(self.login, {}), self.mac_usage, now, self.stale_after)
+        newest = refusals.stored_reading_with_age("claude", self.login, now, self.stale_after)
         if not isinstance(newest, refusals.FreshReading) or newest.weekly != self.source.weekly:
             return ClaudeStopReadingChanged.CHANGED
         return refusals.claude_weekly_credit_block(credits, newest, now)
@@ -2339,27 +2330,18 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
     from scripts.accounts import accounts
 
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-    mac_available = accounts.is_mac_stop_authority()
-    mac_usage: dict[str, usage_store.StoredUsage] = {}
-    log: list[str] = []
-    if mac_available:
-        try:
-            mac_usage = accounts.read_mac_claude_weekly(off)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            mac_available = False
-            log.append("quota-alert: Mac Claude usage unavailable; Mac stops deferred until the next pass.")
     usage = usage_store.load()
     now = clock()
     exhausted: dict[str, ExhaustedClaudeAccount] = {}
     for login, (label, credits) in off.items():
-        peer = mac_usage.get(login, {})
-        reading = _freshest_claude_weekly(usage.get(login, {}), peer, now, stale_after)
+        reading = refusals.usage_reading_with_age("claude", usage.get(login, {}), now, stale_after)
         if (isinstance(reading, refusals.FreshReading)
                 and isinstance(refusals.claude_weekly_credit_block(credits, reading, now), refusals.KnownReset)):
-            exhausted[login] = ExhaustedClaudeAccount(login, label, reading, peer, stale_after)
+            exhausted[login] = ExhaustedClaudeAccount(login, label, reading, stale_after)
     if not exhausted:
-        return log
+        return []
 
+    log: list[str] = []
     identities = {agent_accounts.claude_home_for_directory(identity.home): identity for identity in
                   (selection.home_directory_account, *(account.identity for account in selection.named_accounts))
                   if isinstance(identity, agent_accounts.NumberedAccount)}
@@ -2390,7 +2372,7 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
                 if target.stop_is_due(clock()):
                     if deferred := _stop_claude_account(protection.protects, target, clock):
                         recoveries.append((target, protection, deferred))
-    if mac_available:
+    if accounts.is_mac_stop_authority():
         log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock))
     for target, protection, deferred in recoveries:
         if target.stop_is_due(clock()):
