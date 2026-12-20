@@ -4584,7 +4584,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_run_after_stop_and_phase_change_reaches_the_director(self) -> None:
         self.check_result_after_stop(change_phase=True)
 
-    def check_result_after_stop(self, *, change_phase: bool) -> None:
+    def test_run_after_failed_assignment_still_reaches_the_director(self) -> None:
+        self.check_result_after_stop(change_phase=False, fail_start=True)
+
+    def check_result_after_stop(self, *, change_phase: bool, fail_start: bool = False) -> None:
         row = self.fixture.worker("impl", family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
@@ -4606,6 +4609,15 @@ class PaneRunDeliveryTests(unittest.TestCase):
                   patch("scripts.direct.phase_reservation.restore")):
                 progress_history.main()
             self.assertEqual(json.loads(state_path.read_text())["pass"], {})
+
+        def start_pass() -> str:
+            return progress_history.begin_dispatch(
+                self.run_dir, slot=row.name, phase="41" if change_phase else "40", role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=["private-launcher"],
+                prompt=self.fixture.root / "assignment.txt", kind="impl", lens="")
+
+        if fail_start:
+            progress_history.fail_dispatch_start(self.run_dir, row.name, start_pass())
         self.inputs.clear()
         self.notices.clear()
         caller = detached_runs.PaneCaller(str(self.run_dir), row.name, row.id)
@@ -4626,10 +4638,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn(later.stem, text)
         self.assertIn("Result: PASS (exit 0)", text)
         self.assertFalse(send.read_queue(send.queue_path(owner)))
-        new_pass = progress_history.begin_dispatch(
-            self.run_dir, slot=row.name, phase="41" if change_phase else "40", role="impl",
-            worker_name=row.name, worker_id=row.id, launcher_command=["private-launcher"],
-            prompt=self.fixture.root / "assignment.txt", kind="impl", lens="")
+        new_pass = start_pass()
+        progress_history.confirm_assignment_submission(self.run_dir, new_pass, new_pass)
         progress_history.complete_dispatch(self.run_dir, row.name, new_pass)
         self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch())
 
