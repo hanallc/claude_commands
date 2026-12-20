@@ -1641,6 +1641,48 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("reserve-id",) * 3, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_publication_restart(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        for path in self.sources[:2]:
+            self.record(rule, path, base, "clean", ticket="1")
+        self.write(self.sources[0], "pub fn changed() {}\n")
+        candidate = self.commit("Change one source")
+        branch = "refs/heads/main"
+        publication = style_ledger.PendingPublication("1", branch, base, candidate, (self.sources[0],), str(self.root), "7")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("1")
+            plan = copy.open_ticket_reservation(ticket)
+            for requested, checked in ((replace(publication, branch="other"), plan), (publication, replace(plan, base=candidate))):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "ticket changed during verification"):
+                    copy.prepare_publication("1", requested, ticket, checked)
+            self._check_writer_rollback(copy, "INSERT ON ticket_publications",
+                                        lambda: copy.prepare_publication("1", publication, ticket, plan))
+            copy.prepare_publication("1", publication, ticket, plan)
+
+            with closing(style_ledger.Ledger(self.repo, copy.database)) as resumed:
+                self.assertEqual(resumed.pending_publication(branch), publication)
+                with self.assertRaisesRegex(style_ledger.LedgerError, "publication is pending"):
+                    resumed.prepare_publication("1", publication, ticket, plan)
+                replies.append([])
+                with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(resumed)):
+                    for command, success in ((("drop",), False), (("checkpoint", "--commit", candidate,
+                                               "--session-dir", str(self.root), "--phase", "7"), True)):
+                        result = self.cli("ticket", *command, "--id", "1", success=success)
+                        replies[-1].append((result.returncode, result.stdout, result.stderr))
+                    self.assertIn("publication is pending", replies[-1][0][2])
+                self._check_writer_rollback(resumed, "DELETE ON ticket_publications", lambda: resumed.finish_publication(publication))
+                resumed.finish_publication(replace(publication, commit=base))
+                self.assertEqual(resumed.pending_publication(branch), publication)
+                resumed.finish_publication(publication)
+                resumed.finish_publication(publication)
+                self.assertIsInstance(resumed.pending_publication(branch), style_ledger.NoPendingPublication)
+
+        self.compare_ticket_writers(seed, ("prepare-publication",) * 2 + ("checkpoint",) + ("finish-publication",) * 4, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_checkpoint_cli(self) -> None:
         seed, rule, base = self.removed_ticket()
         replies: list[list[tuple[int, str, str]]] = []

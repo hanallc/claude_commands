@@ -6528,7 +6528,7 @@ class Ledger:
         type BindingRow = tuple[int, str, str, str, str, Verdict, str, str, str, str]
         by_path: dict[str, list[BindingRow]] = {}
         if self._ticket_writer is not None:
-            selected = cast(list[tuple[str, *BindingRow]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
+            selected = cast(list[tuple[str, int, str, str, str, str, Verdict, str, str, str, str]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
             for selected_row in selected:
                 by_path.setdefault(selected_row[0], []).append(selected_row[1:])
         for path in ticket["files"]:
@@ -6790,6 +6790,9 @@ class Ledger:
                                   session_dir, phase)
 
     def _check_publication_mutation(self, ticket: str) -> None:
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "reservation-publication", ticket)
+            return
         if self._connection.execute("SELECT 1 FROM ticket_publications WHERE ticket=?", (ticket,)).fetchone():
             raise LedgerError(f"{ticket}: publication is pending")
 
@@ -6807,8 +6810,13 @@ class Ledger:
             ticket = self._ticket(id)
             self._check_publication_mutation(id)
             self.check_blocked_needs(ticket)
-            if (ticket != checked or ticket["state"] != "assigned" or ticket["branch"] != publication.branch
-                    or self.open_ticket_reservation(ticket) != checked_plan):
+            if self._ticket_writer is not None:
+                valid = ticket == checked and bool(_decision(self._ticket_writer, "reservation-prepare", id,
+                                                           publication.branch, self._reservation_json(checked_plan)))
+            else:
+                valid = (ticket == checked and ticket["state"] == "assigned" and ticket["branch"] == publication.branch
+                         and self.open_ticket_reservation(ticket) == checked_plan)
+            if not valid:
                 raise LedgerError(f"{id}: ticket changed during verification; repeat checkpoint")
             self._check_checkpoint_cells(id, publication.commit)
             actual = self.ticket_changed_paths({**ticket, "base": ticket["base"] or checked_plan.base}, publication.commit)
