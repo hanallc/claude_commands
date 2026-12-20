@@ -1641,6 +1641,31 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("reserve-id",) * 3, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_checkpoint_cli(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            def checkpoint(success: bool) -> None:
+                result = self.cli("ticket", "checkpoint", "--id", "1", "--commit", base, success=success)
+                replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                checkpoint(False)
+                self.assertIn("unjudged cells", replies[-1][0][2])
+                for path in self.sources[:2]:
+                    copy.record(rule, path, base, self.blob(rule), "clean", ticket="1", worker="judge",
+                                input_scope=style_ledger.DeclaredInputScope.RULE)
+                self._check_writer_rollback(copy, "UPDATE ON tickets", lambda: copy.ticket_checkpoint("1", base))
+                checkpoint(True)
+                checkpoint(True)
+                self.assertEqual(replies[-1][1], replies[-1][2])
+
+        self.compare_ticket_writers(seed, ("generation", "record") * 2 + ("checkpoint",) * 2, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_checkpoint(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")

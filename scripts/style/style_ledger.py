@@ -4813,13 +4813,18 @@ class Ledger:
         if ticket["kind"] == "proposal":
             return ()
         unjudged: list[UnjudgedTicketCell] = []
-        for rule, path in sorted(self._ticket_cells(ticket)):
-            rows = self._judgments(rule, path)
+        if self._ticket_writer is not None:
+            candidates = cast(list[tuple[str, str, int | None, int | None]], _decision(self._ticket_writer, "checkpoint", {"missing": id}))
+        else:
+            candidates = [(rule, path, None, None) for rule, path in sorted(self._ticket_cells(ticket))]
+        commit = ""
+        for rule, path, owned, removed in candidates:
+            rows = self._judgments(rule, path) if removed != 0 else ()
+            judged = bool(owned) if owned is not None else any(row.ticket == id for row in rows)
             if any(row.verdict == "removed" for row in rows) and exists(path):
-                commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+                if not commit:
+                    commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
                 judged = any(row.ticket == id and row.verdict != "removed" for row in self._rows_after_removals(rows, commit))
-            else:
-                judged = any(row.ticket == id for row in rows)
             if not judged:
                 unjudged.append(UnjudgedTicketCell(rule, path))
         return tuple(unjudged)
@@ -6011,6 +6016,8 @@ class Ledger:
     def _ticket_arrived(self, ticket: TicketRecord, target: TicketState, commit: str = "", branch: str = "",
                         reservation: tuple[str, str] = ("", "")) -> bool:
         """Check state, repeats and predecessor order from ledger rows, before any Git proof."""
+        if target == "checkpointed" and self._ticket_writer is not None:
+            return cast(bool, _decision(self._ticket_writer, "checkpoint", {"arrived": (ticket["id"], commit, reservation)}))
         state = ticket["state"]
         if state == target:
             if target == "assigned" and ticket["branch"] != branch:
@@ -6518,6 +6525,12 @@ class Ledger:
                            if isinstance(f.state, Unfiled | Filed) and base_rule(f.rule) in definitions)
         verdicts: list[CarriedVerdict] = []
         moves: list[CarriedTypesFinding] = []
+        type BindingRow = tuple[int, str, str, str, str, Verdict, str, str, str, str]
+        by_path: dict[str, list[BindingRow]] = {}
+        if self._ticket_writer is not None:
+            selected = cast(list[tuple[str, *BindingRow]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
+            for selected_row in selected:
+                by_path.setdefault(selected_row[0], []).append(selected_row[1:])
         for path in ticket["files"]:
             if path not in base.blobs or path not in tip.blobs or base.blobs[path] == tip.blobs[path]:
                 continue
@@ -6535,12 +6548,15 @@ class Ledger:
             proof = self._binding_proofs[key]
             if not proof.explained or not any(isinstance(check, AppliedInCode) for check in proof.checks.values()):
                 continue
-            rows = cast(list[tuple[int, str, str, str, str, Verdict, str, str, str, str]], self._connection.execute(
-                'SELECT j.id,j.rule,j.rule_blob,j.input_fingerprint,j."commit",j.verdict,j.input_scope,j.declared_scope,j.read_files,j.ticket FROM active_judgments j WHERE j.path=? AND j.id=(SELECT newest.id FROM active_judgments newest '
-                + 'WHERE newest.rule=j.rule AND newest.path=j.path ORDER BY newest.recorded_at DESC,newest.id DESC LIMIT 1) '
-                + 'ORDER BY j.id',
-                (path,),
-            ).fetchall())
+            if self._ticket_writer is not None:
+                rows = by_path.get(path, [])
+            else:
+                rows = cast(list[tuple[int, str, str, str, str, Verdict, str, str, str, str]], self._connection.execute(
+                    'SELECT j.id,j.rule,j.rule_blob,j.input_fingerprint,j."commit",j.verdict,j.input_scope,j.declared_scope,j.read_files,j.ticket FROM active_judgments j WHERE j.path=? AND j.id=(SELECT newest.id FROM active_judgments newest '
+                    + 'WHERE newest.rule=j.rule AND newest.path=j.path ORDER BY newest.recorded_at DESC,newest.id DESC LIMIT 1) '
+                    + 'ORDER BY j.id',
+                    (path,),
+                ).fetchall())
             blocked: set[str] = set()
             for judgment_id, rule, blob, fingerprint, commit, verdict, scope, declared, reads, holder in rows:
                 definition = definitions.get(base_rule(rule))
@@ -6592,13 +6608,17 @@ class Ledger:
         return BindingCarryForward(tuple(verdicts), tuple(moves))
 
     def latest_ticket_judgments(self, ticket_id: str) -> tuple[TicketJudgment, ...]:
-        rows = cast(list[tuple[int, str, str, str, Verdict, str, str]], self._connection.execute(
-            'SELECT j.id,j.rule,j.path,j."commit",j.verdict,j.declared_scope,j.read_files FROM active_judgments j WHERE j.ticket=? '
-            + 'AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.ticket=j.ticket '
-            + 'AND latest.rule=j.rule AND latest.path=j.path ORDER BY latest.recorded_at DESC,latest.id DESC LIMIT 1) '
-            + 'ORDER BY j.id',
-            (ticket_id,),
-        ).fetchall())
+        if self._ticket_writer is not None:
+            rows = cast(list[tuple[int, str, str, str, Verdict, str, str]],
+                        _decision(self._ticket_writer, "checkpoint", {"latest": ticket_id}))
+        else:
+            rows = cast(list[tuple[int, str, str, str, Verdict, str, str]], self._connection.execute(
+                'SELECT j.id,j.rule,j.path,j."commit",j.verdict,j.declared_scope,j.read_files FROM active_judgments j WHERE j.ticket=? '
+                + 'AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.ticket=j.ticket '
+                + 'AND latest.rule=j.rule AND latest.path=j.path ORDER BY latest.recorded_at DESC,latest.id DESC LIMIT 1) '
+                + 'ORDER BY j.id',
+                (ticket_id,),
+            ).fetchall())
         return tuple(TicketJudgment(judgment_id, rule, path, commit, verdict, DeclaredInputScope(declared), _read_files(reads))
                      for judgment_id, rule, path, commit, verdict, declared, reads in rows)
 
@@ -6633,6 +6653,7 @@ class Ledger:
         own_commits = set(_git(self.repo, "rev-list", "--first-parent", checkpoint,
                                "^" + ticket["base"]).splitlines())
         carried: list[CarriedVerdict] = []
+        changes: dict[tuple[str, tuple[str, ...]], set[str]] = {}
         for judgment in latest:
             # A removed cell keeps the commit that deleted its file; it has no inputs to carry.
             if judgment.verdict == "removed":
@@ -6648,9 +6669,11 @@ class Ledger:
                 if judgment.commit not in {row.commit for row in after if row.verdict != "removed"}:
                     continue
                 paths = (judgment.path, *judgment.reads.paths) if isinstance(judgment.reads, ReadFiles) else (judgment.path,)
-                changed_commits = set(_git(self.repo, "rev-list", "--full-history", checkpoint,
-                                          "^" + judgment.commit, "--", *paths).splitlines())
-                if not changed_commits <= own_commits:
+                key = judgment.commit, paths
+                if key not in changes:
+                    changes[key] = set(_git(self.repo, "rev-list", "--full-history", checkpoint,
+                                            "^" + judgment.commit, "--", *paths).splitlines())
+                if not changes[key] <= own_commits:
                     continue
                 scope = _comparison_scope(judgment.declared_scope, _cell_scope(definition, judgment.path, tip))
                 fingerprint = (_read_fingerprint(tip, judgment.path, judgment.reads) if isinstance(judgment.reads, ReadFiles)
@@ -6668,6 +6691,10 @@ class Ledger:
         A yield deletes rows and SQLite can give a deleted id to the next row, so the id alone does not name a removal.
         """
         cells = {(judgment.rule, judgment.path) for judgment in judgments}
+        if self._ticket_writer is not None:
+            removed = cast(list[tuple[int, str, str, str, str]],
+                           _decision(self._ticket_writer, "checkpoint", {"removals": sorted(cells)}))
+            return frozenset((key, owner, rule, path, commit) for key, owner, rule, path, commit in removed)
         rows = cast(list[tuple[int, str, str, str, str]], self._connection.execute(
             'SELECT id,ticket,rule,path,"commit" FROM active_judgments WHERE verdict=\'removed\'').fetchall())
         return frozenset(row for row in rows if (row[2], row[3]) in cells)
@@ -6767,7 +6794,7 @@ class Ledger:
             raise LedgerError(f"{ticket}: publication is pending")
 
     def _check_checkpoint_cells(self, ticket: str, commit: str) -> None:
-        missing = self.unjudged_ticket_cells(ticket, commit, lambda path: not isinstance(self._file_at(commit, path), MissingFile))
+        missing = self.unjudged_ticket_cells(ticket, commit, lambda path: not isinstance(_file_blob(self._tip(commit), path), MissingFile))
         if missing:
             raise LedgerError(f"{ticket}: unjudged cells: " + ", ".join(f"{cell.rule} {cell.path}" for cell in missing))
 
