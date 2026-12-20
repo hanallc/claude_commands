@@ -1719,6 +1719,53 @@ def extraction_caller(text: str, extractions: tuple[style_ledger.HeldFinding, ..
     return text
 
 
+@dataclass(frozen=True)
+class _GateReview:
+    messages: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _CheckFootprint:
+    base: str
+
+
+@dataclass(frozen=True)
+class _CheckRenames:
+    changed: frozenset[str]
+
+
+def _rust_gate_plan(origin: Literal["coverage", "proposal"], repo: Path,
+                    **inputs: object) -> _GateReview | _CheckFootprint | _CheckRenames:
+    reply = _ticket_work("gate_plan", origin=origin, repo=str(repo), **inputs)
+    try:
+        match reply.get("next"):
+            case "review":
+                messages = tuple(map(style_reader.json_text, style_reader.json_list(reply.get("messages"))))
+                if messages:
+                    return _GateReview(messages)
+            case "check_footprint" if origin == "coverage":
+                return _CheckFootprint(style_reader.json_text(reply.get("base")))
+            case "check_renames" if origin == "proposal":
+                return _CheckRenames(frozenset(map(style_reader.json_text, style_reader.json_list(reply.get("changed")))))
+        raise style_reader.ReaderError(f"invalid gate action for {origin}")
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work gate_plan: {error}") from error
+
+
+def _coverage_plan(repo: Path, ledger: style_ledger.Ledger, recorded: str, source_base: str,
+                   missing: tuple[style_ledger.UnjudgedTicketCell, ...]) -> _GateReview | _CheckFootprint:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        plan = _rust_gate_plan("coverage", repo, recorded_base=recorded, source_base=source_base,
+                               style_branch="" if missing or source_base else synced_style_branch(ledger),
+                               unjudged=[(cell.rule, cell.path) for cell in missing])
+        if isinstance(plan, _CheckRenames):
+            raise style_ledger.CheckCouldNotRun("unexpected rename check for coverage")
+        return plan
+    if missing:
+        return _GateReview(tuple(f"unjudged: {cell.rule} {cell.path}" for cell in missing))
+    return _CheckFootprint(source_base or coverage_footprint_base(repo, ledger, recorded))
+
+
 def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_base: str = "") -> int:
     """Read source from repo and approvals from the original ledger."""
     ticket = ledger.ticket_get(ticket_id)
@@ -1729,11 +1776,12 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     if isinstance(origin, style_ledger.SelectedByCoverage):
         # The worktree is what the checkpoint commits: a removed cell's path is looked for there, its removal in HEAD.
         missing = ledger.unjudged_ticket_cells(ticket_id, "HEAD", lambda path: os.path.lexists(repo / path))
-        if missing:
-            for cell in missing:
-                print(f"unjudged: {cell.rule} {cell.path}")
+        coverage = _coverage_plan(repo, ledger, origin.base, source_base, missing)
+        if isinstance(coverage, _GateReview):
+            for message in coverage.messages:
+                print(message)
             return 1
-        base = source_base or coverage_footprint_base(repo, ledger, origin.base)
+        base = coverage.base
         approval_arguments = [argument for site in approved_documentation_sites(ledger, ticket_id, base)
                               for argument in ("--approved-documentation-site", site.path, str(site.line), site.text)]
         result = subprocess.run([str(SCRIPTS / "lib/py"), str(SCRIPTS / "style/style_footprint.py"), "check",
@@ -1752,18 +1800,29 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     inline_pairs = tuple(check.pair for checks in binding_checks.values()
                          for check in checks.values() if isinstance(check, AppliedInlineModuleRename))
     pairs = approved_rename_pairs(findings, inline_pairs=inline_pairs)
+    mechanical = frozenset[str]()
     if outside:
-        outside -= mechanical_files(repo, frozenset(PurePosixPath(finding.rule.partition(":")[2]).stem
-                                                    for finding in findings), bindings)
+        mechanical = mechanical_files(repo, frozenset(PurePosixPath(finding.rule.partition(":")[2]).stem
+                                                      for finding in findings), bindings)
+        outside -= mechanical
+    references = set[str]()
     if outside:
         unique = unique_rename_mentions(repo, pairs, allowed) if pairs else frozenset[ApprovedRename]()
         modified = modified_reference_files(repo)
-        refused = [path for path in sorted(outside)
-                   if path not in modified or not (approved_reference_file(repo, path, pairs, unique)
-                                                   or approved_module_file(repo, path, moves, pairs))]
-        if refused:
-            raise style_ledger.LedgerError("files outside approved findings: " + ", ".join(
-                outside_refusal(path, moves) for path in refused))
+        references = {path for path in sorted(outside & modified)
+                      if approved_reference_file(repo, path, pairs, unique) or approved_module_file(repo, path, moves, pairs)}
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        plan = _rust_gate_plan("proposal", repo, allowed=sorted(allowed), widened=origin.widened,
+                               mechanical=sorted(mechanical), references=sorted(references),
+                               moves=[(move.old, move.new) for move in moves])
+        if isinstance(plan, _GateReview):
+            raise style_ledger.LedgerError("\n".join(plan.messages))
+        if not isinstance(plan, _CheckRenames) or plan.changed != edits:
+            raise style_ledger.CheckCouldNotRun("ticket paths changed during the proposal gate")
+        edits = plan.changed
+    elif refused := sorted(outside - references):
+        raise style_ledger.LedgerError("files outside approved findings: " + ", ".join(
+            outside_refusal(path, moves) for path in refused))
     extracted = extracted_sources(repo, approved, edits & (approved.allowed | frozenset(origin.widened)))
     moves = tuple(move for move in moves if move.old not in extracted)
     changed: list[FileRename] = []
