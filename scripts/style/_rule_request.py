@@ -31,8 +31,8 @@ def _stream() -> Iterator[subprocess.Popen[str]]:
 
 
 @contextmanager
-def repository_setup() -> Iterator[None]:
-    """Share one reader across the main checkout and the new worktree."""
+def session() -> Iterator[None]:
+    """Share one ticket reader across the operations of one command."""
     with _stream() as process:
         token = _setup.set(process)
         try:
@@ -40,6 +40,8 @@ def repository_setup() -> Iterator[None]:
         finally:
             _setup.reset(token)
 
+
+repository_setup = session
 
 _history_lock = threading.Lock()
 _history_lifetime = ExitStack()

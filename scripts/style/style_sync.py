@@ -35,7 +35,7 @@ from scripts.message import send_result, send_budget, session_send
 from scripts.production import showrunners
 from scripts.style import style_ledger
 from scripts.style import rules as rule_catalog
-from scripts.style import style_config
+from scripts.style import _rule_request, style_config, style_reader
 from scripts.style import style_plan
 from scripts.style.lint_dir import VERIFIER_FILE, LintCompleted, LintPreparationFailed, OwnerRecord, git, lint_prefix
 from scripts.style.unit_files import changed_files
@@ -177,8 +177,24 @@ def lint_temp_parent() -> Path:
     return build_folders.inherited_temporary_parent()
 
 
+def _tool_records(reply: dict[str, object]) -> tuple[ToolLintRecord, ...]:
+    records: list[ToolLintRecord] = []
+    for item in style_reader.json_list(reply["records"]):
+        row = style_reader.json_object(item)
+        counts = {path: style_reader.json_integer(count)
+                  for path, count in style_reader.json_object(row["diagnostics"]).items()}
+        records.append(ToolLintRecord(cast(style_ledger.LintTool, row["tool"]), row["passed"] is True,
+                                      MappingProxyType(counts)))
+    if tuple(record.tool for record in records) != TOOLS:
+        raise Refusal("incomplete workspace lint records")
+    return tuple(records)
+
+
 def lint_records(output: str, checkout: Path) -> tuple[ToolLintRecord, ...]:
     """Read verify's workspace tool boundaries, retaining diagnostic file counts."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        with _rule_request.session():
+            return _tool_records(_rule_request.read("lint_records", scope="output", output=output, checkout=str(checkout)))
     passed = dict.fromkeys(TOOLS, False)
     diagnostics: dict[style_ledger.LintTool, dict[str, int]] = {tool: {} for tool in TOOLS}
     active: style_ledger.LintTool | None = None
@@ -776,10 +792,26 @@ def lint(repo: Path, checkout: Path, tip: str) -> int:
     common_dir = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
     if common_dir != Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve():
         raise Refusal("--repo and --checkout must belong to the same repository")
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        with _rule_request.session():
+            return _workspace_lint(repo, checkout, tip, common_dir)
+    return _workspace_lint(repo, checkout, tip, common_dir)
+
+
+def _workspace_lint(repo: Path, checkout: Path, tip: str, common_dir: Path) -> int:
     sweep_stale_lint_dirs()
     with lint_session(common_dir, checkout.resolve(), tip, gate_owner(repo)) as session:
         result = verify_lint(session)
     print(result["output"], end="")
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        plan = _rule_request.read("lint_records", scope="workspace", repo=str(repo), tip=tip, **result)
+        records = _tool_records(plan)
+        with style_ledger.open_ledger(repo) as ledger:
+            for record in records:
+                ledger.lint_record(tip, record.tool, record.passed, dict(record.diagnostics))
+        if notice := style_reader.json_text(plan["notice"]):
+            print(notice)
+        return style_reader.json_integer(plan["status"])
     rewritten = result["rewritten"]
     records = lint_records(result["output"], Path(result["checkout"]))
     if records:
@@ -1012,7 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
             return send_handoff(cast(Path, args.repo), cast(str, args.production), cast(str, args.checkpoint))
         return lint(cast(Path, args.repo), cast(Path, args.checkout), cast(str, args.tip))
     except (copies.CopyError, Refusal, style_ledger.LedgerError, rule_catalog.RuleValidationError,
-            scratch.ScratchError, OSError, sqlite3.Error, ValueError, subprocess.TimeoutExpired) as error:
+            scratch.ScratchError, style_reader.ReaderError, OSError, sqlite3.Error, ValueError, subprocess.TimeoutExpired) as error:
         print("style_sync: " + " ".join(str(error).splitlines()), file=sys.stderr)
         return 2
 
