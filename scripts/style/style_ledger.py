@@ -7475,6 +7475,15 @@ class Ledger:
                     )
                 return held_site(identity)
 
+            if self._ticket_writer is not None:
+                while True:
+                    action, identity = cast(tuple[str, str], _decision(
+                        self._ticket_writer, "finding-hold", finding_ids, rule, path, line, text, rule_blob, change))
+                    if action != "replacement":
+                        return write_hold(identity, new=action == "new")
+                    finding_ids = (_finding_id((*site, *change, identity)),
+                                   _finding_id((*site, *change, identity, "replacement")))
+
             while True:
                 rows = cast(list[tuple[str, str, str, str, int]], self._connection.execute(
                     "SELECT h.finding_id,h.kind,h.before,h.after,EXISTS "
@@ -7657,6 +7666,9 @@ class Ledger:
         return self._judged_again_without(finding, definition, self._synced_tip())
 
     def _judging_ticket(self, ticket_id: str) -> JudgingTicket:
+        if self._ticket_writer is not None:
+            rows = cast(list[tuple[str, str]], _decision(self._ticket_writer, "finding-anchor", ticket_id))
+            return tuple((checkpoint, base) for checkpoint, base in rows)
         return tuple(cast(list[tuple[str, str]], self._connection.execute(
             "SELECT checkpoint,base FROM tickets WHERE id=?", (ticket_id,),
         ).fetchall()))

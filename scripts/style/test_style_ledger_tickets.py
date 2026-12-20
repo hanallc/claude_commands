@@ -1244,6 +1244,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("hold", "hold", "finding-need", "hold"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_hold_collision(self) -> None:
+        ledger, rule, _ = self.removed_ticket()
+        blob = self.blob(rule)
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def hold(after: str) -> style_ledger.HeldFinding:
+                return copy.hold(rule, self.sources[0], 1, "site", "rename", "old", after, blob, "1")
+
+            self._check_writer_rollback(copy, "INSERT ON held_findings", lambda: hold("one"))
+            first, second = hold("one"), hold("two")
+            self.assertNotEqual(first.finding_id, second.finding_id)
+            self.assertEqual(hold("two"), second)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "positive line"):
+                _ = copy.hold(rule, self.sources[0], 0, "site", "rename", "old", "new", blob, "1")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "whole before span"):
+                _ = hold("old\nmore")
+
+        self.compare_ticket_writers(ledger, ("hold",) * 4, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_retry(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")
