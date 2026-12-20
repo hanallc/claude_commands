@@ -1534,7 +1534,7 @@ The search has no limit of its own. Each run is a merge test at the top of the b
 A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`), one run at a time.
 When its first command is a verify command, the run then waits in the build queue for that first step.
 Only after the queue admits the step does the run take a numbered retained checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
-So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant and runs its step under it. A local grant keeps its reservation through the handoff: verify reads the shell grant and uses the sidecar of the held request. So no other run takes the memory in the gap, and the numbered checkouts are not more than the steps that run at one time.
+So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant and runs its step under it. A local grant stays held until the verify step adopts it: verify reads the shell grant, uses the sidecar of the held request and sends no new request. If no verify step adopts the grant, the run ends it at close. So no other run takes the memory in the gap, and the numbered checkouts are not more than the steps that run at one time.
 A run whose first command is not a verify command takes its numbered checkout at once.
 A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
 At a publication, only second runs of red rows can be live. The longest wait is one gate run.
