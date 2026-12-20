@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from typing import final, override
+from typing import cast, final, override
 from unittest import mock
 
 from scripts.style.ledger_test_support import LedgerTestCase
@@ -116,6 +116,18 @@ class RuleComparisons(unittest.TestCase):
         _ = path.write_text("---\ntier: C\nfamily: names\n---\n# New\n")
         current, = self.catalog(None)
         return current, pins
+
+    def test_history_reader_restarts_after_exit(self) -> None:
+        current, pins = self.history_fixture()
+        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST):
+            identity = rules.historical_judgment_identity(pins[0], current)
+            self.assertTrue(identity)
+            reader = cast(subprocess.Popen[str], getattr(_rule_request, "_history_reader"))
+            assert reader.stdin is not None
+            reader.stdin.close()
+            self.assertEqual(reader.wait(), 0)
+            self.assertEqual(rules.historical_judgment_identity(pins[1], current), identity)
+            self.assertIsNot(getattr(_rule_request, "_history_reader"), reader)
 
     def test_history_process_count(self) -> None:
         current, pins = self.history_fixture()

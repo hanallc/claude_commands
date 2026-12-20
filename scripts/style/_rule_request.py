@@ -17,7 +17,7 @@ _setup: ContextVar[subprocess.Popen[str] | None] = ContextVar("repository_setup"
 
 
 @contextmanager
-def _stream() -> Iterator[subprocess.Popen[str]]:
+def _stream(*, shared: bool = False) -> Iterator[subprocess.Popen[str]]:
     with subprocess.Popen([str(style_reader.reader_binary()), "ticket-work"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as process:
         assert process.stdin is not None
@@ -26,7 +26,7 @@ def _stream() -> Iterator[subprocess.Popen[str]]:
             yield process
         finally:
             process.stdin.close()
-    if process.returncode:
+    if process.returncode and not shared:
         raise OSError(f"ticket-work exited {process.returncode}")
 
 
@@ -62,8 +62,8 @@ def read(operation: str, **inputs: object) -> dict[str, object]:
     if process is None and operation == "rule_evaluation" and inputs.get("evaluation") == "pin":
         global _history_reader
         with _history_lock:
-            if _history_reader is None:
-                _history_reader = _history_lifetime.enter_context(_stream())
+            if _history_reader is None or _history_reader.poll() is not None:
+                _history_reader = _history_lifetime.enter_context(_stream(shared=True))
             output = _exchange(_history_reader, request)
     elif process is None:
         result = subprocess.run([str(style_reader.reader_binary()), "ticket-work"], input=request,
