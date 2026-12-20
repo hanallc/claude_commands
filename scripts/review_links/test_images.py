@@ -4440,6 +4440,8 @@ function refreshImages() {
                 while self.http("GET", path)[0] != 404 and time.monotonic() < deadline:
                     self.holds.expire()
             self.assertEqual(self.http("GET", path)[0], 404)
+            # The delivery runs after the replay reply. The page shows a draft as sent only after the delivery ends.
+            wait_for_delivery(identity)
         browser.loaded.clear()
         _ = browser.command("Page.reload", {}, browser.session)
         deadline = time.monotonic() + 15
