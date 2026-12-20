@@ -1529,7 +1529,7 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> None:
         print(f"detached_runs: {record['run_id']}: kept the pane pass: {result.blocker}", file=sys.stderr)
 
 
-_RUN_FILES = ("{}.log", "{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
+_RUN_FILES = ("{}.log", "{}.supervisor", "{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = (".{}.delivery.lock", ".{}.transport.lock", "{}.scope-stop.lock", "{}.finish-record.lock")
@@ -2161,7 +2161,7 @@ esac
 unset DETACHED_WAIT_LOCALE
 log=$3
 shift 3
-exec "$@" </dev/null >>"$log"
+exec "$@" </dev/null >>"$log" 2>&1
 """
 
 
@@ -2266,16 +2266,24 @@ def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None
     """Send orphan results outside admission. Prune old records in a separate process."""
     from threading import Thread
 
-    _complete_start_cleanup(runs, reaped, prune=False)
-    if log is None or not any(path.stem != log.stem for path in runs.glob("*.json")):
-        return
-    script = source / "scripts/agents/detached_runs.py"
-    command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
-               "--start-cleanup", "prune"]
     try:
-        environment = {key: value for key, value in _run_environment().items()
-                       if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
-        with log.open("ab") as stream:
+        descriptor = os.open(log, os.O_WRONLY | os.O_APPEND) if log is not None else None
+    except OSError:
+        descriptor = None
+    if descriptor is None or log is None:
+        _complete_start_cleanup(runs, reaped, prune=False)
+        return
+    try:
+        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+                _complete_start_cleanup(runs, reaped, prune=False)
+            if not any(path.stem != log.stem for path in runs.glob("*.json")):
+                return
+            script = source / "scripts/agents/detached_runs.py"
+            command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
+                       "--start-cleanup", "prune"]
+            environment = {key: value for key, value in _run_environment().items()
+                           if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
             cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                        start_new_session=True, env=environment)
         Thread(target=cleanup.wait, daemon=True).start()
@@ -2447,13 +2455,15 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
-            with log_path.open("ab") as log:
+            log_path.touch()
+            supervisor_log = record_path.with_suffix(".supervisor")
+            with supervisor_log.open("ab") as log:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
                         supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
                     except (OSError, PinnedSupervisorStartFailed) as error:
                         record_path.unlink(missing_ok=True)
-                        print(f"detached_runs: {error}; see {log_path}", file=sys.stderr)
+                        print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
                         return PINNED_SUPERVISOR_START_FAILED
                 else:
                     try:
@@ -2470,12 +2480,12 @@ def command_start(args: argparse.Namespace) -> int:
             except (OSError, SystemExit) as error:
                 if not isinstance(pin, verify_script_pin.VerifyScriptPin):
                     raise
-                print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {log_path}",
+                print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {supervisor_log}",
                       file=sys.stderr)
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
               + "its result arrives as your next message", flush=True)
-        cleanup_log = log_path
+        cleanup_log = supervisor_log
     finally:
         _launch_start_cleanup(runs, reaped, cleanup_log, finish_source)
     return 0
