@@ -242,6 +242,24 @@ mac.hosts=mac-fixture.local
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(result.stdout.strip(), tier)
 
+    def test_a_profile_edit_during_a_merge_is_live_at_once_and_the_merge_publishes_it(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {'roles': {'unit': 'claude:opus:high'}})
+        self.seed()
+        base = path.read_text()
+        desired = registry_text({'roles': {'designer': 'codex:gpt-test:medium'}}, base_text=base)
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "TMPDIR": str(self.root)}
+        with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
+            with main_push_lock.merge_lock(self.repo, "fixture-merge"):
+                saved = models_registry.save_registry(path, base, desired, "update role profile designer",
+                                                      edit_latest=lambda latest: desired, publish_conditionally=True)
+                self.assertEqual((saved.publication, saved.detail),
+                                 (models_registry.RegistryPublication.DEFERRED, "the running merge adds the rows to main"))
+                self.assertEqual(path.read_text(), desired)
+                self.assertEqual(self.git("show", "origin/main:config/models.conf").stdout, base)
+            self.assertTrue(models_registry.publish_pending(path))
+        self.assertEqual(self.git("show", "origin/main:config/models.conf").stdout, desired)
+
     def test_pilot_commit_keeps_pending_rows_and_checks_the_retirement_revision(self) -> None:
         name = f"i1716-{uuid4().hex}-9-pilot"
         parent_id, control_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
