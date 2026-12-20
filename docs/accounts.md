@@ -345,9 +345,8 @@ A second caller prints `already claimed by <id>` and exits with code 0.
 After the read, it checks whether an account needs renewal.
 When renewal is due, it starts a detached `agent_notes.py renew-logins` process.
 The usage job does not wait for the renewal probe.
-A separate renewal lock prevents concurrent probes.
-A second renewal caller prints `already claimed by <id>` and exits with code 0.
-A busy renewal lock permits usage reads.
+The renewal process waits for the shared probe lock.
+The usage job can still read usage.
 Renewal tries each expired local Claude account at most once per hour.
 A renewal error prints one diagnostic and preserves the usage messages and saved readings.
 Then it completes the Mac's own group members that are off the current group selection.
@@ -928,13 +927,17 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-The natedev refusal watcher and the Mac usage refresher check local Claude accounts after saving usage.
+The quota pass and the refusal watcher on natedev check local Claude accounts.
+The Mac usage refresher starts the same renewal process.
+One lock permits one probe at a time on each machine.
+Each caller reads saved usage and attempts after it takes the lock.
 They start a quiet probe for a missing or expired login token at most once an hour per account.
 The probe has a 120 s limit.
 A successful probe reads usage again.
-The refusal watcher probes before it locks the move log and checks due moves.
-Dry runs skip probes.
-Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
+On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
+The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
+Test roles and dry runs skip probes.
+All three callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
 Status asks you to start a session when the login token is missing or expired and no probe result is available.

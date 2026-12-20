@@ -9,7 +9,7 @@ saved. Other frontmatter and note bodies are preserved. The script sends the not
 Use `refresh` after the user reports a usage reset.
 `usage-only` reads and saves usage, then starts `renew-logins` when renewal is due.
 Off natedev, it then completes the local group members that are off the current group selection.
-`renew-logins` renews expired local Claude logins under its own schedule lock.
+`renew-logins` renews expired local Claude logins under the shared probe lock.
 Neither command sends quota alerts or runs refusal moves.
 `blocked` records a launch that Codex refused for quota: it reads the notes
 as the timer left them and hands them to quota_alert.blocked().
@@ -677,16 +677,12 @@ def complete_local_groups(*, poll_seconds: float = 0, report_seconds: float) -> 
 
 
 def renew_logins() -> None:
-    """Renew expired logins while holding only the renewal schedule lock."""
+    """Renew expired logins under the shared probe lock."""
     from scripts.accounts import refusal_watch
 
     try:
-        with locked_history(schedule_directory("login-renewal")) as renewal_history:
-            if isinstance(renewal_history, ScheduleBusy):
-                print(f"already claimed by {renewal_history.owner_id}")
-                return
-            for line in refusal_watch.renew_expired_logins(datetime.now(timezone.utc), False):
-                print(line)
+        for line in refusal_watch.renew_expired_logins(datetime.now(timezone.utc), False):
+            print(line)
     except Exception as error:
         reason = str(error).splitlines()[0] if str(error) else type(error).__name__
         print(f"login renewal: {reason}", file=sys.stderr)

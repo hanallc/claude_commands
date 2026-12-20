@@ -3435,7 +3435,6 @@ def token_alerts(now: datetime) -> list[str]:
 
 def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: ClaudeAccountsInUse,
                               codex_readings: CodexAlertPassReadings, clock: Callable[[], datetime]) -> list[str]:
-    stamp = now.isoformat(timespec="seconds")
     config = load_config()
     threshold = config["threshold_percent"]
     pushes: list[UserPush] = []
@@ -3444,6 +3443,12 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
     codex_readings = workers_pass.readings
     log = _codex_zero_alert(config, codex_readings, clock)
     log += enforce_claude_credit_use(notes, selection, clock=clock)
+    if _claude_quota_sender() and not quota_test_role():
+        renew_logins = cast(Callable[[], None], import_module("scripts.whoami.agent_notes").renew_logins)
+        renew_logins()
+        # The probe can save a reading after the pass starts.
+        now = max(now, clock())
+    stamp = now.isoformat(timespec="seconds")
     with state_file() as state:
         episodes = state["episodes"]
         _ = close_recovered(state, notes, threshold, selection, now, codex_readings)
