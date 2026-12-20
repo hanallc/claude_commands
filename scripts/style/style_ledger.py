@@ -11193,6 +11193,7 @@ class Ledger:
 
     def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
                           approved: Callable[[Path], bool], *, outside: bool = False,
+                          recheck: tuple[Path, ...] = (),
                           changes: dict[str, object] | None = None) -> tuple[dict[str, object], ...]:
         ids = tuple(finding.finding_id for finding in findings)
         pins: dict[str, set[str]] = defaultdict(set)
@@ -11214,7 +11215,7 @@ class Ledger:
 
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
-                                                outside=self._ticket_read if outside else None,
+                                                recheck=recheck, outside=self._ticket_read if outside else None,
                                                 follow=follow if not outside and self._ticket_writer is not None else None)
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
@@ -11228,12 +11229,15 @@ class Ledger:
 
     def _proposal_declarations(self, ids: tuple[str, ...], at: str,
                                approved: Callable[[Path], bool], *,
+                               renamed: tuple[HeldFinding, ...] = (),
                                changes: dict[str, object] | None = None) -> tuple[DeclarationReading, Mapping[str, str]]:
         if not ids:
             return DeclarationReading(at, ()), {}
         revision = self.selection_revision()
         findings = self._requested_findings(ids)
-        rows = self._rust_follow_rows(findings, at, revision, approved, changes=changes)
+        # Check the same proposals again under the lock. Rust can request any additional decisions.
+        recheck = tuple(item.state.proposal for item in renamed if isinstance(item.state, Filed)) if changes is not None else ()
+        rows = self._rust_follow_rows(findings, at, revision, approved, changes=changes, recheck=recheck)
         try:
             outcomes = tuple(_rust_declaration_outcome(finding, row) for finding, row in zip(findings, rows, strict=True))
             if self._follow_outcomes_only:
@@ -11303,7 +11307,9 @@ class Ledger:
                 anchors: Mapping[str, str]
                 changes: dict[str, object] = {}
                 if tip is None or ticket_read:
-                    current, anchors = self._proposal_declarations(changed_ids, at, approved, changes=changes)
+                    current, anchors = self._proposal_declarations(
+                        changed_ids, at, approved, changes=changes,
+                        renamed=tuple(item.finding for item in renames) if ticket_read else ())
                 else:
                     current = self._declaration_reading(changed_ids, tip, approved)
                     anchors = {}
