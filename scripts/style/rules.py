@@ -25,11 +25,12 @@ from scripts.lib import git_files
 from scripts.lib.git_blob import git_blob_id
 from scripts.style.git_process import GitBlob, read_batch_blob
 
-from scripts.style import style_rules
+from scripts.style import _rule_request, style_config, style_rules
+from scripts.style.style_reader import json_list, json_object, json_text
+from scripts.style._rule_family import Family as Family
 from scripts.style.candidate_generators import CandidatesSpec
 
 Tier = Literal["A", "B", "C", "D", "E"]
-Family = Literal["names", "values", "types", "modules"]
 InputScope = Literal["file", "crate", "manifest"]
 RuleOrigin = Literal["global", "local"]
 
@@ -531,6 +532,31 @@ def global_rule_paths() -> tuple[Path, ...]:
     return tuple(path.resolve() for path in sorted(global_dir.glob("*.md")) if path.is_file())
 
 
+def _catalog_rule(row: dict[str, object]) -> Rule:
+    path = Path(json_text(row["path"]))
+    member = row["member"]
+    reach = RepoReach() if member is None else MemberReach(json_text(member), Path(json_text(row["directory"])))
+    family = cast(Family | None, row["family"])
+    approval = AlwaysApproved(family) if row["approval"] and family else UserApproves()
+    candidates = None
+    if row["candidates"] is not None:
+        fields = style_rules.RuleFrontmatter(cast(style_rules.MetadataFields, json_object(row["candidates"])))
+        candidates = CandidatesSpec(
+            kind=json_text(fields.fields["kind"]), origin=str(path),
+            surface=cast(Literal["whole", "partial", "unclassified"], row["surface"]),
+            uncovered=json_text(fields.fields.get("uncovered", "")), pattern=json_text(fields.fields.get("pattern", "")),
+            exclude_pattern=json_text(fields.fields.get("exclude_pattern", "")),
+            field_type_pattern=json_text(fields.fields.get("field_type_pattern", "")),
+            globs=tuple(fields["globs"]), paths=tuple(fields["paths"]),
+            paths_exempt=tuple(fields["paths_exempt"]), structs=tuple(fields["structs"]),
+        )
+    return Rule(json_text(row["rule_id"]), reach, json_text(row["name"]), path,
+                cast(Tier | Literal["unclassified"], row["tier"]), family, cast(InputScope, row["input_scope"]),
+                row["mode_propose"] is True, candidates, cast(str | None, row["pre_filter"]) or None,
+                json_text(row["blob"]), json_text(row["body_identity"]), json_text(row["judgment_identity"]),
+                cast(RuleOrigin, row["origin"]), approval)
+
+
 def load_rules(repo_root: Path | None) -> tuple[Rule, ...]:
     """Read every global rule, then root and member rules in a repository.
 
@@ -540,6 +566,12 @@ def load_rules(repo_root: Path | None) -> tuple[Rule, ...]:
     this registry includes tool-enforced and Bevy rules for every repository.
     """
     global_root = style_rules.NATE_STYLE_DIR.resolve()
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _rule_request.read("rule_catalog", global_root=str(global_root),
+                                   repository=str(repo_root.expanduser().resolve()) if repo_root else None)
+        if "invalid" in reply:
+            raise RuleValidationError(Path(json_text(reply["path"])), json_text(reply["invalid"]))
+        return tuple(_catalog_rule(json_object(row)) for row in json_list(reply["rules"]))
     rules = [_load_rule(path, "global", global_root, RepoReach()) for path in global_rule_paths()]
     if repo_root is not None:
         repo_root = repo_root.expanduser().resolve()
