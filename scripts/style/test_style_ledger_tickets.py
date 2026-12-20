@@ -1078,6 +1078,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("move-issue", "duplicate"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_live_build_refusals(self) -> None:
+        rule, source, ids = self.decision_findings()
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        target = self.root / "new.md"
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", list(self.sources[:2]),
+                            [rule], proposal=str(source), finding_ids=ids)
+            before = self.ledger_contents(copy)
+            self.assertEqual(copy.open_build_finding_ids(), set(ids))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "live build ticket 1"):
+                copy.move_issue_findings(source, {ids[0]: target})
+            with self.assertRaisesRegex(style_ledger.LedgerError, "build ticket 1 still holds"):
+                copy.withdraw_duplicates((style_ledger.BareDuplicate(ids[0], ids[1], target),))
+            self.assertEqual(self.ledger_contents(copy), before)
+
+        self.compare_ticket_writers(ledger, ("add",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_proposal_filters_and_move_refusals(self) -> None:
         _, source, ids = self.decision_findings()
         ledger = self.ledger()
@@ -1390,6 +1410,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             first, second = hold("one"), hold("two")
             self.assertNotEqual(first.finding_id, second.finding_id)
             self.assertEqual(hold("two"), second)
+            with mock.patch.object(style_ledger, "_finding_id", side_effect=[first.finding_id, second.finding_id]):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "other changes hold both finding ids"):
+                    _ = hold("three")
             with self.assertRaisesRegex(style_ledger.LedgerError, "positive line"):
                 _ = copy.hold(rule, self.sources[0], 0, "site", "rename", "old", "new", blob, "1")
             with self.assertRaisesRegex(style_ledger.LedgerError, "whole before span"):
