@@ -128,6 +128,21 @@ class RuleComparisons(unittest.TestCase):
         with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST):
             self.assertFalse(rules.judged_text_unchanged(pins[0], current, compared_blob=pins[1]))
 
+    def test_distinct_historical_pins_share_validation_across_reads(self) -> None:
+        current, pins = self.history_fixture()
+        for index in range(32):
+            content = f"---\ntier: C\nfamily: names\ntags: [tag{index}]\n---\n# Old\n"
+            pins.append(subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
+                                       text=True, input=content, capture_output=True, check=True).stdout.strip())
+        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
+            expected = [rules.historical_judgment_identity(pin, current) for pin in pins]
+        self.assertTrue(all(expected))
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
+            for _ in range(2):
+                self.assertEqual([rules.historical_judgment_identity(pin, current) for pin in pins], expected)
+            self.assertEqual(starts.call_count, len(set(pins)))
+
     def test_history(self) -> None:
         current, pins = self.history_fixture()
         results: list[tuple[list[str], list[bool]]] = []
@@ -141,7 +156,7 @@ class RuleComparisons(unittest.TestCase):
 
     def test_malformed_quotes(self) -> None:
         path = self.root / "quoted.md"
-        for value in ("'unclosed", '"unclosed', "'closed' tail", r'"é\q"', r'"bad\u12z4"', '"raw\ttab"',
+        for value in (r'"🦀\u00"', r'"λ\uXY12"', r'"中\x"', "'unclosed", '"unclosed', "'closed' tail", r'"é\q"', r'"bad\u12z4"', '"raw\ttab"',
                       "['one', 'two]", '["bad" tail]', '"trailing\\"'):
             with self.subTest(value=value):
                 _ = path.write_text(f"---\npre_filter: {value}\n---\n")
