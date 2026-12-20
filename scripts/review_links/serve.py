@@ -1981,7 +1981,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             try:
                 with server.staff_read_scope():
-                    content = for_you_page.render(clear_token=server.new_item_token, delivery_status=server.delivery_status)
+                    content = for_you_page.render(clear_token=server.new_item_token, delivery_status=server.delivery_status,
+                                                  go_rows=list_page.go_rows(root))
             except (OSError, ValueError) as error:
                 print(f"review-links For you: {error}", file=sys.stderr)
                 self.html_response(503, for_you_page.unavailable())
@@ -1994,6 +1995,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 try:
                     with server.staff_read_scope():
                         extra["go_count"] = the_list.go_request_count()
+                        extra["needs_me_count"] = the_list.needs_me_count()
                 except (OSError, ValueError) as error:
                     print(f"review-links Go count: {error}", file=sys.stderr)
             if route.query in ("view=console", "view=badges"):

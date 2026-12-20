@@ -24,7 +24,8 @@ if TYPE_CHECKING:
 ActionStatus = Literal["open", "done", "withdrawn"]
 ActionCompletion = Literal["manual", "automatic"]
 REVIEW_PATH = "/console/review.html"
-FOR_YOU_QUERY = "?page=for-you"
+# The For you actions show in the Needs me list of the Studio (List 3193).
+FOR_YOU_QUERY = "?" + urlencode({"page": "studio", "at.studio": "/console/studio.html#show=needs-me"})
 PRICE_READ_REQUESTER = "aws-price-read"
 SERVICE_REQUESTER_KEYS = frozenset({PRICE_READ_REQUESTER})
 _NO_REQUESTER_ALIASES: frozenset[str] = frozenset()

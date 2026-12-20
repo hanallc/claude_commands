@@ -1,5 +1,6 @@
 """Shared fixtures for the review page and HTTP server."""
 from __future__ import annotations
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, delivery_state, investigation,
@@ -2067,7 +2068,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD, "Content-Type": "application/x-www-form-urlencoded"})
 
     def open_for_you_browser(self, *, from_navigation: bool = False) -> Callable[[str], None]:
-        """Open the For you frame and return a browser assertion runner."""
+        """Open the Needs me rows of the Studio and return a browser assertion runner."""
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         _ = self.enterContext(patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""}))
         browser = shared_chrome(self)
@@ -2076,26 +2077,31 @@ class ReviewLinksServerFixture(unittest.TestCase):
             reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, browser.session)
             self.assertNotIn("exceptionDetails", reply, reply)
 
-        browser.navigate(f"http://127.0.0.1:{self.port}/console/?page={'settings' if from_navigation else 'for-you'}")
+        place = "?page=settings" if from_navigation else FOR_YOU_QUERY
+        browser.navigate(f"http://127.0.0.1:{self.port}/console/{place}")
         evaluate(r"""
 (async()=>{
-window.entry=document.querySelector('[data-page=for-you]');
+window.entry=document.querySelector('[data-page=studio]');
+window.badge=entry.querySelector('[data-studio-count]');
+window.badgeCount=()=>badge.hidden ? '0' : badge.textContent;
 window.check=(ok,message)=>{if(!ok) throw new Error(message);};
-window.until=async predicate=>{
- const end=performance.now()+5000;
+window.until=async(predicate,ms=5000)=>{
+ const end=performance.now()+ms;
  while(!predicate()){
   check(performance.now()<end,'The frame did not update.');
   await new Promise(resolve=>requestAnimationFrame(resolve));
  }
 };
-if(!document.querySelector('[data-console-page=for-you]')){
- await until(()=>!entry.hidden);
- window.previousBadgeLabel=entry.getAttribute('aria-label');
- entry.click();
+if(!document.querySelector('[data-console-page=studio]:not([hidden])')){
+ await until(()=>!badge.hidden);
+ window.previousBadgeStale=entry.hasAttribute('data-stale');
+ // The Needs me link opens the Studio at its Needs me rows.
+ document.querySelector('[data-mobile-page=studio]').click();
 }
-window.actionFrame=document.querySelector('[data-console-page=for-you]');
+window.actionFrame=document.querySelector('[data-console-page=studio]');
 window.page=()=>actionFrame.contentDocument;
-await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readyState==='complete');
+window.stops=()=>page().querySelector('[data-stops-now]');
+await until(()=>page()?.readyState==='complete' && page().querySelector('[data-stops-now]'),15000);
 })();
 """)
         return evaluate

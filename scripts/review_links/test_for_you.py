@@ -127,14 +127,14 @@ class ForYouTests(unittest.TestCase):
         waiting = for_you.read(self.config, members=members, include_running_revision=False)
         self.assertEqual(waiting.open_count, for_you.KnownOpenCount(1))
         self.assertEqual(waiting.unavailable, ())
-        markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
-        self.assertIn('data-count="1" data-count-confirmed', markup)
+        markup = for_you_page._render(waiting, 0, 0).decode()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn('data-count="1" data-refusal-read-complete', markup)
         self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
-        self.assertIn('<time datetime="2026-12-05T17:00:00+00:00">Dec 05, 2026, 09:00 PST</time>', markup)
+        self.assertIn('data-stop-at="1796490000.0"', markup)
         self.assertIn('data-for-you-close>Close item</button>', markup)
         self.assertNotIn('data-review-item-link=""', markup)
-        self.assertIn('data-for-you-partial role="status" hidden', markup)
-        self.assertIn('data-for-you-sources role="status" hidden', markup)
+        self.assertIn('data-for-you-partial hidden', markup)
+        self.assertIn('data-for-you-sources hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):
             question = self.file_refusal(unit, now)
         self.assertEqual(question, old)
@@ -294,9 +294,9 @@ class ForYouTests(unittest.TestCase):
                     route.destination.keeper, route.destination.number, only_item=True))
                 self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
                     1, (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
-                markup = for_you_page._render(snapshot, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
-                self.assertIn('data-count="1" data-count-partial', markup)
-                self.assertNotIn(' data-count-confirmed', markup)
+                markup = for_you_page._render(snapshot, 0, 0).decode()  # pyright: ignore[reportPrivateUsage]
+                self.assertIn('data-count="1"', markup)
+                self.assertNotIn(' data-refusal-read-complete', markup)
 
     def write_comparison(self, machines: str = "", due: str = "9999999999", *,
                          running_paths: dict[str, str] | None = None,
@@ -478,7 +478,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
         self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
-    def test_card_shows_the_original_request_time_in_the_users_zone(self) -> None:
+    def test_row_waits_from_the_original_request_time(self) -> None:
         key = self.add_action()
         saved = replace(self.store.get(key), created_at="2026-11-19T01:00:00+00:00",
                         updated_at="2026-11-20T01:00:00+00:00")
@@ -488,8 +488,8 @@ class ForYouTests(unittest.TestCase):
 
         markup = for_you_page.card(row)
 
-        self.assertIn("<dt>Requested</dt>", markup)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
+        self.assertIn('data-stop-at="1795050000.0"', markup)
+        self.assertIn('<span class="stop-waits">waits ', markup)
 
     def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
         key = self.add_action("github-access")
@@ -506,8 +506,8 @@ class ForYouTests(unittest.TestCase):
                 self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(2))
                 rows = {row.key: row for row in snapshot.open_rows}
                 self.assertEqual(set(rows), {key, other})
-                self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(rows[key]))
-                self.assertIn('<dt>Requested</dt><dd><time datetime="', for_you_page.card(rows[other]))
+                self.assertNotIn("data-stop-at=", for_you_page.card(rows[key]))
+                self.assertIn("data-stop-at=", for_you_page.card(rows[other]))
                 status = for_you.read_for_status_line(self.config)
                 self.assertEqual(status.open_count, for_you.UnavailableOpenCount())
                 self.assertIs(status.status_line_actions().other_count, for_you.OtherActionCountUnavailable.UNAVAILABLE)
@@ -595,7 +595,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(snapshot.rows[0].requests, ())
         self.assertEqual(snapshot.rows[0].reason, "Update the editor · Update the shell")
         self.assertEqual(snapshot.rows[0].created_at, "")
-        self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(snapshot.rows[0]))
+        self.assertNotIn("data-stop-at=", for_you_page.card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
 
     def test_completed_needs_leave_for_you_and_do_not_set_the_age(self) -> None:
@@ -682,8 +682,8 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual([request.created_at for request in row.requests],
                          ["2026-11-19T01:00:00+00:00", "2026-11-19T00:00:00-02:00"])
         markup = for_you_page.card(row)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
-        self.assertEqual(markup.count("<time "), 1)
+        self.assertEqual(markup.count("data-stop-at="), 1)
+        self.assertIn('data-stop-at="1795050000.0"', markup)
 
     def test_damaged_open_record_keeps_valid_requests_and_marks_the_count(self) -> None:
         _ = self.add_action()

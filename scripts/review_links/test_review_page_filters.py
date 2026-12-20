@@ -246,7 +246,7 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_for_you_navigation_and_review_actions_keep_the_review_draft(self) -> None:
+    def test_needs_me_count_and_review_actions_keep_the_review_draft(self) -> None:
         self.use_legacy_change_index()
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
@@ -285,7 +285,7 @@ window.fetch=async(_url,options)=>options?.method==='POST'
 const sendProbe=fetch;
 window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resolve(Response.json(NOTIFIER)) :
  String(url).endsWith('/console/news') ? Promise.resolve(Response.json({new:[]})) : sendProbe(url,options);
-</script>""".replace('NOTIFIER', json.dumps(payload).replace('</', '<\\/')), 1)
+</script>""".replace('NOTIFIER', json.dumps({**payload, 'go_count': 0, 'needs_me_count': 0}).replace('</', '<\\/')), 1)
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -342,12 +342,12 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(draft,'the draft field');
   draft().value=words;
   draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
-  const entry=nav('for-you');
-  await until(()=>entry && !entry.hidden,'the For you entry');
-  check(entry.querySelector('[data-for-you-count]').textContent==='2' && entry.hasAttribute('data-stale'),
+  const entry=nav('studio'),badge=entry.querySelector('[data-studio-count]');
+  await until(()=>!badge.hidden,'the Needs me count');
+  check(badge.textContent==='2' && entry.hasAttribute('data-stale'),
         'The badge shows the known count when a source fails.');
   entry.click();
-  check(frame.hidden && document.querySelector('[data-console-page=for-you]'),'For you opens its own frame.');
+  check(frame.hidden && !document.querySelector('[data-console-page=studio]').hidden,'The Studio opens in its own frame.');
   nav('review').click();
   check(review()===original && draft()?.value===words,'The console keeps the Review document and draft.');
   const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];

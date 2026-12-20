@@ -16,7 +16,7 @@ import sys
 from threading import Lock
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
-from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
@@ -25,7 +25,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, quota_badge, record_table, review_link,
+    change_page, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
     review_legacy, review_submissions,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
@@ -44,8 +44,7 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug",
-                        "hourglass"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -950,16 +949,9 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                        + ('<span class="new-mark" hidden>' + new_mark + '</span>' if available
                           else '<span class="unavailable-dot" aria-hidden="true"></span>')
                        + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '')
-                       + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '') + '</a>')
-    position = next((index for index, page in enumerate(pages) if page.identity == "placement_disk"), len(pages))
-    entries.insert(position, f'<a class="nav-entry" href="{FOR_YOU_QUERY}" data-page="for-you" '
-                   + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
-                   + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
-    if any(page.identity == "studio" and isinstance(page.destination, AvailablePage) for page in pages):
-        # The Go entry opens the Studio at its Go box. It is not a page, so the page code skips it.
-        entries.insert(position + 1, f'<a class="nav-entry" href="{GO_QUERY}" data-go-entry data-url="{GO_PLACE}" '
-                       + 'aria-label="Waiting for your Go" hidden>' + icon_svg("hourglass")
-                       + '<span class="entry-label">Go</span><b data-go-count></b></a>')
+                       + ('<span id="nav-alerts" role="img" aria-label="" hidden></span>' if alerts else '')
+                       # The Studio count is the Needs me count: what stops work now and what waits for nate.
+                       + ('<b data-studio-count hidden></b>' if available and page.identity == "studio" else '') + '</a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
                .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
@@ -971,6 +963,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                               + f'data-frame-retry-seconds="{settings.number("frame_retry_seconds")}" '
                               + f'data-news="/{change_page.CONSOLE_FOLDER}/{NEWS_NAME}"')
     content = content.replace("<!-- REBUILD -->", icon_svg("refresh-cw"))
+    content = content.replace("<!-- NEEDS ME -->", html.escape(FOR_YOU_QUERY, quote=True))
     content = content.replace("<!-- SETTINGS -->", '<a class="nav-entry" href="?page=settings" data-page="settings" '
                               + f'data-url="{SETTINGS_PATH}" data-title="Settings" aria-label="Settings">'
                               + SETTINGS_ICON + '<span class="entry-label">Settings</span></a>')
@@ -988,6 +981,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
     content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
+    content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
         unavailable += ("rebuilds",)
@@ -998,52 +992,27 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     return content.replace("/* Phone query */", PHONE_QUERY).encode("utf-8")
 
 
-GO_PLACE = page_frame.STUDIO_PAGE_PATH + "#go-requests"
-GO_QUERY = html.escape("?" + urlencode({"page": "studio", "at.studio": GO_PLACE}), quote=True)
-
-
 NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
- const entries=document.querySelectorAll('[data-page=for-you],[data-mobile-page=for-you]');
- const goEntries=document.querySelectorAll('[data-go-entry]');
- const countKey='console.for-you.count';
- const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:is(:not([hidden]),[data-clear-pending])');
- let count=0, fallbackCount=0, stale=false, reading=false, completionPending=false;
- let source=0;
+ const entries=document.querySelectorAll('[data-page=studio],[data-mobile-page=studio]');
+ const countKey='console.needs-me.count';
+ let count=0,held=0,confirmed=null,stale=false,reading=false,again=false;
  try{
   const saved=JSON.parse(localStorage.getItem(countKey));
-  if(Number.isSafeInteger(saved) && saved>=0){count=fallbackCount=saved;stale=true;}
+  if(Number.isSafeInteger(saved) && saved>=0){count=confirmed=saved;stale=true;}
  }catch(_){}
  function draw(){
+  const shown=Math.max(0,count-held);
   for(const entry of entries){
-   entry.hidden=count===0;
-   entry.querySelector('[data-for-you-count]').textContent=String(count);
+   const badge=entry.querySelector('[data-studio-count]');
+   if(!badge) continue;
+   badge.hidden=shown===0;
+   badge.textContent=String(shown);
    entry.toggleAttribute('data-stale',stale);
-   entry.setAttribute('aria-label','For you: '+count+(stale ? ', stale' : ''));
+   if(entry.hasAttribute('data-mobile-page')) entry.hidden=shown===0;
   }
   showNavLabel();
  }
- function rememberCount(){
-  try{localStorage.setItem(countKey,String(count));}catch(_){}
- }
- function keepCount(){
-  count=fallbackCount;stale=true;
- }
- function updateFromFrame(event){
-  const frame=event.target;
-  if(!frame.matches?.('iframe[data-console-page=for-you]')) return;
-  const cards=frame.contentDocument?.querySelector('[data-for-you-cards]');
-  if(cards?.hasAttribute('data-count')){
-   const hidden=Number(cards.dataset.hiddenCount || 0);
-   count=Math.max(0,Number(cards.dataset.count)-hidden);stale=cards.hasAttribute('data-count-stale');
-   if(!hidden){
-    if(!cards.hasAttribute('data-count-partial')) fallbackCount=count;
-    if(cards.hasAttribute('data-count-confirmed')) rememberCount();
-   }
-  }else keepCount();
-  draw();
- }
- document.addEventListener('for-you-snapshot',updateFromFrame);
  const quota=document.getElementById('nav-quota'),quotaIcons=/* Quota icons. */ {};
  function drawQuota(alert){
   if(!quota || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
@@ -1053,15 +1022,6 @@ function createNavBadges(showNavLabel){
   quota.dataset.quotaLevel=alert.level;
   quota.innerHTML=quotaIcons[alert.level] || '';
  }
- function drawGo(value){
-  if(!Number.isSafeInteger(value) || value<0) return;
-  for(const entry of goEntries){
-   entry.hidden=value===0;
-   entry.querySelector('[data-go-count]').textContent=String(value);
-   entry.setAttribute('aria-label','Waiting for your Go: '+value);
-  }
-  showNavLabel();
- }
  const alertMark=document.getElementById('nav-alerts'),alertIcon=/* Alert icon. */ '';
  function drawAlerts(alert){
   if(!alertMark || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
@@ -1070,31 +1030,33 @@ function createNavBadges(showNavLabel){
   if(!alertMark.firstChild) alertMark.innerHTML=alertIcon;
   alertMark.dataset.alertLevel=alert.level;
  }
+ // The Studio count adds the For you actions, the Go requests and the items that wait for nate.
  async function refresh(){
-  if(reading || document.visibilityState!=='visible') return;
-  // The open page or its held Clear supplies the count.
-  const readCount=!actionFrame(), own=source;
-  const query=readCount ? (quota || alertMark ? '?view=console' : '') : '?view=badges';
-  reading=true;completionPending=false;
+  if(reading){again=true;return;}
+  if(document.visibilityState!=='visible') return;
+  reading=true;again=false;
   try{
-   const response=await fetch('/console/for-you.json'+query,{cache:'no-store'});
+   const response=await fetch('/console/for-you.json'+(quota || alertMark ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
-   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);drawGo(value?.go_count);
-   if(!readCount || own!==source) return;
-   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0) throw Error('Invalid action count.');
-   count=value.count;
-   const partial=value.partial===true;
+   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
+   const parts=[value?.count,value?.go_count,value?.needs_me_count];
+   if(!response.ok || value?.available!==true || !parts.every(part=>Number.isSafeInteger(part) && part>=0))
+    throw Error('Invalid count.');
+   count=parts.reduce((sum,part)=>sum+part,0);
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
-   stale=(value.stale===true || partial) && !comparisonOnly;
-   if(!partial) fallbackCount=count;
-   if(!value.stale && !partial) rememberCount();
+   stale=(value.stale===true || value.partial===true) && !comparisonOnly;
+   if(!stale){
+    confirmed=count;
+    try{localStorage.setItem(countKey,String(count));}catch(_){}
+   }
   }catch(error){
-   if(readCount && own===source) keepCount();
-  }
-  finally{
+   // A failed read shows the last complete count.
+   if(confirmed!==null) count=confirmed;
+   stale=true;
+  }finally{
    reading=false;draw();
-   if(completionPending) refresh();
+   if(again) refresh();
   }
  }
  addEventListener('message',event=>{
@@ -1102,12 +1064,21 @@ function createNavBadges(showNavLabel){
   const frame=[...document.querySelectorAll('iframe')].find(item=>item.contentWindow===event.source);
   if(frame && (event.data==='for-you-completed' || (event.data==='accounts-quota-cleared'
       && frame.dataset.consolePage==='accounts'))){
-   if(event.data==='for-you-completed') actionFrame()?.contentWindow.postMessage(event.data,location.origin);
-   completionPending=true;refresh();
+   // The Studio reads its rows that stop work again.
+   if(event.data==='for-you-completed')
+    document.querySelector('iframe[data-console-page=studio]')?.contentWindow.postMessage(event.data,location.origin);
+   refresh();
   }
  });
+ // The Studio sends this event when its rows that stop work change. Its held rows leave the count at once.
+ document.addEventListener('for-you-snapshot',event=>{
+  const value=event.detail?.held;
+  held=Number.isSafeInteger(value) && value>=0 ? value : 0;
+  draw();
+  refresh();
+ });
  draw();
- return {refresh,sourceChanged(){source++;completionPending=true;refresh();}};
+ return {refresh};
 }
 '''
 
@@ -1190,10 +1161,10 @@ border-radius:9px;background:var(--notice-text);color:var(--notice);font-size:11
 @media /* Phone query */{.shell,.shell.collapsed{display:flex;flex-direction:column}
 .mobile-header{height:56px;flex:none;display:flex;align-items:center;gap:12px;padding:0 12px;
 background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
-.mobile-for-you{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;margin-left:auto;padding:5px 8px;
+.mobile-needs-me{display:flex;align-items:center;gap:6px;flex:none;min-height:36px;margin-left:auto;padding:5px 8px;
 border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-weight:600;text-decoration:none}
-.mobile-for-you[aria-current=page],.mobile-for-you:hover{background:var(--active);color:var(--accent)}
-.collapsed .mobile-for-you [data-for-you-count]{position:static}
+.mobile-needs-me[aria-current=page],.mobile-needs-me:hover{background:var(--active);color:var(--accent)}
+.collapsed .mobile-needs-me [data-studio-count]{position:static}
 .sidebar{position:fixed;inset:56px auto 0 0;width:/* Page list width */;box-shadow:10px 0 32px #0002;overflow-y:auto}
 .sidebar .brand,.collapsed .sidebar{display:none}
 .workspace{flex:1;width:100%}
@@ -1205,16 +1176,16 @@ border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-
 /* Button states. */
 .rebuild-slot{display:none!important}
 .nav-bottom{margin-top:auto}
-:is([data-for-you-count],[data-go-count]){margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
+[data-studio-count]{margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
  background:var(--accent);color:var(--nav);text-align:center;font-size:12px;font-weight:700}
-[data-stale] [data-for-you-count]{outline:1px dotted var(--accent);outline-offset:2px}
-.collapsed :is([data-for-you-count],[data-go-count]){position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
+[data-stale] [data-studio-count]{outline:1px dotted var(--accent);outline-offset:2px}
+.collapsed [data-studio-count]{position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
 </style></head><body>
 <div class="shell" id="console-shell" <!-- SHELL -->>
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
 aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
-<a class="mobile-for-you" href="?page=for-you" data-mobile-page="for-you" aria-label="For you" hidden>
-<span>For you</span><b data-for-you-count></b></a></header>
+<a class="mobile-needs-me" href="<!-- NEEDS ME -->" data-mobile-page="studio" hidden>
+<span>Needs me</span><b data-studio-count></b></a></header>
 <aside class="sidebar"><div class="brand"><h1>Hana console</h1>
 <button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
 <span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>
@@ -1240,7 +1211,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const phone = matchMedia('/* Phone query */');
   const entries = [...document.querySelectorAll('.nav-entry')];
   const sidebar = document.querySelector('.sidebar');
-  const mobileForYou = document.querySelector('[data-mobile-page=for-you]');
+  const mobileNeedsMe = document.querySelector('[data-mobile-page=studio]');
   const tooltip = document.getElementById('nav-tooltip');
   let hoveredEntry, keyboardEntry;
   function showNavLabel() {
@@ -1256,7 +1227,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const label = entry.querySelector('.entry-label').firstChild.textContent;
     const suffix = !entry.dataset.url ? ' · Not available'
       : entry.querySelector('.new-mark:not([hidden])') ? ' · New' : '';
-    tooltip.textContent = entry.querySelector('[data-for-you-count],[data-go-count]') ? entry.getAttribute('aria-label') : label + suffix;
+    tooltip.textContent = label + suffix;
     tooltip.style.setProperty('--label-left', (viewport.right + 10) + 'px');
     tooltip.style.setProperty('--label-top', middle + 'px');
   }
@@ -1273,8 +1244,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   addEventListener('resize', showNavLabel);
   const rebuildLink = document.getElementById('rebuild-link');
   // The rebuild link opens its page as a navigation entry does, so it is one of the pages.
-  const pages = [...entries.filter(entry => !entry.hasAttribute('data-go-entry')), rebuildLink];
-  const pageLinks = [...pages, mobileForYou];
+  const pages = [...entries, rebuildLink];
+  const pageLinks = [...pages, mobileNeedsMe];
   const linkPage = link => link.dataset.page ?? link.dataset.mobilePage;
   const frameArea = document.querySelector('.frame-area');
   const unavailable = document.getElementById('page-unavailable');
@@ -1462,9 +1433,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   async function loadNews() {
     const current = pages.find(entry => entry.hasAttribute('aria-current'));
     if (!current?.dataset.url || document.visibilityState !== 'visible') return;
-    // Rebuilds and For you do not have news marks.
+    // Rebuilds do not have news marks.
     // Linux browsers count a covered window as visible, so only a focused window marks its page seen.
-    const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()
+    const opened = current === rebuildLink || !document.hasFocus()
       ? '' : current.dataset.page;
     try {
       const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
@@ -1500,10 +1471,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     url.searchParams.set('page', selected.dataset.page);
     history.replaceState(history.state, '', url);
     const path = selected.dataset.url;
-    const actionFrame = frames.get('for-you');
-    if (actionFrame && selected.dataset.page !== 'for-you' && !actionFrame.hasAttribute('data-clear-pending')) {
-      releaseForYouFrame(actionFrame);
-    }
     frames.forEach((frame, page) => { if (page !== selected.dataset.page) frame.hidden = true; });
     unavailable.hidden = Boolean(path);
     unavailableOwners.forEach(owner => { owner.hidden = owner.dataset.unavailableOwner !== selected.dataset.page; });
@@ -1517,15 +1484,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         if (opened) frame.contentWindow.postMessage('console-shown', location.origin);
       }
     }
-    if (Boolean(actionFrame) !== frames.has('for-you')) badges.sourceChanged();
     // Opening a page clears its mark at once; the server records the open page.
     showNews();
     loadNews();
     if (navigate && phone.matches) collapse(true);
-  }
-  function releaseForYouFrame(frame) {
-    frame.remove();
-    frames.delete('for-you');
   }
   function openConsolePlace(entry, destination, navigate = true) {
     const identity = entry.dataset.page;
@@ -1559,18 +1521,6 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     openConsolePlace(entry, url);
   }
   document.addEventListener('click', openFrameLink);
-  // The Go entry opens the Studio at its Go box. An open Studio keeps its filters and scrolls to the box.
-  const goEntry = document.querySelector('[data-go-entry]');
-  goEntry?.addEventListener('click', event => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !studioEntry) return;
-    event.preventDefault();
-    const box = () => frames.get('studio')?.contentDocument?.getElementById('go-requests');
-    if (frames.has('studio') && box()) {
-      select('studio', true);
-      box().open = true;
-      box().scrollIntoView({block: 'start'});
-    } else openConsolePlace(studioEntry, new URL(goEntry.href, location.href));
-  });
   collapse(collapsed);
   pageLinks.forEach(entry => entry.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -1578,7 +1528,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const current = new URL(location.href);
     const page = linkPage(entry);
     const place = current.searchParams.get(placeKey(page));
-    if (page === 'studio' && studioEntry && place && new URL(place, location.href).pathname === __STUDIO_CARD_PATH__) {
+    // The phone Needs me link opens the Needs me list of the Studio.
+    if (entry === mobileNeedsMe && studioEntry) openConsolePlace(studioEntry, new URL(entry.href, location.href));
+    else if (page === 'studio' && studioEntry && place && new URL(place, location.href).pathname === __STUDIO_CARD_PATH__) {
       current.searchParams.set(placeKey('studio'), studioEntry.dataset.url);
       openConsolePlace(studioEntry, current);
     } else select(page, true);
@@ -1620,14 +1572,13 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     } catch (_) {}
   }
   const badges = createNavBadges(showNavLabel);
-  document.addEventListener('for-you-snapshot', event => {
-    const frame = frames.get('for-you');
-    if (frame === event.target && frame.hidden && !frame.hasAttribute('data-clear-pending')) {
-      releaseForYouFrame(frame);
-      badges.sourceChanged();
-    }
-  });
   const start = new URL(location.href);
+  // The For you page left the console. Its old links open the Needs me list of the Studio (List 3193).
+  if (start.searchParams.get('page') === 'for-you' && studioEntry) {
+    const needsMe = new URLSearchParams(__NEEDS_ME_QUERY__);
+    for (const [name, value] of needsMe) start.searchParams.set(name, value);
+    history.replaceState(history.state, '', start);
+  }
   if (studioPlace(start)) history.replaceState(history.state, '', start);
   select(start.searchParams.get('page'));
   function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }

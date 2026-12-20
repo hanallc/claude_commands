@@ -2108,7 +2108,7 @@ addEventListener('DOMContentLoaded', async () => {
  const toast=document.querySelector('[data-send-undo]');
  settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
   'The shared Saved. message offers Undo.');
- settingsCheck(document.querySelector('[data-page=for-you]').hidden,'Zero actions keep For you hidden.');
+ settingsCheck(document.querySelector('[data-page=studio] [data-studio-count]').hidden,'Zero actions keep the Needs me count hidden.');
 })();
 """)
             if proof := os.environ.get("SETTINGS_PROOF"):

@@ -27,6 +27,7 @@ from scripts.review_links import change_page, new_item_dialog
 from scripts.review_links import review_items, review_page
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT
 from scripts.review_links.server_test_support import started_review_server
+from scripts.statusline import rebuild_row
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, REVIEW_CARD_CONFLICT_CHECK, closes_idle_chrome,
     complete_studio_detail, load_tests as load_tests,
@@ -1752,8 +1753,8 @@ const change=async path=>{
                 server.shutdown()
                 thread.join()
 
-    def test_browser_go_box_sends_go_and_no(self) -> None:
-        # List 678: the Studio Go box above the filters answers each request; Needs me does not count Go requests.
+    def test_browser_needs_me_go_rows_send_go_and_no(self) -> None:
+        # List 3193: the Go requests show oldest first above the Needs me rows; Needs me counts them.
         first = self.add("Merge the needsme unit", number=1)
         second = self.add("Push the test branch", number=2)
         _ = the_list.add_ask(MORTY.id, first.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
@@ -1780,40 +1781,35 @@ const settle=async (done,message)=>{
    frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me'});
   });
   const doc=frame.contentDocument;
-  const box=()=>doc.getElementById('go-requests');
-  const cards=()=>[...(box()?.querySelectorAll('[data-go-card]') ?? [])];
-  await settle(()=>cards().length===2,'The Go box shows two requests on the Needs me filter.');
-  check(box().querySelector('.go-count')?.textContent==='2','The heading counts two requests.');
-  check(cards()[0].querySelector('h3')?.textContent==='Merge needsme to main.','The oldest request is first: '+cards().map(card=>card.querySelector('h3')?.textContent).join(' | '));
-  check(box().compareDocumentPosition(doc.querySelector('[data-record-filters]'))&Node.DOCUMENT_POSITION_FOLLOWING,
-   'The box is above the filters.');
-  check(!box().open,'The box is one closed line.');
-  check(doc.querySelector('[data-record-filters]').getBoundingClientRect().top-box().getBoundingClientRect().bottom<40,
-   'The filters follow the closed line.');
-  check(frame.contentWindow.getComputedStyle(box().querySelector('.go-toggle'),'::after').content==='"Show"',
-   'The closed line says Show.');
-  box().querySelector('summary').click();
-  await settle(()=>box().open,'A click on the line opens the requests.');
-  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','Needs me does not count Go requests.');
-  check(doc.querySelector('.list-show-note')?.textContent==='Go requests are not counted here and do not show in this list.',
-   'The Show line says that Go requests are not counted.');
-  const go=cards()[0].querySelector('[data-go-box-form="go"] button');
-  const no=cards()[0].querySelector('[data-go-box-form="no"] button');
-  check(doc.getElementById(go.getAttribute('aria-describedby'))?.textContent==='Go sends your go to sdlc.',
-   'The Go button has its note.');
+  // The answers leave after the Undo hold. The probe reports after the server has both.
+  const sent=[],nativeFetch=frame.contentWindow.fetch;
+  frame.contentWindow.fetch=(url,options)=>{
+   const reply=nativeFetch(url,options);
+   if(/list-go/.test(String(url))) sent.push(reply);
+   return reply;
+  };
+  const section=doc.querySelector('[data-stops-now]');
+  const rows=()=>[...section.querySelectorAll('[data-action^="list-go/"]')].filter(row=>!row.hidden);
+  await settle(()=>rows().length===2 && !section.hidden,'Needs me shows two Go rows.');
+  check(section.querySelector('[data-stops-count]').textContent==='2','The group heading counts two rows.');
+  check(rows()[0].querySelector('h2')?.textContent==='Merge needsme to main.',
+   'The oldest request is first: '+rows().map(row=>row.querySelector('h2')?.textContent).join(' | '));
+  check(section.compareDocumentPosition(doc.querySelector('.list-table'))&Node.DOCUMENT_POSITION_FOLLOWING,
+   'The rows that stop work are above the table.');
+  check(!doc.querySelector('[data-waits-heading]').hidden,'The Waits for you heading shows.');
+  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='2','Needs me counts the Go requests.');
+  const go=rows()[0].querySelector('[data-go-box-form="go"] button');
+  const no=rows()[0].querySelector('[data-go-box-form="no"] button');
   check(Math.abs(go.getBoundingClientRect().top-no.getBoundingClientRect().top)<2,'Go and No are on one line.');
-  const answered=cards()[0];
+  const answered=rows()[0];
   go.click();
-  check(answered.querySelector('.go-pending')?.textContent==='Sending your Go…' || answered.querySelector('.list-go-sent'),
-   'Go shows Sending your Go at once.');
-  await settle(()=>answered.querySelector('.list-go-sent')?.textContent===
-   'Go sent to sdlc. This log shows when sdlc starts and when it is done.' || cards().length===1,
-   'Go changes the card to the Go sent line.');
-  await settle(()=>cards().length===1 && box().querySelector('.go-count')?.textContent==='1',
-   'The refresh keeps one request in the box.');
-  check(box().open,'The refresh keeps the box open.');
-  cards()[0].querySelector('[data-go-box-form="no"] button').click();
-  await settle(()=>!box(),'The refresh removes the box after the last answer.');
+  check(answered.hidden,'Go hides the row at once.');
+  await settle(()=>rows().length===1 && section.querySelector('[data-stops-count]').textContent==='1',
+   'The refresh keeps one request.');
+  rows()[0].querySelector('[data-go-box-form="no"] button').click();
+  await settle(()=>!rows().length && section.hidden,'The group hides after the last answer.');
+  await settle(()=>sent.length===2,'Both answers reach the server.');
+  await Promise.allSettled(sent);
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();
@@ -1837,6 +1833,7 @@ const settle=async (done,message)=>{
                     super().do_POST()
 
         with (patch.object(serve, "ReviewLinksHandler", Probe),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(review_page.ReviewSnapshotCache, "start"),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "counts_strip", return_value=""),

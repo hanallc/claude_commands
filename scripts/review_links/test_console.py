@@ -24,6 +24,7 @@ from scripts.agents.remote import local_machine
 from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
@@ -133,8 +134,10 @@ class ConsoleTests(unittest.TestCase):
         assert payload["available"] is True
         self.assertEqual((payload["count"], [row["key"] for row in payload["entries"]]), (1, ["rebuild/natedev"]))
         self.assertEqual(payload.get("partial", False), not saved_mac_path)
-        source = console.render((), console.UnavailablePage())
-        setup = b"<script>const fixture=" + json.dumps(payload).encode() + br""";
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
+        source = console.render((studio,), console.UnavailablePage())
+        counts = {**payload, "go_count": 0, "needs_me_count": 0}
+        setup = b"<script>const fixture=" + json.dumps(counts).encode() + br""";
 const nativeFetch=window.fetch.bind(window);
 window.fetch=(url,options)=>String(url).includes('for-you.json')
  ? Promise.resolve(Response.json(fixture))
@@ -149,14 +152,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  try{
-  const entry=document.querySelector('[data-page=for-you]');
-  const badge=entry.querySelector('[data-for-you-count]');
+  const entry=document.querySelector('[data-page=studio]');
+  const badge=entry.querySelector('[data-studio-count]');
   for(const width of [1440,390]){
    frameElement.style.width=width+'px';await flush();
    if(width===390) document.getElementById('mobile-nav-toggle').click();
    check(badge.getBoundingClientRect().width>0 && badge.textContent==='1','The badge shows one.');
-   check(!entry.hasAttribute('data-stale') && entry.getAttribute('aria-label')==='For you: 1',
-         'The comparison-only count omits the stale state.');
+   check(!entry.hasAttribute('data-stale'),'The comparison-only count omits the stale state.');
   }
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -415,7 +417,7 @@ window.fetch=(url,options)=>{
         self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
                                         "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 26)
         self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
         self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
@@ -435,9 +437,9 @@ window.fetch=(url,options)=>{
         self.assertIn(f'data-frame-retry-seconds="{retry}"', source)
         self.assertIn("try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}", source)
         self.assertIn('<a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"', source)
-        self.assertIn("const pages = [...entries.filter(entry => !entry.hasAttribute('data-go-entry')), rebuildLink];", source)
+        self.assertIn("const pages = [...entries, rebuildLink];", source)
         self.assertIn("if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));", source)
-        self.assertIn("const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()", source)
+        self.assertIn("const opened = current === rebuildLink || !document.hasFocus()", source)
         self.assertIn("body: new URLSearchParams({open: opened})", source)
         self.assertNotIn("<iframe", source)
         self.assertIn(".frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}", source)
@@ -596,42 +598,6 @@ addEventListener('load', async () => {
                 studio_home: b'<textarea name="words" aria-label="Tell draft"></textarea>',
                 "/console/review.html": review_links,
             }, "/console/?" + query, "firefox"), [[]])
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
-    def test_go_entry_shows_the_go_count_and_opens_the_studio_box(self) -> None:
-        # List 678: the menu shows the Go count on every console page. A click opens the Studio at its Go box.
-        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
-                                    console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
-        review = console.ConsolePage("review", "Review", "inbox", "Review",
-                                     console.AvailablePage("/console/review.html"))
-        setup = b"""<script>
-const nativeFetch=window.fetch.bind(window);
-window.fetch=(url,options)=>String(url).includes('for-you.json')
- ? Promise.resolve(Response.json({available:true,count:0,entries:[],go_count:2}))
- : nativeFetch(url,options);
-</script>"""
-        probe = b"""<script>
-addEventListener('load',async()=>{
- const failures=[];
- const check=(ok,label)=>{if(!ok) failures.push(label);};
- const go=document.querySelector('[data-go-entry]');
- for(let tries=0;tries<100 && go.hidden;tries++) await new Promise(resolve=>setTimeout(resolve,20));
- check(!go.hidden && go.querySelector('[data-go-count]').textContent==='2' &&
-       go.getAttribute('aria-label')==='Waiting for your Go: 2','The menu shows the Go count.');
- go.click();
- const studio=document.querySelector('[data-console-page="studio"]');
- const place=new URL(location.href).searchParams;
- check(studio?.hidden===false && place.get('page')==='studio' &&
-       studio.getAttribute('src')==='/console/studio.html#go-requests','The Go entry opens the Studio at its Go box.');
- await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-},{once:true});
-</script>"""
-        shell = (console.render((studio, review), console.UnavailablePage())
-                 .replace(b"</head>", setup + b"</head>", 1).replace(b"</body>", probe + b"</body>"))
-        self.assertEqual(window_probe_results({
-            "/console/": shell, page_frame.STUDIO_PAGE_PATH: b'<section id="go-requests">Waiting for your Go</section>',
-            "/console/review.html": b"<title>Review fixture</title>",
-        }, "/console/?page=review", "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
     def test_review_item_number_opens_studio_and_keeps_the_question_open(self) -> None:
@@ -1204,7 +1170,7 @@ class ForYouNotifierTests(unittest.TestCase):
         self.assertEqual(result["count"], 3)
         self.assertEqual(len(result["entries"]), 2)
         self.assertEqual(result["entries"][1]["machine"], "mac")
-        self.assertEqual([entry["href"] for entry in result["entries"]], ["?page=for-you", "?page=for-you"])
+        self.assertEqual([entry["href"] for entry in result["entries"]], [FOR_YOU_QUERY] * 2)
 
     def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
         for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
@@ -1225,7 +1191,8 @@ class ForYouNotifierTests(unittest.TestCase):
     def test_navigation_hides_zero_and_retains_the_last_count(self) -> None:
         settings = Path(__file__).resolve().parents[2] / "config"
         with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
-            source = console.render((), console.UnavailablePage())
+            studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
+            source = console.render((studio,), console.UnavailablePage())
         setup = br"""<script>
 const nativeFetch=window.fetch.bind(window);
 let answer=Response.json({available:false});
@@ -1241,20 +1208,20 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  const failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const entry=doc=>doc.querySelector('[data-page=for-you]');
- const show=(doc,count)=>!entry(doc).hidden && entry(doc).querySelector('b').textContent===String(count);
+ const badge=doc=>doc.querySelector('[data-page=studio] [data-studio-count]');
+ const show=(doc,count)=>!badge(doc).hidden && badge(doc).textContent===String(count);
  try{
   await flush();
-  check(entry(document).hidden,'The first failed read leaves For you hidden.');
-  answer=Response.json({available:true,count:0,entries:[]});
+  check(badge(document).hidden,'The first failed read leaves the count hidden.');
+  answer=Response.json({available:true,count:0,go_count:0,needs_me_count:0,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
-  check(entry(document).hidden,'A confirmed zero leaves For you hidden.');
-  answer=Response.json({available:true,count:3,entries:[]});
+  check(badge(document).hidden,'A confirmed zero leaves the count hidden.');
+  answer=Response.json({available:true,count:3,go_count:0,needs_me_count:0,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
-  check(show(document,3),'A complete read shows For you with the count.');
-  answer=Response.json({available:true,count:0,entries:[],stale:true,partial:true});
+  check(show(document,3),'A complete read shows the count.');
+  answer=Response.json({available:true,count:0,go_count:0,needs_me_count:0,entries:[],stale:true,partial:true});
   dispatchEvent(new Event('focus'));await flush();
-  check(entry(document).hidden,'For you hides when the current count is zero.');
+  check(badge(document).hidden,'The count hides when the current count is zero.');
   const frame=document.createElement('iframe');
   frame.src=location.pathname+'?reload';
   await new Promise(resolve=>{frame.onload=resolve;document.body.append(frame);});
@@ -1294,11 +1261,12 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
     ) -> None:
         settings = Path(__file__).resolve().parents[2] / "config"
         with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
-            source = console.render((), console.UnavailablePage())
-        fixture = json.dumps({"confirmed": confirmed, "interim": interim, "failure": failure, "expected": expected})
+            studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
+            source = console.render((studio,), console.UnavailablePage())
+        fixture = json.dumps({"confirmed": confirmed, "interim": {**interim, "go_count": 0, "needs_me_count": 0}, "failure": failure, "expected": expected})
         setup = b"<script>const fixture=" + fixture.encode() + br""";
 const nativeFetch=window.fetch.bind(window);
-let answer={available:true,count:fixture.confirmed,entries:[]};
+let answer={available:true,count:fixture.confirmed,go_count:0,needs_me_count:0,entries:[]};
 let finishRead;
 const nextRead=()=>new Promise(resolve=>{finishRead=resolve;});
 const firstRead=nextRead();
@@ -1329,8 +1297,8 @@ window.fetch=(url,options)=>{
   dispatchEvent(new Event('focus'));
   return finished;
  };
- const entry=document.querySelector('[data-page=for-you]');
- const hasCount=count=>entry.hidden===(count===0) && entry.querySelector('b').textContent===String(count);
+ const entry=document.querySelector('[data-page=studio]'),badge=entry.querySelector('[data-studio-count]');
+ const hasCount=count=>badge.hidden===(count===0) && badge.textContent===String(count);
  try{
   await firstRead;
   check(hasCount(fixture.confirmed),'The entry uses the confirmed count.');
@@ -1367,7 +1335,8 @@ window.clearInterval=id=>timers.delete(id);
 window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
-  const payload=unavailable ? {available:false} : {available:true,count:mode==='zero'?0:2,entries:[]};
+  const payload=unavailable ? {available:false}
+   : {available:true,count:mode==='zero'?0:2,go_count:mode==='zero'?0:3,needs_me_count:mode==='zero'?0:1,entries:[]};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
@@ -1383,23 +1352,22 @@ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
 const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
 try{
  await flush();
- const entry=document.querySelector('[data-page=for-you]'),shell=document.querySelector('.shell');
- const badge=entry.querySelector('b');
- const header=document.querySelector('.mobile-header [data-mobile-page=for-you]');
- check(entry.getAttribute('href')==='?page=for-you','The navigation link points to For you.');
- check(header?.getAttribute('href')==='?page=for-you','The phone link points to For you.');
- check(entry.hidden,'A failed first read leaves For you hidden.');
+ const entry=document.querySelector('[data-page=studio]'),shell=document.querySelector('.shell');
+ const badge=entry.querySelector('[data-studio-count]');
+ const header=document.querySelector('.mobile-header [data-mobile-page=studio]');
+ check(!document.querySelector('[data-page=for-you]') && !document.querySelector('[data-go-entry]'),'The For you and Go entries are absent.');
+ check(header?.getAttribute('href')===__NEEDS_ME__,'The phone link points to the Needs me list.');
+ check(badge.hidden,'A failed first read leaves the count hidden.');
  check(header?.hidden,'A failed first read leaves the header control hidden.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
- check(!entry.hidden && badge.textContent==='2','The entry shows two actions.');
- check(!header?.hidden && header?.querySelector('b').textContent==='2','The header control shows two actions.');
+ check(!badge.hidden && badge.textContent==='6','The Studio entry shows the sum of the three counts.');
+ check(!header?.hidden && header?.querySelector('b').textContent==='6','The header control shows the same count.');
  check(Boolean(header?.getBoundingClientRect().width)===(innerWidth<=680),'Only the phone displays the header control.');
- check(!document.querySelector('#action-popover') && !document.querySelector('.for-you-slot'),'The old panel is absent.');
  check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
  if(innerWidth<=680) document.getElementById('mobile-nav-toggle').click();
  check(badge.getBoundingClientRect().width>0,'The count is visible in the navigation.');
  mode='failed';dispatchEvent(new Event('focus'));await flush();
- check(entry.hasAttribute('data-stale') && badge.textContent==='2','A failed read keeps the last count.');
+ check(entry.hasAttribute('data-stale') && badge.textContent==='6','A failed read keeps the last count.');
  visibility='hidden';document.dispatchEvent(new Event('visibilitychange'));const before=reads;
  for(const timer of timers.values()) timer.run();await flush();
  check(reads===before && timers.size===0,'Hidden pages stop timed reads.');
@@ -1413,33 +1381,19 @@ try{
  dispatchEvent(new MessageEvent('message',completion));
  check(reads===queued+1,'Completion does not start a concurrent read.');
  mode='zero';finishRead();await flush();
- check(reads===queued+2 && entry.hidden,'Completion queues one read and zero hides the entry.');
+ check(reads===queued+2 && badge.hidden && !entry.hidden,'Completion queues one read and zero hides only the count.');
  check(header?.hidden,'Zero hides the phone header control.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
- entry.click();
- const actionFrame=document.querySelector('[data-console-page=for-you]');
- const url=new URL(location.href);
- check(actionFrame && !actionFrame.hidden && new URL(actionFrame.src).pathname==='/console/for-you.html',
-  'The entry opens the For you page in the console.');
- check(url.searchParams.get('page')==='for-you' && url.searchParams.get('at.studio')==='/page?filter=mine'
-  && url.searchParams.get('extra')==='kept','The For you link preserves the other console parameters.');
- await new Promise(resolve=>actionFrame.addEventListener('load',resolve,{once:true}));
- const publish=count=>{
-  actionFrame.contentDocument.body.innerHTML='<div data-for-you-cards data-count-confirmed data-count="'+count+'"></div>';
-  actionFrame.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
- };
- mode='zero';dispatchEvent(new Event('focus'));await flush();
- check(!entry.hidden && badge.textContent==='2','Other badge reads cannot change the open frame count.');
- publish(0);
- check(entry.hidden && !actionFrame.hidden,'Zero hides the entry while the For you page stays open.');
- mode='good';publish(2);dispatchEvent(new Event('focus'));await flush();
+ mode='zero';document.dispatchEvent(new Event('for-you-snapshot'));await flush();
+ check(badge.hidden,'A Studio row change reads the count again.');
+ mode='good';dispatchEvent(new Event('focus'));await flush();
  if(innerWidth<=680 && header){
-  document.querySelector('[data-page=studio]').click();
+  document.querySelector('[data-page=review]').click();
   await flush();
   header.click();
-  const reopened=document.querySelector('[data-console-page=for-you]');
-  check(reopened && !reopened.hidden && header.getAttribute('aria-current')==='page',
-   'The phone header opens For you in the console.');
+  const url=new URL(location.href);
+  check(!frame.hidden && url.searchParams.get('page')==='studio' && header.getAttribute('aria-current')==='page'
+   && url.searchParams.get('extra')==='kept','The phone header opens the Studio and keeps the other parameters.');
  }
  if(innerWidth>680){
   document.getElementById('nav-toggle').click();await flush();
@@ -1496,6 +1450,7 @@ try{
 await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
     layout = source.replace('</head>', setup + '</head>')
+    probe = probe.replace('__NEEDS_ME__', json.dumps(FOR_YOU_QUERY))
     page = layout.replace('</body>', probe + '<img hidden src="/complete"></body>').encode()
     list_fixture = (
         '<!doctype html><title>List fixture</title><button>Fixture control</button>'
