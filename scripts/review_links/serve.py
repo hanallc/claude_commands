@@ -3915,8 +3915,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.html_response(200, owned_document(report, "studio")
                                            if view is review_page.StudioReportView.PAGE else report)
                     return
-                page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
-                        else server.studio_document(query))
+                if server.mode is not ServerMode.LIVE:
+                    page = server.studio_document(query)
+                elif fields.keys() <= {"item", "reveal"} and len(fields.get("item", ())) == 1:
+                    # The browser opens a visible item. Hidden rows and deferred imports need their own render.
+                    page = server.studio_cache.read(studio_cache.START_QUERY)
+                    if not page.shows_item(fields["item"][0]):
+                        page = server.studio_cache.read(query)
+                else:
+                    page = server.studio_cache.read(query)
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
@@ -3969,9 +3976,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
         if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
-                and isinstance(page.previous, studio_cache.PreviousStudioRender)
-                and self.headers.get("If-None-Match") == page.previous.etag
-                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page),
+                and (base := self.headers.get("If-None-Match"))
+                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page, base),
                                studio_cache.StudioDelta)):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return

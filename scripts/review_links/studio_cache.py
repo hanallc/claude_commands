@@ -1,4 +1,4 @@
-"""Keep the current and preceding Studio renders for refresh requests."""
+"""Keep recent Studio renders for refresh requests."""
 
 from __future__ import annotations
 
@@ -456,6 +456,7 @@ class StudioInputs:
 class PreviousStudioRender:
     etag: str
     body: bytes
+    rendered_at: float = field(default=0.0, compare=False)
 
 
 class NoPreviousStudioRender(Enum):
@@ -619,8 +620,21 @@ class StudioPage:
     stamps: Mapping[Path, record_store.FileStamp]
     rendered_at: float
     render_seconds: float
-    previous: PreviousStudioRender | NoPreviousStudioRender
     screen: StudioScreen | NoStudioDelta = NoStudioDelta.ROWS_UNAVAILABLE
+    history: tuple[PreviousStudioRender, ...] = ()
+
+    @property
+    def previous(self) -> PreviousStudioRender | NoPreviousStudioRender:
+        return self.history[0] if self.history else NoPreviousStudioRender.FIRST_RENDER
+
+    def shows_item(self, key: str) -> bool:
+        """Check the full table, including rows that the browser loads after the first paint."""
+        marker = f'<tbody data-list-item data-key="{record_table.identity_attribute(key)}"'.encode()
+        start = self.body.find(marker)
+        if start < 0:
+            return False
+        row = _ROW_START.match(self.body, start)
+        return row is not None and not row[0].endswith(b' hidden>')
 
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
         return self.inputs.same(inputs) and all(stamp(path) == saved for path, saved in self.stamps.items())
@@ -628,16 +642,19 @@ class StudioPage:
     @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
         """Prepare the change from the preceding render."""
-        if isinstance(self.previous, NoPreviousStudioRender):
-            return self.previous
-        previous, current = _list_markup(self.previous.body), _list_markup(self.body)
+        base = self.previous
+        return base if isinstance(base, NoPreviousStudioRender) else self.delta_from(base)
+
+    def delta_from(self, base: PreviousStudioRender) -> StudioDelta | NoStudioDelta:
+        """Compare the current rows with the rows that the tab shows."""
+        previous, current = _list_markup(base.body), _list_markup(self.body)
         if isinstance(previous, NoStudioDelta) or isinstance(current, NoStudioDelta):
             return NoStudioDelta.ROWS_UNAVAILABLE
         changed = (row.markup for key, row in current.rows.items()
                    if key not in previous.rows or row.content() != previous.rows[key].content())
         payload: StudioDeltaPayload = {
             "sameShell": _REFRESH_FACTS.sub("", current.shell) == _REFRESH_FACTS.sub("", previous.shell),
-            "base": self.previous.etag, "shell": current.shell, "rows": b''.join(changed).decode(),
+            "base": base.etag, "shell": current.shell, "rows": b''.join(changed).decode(),
             "removed": tuple(key for key in previous.rows if key not in current.rows),
         }
         order = tuple((key, row.order) for key, row in current.rows.items())
@@ -653,16 +670,15 @@ class _QuerySlot:
     read_sequence: int = 0
     page: StudioPage | None = None
     rendering: Future[StudioPage] | None = None
-    delta: StudioDelta | None = None
+    deltas: dict[str, StudioDelta] = field(default_factory=dict)
 
     def render_bytes(self) -> int:
         if self.page is None:
             return 0
-        previous = self.page.previous
         return (len(self.page.body) + len(self.page.gzip_body)
                 + (len(self.page.screen.index) if isinstance(self.page.screen, StudioScreen) else 0)
-                + (len(previous.body) if isinstance(previous, PreviousStudioRender) else 0)
-                + (len(self.delta.body) + len(self.delta.gzip_body) if self.delta is not None else 0))
+                + sum(len(base.body) for base in self.page.history)
+                + sum(len(delta.body) + len(delta.gzip_body) for delta in self.deltas.values()))
 
 
 @dataclass
@@ -815,41 +831,45 @@ class StudioPageCache:
         used = sum(slot.render_bytes() for slot in self._slots.values())
         if used <= limit:
             return
-        by_age = sorted(self._slots, key=lambda key: (key == START_QUERY, self._slots[key].read_sequence))
-        for key in by_age:
-            slot = self._slots[key]
-            page = slot.page
-            if slot.rendering is not None or page is None or isinstance(page.previous, NoPreviousStudioRender):
-                continue
-            before = slot.render_bytes()
-            slot.page = replace(page, previous=NoPreviousStudioRender.FIRST_RENDER)
-            slot.delta = None
-            used -= before - slot.render_bytes()
+        # Each page lists the newest base first. Evict the oldest across all queries.
+        bases = ((base, slot) for slot in self._slots.values() if slot.page is not None
+                 for base in reversed(slot.page.history))
+        for base, slot in sorted(bases, key=lambda pair: pair[0].rendered_at):
+            assert slot.page is not None
+            slot.page = replace(slot.page, history=slot.page.history[:-1])
+            used -= len(base.body)
+            if (delta := slot.deltas.pop(base.etag, None)) is not None:
+                used -= len(delta.body) + len(delta.gzip_body)
             if used <= limit:
                 return
+        by_age = sorted(self._slots, key=lambda key: (key == START_QUERY, self._slots[key].read_sequence))
         for key in by_age:
             slot = self._slots[key]
             if slot.rendering is None:
                 used -= slot.render_bytes()
                 slot.page = None
-                slot.delta = None
+                slot.deltas.clear()
                 if used <= limit:
                     return
 
-    def prepared_delta(self, page: StudioPage) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
-        """Keep a computed delta when the retained renders have room."""
+    def prepared_delta(self, page: StudioPage, etag: str) -> StudioDelta | NoStudioDelta:
+        """Reuse a patch only for the same base and current page."""
+        base = next((base for base in page.history if base.etag == etag), None)
+        if base is None:
+            return NoStudioDelta.ROWS_UNAVAILABLE
         with self._lock:
             for slot in self._slots.values():
-                if slot.page is page and slot.delta is not None:
-                    return slot.delta
-        delta = page.delta
+                if slot.page is page and etag in slot.deltas:
+                    return slot.deltas[etag]
+        delta = page.delta_from(base)
         if isinstance(delta, StudioDelta):
+            limit = render_byte_limit()
             with self._lock:
                 used = sum(slot.render_bytes() for slot in self._slots.values())
-                if used + len(delta.body) + len(delta.gzip_body) <= render_byte_limit():
+                if used + len(delta.body) + len(delta.gzip_body) <= limit:
                     for slot in self._slots.values():
                         if slot.page is page:
-                            slot.delta = delta
+                            slot.deltas[etag] = delta
                             break
         return delta
 
@@ -913,13 +933,10 @@ class StudioPageCache:
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'
             body = body.replace(b'data-page-facts data-read-at=', f'{marker} data-read-at='.encode(), 1)
-            kept = slot.page
-            previous = (PreviousStudioRender(kept.etag, kept.body) if kept is not None
-                        else NoPreviousStudioRender.FIRST_RENDER)
             # A navigation has no measured viewport yet. Use the table's minimum window.
             screen = _screen(body, record_table.MIN_WINDOW_ROWS)
             page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag, inputs, stamps,
-                              started, time.monotonic() - started, previous, screen)
+                              started, time.monotonic() - started, screen)
             if self.report is not None:
                 cpu_seconds = time.thread_time() - cpu
                 with self._lock:
@@ -937,9 +954,11 @@ class StudioPageCache:
             raise
         with self._lock:
             slot.rendering = None
-            page = replace(page, stamps=self._shared_stamps(stamps))
+            kept = slot.page
+            history = () if kept is None else (PreviousStudioRender(kept.etag, kept.body, kept.rendered_at), *kept.history)
+            page = replace(page, stamps=self._shared_stamps(stamps), history=history)
             slot.page = page
-            slot.delta = None
+            slot.deltas.clear()
             self._trim_slots(slots)
             self._trim_renders(limit)
             page = self._slots.get(query, slot).page or page
