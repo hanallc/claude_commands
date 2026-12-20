@@ -3417,10 +3417,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn("Read the updated Studio page", difference["rows"])
         self.assertNotIn(stable.title, difference["rows"])
         self.assertIn(f'data-studio-etag="{html.escape(changed.headers["etag"], quote=True)}"', difference["shell"])
-        for validator in ('W/"unknown"', etag):
-            with self.subTest(validator=validator):
-                full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": validator})
-                self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": 'W/"unknown"'})
+        self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        older = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": etag})
+        self.assertEqual((older.status, older.content_type, older.headers["etag"]),
+                         (200, studio_page.DELTA_MEDIA, changed.headers["etag"]))
+        older_delta = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(older.body)))
+        self.assertEqual(older_delta["base"], etag)
+        self.assertEqual(older_delta["rows"], difference["rows"])
         current = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": changed.headers["etag"]})
         self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", changed.headers["etag"]))
         with self.subTest(query="type=bug"):
