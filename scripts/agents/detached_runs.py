@@ -2128,7 +2128,7 @@ def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch:
     return [*_waiter_entry(source), "finish", str(record)]
 
 
-def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
+def _launch_supervisor(record: Path, log: IO[str], cwd: str, *,
                        pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = _run_environment()
@@ -2168,7 +2168,7 @@ exec "$@" </dev/null >>"$log" 2>&1
 """
 
 
-def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str, str], launch_args: list[str],
+def _start_waiter(record: Path, log: IO[str], cwd: str, environment: dict[str, str], launch_args: list[str],
                   source: Path, prefix: list[str], plain: list[str], scoped: list[str],
                   scope: process_stop.ScopeUnit, pin: verify_script_pin.VerifyScriptPin | None) -> subprocess.Popen[bytes]:
     with contextlib.ExitStack() as stack:
@@ -2259,7 +2259,7 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+def _launch_pinned_supervisor(record: Path, log: IO[str], cwd: str,
                               pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Accept the script copy before the workload can start."""
     return _launch_supervisor(record, log, cwd, pin=pin)
@@ -2425,7 +2425,6 @@ def command_start(args: argparse.Namespace) -> int:
             log_path = runs / f"{run_id}.log"
             supervisor_log = record_path.with_suffix(".supervisor")
             cleanup_log = supervisor_log.open("a", encoding="utf-8")
-            log = cleanup_log.buffer
             reaped = _reap_orphans_locked(runs)
             pin = _verify_command_pin(command)
             if isinstance(pin, verify_script_pin.VerifyScriptPin):
@@ -2457,9 +2456,9 @@ def command_start(args: argparse.Namespace) -> int:
             try:
                 log_path.touch()
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
-                    supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
+                    supervisor = _launch_pinned_supervisor(record_path, cleanup_log, cwd, pin)
                 else:
-                    supervisor = _launch_supervisor(record_path, log, cwd)
+                    supervisor = _launch_supervisor(record_path, cleanup_log, cwd)
             except (OSError, PinnedSupervisorStartFailed) as error:
                 with record_lock(record_path):
                     record_path.unlink(missing_ok=True)

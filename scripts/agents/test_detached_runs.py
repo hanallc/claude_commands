@@ -3936,6 +3936,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(options.to, send.staff_queue_key(row.id))
         assert options.kept_entry is not None
         self.assertEqual(options.kept_entry["key"], "detached-run:before-done")
+        assert "kept_receipt" in options.kept_entry
         self.assertEqual(options.key, options.kept_entry["kept_receipt"])
         self.assertTrue(options.once_per_key)
         self.assertTrue(send.once_accepted("detached-run:before-done"))
