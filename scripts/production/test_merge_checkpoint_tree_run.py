@@ -95,8 +95,8 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         _ = self.enterContext(patch.object(checkpoint_gate, "run_test_command", side_effect=launch))
 
         def assert_launches() -> None:
-            # Fail fast (List 2714): each gate command gets the flag, and a red command ends the run.
-            launched = [((*command, "--fail-fast"), self.tree_checkout) for command in commands]
+            # Fail fast (List 2714): a red command ends the run, so the later commands do not start.
+            launched = [(command, self.tree_checkout) for command in commands]
             self.assertEqual(calls, launched[:len(calls)])
 
         self.addCleanup(assert_launches)
@@ -125,6 +125,8 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         part = self._tree_result(scope, (a,))
         self.assertEqual(part.selected, (main_command,))
         self.assertFalse((self.tree_checkout / package_b).exists())
+        # A red command ends the run (fail fast, List 2714): the group run passes, so it runs each selected command.
+        self.executable(Path(self.verify), f"#!/bin/sh\nprintf %s {shlex.quote(NEXTEST_PASS)}\n")
         group = self._tree_result(scope, (a, b))
         self.assertEqual(group.selected, (main_command, self._rust_command("crates/only_b", "only_b")))
         self.assertTrue((self.tree_checkout / outside).is_file())
@@ -227,12 +229,13 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
 
     def test_indented_module_diagnostics_keep_their_verdicts(self) -> None:
         heading = "--- lib/test_red.py exit=1 ---\n"
-        build, runner = self._gate_commands(
-            (1, heading + "  SyntaxError: invalid syntax\n"),
+        # A red command ends the run (fail fast, List 2714), so the command with no verdict runs first.
+        runner, build = self._gate_commands(
             (1, heading + "  ModuleNotFoundError: No module named '_sqlite3'\n"),
+            (1, heading + "  SyntaxError: invalid syntax\n"),
         )
 
-        result = self._tree_result((), commands=(build.args, runner.args))
+        result = self._tree_result((), commands=(runner.args, build.args))
 
         self.assertEqual(result.results[build], merge_bisect.Failed(frozenset({f"build:{shlex.join(build.args)}"})))
         self.assertIsInstance(result.results[runner], merge_bisect.NoVerdict)

@@ -52,6 +52,24 @@ def merge_test_run() -> Generator[None]:
         _TEST_RUN_KIND.reset(token)
 
 
+_FAIL_FAST = ContextVar[bool]("checkpoint_fail_fast", default=False)
+
+
+@contextmanager
+def fail_fast_run() -> Generator[None]:
+    """End each gate step at its first module that fails again alone (List 2714)."""
+    token = _FAIL_FAST.set(True)
+    try:
+        yield
+    finally:
+        _FAIL_FAST.reset(token)
+
+
+def fail_fast_command(command: list[str]) -> list[str]:
+    """Add --fail-fast to a gate command in a fail fast run. The step keeps its own command and failure names."""
+    return [*command, "--fail-fast"] if _FAIL_FAST.get() and runs_gate(command) else command
+
+
 class Stop(Exception):
     def __init__(self, step: str, state: str, detail: str, message: str) -> None:
         super().__init__(detail)
@@ -431,6 +449,7 @@ def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ..
 
 def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+    command = fail_fast_command(command)
     locks = copies.COMMAND_LOCKS.get()
     submitted = command
     scripts = Path(__file__).resolve().parents[1]
@@ -584,11 +603,6 @@ def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
     if any(Path(word).name == "verify.sh" for word in command):
         return [*command, *(word for name in sorted(names) for word in ("--filter", name))]
     return [*command, *(word for name in sorted(names) for word in ("-E", f"test(={name})"))]
-
-
-def fail_fast(step: CheckpointTestStep) -> CheckpointTestStep:
-    """End a gate step at its first module that fails again alone (List 2714). Other commands stay as they are."""
-    return step._replace(command=[*step.command, "--fail-fast"]) if runs_gate(step.command) else step
 
 
 def narrowed(red: RedStep) -> CheckpointTestStep:
