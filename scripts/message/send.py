@@ -158,7 +158,7 @@ from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from stat import S_ISREG
-from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
+from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypeGuard, TypedDict, cast, get_args, overload
 
 from scripts.accounts import claude_login
 from scripts.alerts import registry, switch
@@ -1802,6 +1802,10 @@ def _queued_not_newer(entry: QueuedMessage, order: QueueOrder | LegacyQueueOrder
     return isinstance(order, LegacyQueueOrder) or "send_order" not in entry or entry["send_order"] <= order.value
 
 
+def _has_message_key(entry: QueuedMessage) -> TypeGuard[KeyedMessage]:
+    return entry["key"] is not None
+
+
 def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
     if message.key is None:
         entry: QueuedMessage = {
@@ -1952,6 +1956,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 suffix = ":recovery:" if window_states is None else ":"
                 notice_key = message.key + suffix + entry["kept_id"]
                 message = replace(message, key=notice_key)
+                assert _has_message_key(entry)
                 entry["key"] = notice_key
             elif _once_accepted_locked(message.key):
                 return
@@ -9562,9 +9567,9 @@ def save_broadcast_failure(targets: str, sender: str, body: str, receipt: str, *
                            reason: str = LOCAL_BROADCAST) -> None:
     """Keep the first deadline when concurrent sends add recipients."""
     if receipt.startswith("peer-report:broadcast:"):
-        from scripts.production import broadcast
+        from scripts.message import broadcast_notices
         _, identifier, digest = receipt.removeprefix("peer-report:").split(":")
-        _ = broadcast.save_peer_notices(identifier, [f"{broadcast.PEER_NOTICE}{digest} {targets}"])
+        _ = broadcast_notices.save_peer_notices(identifier, [f"{broadcast_notices.PEER_NOTICE}{digest} {targets}"])
         return
     address = staff_queue_key(PENDING_READER)
     path = queue_path(address)
@@ -9625,7 +9630,7 @@ def finish_broadcast_notice(targets: str, sender: str, body: str, receipt: str, 
 
 def recover_broadcast_notice(entry: QueuedMessage) -> Result:
     from scripts.message import roster
-    from scripts.production import broadcast
+    from scripts.message import broadcast_notices
 
     receipt = (entry["key"] or "").removeprefix(BROADCAST_RECOVERY)
     if entry["reason"] in (LOCAL_BROADCAST, REMOTE_BROADCAST):
@@ -9644,10 +9649,8 @@ def recover_broadcast_notice(entry: QueuedMessage) -> Result:
                                          lambda args: run(args, "", delivery_timeout()))
         if code != 0:
             raise OSError("The peer report is unavailable.")
-        lines = cast(list[str], json.loads(output))
-        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
-            raise ValueError("Invalid peer report.")
-        prefix = f"{broadcast.PEER_NOTICE}{digest} "
+        lines = broadcast_notices.parse_peer_notices(output)
+        prefix = f"{broadcast_notices.PEER_NOTICE}{digest} "
         targets.extend(f"{host} {line.removeprefix(prefix)}" for line in lines if line.startswith(prefix))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         if now().timestamp() < entry.get("kept_notice_at", 0):
@@ -10059,6 +10062,13 @@ def _pause_delivery(message: Message) -> PauseDelivery:
 _lost_release_rows = 0
 
 
+ReleaseWaitEntry = TypedDict("ReleaseWaitEntry", {
+    "time": str, "machine": str, "from": str, "to": str, "key": None, "summary": str,
+    "text": str, "outcome": Literal["pending", "measured"], "batch_receipt": str | None,
+    "detail": str, "worker_pid": int, "next_retry": str | None, "wait_seconds": NotRequired[float],
+})
+
+
 def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
                      inbox_ns: int | None = None, summary: str = "") -> None:
     global _lost_release_rows
@@ -10066,7 +10076,7 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
     at = now()
     if deadline is not None and deadline <= at.timestamp():
         deadline = None
-    entry = {
+    entry: ReleaseWaitEntry = {
         "time": at.isoformat(), "machine": machine(), "from": "send.py", "to": recipient,
         "key": None, "summary": summary or ("Deferred batch" if receipt else "Release worker past lifetime"),
         "text": "", "outcome": "pending", "batch_receipt": receipt, "detail": reason, "worker_pid": os.getpid(),
@@ -11306,7 +11316,7 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
         recovery = not recovery
         states = read(recovery)
     if recovery:
-        delivery.callback(_notice_keys.reset, _notice_keys.set(directory))
+        _ = delivery.callback(_notice_keys.reset, _notice_keys.set(directory))
         if mixed:
             turn.touch()
     else:
@@ -13782,7 +13792,7 @@ def hand_over_release_worker(descriptor: int, *, startup: tuple[str, ...] = ()) 
         parent, child = socket.socketpair()
         with parent, child:
             _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command, "confirm", *startup], stdin=descriptor,
-                                 stdout=child, stderr=subprocess.DEVNULL, start_new_session=True)
+                                 stdout=child.fileno(), stderr=subprocess.DEVNULL, start_new_session=True)
             child.close()
             parent.settimeout(5)
             if parent.recv(1) != b"R":
@@ -13792,7 +13802,7 @@ def hand_over_release_worker(descriptor: int, *, startup: tuple[str, ...] = ()) 
     except OSError as error:
         # Replace this worker in place if the host cannot create another process.
         log_release_wait("release worker", None, str(error), None)
-        os.dup2(descriptor, 0)
+        _ = os.dup2(descriptor, 0)
         os.execv(sys.executable, [*command[:2], *startup] if startup else command)
 
 
