@@ -2141,6 +2141,7 @@ class SendTests(SendFixture):
         self.assertEqual(send.pending(identity), "")
 
     def test_forwarded_retry_at_the_relay_deadline_counts_toward_three_copies(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("recipient", "Recipient")
         self.session("writer", "Writer")
         identity = staff.StaffId("session:recipient")
