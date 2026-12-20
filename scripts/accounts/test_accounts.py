@@ -12010,7 +12010,7 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(saved.get("weekly_fable"), usage_store.StoredWindow(left=0, at=self.now.isoformat(),
             resets=(self.now + timedelta(days=1)).isoformat()))
         usage_store.save_timer_usage("fixture", [report], self.now)
-        cached = usage_store.recent_timer_usage("fixture", self.now)
+        cached = usage_store.recent_timer_usage("fixture", self.now, timedelta(minutes=10))
         assert isinstance(cached, usage_store.RecentTimerUsage)
         self.assertEqual(cached.reports[0].weekly_fable, report.weekly_fable)
         usage_store.save([replace(report, weekly_fable=agent_accounts.NoFableQuota())], self.now)

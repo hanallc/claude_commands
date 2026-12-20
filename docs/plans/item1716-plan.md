@@ -388,12 +388,10 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 - `scripts/production/unit_effort.py` — remove the old role lookup or edit.
 - `scripts/settings/test_git_filters_retire.py` — convert the test setup or assertion.
 - `scripts/style/test_add_style.py` — convert the test setup or assertion.
-- `scripts/whoami/codex_pacer.py` — remove the old role lookup or edit.
 - `scripts/whoami/notes_state_test_support.py` — convert the test setup or assertion.
 - `scripts/whoami/quota_alert.py` — remove the old role lookup or edit.
 - `scripts/whoami/quota_alert_test_support.py` — convert the test setup or assertion.
 - `scripts/whoami/test_codex_alert_accounts.py` — convert the test setup or assertion.
-- `scripts/whoami/test_codex_pacer.py` — convert the test setup or assertion.
 - `scripts/whoami/test_quota_alert.py` — convert the test setup or assertion.
 - `scripts/whoami/test_quota_alert_delivery.py` — convert the test setup or assertion.
 - `scripts/whoami/test_quota_alert_refusals.py` — convert the test setup or assertion.
@@ -412,7 +410,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 
 **Constraints from prior phases:** Keep both wednesday phase 5 receipts and the switch proof record from Phase 7. Preserve both live configuration files and the observed rollout results during strict-reader deployment. These are on `familyplan-worktree` before this phase starts: wednesday phase 5.
 
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch, pacer and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
 
 ### Phase 9 — Write the pilot launch code  · status: done
 
@@ -564,7 +562,7 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 
 1. Start **1, 2, 3, 7, 8 and 17** together. Prioritize 1, 2 and 3 for the first unit.
 2. Start **4, 5 and 14** as their inputs finish. Source phase 14 can start after 3.
-3. Start **9** after 4 and 5. Verify named worker holds, all three quota notices, native tiers, pacer history, catalog warnings and director counts before publication. Start **10** after both hosts confirm publication.
+3. Start **9** after 4 and 5. Verify named worker holds, all three quota notices, native tiers, catalog warnings and director counts before publication. Start **10** after both hosts confirm publication.
 4. Start **11** after 7, 8 and 10. Use the compatible reader for the live switch. Start **12, 13, 16 and 18** as their inputs finish.
 5. Start **15** after 12 and 14. Start **19** after 13, 15, 16 and 18. Require both cutover receipts. Verify both installed decoders before enabling the new wire format.
 6. Start **20** after pilot acceptance and schedule verification. Run **21** last, after 20 closes the windows and source phase 9 supplies both machine receipts.
@@ -573,7 +571,7 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 
 **Critical path.** Source phases **8 → 11 → 12 → 15 → 19 → 20 → 21** take **63.46 hours** of phase work. The account claim takes 31.70 hours and controls the start of the switch. The switch finishes at 35.57 hours. The two 24-hour windows bring observation completion to 100.61 hours. Final cleanup finishes at **111.46 hours**. Serial work takes **134.13 phase hours**, or **182.13 hours** with observation. Add native trial time and waits for capacity, admitted jobs, message disposition or host receipts.
 
-**Shared files.** The registry follows 1 → 5 → 9 → 15 → 21. The pilot launcher follows 4 → 10 → 21. `scripts/agents/set_model.py` and `scripts/agents/stop_resume.py` take the live switch in 11 before cleanup in 21. The dispatcher follows 9 → 12 → 15 → 21. Source phase 12 also finishes the pass recorder and turn-end hook before 15. The staff writer follows 3 → 5 → 11 → 15. Source phase 14 reads source phase 3’s owner receipts and supplies usage to 15. The Accounts status reader follows 1 → 4 → 16 → 21. Its tests follow 4 → 16. Source phase 17 precedes 18 for the Accounts form. The pacer and catalog sync follow 9 → 21. Source phase 19 schedules the work measured in 20. Source phases 20 and 21 both edit `docs/as-built/accounts.md` and `docs/as-built/agent-registry.md`. Cleanup follows the measured results and preserves both windows’ reader revision.
+**Shared files.** The registry follows 1 → 5 → 9 → 15 → 21. The pilot launcher follows 4 → 10 → 21. `scripts/agents/set_model.py` and `scripts/agents/stop_resume.py` take the live switch in 11 before cleanup in 21. The dispatcher follows 9 → 12 → 15 → 21. Source phase 12 also finishes the pass recorder and turn-end hook before 15. The staff writer follows 3 → 5 → 11 → 15. Source phase 14 reads source phase 3’s owner receipts and supplies usage to 15. The Accounts status reader follows 1 → 4 → 16 → 21. Its tests follow 4 → 16. Source phase 17 precedes 18 for the Accounts form. Catalog sync follows 9 → 21. Source phase 19 schedules the work measured in 20. Source phases 20 and 21 both edit `docs/as-built/accounts.md` and `docs/as-built/agent-registry.md`. Cleanup follows the measured results and preserves both windows’ reader revision.
 
 **Before assignment.** Dwight closed plan review on December 5 at 15:19 EST. Dwight runs greenlight and creates or reconciles all List records. He records their IDs and dependencies and presents the complete sequence to Nate before assignment. See `~/rust/hanadocs/dwight/open-for-nate.md:5523–5527`.
 

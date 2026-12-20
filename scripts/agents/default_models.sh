@@ -28,7 +28,7 @@ Use FAMILY to select that family for roles with an entry.
 Use AGENT to change role models and keep each entry's effort.
 Use FUNCTION.TASK to change one role or CLI model entry.
 
-Use fast, flex, default, pace, or inherit to set a Codex tier.
+Use fast, flex, default, or inherit to set a Codex tier.
 Use inherit to remove the tier at the selected level.
 Use cli FAMILY to switch CLI tools with an entry for that family.
 EOF
@@ -36,7 +36,7 @@ EOF
 
 is_tier() {
     case "$1" in
-        fast|flex|default|pace|inherit) return 0 ;;
+        fast|flex|default|inherit) return 0 ;;
     esac
     return 1
 }
