@@ -51,6 +51,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
                                exercise: Callable[[style_ledger.Ledger], None]) -> None:
         """Run the same operations on two copies. Only the random revision differs."""
+        # The fixture shifts numeric settings. Check the binary against the repository protocol.
+        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
         snapshots: list[list[str]] = []
         write = style_reader.TicketWriter.write
         recorded_at = datetime.now(timezone.utc).isoformat()
