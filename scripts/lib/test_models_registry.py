@@ -796,7 +796,6 @@ class LaunchSettingsTests(unittest.TestCase):
             "CONF_DIR": str(self.path.parent),
             "MODELS_CONFIG_PUBLISH": "0",
             "MODELS_CONFIG_TIER_ONLY": "1",
-            "CODEX_PACER_TIER_FILE": str(self.root / "absent-tier"),
         })))
 
     def shell_settings(self, section: str, key: str) -> tuple[str, ...]:
@@ -1299,7 +1298,7 @@ class LaunchSettingsTests(unittest.TestCase):
                 ("design_roles", "designer", "designer"),
                 ("producer_defaults", "model", "producer"),
             ):
-                tiers_to_test = ("", "fast", "flex", "default", "pace") if task in ("impl", "designer") else ("", "fast")
+                tiers_to_test = ("", "fast", "flex", "default") if task in ("impl", "designer") else ("", "fast")
                 for tier in tiers_to_test:
                     with self.subTest(family=family, role=role, tier=tier):
                         tiers = {"worker": "flex"} if section == "direct" else {}

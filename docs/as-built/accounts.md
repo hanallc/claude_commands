@@ -33,17 +33,17 @@ This document describes the implementation and its constraints.
 Shared whoami modules use canonical `scripts.whoami` imports.
 Loading the same module under two names creates distinct runtime types and breaks state checks across callers.
 
-The agent-notes job runs these parts in separate processes:
+The agent-notes job runs each part in a separate process.
 
 1. Notes.
 2. Quota alerts.
-3. Pacing.
-4. Refusal moves.
-5. Unit recovery.
-6. Login reminders.
-7. Phase note pruning.
-8. Producer folder size checks.
-9. Vault commits.
+3. Refusal moves.
+4. Unit recovery.
+5. Login reminders.
+6. Phase note pruning.
+7. Producer folder size checks.
+8. Vault commits.
+9. Vault text saves (`vault_save`).
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
 `config/agent_notes.conf` supplies its schedules and process limits.

@@ -5,14 +5,12 @@ Match by tool and login. Preserve inactive accounts' last observed values until
 that quota window expires; unknown or expired usage is YAML null. Never infer
 100% remaining from a reset. weekly_usage_checked_at records the observation in
 UTC so a saved reading is distinguishable from live usage. No credentials are
-saved. Other frontmatter and note bodies are preserved. Run as a script, it then
-hands the notes to quota_alert.py, which records routing when an account runs
-low, and to codex_pacer.py, which decides the `pace` tier from them; `refresh`
-(/quota_refresh) is the run after the user reports a usage reset.
+saved. Other frontmatter and note bodies are preserved. The script sends the notes to quota_alert.py.
+Use `refresh` after the user reports a usage reset.
 `usage-only` reads and saves usage, then starts `renew-logins` when renewal is due.
 Off natedev, it then completes the local group members that are off the current group selection.
 `renew-logins` renews expired local Claude logins under its own schedule lock.
-Neither sends quota alerts or runs refusal moves or the Codex pacer.
+Neither command sends quota alerts or runs refusal moves.
 `blocked` records a launch that Codex refused for quota: it reads the notes
 as the timer left them and hands them to quota_alert.blocked().
 """
@@ -40,7 +38,6 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 
-from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
 from scripts.whoami import github_unlock
 from scripts.whoami import mac_fallback_token
@@ -540,16 +537,6 @@ def watch_usage(reports: list[Report], selection: ClaudeAccountsInUse, workers_h
         return [f"5-hour watch did not run: {error!r}"]
 
 
-def mark_tier(plan: codex_pacer.Plan) -> None:
-    """Show the launch tier on the worker account and clear it on other Codex notes."""
-    called = codex_pacer.launch_tier(codex_pacer.registry_tier(), plan["tier"])
-    stamp = {"date_modified": f'"[[{datetime.now().strftime("%Y-%m-%d")}]]"'}
-    for note in note_file.read_notes():
-        if note.tool == "codex":
-            tier = ("fast" if called == "fast" else "regular") if "worker" in note.get_list("role") else "null"
-            _ = set_fields(note, {"tier": tier}, stamp)
-
-
 class RefusalCommandLine(argparse.Namespace):
     identity: list[str] = []
     window: str = "unknown"
@@ -724,12 +711,6 @@ def main() -> None:
                  else alert(notes, selection=selection, codex_readings=updated.codex_readings))
         for line in lines:
             print(line)
-        try:
-            mark_tier(codex_pacer.tick(notes))
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            # The pacer must never cost the notes or the alerts; launches fall back to
-            # default once its decision is ten minutes old.
-            print(f"codex pacer did not run: {error!r}")
         if not sys.argv[1:] and not manual:
             try:
                 from scripts.accounts import refusal_watch

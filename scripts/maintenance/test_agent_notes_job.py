@@ -151,16 +151,16 @@ class JobTests(unittest.TestCase):
 
     def test_successful_parts_are_saved_and_a_rerun_retries_only_the_failure(self) -> None:
         def part(name: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
-            return job.PartResult(name, job.Outcome.FAILED if name is Part.PACER else job.Outcome.SUCCESS,
-                                  0, 1 if name is Part.PACER else 0)
+            return job.PartResult(name, job.Outcome.FAILED if name is Part.LOGINS else job.Outcome.SUCCESS,
+                                  0, 1 if name is Part.LOGINS else 0)
         with patch.object(job, "run_part", side_effect=part):
             first = job.run_job()
-        self.assertEqual([item.part for item in first if item.exit_code], [Part.PACER])
+        self.assertEqual([item.part for item in first if item.exit_code], [Part.LOGINS])
         saved = cast(dict[str, object], json.loads((self.root / "agent-notes/job/completed.json").read_text()))
-        self.assertEqual(set(saved), {part.value for part in Part if part is not Part.PACER})
-        with patch.object(job, "run_part", return_value=job.PartResult(Part.PACER, job.Outcome.SUCCESS, 0, 0)) as run:
+        self.assertEqual(set(saved), {part.value for part in Part if part is not Part.LOGINS})
+        with patch.object(job, "run_part", return_value=job.PartResult(Part.LOGINS, job.Outcome.SUCCESS, 0, 0)) as run:
             _ = job.run_job()
-            self.assertEqual(run.call_args.args[0], Part.PACER)
+            self.assertEqual(run.call_args.args[0], Part.LOGINS)
             run.assert_called_once()
         path = self.root / "agent-notes/job/completed.json"
         before = path.read_bytes(), path.stat().st_mtime_ns
@@ -173,7 +173,7 @@ class JobTests(unittest.TestCase):
         notes_done = Event()
         finished: set[Part] = set()
         def part(name: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
-            if name in (Part.QUOTA, Part.PACER):
+            if name is Part.QUOTA:
                 self.assertTrue(notes_done.is_set())
             if name is Part.VAULT:
                 self.assertEqual(finished, set(Part) - {Part.VAULT, Part.VAULT_SAVE})
@@ -402,7 +402,7 @@ class JobTests(unittest.TestCase):
         cadence = Schedule(1, 0.2)
         with patch.object(job, "__file__", str(script)), ThreadPoolExecutor() as pool:
             blocked = pool.submit(job.run_part, Part.NOTES, cadence, time.monotonic() + 2)
-            healthy = pool.submit(job.run_part, Part.PACER, cadence, time.monotonic() + 2)
+            healthy = pool.submit(job.run_part, Part.LOGINS, cadence, time.monotonic() + 2)
             good, bad = healthy.result(), blocked.result()
         self.assertEqual((good.outcome, good.exit_code, good.output.strip()), (job.Outcome.SUCCESS, 0, "completed"))
         self.assertEqual((bad.outcome, bad.exit_code), (job.Outcome.TIMED_OUT, 124))
