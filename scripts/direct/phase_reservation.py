@@ -3012,7 +3012,7 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     answer, data = _run_claim(root, key, baseline, command)
     if order and answer.acquisition is not None:
         print("phase reservation: no holder overlaps, so no order was recorded")
-    if answer.status != "answered" or not data:
+    if answer.status != "answered" and not (order and answer.status == "blocked_by_overlap"):
         return answer
     blockers = data.get("blockers")
     if not isinstance(blockers, list) or not blockers:
@@ -3112,6 +3112,9 @@ def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple
     status, message = _string(envelope.get("status")), _string(envelope.get("message"))
     payload = _object(envelope.get("payload"))
     data = _object(payload.get("data")) if payload.get("kind") == "claim" else {}
+    if status == "blocked_by_overlap" and data.get("status") == "blocked":
+        # Only an answered claim lists the holders in the claim payload's blockers field.
+        data["blockers"] = envelope.get("blocked_by")
     if status != "claimed" or result.returncode:
         if status == "answered" and (result.returncode or not data):
             return CheckAnswer("malformed", message or "cargo-berth claim did not report its answer", None), {}

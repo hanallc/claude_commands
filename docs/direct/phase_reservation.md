@@ -172,6 +172,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    Use `--before <reservation id>` to integrate before a holder.
    Use `--after <reservation id>` to integrate after a holder.
    Repeat either option for other holders. The phase integrates after each unnamed holder by default.
+   If Berth reports `blocked_by_overlap`, the command retries only when you specify an order.
+   If Berth gives a default answer, the command retries even without these options.
    If no holder overlaps, the phase keeps its reservation without an order.
    This command saves the name and checkout before the claim.
    In the production's repository, the claim uses the production's merge branch as its target.

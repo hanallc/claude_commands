@@ -306,7 +306,7 @@ class WorktreeAttributionTests(unittest.TestCase):
     def claim_after_default_answer(self, holders: list[str], response: dict[str, object], *,
                                    exit_code: int, held: str = "", order: tuple[str, ...] = (),
                                    expected: tuple[str, ...] | None = None, reason: str = "",
-                                   refuse: bool = False) -> tuple[int, str, str]:
+                                   refuse: bool = False, blocked: bool = False) -> tuple[int, str, str]:
         directory = phase_reservation.phase_directory(self.session, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")
         _ = (directory / phase_reservation.FILES_FILE).write_text("first file.txt\n")
@@ -326,10 +326,17 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertEqual(options["cwd"], self.first)
             self.assertEqual(environment[work_name.SESSION_ENVIRONMENT], work_name.read_work_name(directory))
             if len(requests) == 1:
+                if blocked:
+                    refusal: dict[str, object] = {
+                        "output_contract_version": 6, "verb": "claim", "status": "blocked_by_overlap",
+                        "exit_code": 1, "reservations": [], "blocked_by": holders, "message": "Overlap.",
+                        "payload": {"kind": "claim", "data": {"status": "blocked",
+                            "conflicts": [{"reservation_id": holder} for holder in holders]}}}
+                    return subprocess.CompletedProcess(command, 1, json.dumps(refusal), "")
                 data: dict[str, object] = {"blockers": holders}
                 if held:
                     data["reservation_id"] = held
-                answer: dict[str, object] = {"status": "answered", "message": "No reservation was acquired.",
+                answer: dict[str, object] = {"status": "answered", "blocked_by": [], "message": "No reservation was acquired.",
                     "payload": {"kind": "claim", "data": data}}
                 return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
             return subprocess.CompletedProcess(command, exit_code, json.dumps(response), "")
@@ -342,14 +349,28 @@ class WorktreeAttributionTests(unittest.TestCase):
         return code, error, command_line
 
     def test_claim_before_one_holder(self) -> None:
+        self.check_claim_before_one_holder(blocked=False)
+
+    def test_claim_before_one_holder_without_a_default_answer(self) -> None:
+        self.check_claim_before_one_holder(blocked=True)
+
+    def check_claim_before_one_holder(self, *, blocked: bool) -> None:
         holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
         order = ("--before", holder)
         response: dict[str, object] = {"status": "claimed", "payload": {"kind": "claim", "data": {
             "reservation_id": "r1", "coordination_run_id": "c1", "session_mapping_publication": {"status": "published"}}}}
         code, error, _ = self.claim_after_default_answer(
-            [holder], response, exit_code=0, order=order, expected=order,
+            [holder], response, exit_code=0, blocked=blocked, order=order, expected=order,
             reason=f"reservation phase 1 integrates before {holder}.")
         self.assertEqual((code, error), (0, ""))
+        directory = phase_reservation.phase_directory(self.session, "1")
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
+    def test_blocked_claim_without_an_order_does_not_retry(self) -> None:
+        holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        code, error, _ = self.claim_after_default_answer([holder], {}, exit_code=1, blocked=True, refuse=True)
+        self.assertEqual(code, 1)
+        self.assertIn("blocked_by_overlap", error)
 
     def test_active_phase_refuses_an_order(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
