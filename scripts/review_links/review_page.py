@@ -4463,6 +4463,11 @@ function confirmReviewDraft(key,submitted,words,form){
  }
 }
 function reviewDraftWords(key){return reviewDrafts.get(key)?.edit.draft.feedback || '';}
+// Words or a Later date keep a draft; release() and hasDraft() use the same test.
+function reviewDraftHeld(key){
+ const draft=reviewDrafts.get(key)?.edit.draft;
+ return Boolean(draft?.feedback || draft?.later);
+}
 function restoreReviewDraft(form,draft){
  if(form.elements.feedback.type==='textarea') form.elements.feedback.value=draft.feedback;
  if(form.elements.later) form.elements.later.value=draft.later;
@@ -4837,11 +4842,10 @@ function bindCard(row,zone,settings){
    rememberReviewDraft(form);
    showReviewDraftNotice(key,anchor);
   },
-  release:()=>{if(!reviewDraftWords(key)) clearReviewDraft(key);},
+  release:()=>{if(!reviewDraftHeld(key)) clearReviewDraft(key);},
   hasDraft:()=>{
    rememberReviewDraft(form);
-   const draft=reviewDrafts.get(key)?.edit.draft;
-   return Boolean(draft?.feedback || draft?.later);
+   return reviewDraftHeld(key);
   },
  };
  revealDraft();
