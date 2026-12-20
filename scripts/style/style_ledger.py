@@ -4980,7 +4980,10 @@ class Ledger:
                 if isinstance(read, FindingYield) and (current["base"] or self.synced_commit()) != read.read_commit:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
                 now = _now()
+                updated = None
                 if self._ticket_source is style_config.ReaderSource.RUST:
+                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), release=True,
+                                                       locked=True, freed=freed, yielded=[path])
                     self._rust_ticket_edit(ticket, "yield-path", now, {"path": path}, self.open_ticket_reservation(ticket))
                 else:
                     _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
@@ -4990,7 +4993,10 @@ class Ledger:
                     if freed:
                         self._release_yielded_findings(ticket, frozenset(freed), now)
                     _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
-                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                if updated is None:
+                    self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                else:
+                    self._save_reservation(id, updated)
             return freed
 
         return retry_on_change(attempt)
@@ -5052,7 +5058,10 @@ class Ledger:
                 if len(yielded) == len(findings):
                     raise LedgerError(f"{id}: the yield frees every finding; drop the ticket with style_ledger.py ticket drop")
                 now = _now()
+                updated = None
                 if self._ticket_source is style_config.ReaderSource.RUST:
+                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), release=True,
+                                                       locked=True, freed=[item.finding_id for item in yielded])
                     self._rust_ticket_edit(ticket, "yield-findings", now, {"named": named, "paths": paths},
                                            self.open_ticket_reservation(ticket))
                 else:
@@ -5071,7 +5080,10 @@ class Ledger:
                         "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
                         [(id, item.finding_id, item.reason, now) for item in yielded],
                     )
-                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                if updated is None:
+                    self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                else:
+                    self._save_reservation(id, updated)
             return yielded
 
         return retry_on_change(attempt)
@@ -5538,9 +5550,39 @@ class Ledger:
                 return result.stdout.decode().strip()
         return _git(self.repo, "rev-parse", "--verify", "HEAD^{commit}")
 
+    def _read_reservation(self, ticket: TicketRecord, change: object, *, locked: bool = False,
+                          **inputs: object) -> TicketReservation | RefusedReservation:
+        revision = self.selection_revision()
+        reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
+                                  word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",
+                                  **inputs)
+        expected = "absent" if revision is None else {"revision": revision}
+        if (reply["revision"] != expected or self.selection_revision() != revision
+                or self._ticket(ticket["id"]) != ticket):
+            raise ChangedBeforeLock(f"{ticket['id']}: ticket changed during reservation planning; rerun")
+        if "overlap" in reply:
+            raise TicketPathOverlap(frozenset(cast(list[str], reply["overlap"])), style_reader.json_text(reply["holder"]))
+        if "refused" in reply:
+            return RefusedReservation(style_reader.json_text(reply["refused"]))
+        return self._decode_reservation(json_object(reply["plan"]))
+
+    def _reservation_change(self, ticket: TicketRecord, previous: TicketReservation, *, release: bool = False,
+                            locked: bool = False, **inputs: object) -> TicketReservation:
+        change = {"update": {"previous": self._reservation_data(previous), "release": release}}
+        result = self._read_reservation(ticket, change, locked=locked, **inputs)
+        if isinstance(result, RefusedReservation):
+            raise LedgerError(result.reason)
+        return result
+
     def check_assignment_paths(self, ticket: TicketRecord, branch: str = "") -> TicketReservation:
         """Build the candidate plan and compare all its paths with active reservations."""
-        plan = self._plan_assignment(ticket, self._reservation_base(ticket, branch))
+        base = self._reservation_base(ticket, branch)
+        if self._ticket_snapshot_available():
+            result = self._read_reservation(ticket, "assign", branch_tip=base)
+            if isinstance(result, RefusedReservation):
+                raise TicketReservationRefused(result.reason)
+            return result
+        plan = self._plan_assignment(ticket, base)
         self._check_reservation_overlap(ticket, plan)
         needs = frozenset(entry for entry in plan.entries if entry.role == ReservationRole.NEED)
         if needs:
@@ -5554,15 +5596,19 @@ class Ledger:
         return plan
 
     @staticmethod
-    def _reservation_json(plan: TicketReservation) -> str:
-        return json.dumps({
+    def _reservation_data(plan: TicketReservation) -> dict[str, object]:
+        return {
             "base": plan.base,
             "paths": sorted((entry.path, entry.role) for entry in plan.entries),
             "moves": [(move.old, move.new) for move in plan.moves],
             "names": sorted(plan.reference_names),
             "attributes": plan.scan_path_attributes,
             "roots": sorted(plan.crate_roots),
-        })
+        }
+
+    @staticmethod
+    def _reservation_json(plan: TicketReservation) -> str:
+        return json.dumps(Ledger._reservation_data(plan))
 
     def _save_reservation(self, ticket: str, plan: TicketReservation) -> None:
         data = self._reservation_json(plan)
@@ -5619,8 +5665,8 @@ class Ledger:
         return self._decode_reservation(data)
 
     @staticmethod
-    def _decode_reservation(data: str) -> TicketReservation:
-        encoded = cast(dict[str, object], json.loads(data))
+    def _decode_reservation(data: str | dict[str, object]) -> TicketReservation:
+        encoded = cast(dict[str, object], json.loads(data)) if isinstance(data, str) else data
         return TicketReservation(
             frozenset(ReservedPath(path, ReservationRole(role))
                       for path, role in cast(list[tuple[str, str]], encoded["paths"])),
@@ -5716,6 +5762,8 @@ class Ledger:
     def reservation_plan(self, ticket: TicketRecord, base: str, commits: frozenset[str], *,
                          extra_paths: frozenset[str] = _NO_CHECKPOINT_EDITS) -> TicketReservation | RefusedReservation:
         """Classify edit paths and collect references at the requested trees."""
+        if self._ticket_snapshot_available():
+            return self._read_reservation(ticket, "plan", trees=(base, sorted(commits)), actual=sorted(extra_paths))
         entries = set(self._widened_entries(ticket))
         entries.update(ReservedPath(path, ReservationRole.CHECKPOINT_EDIT) for path in extra_paths)
         if ticket["kind"] != "proposal":
@@ -6307,12 +6355,29 @@ class Ledger:
             carry = self.binding_carry_forward(ticket, checkpoint) if building else BindingCarryForward()
             not_built: list[FindingNotBuilt] = []
             holder_release_pending = ""
+            prepared = None
+            assignment_error = None
+            revision = None
+            if target in ("assigned", "checkpointed") and self._ticket_snapshot_available():
+                revision = self.revision()
+                if target == "assigned":
+                    try:
+                        prepared = self.check_assignment_paths(ticket, branch)
+                    except ChangedBeforeLock:
+                        raise
+                    except LedgerError as error:
+                        # The worktree check precedes a reservation refusal in the write transaction.
+                        assignment_error = error
+                else:
+                    prepared = self._reservation_change(ticket, self.open_ticket_reservation(ticket),
+                                                        checkpoint=checkpoint, actual=sorted(actual))
             with self._write_transaction(immediate=True):
                 current = self._ticket(id)
                 if arrived(current):
                     return ()
                 # A removal recorded since the read moves the boundary that decides which verdicts carry.
-                if (current != ticket or (building and self.filed_build_findings(id) != findings)
+                if (current != ticket or (revision is not None and revision != self.revision())
+                        or (building and self.filed_build_findings(id) != findings)
                         or (building and self.binding_carry_forward(ticket, checkpoint) != carry)
                         or (isinstance(restamps, CheckpointRestamps)
                             and (self.latest_ticket_judgments(id) != restamps.latest
@@ -6329,7 +6394,7 @@ class Ledger:
                             return pending
                 verdicts = (restamps.carried if isinstance(restamps, CheckpointRestamps) else ()) + carry.verdicts
                 if target == "checkpointed" and self._ticket_source is style_config.ReaderSource.RUST:
-                    request = self._checkpoint_request(ticket, checkpoint, reservation, self.open_ticket_reservation(ticket), actual)
+                    request = self._checkpoint_request(ticket, checkpoint, reservation, self.open_ticket_reservation(ticket), actual, prepared)
                     request.update(recorded_at=_now(), restamps=[asdict(row) for row in verdicts])
                     self._apply_rust_ticket("checkpoint", request)
                     self._check_ticket_pipelines(ticket["unit"])
@@ -6375,7 +6440,10 @@ class Ledger:
                         _ = self._connection.execute("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?", (_now(), id))
                     self._queue_ticket_drop(ticket)
                 elif target == "assigned":
-                    self._assign_ticket(ticket, branch, assignment_tip)
+                    self._remember_assigned_worktree(ticket, branch)
+                    if assignment_error is not None:
+                        raise assignment_error
+                    self._assign_ticket(ticket, branch, assignment_tip, prepared)
                 else:
                     # Check the pipeline before merge removes the successor from the open set.
                     if target == "merged":
@@ -6414,18 +6482,20 @@ class Ledger:
         return failures
 
     def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
-                            previous: TicketReservation, actual: frozenset[str]) -> dict[str, object]:
-        candidate: TicketRecord = {**ticket, "state": "checkpointed", "checkpoint": checkpoint}
-        plan = self._updated_reservation(candidate, previous, actual=actual)
-        self._check_reservation_update(candidate, previous, plan)
+                            previous: TicketReservation, actual: frozenset[str],
+                            plan: TicketReservation | None = None) -> dict[str, object]:
+        if plan is None:
+            candidate: TicketRecord = {**ticket, "state": "checkpointed", "checkpoint": checkpoint}
+            plan = self._updated_reservation(candidate, previous, actual=actual)
+            self._check_reservation_update(candidate, previous, plan)
         return {"id": ticket["id"], "branch": ticket["branch"], "candidate": checkpoint,
                 "session_dir": reservation[0], "phase": reservation[1], "revision": self.revision(),
                 "plan": self._reservation_json(plan)}
 
-    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str) -> None:
+    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str, plan: TicketReservation | None) -> None:
         id = ticket["id"]
-        self._remember_assigned_worktree(ticket, branch)
-        plan = self.check_assignment_paths(ticket, branch)
+        if plan is None:
+            plan = self.check_assignment_paths(ticket, branch)
         predecessors: dict[str, str | None] = {}
         for peer in self._assignment_predecessors(ticket):
             base = None
@@ -6638,7 +6708,11 @@ class Ledger:
                 if ticket["state"] != "assigned":
                     raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
                 self._check_publication_mutation(id)
+            updated = None
             if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._publishing_selection:
+                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), locked=True,
+                                                       trees=(base, sorted(self._reservation_commits(ticket, base))))
                 reply = self._write_rust_ticket("base", {
                     "id": id, "branch": ticket["branch"], "base": base, "recorded_at": _now(),
                 })
@@ -6646,7 +6720,10 @@ class Ledger:
                     raise LedgerError(f"{id}: cargo style ticket base returned a different commit")
             else:
                 _ = self._connection.execute("UPDATE tickets SET base=?,updated_at=? WHERE id=?", (base, _now(), id))
-            self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket))
+            if updated is None:
+                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket))
+            else:
+                self._save_reservation(id, updated)
             self._check_ticket_pipelines(ticket["unit"])
             return base
 
@@ -7024,8 +7101,10 @@ class Ledger:
             self._check_checkpoint_cells(id, publication.commit)
             actual = self.ticket_changed_paths({**ticket, "base": ticket["base"] or checked_plan.base}, publication.commit)
             if self._ticket_source is style_config.ReaderSource.RUST:
+                updated = self._reservation_change(ticket, checked_plan, locked=True, checkpoint=publication.commit,
+                                                   actual=sorted(actual))
                 request = self._checkpoint_request(ticket, publication.commit, (publication.session_dir, publication.phase),
-                                                   checked_plan, actual)
+                                                   checked_plan, actual, updated)
                 request.update(parent=publication.parent, index_paths=json.dumps(publication.paths))
                 self._apply_rust_ticket("prepare-publication", request)
                 self._check_ticket_pipelines(ticket["unit"])

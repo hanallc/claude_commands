@@ -2271,6 +2271,83 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_reservation_plans(self) -> None:
+        first, second, _ = self.yield_proposal(self.kept_rename, self.freed_rename, self.yield_files)
+        seed = self.ledger()
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET state='queued', branch='' WHERE id='7001'")
+            _ = db.execute("DELETE FROM ticket_reservations WHERE ticket='7001'")
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with (mock.patch.object(style_ledger, "ledger_location", return_value=location),
+                  closing(sqlite3.connect(copy.database)) as db):
+                def assign(success: bool) -> None:
+                    result = self.cli("ticket", "assign", "--id", "7001", "--branch", "main", success=success)
+                    replies.append((result.returncode, result.stdout, result.stderr))
+
+                for edit, reason in (
+                    ("Rename src/b.rs to src/first.rs", "paths used in more than one file rename"),
+                    ("Rename b.rs to bad.rs and rename", "cannot parse all file renames"),
+                ):
+                    with db:
+                        _ = db.execute("UPDATE held_findings SET after=? WHERE finding_id=?", (edit, second))
+                    before = self.ledger_contents(copy)
+                    for _ in range(2):
+                        assign(False)
+                        self.assertIn(reason, replies[-1][2])
+                        self.assertEqual(self.ledger_contents(copy), before)
+                with db:
+                    _ = db.execute("UPDATE held_findings SET after=? WHERE finding_id=?", (self.freed_rename[3], second))
+                    _ = db.execute("UPDATE tickets SET finding_ids=?", (json.dumps([first, "missing"]),))
+                assign(False)
+                self.assertIn("findings cannot be read", replies[-1][2])
+                with db:
+                    _ = db.execute("UPDATE tickets SET finding_ids=?", (json.dumps([first, second]),))
+                with db:
+                    _ = db.execute("UPDATE tickets SET kind='read',files='[]' WHERE id='7001'")
+                assign(False)
+                self.assertIn("empty pipeline footprint", replies[-1][2])
+                with db:
+                    _ = db.execute("UPDATE tickets SET kind='proposal',files=? WHERE id='7001'",
+                                   (json.dumps(sorted((self.kept_rename[0], self.freed_rename[0]))),))
+                self._check_writer_rollback(copy, "INSERT ON ticket_reservations", lambda: copy.ticket_assign("7001", "main"))
+                assign(True)
+                assign(True)
+                self.assertEqual(len(copy.open_ticket_reservation(copy.ticket_get("7001")).moves), 2)
+
+        actions = ("berth-worktrees-table", "berth-save-worktree", "assign")
+        self.compare_ticket_writers(seed, actions[:2] * 6 + actions * 2, exercise)
+        self.assertEqual(replies[:8], replies[8:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_reservation_retry(self) -> None:
+        self._use_reader_protocol()
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip)
+        seed.ticket_add("1", ticket_owner_id("read"), "read", "names", ".", [self.sources[0]], [self.rule("retry")])
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              closing(style_ledger.Ledger(self.repo, seed.database)) as ledger,
+              closing(sqlite3.connect(seed.database)) as peer):
+            original = ledger.check_assignment_paths
+            attempts = 0
+
+            def change(ticket: style_ledger.TicketRecord, branch: str = "") -> style_ledger.TicketReservation:
+                nonlocal attempts
+                plan = original(ticket, branch)
+                attempts += 1
+                if attempts == 1:
+                    with peer:
+                        _ = peer.execute("UPDATE tickets SET files=? WHERE id='1'", (json.dumps([self.sources[1]]),))
+                return plan
+
+            with mock.patch.object(ledger, "check_assignment_paths", side_effect=change):
+                ledger.ticket_assign("1", "main")
+            self.assertEqual(attempts, 2)
+            self.assertEqual(ledger.open_ticket_reservation(ledger.ticket_get("1")).paths, {self.sources[1]})
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yield_cli(self) -> None:
         _, named, _ = self.yield_proposal(
             (self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"),
