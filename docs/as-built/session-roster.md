@@ -487,7 +487,21 @@ The key file replacement syncs its content and directory before the next step st
 | `relay-unconfirmed` | The relay started or completed a recipient write without confirmed acceptance. This stage prevents another send with the same key. |
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
-For an unconfirmed agent relay, each retry checks for a receipt without another relay.
+For an unconfirmed Claude socket write, the recipient queue keeps the first relay receipt with the message.
+This includes account move prompts and messages without keys.
+The receipt records the conversation, the start time, the encoded body hash and the transcript offsets before the write.
+The release worker checks each receipt separately. A matching later user entry confirms delivery.
+The worker logs a `sent` event and removes the copy.
+A missing receipt leaves the message on the existing retry timer for `receipt_scan_max_seconds`.
+After that interval, the worker sends one delay notice and retries through the same queue.
+The first write counts toward `delivery_copy_limit` (default three).
+If the sender has no address, the notice goes to the duty holder.
+At the limit, the director or the recovery reader takes the message.
+A `kept` event records that transfer. It does not confirm delivery to the original recipient.
+A peer receipt can confirm delivery after a reader receives a notice.
+The log marks these updates with `kept_event`. They do not add send attempts or Review Asks.
+
+For an unconfirmed agent relay with a pending key claim, each retry checks for a receipt without another relay.
 Review calls `send.py` once per recipient.
 For Review, `send.py` counts unconfirmed relay attempts up to `delivery_tries` in `review_links.conf`.
 The default is three attempts, including the first send.

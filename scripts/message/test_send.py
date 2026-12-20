@@ -1978,6 +1978,75 @@ class SendTests(SendFixture):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.log()[-1]["via"], "postmaster")
 
+    def test_move_timeout_accepts_a_late_transcript_without_another_copy(self) -> None:
+        self.session("recipient", "Recipient")
+        transcript = self.root / "resume.jsonl"
+        transcript.touch()
+        options = local_options(["--to", "session:recipient", "--from", "shutdown",
+                                 "--summary", "account move resume", "--text", "Resume."])
+        self.outcome = send.UncertainRelayDelivery("failed", "Failed to send to uds:fixture: timeout")
+        identity = staff.StaffId("session:recipient")
+        with (mock.patch.object(sessions, "transcript_locations", return_value=[transcript]),
+              mock.patch.object(review_hold, "request_kept_delivery") as wake,
+              mock.patch.object(send, "send_delay_notice") as notice):
+            result = send.send(options._replace(acceptance=send.MovePromptAcceptance()))
+            self.assertEqual(result.outcome, "kept")
+            wake.assert_called_once_with(identity)
+            self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
+            self.assertFalse(str(self.log()[-1]["detail"]).startswith("Failed"))
+            self.assertEqual(send.deliver_kept(identity), 3)
+            first, = self.relayed
+            body = send.agent_text(first, via_relay=True)
+            _ = transcript.write_text(relay_transcript(body, send.now() + timedelta(seconds=2)))
+            self.assertEqual(send.deliver_kept(identity), 0)
+            self.assertEqual(send.deliver_kept(identity), 0)
+            notice.assert_not_called()
+        self.assertEqual(len(self.relayed), 1)
+        self.assertEqual([row["outcome"] for row in self.log()], ["unconfirmed", "sent"])
+        self.assertIn("transcript", str(self.log()[-1]["detail"]))
+        self.assertEqual(self.log()[-1]["kept_event"], "delivered")
+        self.assertEqual(send.pending(identity), "")
+
+    def test_missing_receipt_retries_once_and_tells_the_sender(self) -> None:
+        self.session("recipient", "Recipient")
+        options = local_options(["--to", "session:recipient", "--from", "session:writer",
+                                 "--key", "report", "--text", "Read the report."])
+        self.outcome = send.UncertainRelayDelivery("failed", "socket timeout")
+        identity = staff.StaffId("session:recipient")
+        later = send.now() + timedelta(hours=1)
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(send, "relay_transcript_received", return_value=False),
+              mock.patch.object(send, "send_delay_notice") as notice):
+            self.assertEqual(send.send(options).outcome, "kept")
+            self.outcome = send.Result("sent", "recipient accepted the retry")
+            with mock.patch.object(send, "now", return_value=later):
+                self.assertEqual(send.deliver_kept(identity), 0)
+                self.assertEqual(send.deliver_kept(identity), 0)
+            notice.assert_called_once()
+            self.assertEqual(notice.call_args.args[0], "session:writer")
+        self.assertEqual([message.text for message in self.relayed], ["Read the report."] * 2)
+        self.assertEqual(self.log()[-1]["outcome"], "sent")
+        self.assertEqual(self.log()[-1]["key"], "report")
+
+    def test_move_retries_stop_after_three_submitted_copies(self) -> None:
+        self.session("recipient", "Recipient")
+        options = local_options(["--to", "session:recipient", "--from", "session:writer", "--text", "Resume."])
+        self.outcome = send.UncertainRelayDelivery("failed", "socket timeout")
+        identity = staff.StaffId("session:recipient")
+        later = send.now() + timedelta(hours=1)
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(send, "relay_transcript_received", return_value=False),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(send.send(options._replace(acceptance=send.MovePromptAcceptance())).outcome, "kept")
+            with mock.patch.object(send, "now", return_value=later):
+                for _ in range(5):
+                    _ = send.deliver_kept(identity)
+        self.assertEqual(sum(item.text == "Resume." for item in self.relayed), 3)
+        notices = [item for item in self.relayed if item.to != self.relayed[0].to]
+        self.assertLessEqual(len(notices), 1)
+        self.assertIn("Resume.", send.pending("staff:id-1"))
+
     def test_socket_timeout_keeps_the_approved_message_until_release(self) -> None:
         self.session("recipient", "Recipient")
         error = "Failed to send to uds:/tmp/delivery.sock: Timed out sending to /tmp/delivery.sock"
