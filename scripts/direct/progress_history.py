@@ -3177,6 +3177,14 @@ def stopped_pass_receipts(run: Path, worker_id: staff.StaffId) -> Generator[Stop
         unit_runs.report_anomaly(" ".join(f"anomaly: stopped pass receipts: {error}".splitlines()))
 
 
+def worker_pass_stopped(run: Path, worker_id: staff.StaffId, instance: str) -> bool:
+    """Check the saved stop even if a new pass occupies the slot."""
+    state = _run_state(run)
+    notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
+    notice = pass_recorder.object_dict(notices.get(instance))
+    return notice is not None and notice.get("worker_id") == worker_id
+
+
 def stopped_run_notice(run: Path, run_id: str) -> StoppedPassNotice | NoStoppedPassNotice:
     """Read the notice even if another pass now occupies the slot."""
     if not pass_recorder.state_path(run).is_file():

@@ -11740,7 +11740,7 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
         heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
                    f"Check with {row.name} before you act; do not do the work twice.")
     elif entry.get("after_stop"):
-        heading = f"{row.name} started this run after its pass stopped."
+        heading = f"The pass for {row.name} stopped before this result was ready."
     elif entry["reason"] == RUN_RESULT:
         heading = f"The run result for {row.name} still awaits worker delivery."
     else:
@@ -11904,7 +11904,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         key = f"missing-recipient:{role}:" + (entry["key"] or "").removeprefix("missing-recipient:pending:")
         result = queue_reader_notice(reader, membership, key, target, entry["from"], entry["reason"], entry["text"])
     elif entry.get("after_stop"):
-        result = Result("retry", "The worker started the run after its pass stopped.")
+        result = Result("retry", "The worker pass stopped before the result was ready.")
     elif worker_expired:
         result = Result("retry", "The worker prompt reached its retry deadline.")
     elif entry.get("socket_reply") and now() >= datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
@@ -12072,6 +12072,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             return EXIT["failed"]
         if not keys[0].startswith("producer-batch:") and not handoff:
             parent = hand_off_kept(member, entry, receipt, copies if exhausted else 0)
+            if entry.get("after_stop") and parent is not DirectorHandoff.ACCEPTED:
+                return EXIT["failed"]
             if parent is DirectorHandoff.RETRY:
                 if now().timestamp() < min(item.get("kept_notice_at", 0) for item in entries):
                     return EXIT["failed"]
@@ -12159,6 +12161,8 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                 mailboxes.add(identity)
             if socket_mailboxes is not None and row.message.get("socket_reply"):
                 socket_mailboxes.add(identity)
+            if row.message.get("after_stop"):
+                continue
             deadline = row.message.get("kept_notice_at")
             if deadline is None or row.message.get("result_escalated") or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
                 continue
@@ -12182,6 +12186,8 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
     due: list[float] = []
     states = read_key_states(require_readable=True)
     for entry in entries:
+        if entry.get("after_stop"):
+            continue
         deadline = entry.get("kept_notice_at")
         if deadline is None or entry.get("result_escalated") or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
             continue

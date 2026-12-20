@@ -4859,7 +4859,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 send.release_kept(row.id, {})
                 duty.assert_not_called()
                 self.assertFalse(self.notices)
-        send.release_kept(row.id, {})
+        send.release_kept(row.id, {}, ready=True)
         self.assertEqual(len(self.notices), 1)
         self.assertFalse(send.read_queue(queue))
 

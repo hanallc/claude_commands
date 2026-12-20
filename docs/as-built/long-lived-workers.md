@@ -817,10 +817,14 @@ The stop reads this confirmation under the worker lock.
 The sender restores a confirmed parked pane and requests delivery before it closes the pass.
 The worker can still act on the stop message after the recorder closes the pass.
 If the worker starts a run before it accepts another assignment, the run record saves `after_stop`.
-The queue keeps that result for the director. Neither the worker nor the `pending` command receives it.
+At finish, the recorder checks the saved stop for the worker ID and the original pass ID.
+If the director canceled that pass, the recorder also sets `after_stop`.
+An active pass keeps the usual worker delivery route.
+The queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
 The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
 The sender sends the result to the director immediately, even if another pass has started.
-If delivery fails, the usual retry deadline applies.
+If the director cannot accept the result, the sender retries on the usual schedule.
+The message-owner duty receives neither the result nor a late notice.
 A worker that stops its own command keeps its pass active.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.

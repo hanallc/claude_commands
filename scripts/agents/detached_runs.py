@@ -1517,17 +1517,20 @@ def prepare_command_temp(path: Path, record: RunRecord) -> None:
 
 def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord:
     """The queue must own the result before the run can finish."""
+    from scripts.direct import progress_history
     from scripts.message import send
 
     _remove_command_temp(path, record)
+    identity = staff.StaffId(record["staff_id"])
     dispatch = record.get("pane_dispatch_id")
-    if dispatch:
-        send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text,
+    if isinstance(dispatch, str) and dispatch and progress_history.worker_pass_stopped(path.parent.parent, identity, dispatch):
+        record["after_stop"] = True
+    if dispatch and not record.get("after_stop"):
+        send.queue_run_result(identity, record["run_id"], text,
                               result_pass=send.LinkedResultPass(dispatch) if isinstance(dispatch, str)
                               else send.ResultWithoutLink.UNKNOWN)
     else:
-        send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text,
-                              after_stop=record.get("after_stop", False))
+        send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -3025,7 +3028,7 @@ def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
 def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
     with contextlib.ExitStack() as locks:
-        if record.get("pane_dispatch_id"):
+        if record.get("pane_dispatch_id") and not record.get("after_stop"):
             try:
                 _ = locks.enter_context(run_file_lock(path, path.with_name(f".{path.stem}.transport.lock")))
                 membership = staff.snapshot()
