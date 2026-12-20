@@ -1236,6 +1236,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A stopped run is a complete red verdict. The modules that did not start have no result.
   When every rerun passes, the held modules start and the run continues.
   The local and cloud routes pass the flag. The cloud request carries `fail_fast`.
+  natedev accepts a cloud result without the modules that did not start only when a module failed in a fail-fast run.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
   `run_suites` reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
