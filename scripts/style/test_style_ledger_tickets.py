@@ -338,6 +338,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_cell_reads(self) -> None:
+        # Use the repository protocol because the fixture shifts numeric settings.
+        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
         seed = self.ledger()
         results: list[list[tuple[refill_cells.CellState, str]]] = []
         for rust in (False, True):
@@ -358,6 +360,25 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         crate="alpha", family="names", tier="C") for index in range(32)])
                     self.assertEqual(sum("lookup-cells" in call for call in calls), int(rust))
                 self.assertEqual(results[-1], results[-2])
+                observed = refill_cells.JudgmentCells(facts, "synced")
+
+                def read() -> tuple[refill_cells.CellState, str]:
+                    return observed.result("rule", "0.rs", lambda _: "identity", lambda _: True,
+                                           lambda: ("open", ""), lambda: refill_cells.CellDependencies(()),
+                                           crate="alpha", family="names", tier="C")
+
+                self.assertEqual(read(), ("open", ""))
+                with db:
+                    _ = db.execute("UPDATE refill_cells SET verdict='held' WHERE path='0.rs'")
+                self.assertEqual(read(), ("open", "held"))
+                with closing(sqlite3.connect(self.root / f"cells-{rust}.sqlite")) as peer, peer:
+                    _ = peer.execute("UPDATE refill_cells SET verdict='clean' WHERE path='0.rs'")
+                self.assertEqual(read(), ("open", "clean"))
+                _ = db.execute("BEGIN IMMEDIATE")
+                _ = db.execute("UPDATE refill_cells SET dirty_version=1 WHERE path='0.rs'")
+                self.assertEqual(read(), ("open", ""))
+                db.rollback()
+                self.assertEqual(read(), ("open", "clean"))
         self.assertEqual(results[:2], results[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
