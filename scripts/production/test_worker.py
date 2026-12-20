@@ -8615,15 +8615,20 @@ class WorkerCommandTests(unittest.TestCase):
             "codex.agents": {"gpt-fixture": "high", "gpt-override": "medium"},
         }, update=True)
         state = self.run_dir / unit_runs.STATE_FILE
-        for status in ("canceled", "interrupted"):
-            with self.subTest(status=status):
-                name = f"i1716-fixture-{status}-inherited"
+        for status, result in (("canceled", False), ("interrupted", False), ("interrupted", True)):
+            with self.subTest(status=status, result=result):
+                name = f"i1716-fixture-{status}-inherited" + ("-result" if result else "")
+                self.agent.without_done = result
                 arguments = ("--session-dir", str(self.run_dir), "--slot", name, "--phase", "8", "--kind", "impl",
                              "--launcher-command", '["assign.sh"]', "--name", name)
                 code, _, errors = self.command("assign", "impl", str(self.prompt), *arguments)
                 self.assertEqual(code, worker.ExitCode.OK, errors)
                 pane, _ = self.agent.submitted[-1]
                 row = self.agent.row(pane)
+                if result:
+                    self.agent.append(pane, "user", "Detached run: verify\nResult: PASS")
+                    self.agent.append_codex_record(pane, {"type": "event_msg", "payload": {
+                        "type": "task_complete", "last_agent_message": None, "error": {"message": "Turn failed."}}})
                 fields = cast(dict[str, object], json.loads(state.read_text()))
                 pass_recorder.pass_slots(fields)[name]["status"] = status
                 atomic_file.write_text_atomic(state, json.dumps(fields))

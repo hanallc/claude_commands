@@ -1327,6 +1327,7 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertEqual(found.error, error)
 
     def test_interrupted_pass_with_a_held_result_releases_the_worker(self) -> None:
+        from scripts.message import send
         from scripts.production import worker
 
         row = self.worker()
@@ -1341,9 +1342,70 @@ class WorkerPaneTests(StaffTestCase):
         self.record_command("finish-pass", "--status", "interrupted", "--orphaned-launcher", at=3)
         held = worker_panes.Kept(worker_panes.CompletionRecovery.WAITING_ON_REPLY)
         with patch.object(worker, "pass_reply_evidence", return_value=held) as evidence:
-            state = worker_panes.worker_dispatch_state(row, run)
-        self.assertEqual(state, worker_panes.ReleasedWorkerPass.ENDED)
+            dispatch_state = worker_panes.worker_dispatch_state(row, run)
+        self.assertEqual(dispatch_state, worker_panes.ReleasedWorkerPass.ENDED)
         evidence.assert_not_called()
+
+        _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
+        _ = self.enterContext(patch.object(send, "STATE", self.root / "message-state"))
+        _ = write_config_fixture(self.root / "conf/send.conf", "# range: 0.001..\nsession_batch_minutes=15\n")
+        for index, state in enumerate(("closed", "stopped", "idle", "live", "working", "late", "queued"), start=2):
+            with self.subTest(state=state):
+                member = self.worker(f"test{index}", family="codex")
+                pane = f"w1:p{index}"
+                if state != "closed":
+                    self.world.add(member, pane, family="codex", live=state != "stopped")
+                if state == "working":
+                    self.world.locations[pane]["agent_status"] = "working"
+                instance = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
+                    worker_name=member.name, worker_id=member.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+                reply = run / f"{member.name}.md"
+                progress_history.save_dispatch_delivery(run, instance,
+                    pass_recorder.DispatchDelivery(line, instance, str(reply)))
+                messages = [("user_message", line)]
+                for number in (1, 2):
+                    identity = f"{member.name}-{number}"
+                    path = run / "detached_runs" / f"{identity}.json"
+                    record: detached_runs.RunRecord = {
+                        "run_id": identity, "status": "finished", "worker": member.name, "staff_id": member.id,
+                        "session_dir": str(run), "director_dir": str(run), "done_message_file": "", "command": [],
+                        "log": str(path.with_suffix(".log")), "label": "verification", "started_at": time.time(),
+                        "pid": 0, "exit_code": 0, "pane_dispatch_id": instance, "delivery": f"sent: worker {member.name} at {pane}"}
+                    write_text_atomic(path, json.dumps(record))
+                    if state == "queued" and number == 2:
+                        send.queue_run_result(member.id, identity, "Result: PASS", result_pass=send.LinkedResultPass(instance))
+                    else:
+                        messages.append(("user_message", f"Detached run: {identity}\nResult: PASS"))
+                backend = staff.backend(member)
+                assert isinstance(backend, staff.CodexBackend)
+                entries = [json.dumps({"type": "event_msg", "payload": {"type": kind, "message": text}})
+                           for kind, text in messages]
+                entries.append(json.dumps({"type": "event_msg", "payload": {"type": "task_complete",
+                    "last_agent_message": None, "error": {"message": "Turn failed."}}}))
+                if state == "late":
+                    entries.append(json.dumps({"type": "event_msg", "payload": {"type": "agent_message",
+                        "message": f"Verified.\nDONE {instance}"}}))
+                write_text_atomic(worker_admission.transcript_source(member, backend), "\n".join(entries) + "\n")
+                self.record_command("finish-pass", "--status", "interrupted", "--orphaned-launcher", at=3)
+                with (patch.object(send, "send", return_value=send.Result("sent", "fixture director")) as notice,
+                      redirect_stderr(io.StringIO()) as errors,
+                      live_detached_run(run, member) if state == "live" else nullcontext()):
+                    code = worker.restore(self.parent.id, only=frozenset({member.id}),
+                        runs={str(self.parent.current_session): [str(run)]})
+                if state in ("live", "working", "queued"):
+                    if state == "live":
+                        self.assertIn(worker.CompletionRecovery.WAITING_ON_RUNS.value, errors.getvalue())
+                    else:
+                        self.assertEqual(code, worker.ExitCode.UNCERTAIN, errors.getvalue())
+                    self.assertIn(pane, self.world.locations)
+                    continue
+                self.assertEqual(code, worker.ExitCode.OK, errors.getvalue())
+                self.assertNotIn("awaits a matching DONE", errors.getvalue())
+                self.assertNotIn(pane, self.world.locations)
+                if state == "late":
+                    self.assertIn(f"DONE {instance}", reply.with_name(f"{reply.stem}_late_{instance}.md").read_text())
+                else:
+                    notice.assert_not_called()
 
     def test_pass_end_and_restore_close_an_interrupted_worker_without_a_reply_and_keep_a_live_turn(self) -> None:
         from scripts.message import send
