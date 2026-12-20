@@ -245,9 +245,14 @@ The `time` field uses UTC with fractional seconds. An urgent replacement names t
 Exclude that old key from the count of missing arrivals.
 Codex records daemon or pane acceptance, including acceptance that a later check confirms.
 A queue read counts when the reader takes the body. A pause transfer waits for acceptance of the snapshot.
+Send checks each queue marker or once marker in the accepted snapshot before it records a resume.
 A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
-Send appends one line per event. It sets no size limit and does not rotate `batch-events.jsonl`.
-Available disk space limits the file size.
+The first write on a new UTC date moves the previous journal to `message/batch-events/*.jsonl`.
+Postmaster removes archives and fallback files older than seven days on rotation, fallback, or a status check.
+Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
+Send holds the batch state lock during the release event write.
+The normal write costs one file status check and one append.
+If two senders compete for the journal lock, the second sender writes one fallback file and checks the archive for expired files.
 A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
 Send reports the separate file or both write errors. The timing records do not control delivery.
 
