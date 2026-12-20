@@ -127,7 +127,9 @@ A retry can reclaim a relay if its owner exits before the relay records `relay-u
 Resume skips worker restoration for a director paused with `--keep-workers`.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
-Resume starts a stopped paused director on the requested `--to` account and keeps the pause record.
+Resume starts a stopped paused director and keeps the pause record.
+A Codex showrunner or unit starts on the current workers account, also when `--to` names a different account.
+Only an account move starts a paused Codex director on a named account.
 It opens the saved conversation with a pause notice and leaves held messages in place.
 The notice gives the start reason and the pause reason.
 It tells the director to start no work until the pause ends.
