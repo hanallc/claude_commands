@@ -130,7 +130,7 @@ class ParentProductionTests(unittest.TestCase):
 
             def run_steps(*_: object, **_options: object) -> tuple[mock.Mock]:
                 marks.append(checkpoint_gate.merge_test_options(gate))
-                return (mock.Mock(result=merge_bisect.Passed(), retried=()),)
+                return (mock.Mock(result=merge_bisect.Passed(), retried=(), confirmed=()),)
 
             with (mock.patch.object(checkpoint_gate, "restore_test_tree"),
                   mock.patch.object(checkpoint_gate, "test_steps",

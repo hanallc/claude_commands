@@ -891,7 +891,7 @@ def _search_action(plan: Plan, history: _History) -> Plan:
     runs = _search_starts(plan, history)
     if not runs:
         # Each caller has a run with no result, so this does not occur. If it does, the group holds by name and
-        # its rows go back to be sent again; other merge groups continue (dwight 12-20, List 2714).
+        # its rows go back to be sent again; other merge groups continue (List 2714).
         return replace(plan, hold=Hold.UNSETTLED)
     return replace(plan, action=runs[0])
 
@@ -937,7 +937,7 @@ def _end_level(plan: Plan, history: _History,
             greens.append(rows)
         elif isinstance(gate, _Observation) and gate.gate.green:
             # A green that a reused result gave cannot publish: the parts publish one at a time.
-            # Keep the decisions of this loop (dwight 12-20, List 2714).
+            # Keep the decisions of this loop (List 2714).
             return _one_at_a_time(decided)
         elif len(rows) > 1:
             parts.extend(_split(rows))

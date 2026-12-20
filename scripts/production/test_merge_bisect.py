@@ -336,7 +336,7 @@ class MergeBisectTests(unittest.TestCase):
         self._no_extra_attempts(fixture)
 
     def test_a_descendant_goes_back_with_its_ancestor_in_the_level_search(self) -> None:
-        # dwight 12-20 (List 2714): B holds the earlier pending row A; A fails two times and goes back.
+        # List 2714: B holds the earlier pending row A; A fails two times and goes back.
         rows = ("A", "B", "C", "D")
         for confirmed in (False, True):
             with self.subTest(confirmed=confirmed):
