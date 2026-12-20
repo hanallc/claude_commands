@@ -667,6 +667,27 @@ NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
 
 @final
 class StopResumeTests(unittest.TestCase):
+    def test_producer_opening_matches_the_confirmation_for_each_family(self) -> None:
+        from scripts.lib.script_envelope import script_prompt
+
+        request = stop_resume.ProducerFirstStart("dwight", self.root)
+        since = datetime.now(timezone.utc)
+        opening = stop_resume.PendingProducerOpening(self.root / "pending", self.root, since, {})
+        identity = fixture_runtime_id("dwight")
+        for family in ("claude", "codex"):
+            command = "$producer-produce" if family == "codex" else "/producer:produce"
+            expected = f"Read ~/rust/hanadocs/dwight/README.md, then run {command}."
+            pending = stop_resume.PendingProducerAdmission("w1:p1", "terminal", family, self.root)
+            with (self.subTest(family=family), patch.object(producer_creation, "write_record"),
+                  patch.object(stop_resume, "_write_producer_reservation"),
+                  patch.object(herdr.TranscriptCursor, "submitted_prompt",
+                               return_value=herdr.PromptNotSubmitted("new pane")) as check,
+                  patch.object(self.client, "submit_opening_prompt", return_value=herdr.PromptSubmitted(since)) as send):
+                stop_resume._confirm_producer_opening(  # pyright: ignore[reportPrivateUsage]
+                    request, opening, pending, identity, self.client, resend=False)
+                check.assert_called_once_with(script_prompt(expected))
+                self.assertEqual(cast(herdr.OpeningPrompt, send.call_args.args[1]).text, expected)
+
     def test_named_producer_stop_holds_until_a_confirmed_resume(self) -> None:
         row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         identity = str(row.current_session)
