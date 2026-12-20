@@ -2008,7 +2008,7 @@ def _push_outcome(delivery: PushDelivery) -> str:
 def alert_allowed(push_id: str) -> bool:
     """False when the Alerts page switched off the alert of this push."""
     if push_id in token_expiry.ALERT_IDS:
-        return switch.allowed(token_expiry.EXPIRY_ALERT)
+        return token_expiry.allowed()
     return switch.allowed(CLAUDE_WEEKLY_QUOTA_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
 
 

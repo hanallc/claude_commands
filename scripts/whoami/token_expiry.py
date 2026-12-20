@@ -6,12 +6,18 @@ from dataclasses import dataclass
 from datetime import date, datetime, tzinfo
 import re
 
+from scripts.alerts import switch
+
 
 EXPIRY_ALERT_ID = "quota.token_expiry"
 ALERT_IDS = frozenset({EXPIRY_ALERT_ID})
 # The Token end dates row on the Alerts page (scripts/alerts/registry.py).
 EXPIRY_ALERT = 32
 END_KEY = re.compile(r"token_expiry\.([a-zA-Z0-9_-]+)\.ends")
+
+
+def allowed() -> bool:
+    return switch.allowed(EXPIRY_ALERT)
 
 
 @dataclass(frozen=True)
