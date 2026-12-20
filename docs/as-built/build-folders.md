@@ -889,6 +889,9 @@ It checks every combination of literal `\012` and newline for each of those path
 More than four `\012` sequences in one path make the process scan incomplete.
 The temporary sweep, build sweep, and cleanup use the same rules to decode process paths.
 Both sweeps keep entries when the process scan is incomplete.
+The temporary sweep reads only the processes of its own user. A process that the kernel hides does not count.
+If another process of this user cannot be read, the temporary sweep repeats the scan once.
+If the second scan is also incomplete, the sweep keeps every entry. The reason names the process and the failed read.
 The parent calls the Mac over SSH, checks the digest, and prints the list.
 The table quotes folder paths, sidecar names, and Git paths. A list-only row also shows any scan error.
 Only Nate runs the command with `--go <digest>` by hand. Use sudo on natedev for the gate moves.
