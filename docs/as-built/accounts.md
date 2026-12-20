@@ -423,6 +423,10 @@ Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
 Each attempt has its own move ID and cause.
+If Claude misses the registration deadline, the mover saves the restart message with the session and move IDs.
+When the session appears on the target, recovery changes the failed journal outcome to confirmed.
+The local completion pass claims the message under the progress lock and sends it once through the relay.
+Page and status reads never send the message.
 A session proved live on the target writes no request or outcome to the journal.
 The batch progress record in `~/.local/state/accounts/move-progress/` starts with the selected members in queue order.
 It records the initiator and a safe display reason once.
