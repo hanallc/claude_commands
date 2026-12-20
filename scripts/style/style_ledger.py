@@ -5580,10 +5580,14 @@ class Ledger:
 
     def _pipeline_history(self, **inputs: object) -> object:
         request = {"operation": "pipeline", "repo": str(self.repo), **inputs}
-        result = subprocess.run([style_reader.reader_binary(), "ticket-work"], input=json.dumps(request),
-                                text=True, capture_output=True, check=False)
+        command = ("cargo-style", "ticket-work")
+        try:
+            command = (str(style_reader.reader_binary()), "ticket-work")
+            result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
+        except (OSError, style_reader.ReaderError) as error:
+            raise GitReadFailed(command, -1, str(error)) from error
         if result.returncode:
-            raise LedgerError(result.stderr.strip())
+            raise GitReadFailed(command, result.returncode, result.stderr.strip())
         return cast(object, json.loads(result.stdout))
 
     def _check_ticket_pipelines(self, unit: str = "") -> None:
@@ -5595,16 +5599,26 @@ class Ledger:
                 return
             batch: list[dict[str, object]] = []
             refs: list[dict[str, str]] = []
+
+            def check_prepared() -> None:
+                failure = cast(tuple[int, str] | list[object], self._pipeline_history(pairs=batch))
+                for index, live in enumerate(refs):
+                    left, right, _, _ = rows[index]
+                    if failure and failure[0] == index:
+                        raise LedgerError(f"{right}: waiting for merge: {left}; footprint check: {failure[1]}")
+                    if any(_git(self.repo, "rev-parse", "--verify", f"{branch}^{{commit}}") != commit
+                           for branch, commit in live.items()):
+                        raise LedgerError(f"{right}: waiting for merge: {left}; footprint check: branch moved during footprint check")
+
             for prior, current, older, newer in rows:
-                self._check_ticket_pair(self._ticket(prior), self._ticket(current), batch, refs, (older, newer))
-            failure = cast(tuple[int, str] | list[object], self._pipeline_history(pairs=batch))
-            for index, live in enumerate(refs):
-                left, right, _, _ = rows[index]
-                if failure and failure[0] == index:
-                    raise LedgerError(f"{right}: waiting for merge: {left}; footprint check: {failure[1]}")
-                if any(_git(self.repo, "rev-parse", "--verify", f"{branch}^{{commit}}") != commit
-                       for branch, commit in live.items()):
-                    raise LedgerError(f"{right}: waiting for merge: {left}; footprint check: branch moved during footprint check")
+                try:
+                    self._check_ticket_pair(self._ticket(prior), self._ticket(current), batch, refs, (older, newer))
+                except (GitReadFailed, LedgerError):
+                    # An earlier pair can fail before this preparation error.
+                    if batch:
+                        check_prepared()
+                    raise
+            check_prepared()
             return
         pairs = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT p.predecessor,p.ticket FROM ticket_predecessors p "

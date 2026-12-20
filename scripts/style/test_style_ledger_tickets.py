@@ -1504,6 +1504,32 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_missing_history(self) -> None:
+        seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
+        rule = seed.ticket_get("1001")["rules"][0]
+        seed.ticket_add("1003", ticket_owner_id("read"), "read", "names", ".", [self.sources[0]], [rule])
+        missing = "f" * 40
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with closing(sqlite3.connect(copy.database)) as db:
+                with db:
+                    _ = db.execute("UPDATE tickets SET state='dropped',checkpoint=? WHERE id='1003'", (missing,))
+                    _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1002','1003')")
+                before = self.ledger_contents(copy)
+                with self.assertRaises(style_ledger.GitReadFailed):
+                    copy.check_ticket_pipeline("1002")
+                self.assertEqual(self.ledger_contents(copy), before)
+                with db:
+                    _ = db.execute("UPDATE tickets SET state='checkpointed' WHERE id='1003'")
+                before = self.ledger_contents(copy)
+                with self.assertRaises(style_ledger.GitReadFailed):
+                    _ = copy.ticket_merge("1001")
+                self.assertEqual(self.ledger_contents(copy), before)
+            copy.tip_done(self.initial_tip)
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pipeline(self) -> None:
         seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
         replies: list[str] = []
