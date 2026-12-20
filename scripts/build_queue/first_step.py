@@ -207,6 +207,26 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
     return answer
 
 
+@dataclass(frozen=True)
+class StepWaiting:
+    """The request waits in the queue."""
+
+
+@dataclass(frozen=True)
+class StepGranted:
+    """The queue granted the step; no process has it yet."""
+
+    grant: wire.LocalPlacementGranted | wire.Assignment
+
+
+@dataclass(frozen=True)
+class StepHanded:
+    """A verify process got the grant, or the local grant ended at the handoff."""
+
+
+HeldStepState = StepWaiting | StepGranted | StepHanded
+
+
 @dataclass
 class HeldVerifyStep:
     """The admission of a first verify step whose checkout does not exist yet (List 2714).
@@ -218,9 +238,7 @@ class HeldVerifyStep:
     request: wire.PlacementRequest
     position: CopyQueuePosition
     assignment_file: Path
-    grant: wire.LocalPlacementGranted | wire.Assignment | None = None
-    handed: bool = False
-    adopted: bool = False
+    state: HeldStepState = field(default_factory=StepWaiting)
 
     def wait(self, leave: Callable[[], bool]) -> None:
         """Wait in the queue for the step; when leave gives True, cancel the request and raise FirstStepRefused."""
@@ -231,36 +249,53 @@ class HeldVerifyStep:
             raise FirstStepRefused('the caller left before first-step admission', 75)
         if isinstance(answer, wire.DispatchStatus):
             raise FirstStepRefused(answer.reason or 'the first placement ended before admission')
-        self.grant = answer
+        self.state = StepGranted(answer)
         client.write_assignment(self.assignment_file, answer)
 
     def handoff(self) -> dict[str, str]:
         """Give the environment that lets one verify process adopt the grant.
 
-        A local grant ends here and the step asks again, as a copy handoff does. Set adopted when a process took the
-        environment; an assignment that no process adopted is cancelled at the end.
+        A local grant keeps its reservation, so no other run takes the memory before the step starts. Verify reads the
+        shell grant and runs the step in the sidecar of the held request, where the queue looks for its build scope.
+        Call adopted when a process took the environment; a grant that no process adopted ends at close.
         """
-        grant = self.grant
-        if grant is None:
+        state = self.state
+        if not isinstance(state, StepGranted):
             raise FirstStepRefused('the first step has no grant to hand off')
-        self.handed = True
-        if isinstance(grant, wire.LocalPlacementGranted):
-            _ = client.finish_step(self.assignment_file, 0, ending='handed_off')
-            return {}
-        destination = grant.assignment.destination
+        grant = state.grant
         owner = self.request.owner
-        return {'BUILDLOG_RUN': f'{owner.pid}:{owner.start_time}',
-                'BUILDLOG_FIRST_STEP_ASSIGNMENT': str(self.assignment_file),
-                'BUILDLOG_FIRST_STEP_SINCE': str(self.position.since),
-                'BUILDLOG_FIRST_STEP_ROUTE': '\t'.join((destination.provider, destination.target, destination.host,
-                                                        str(destination.slot), grant.assignment.episode,
-                                                        grant.assignment.attempt))}
+        destination = grant.assignment.destination
+        environment = {'BUILDLOG_RUN': f'{owner.pid}:{owner.start_time}',
+                       'BUILDLOG_FIRST_STEP_ASSIGNMENT': str(self.assignment_file),
+                       'BUILDLOG_FIRST_STEP_SINCE': str(self.position.since),
+                       'BUILDLOG_FIRST_STEP_ROUTE': '\t'.join((destination.provider, destination.target,
+                                                               destination.host, str(destination.slot),
+                                                               grant.assignment.episode, grant.assignment.attempt))}
+        if isinstance(grant, wire.LocalPlacementGranted):
+            from scripts.build_queue import step_unit
+            from scripts.build_targets import target_config
+
+            shell_grant = self.assignment_file.with_name('grant.sh')
+            unit = (step_unit.unit_name(grant.assignment)
+                    if target_config.command_is_lint(list(self.request.constraints.command)) else '')
+            client.write_shell_grant(shell_grant, grant.grant, 0, unit)
+            environment['BUILDLOG_FIRST_STEP_GRANT'] = str(shell_grant)
+            local = self.request.local
+            if isinstance(local, wire.LocalAdmissionContext) and local.sidecar:
+                environment['BUILDLOG_FIRST_STEP_PEAK'] = local.sidecar.removesuffix('.cgroup')
+        return environment
+
+    def adopted(self) -> None:
+        """Record that a verify process took the handed environment and now owns the grant."""
+        self.state = StepHanded()
 
     def close(self) -> None:
         """End a grant that no process took."""
-        grant = self.grant
-        if grant is None or self.adopted or (self.handed and isinstance(grant, wire.LocalPlacementGranted)):
+        state = self.state
+        if not isinstance(state, StepGranted):
             return
+        self.state = StepHanded()
+        grant = state.grant
         if isinstance(grant, wire.LocalPlacementGranted):
             _ = client.finish_step(self.assignment_file, 1, 'the run ended before its first step')
             return

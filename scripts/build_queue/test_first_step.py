@@ -37,7 +37,8 @@ from scripts.lib.build_steps import (
 from scripts.mac_test import claim_state
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.build_queue.admission_test_support import GIB
+from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 
 
 GATE_COMMAND = ("python3", "scripts/production/gate.py", "--tests-only")
@@ -1070,10 +1071,74 @@ class FirstStepTests(unittest.TestCase):
                     self.assertEqual(environment["BUILDLOG_FIRST_STEP_ASSIGNMENT"], str(held.assignment_file))
                     self.assertEqual(environment["BUILDLOG_FIRST_STEP_SINCE"], "5.0")
                     self.assertEqual(environment["BUILDLOG_FIRST_STEP_ROUTE"].split("\t")[-2:], [request.episode, "attempt"])
-                    held.adopted = adopted
+                    if adopted:
+                        held.adopted()
                     with mock.patch.object(client, "cancel_placement") as cancel:
                         held.close()
                     self.assertEqual(cancel.call_count, 0 if adopted else 1)
+
+    def test_held_local_steps_of_one_owner_take_no_more_folders_than_steps_that_run_at_once(self) -> None:
+        # List 2714: a search run takes its numbered folder at the grant of its held first step. The verify step
+        # adopts the handed environment; without one it asks the queue again with a new time.
+        with PlacementFixture() as fixture:
+            fixture.free(12 * GIB)
+            write_pressure_reading(fixture.root / "pressure")
+            local = local_candidate(fixture)
+            base = placement_request(fixture)
+
+            def local_request(episode: str, since: float, owner: placement.SubmittingOwner) -> wire.PlacementRequest:
+                return replace(base, episode=episode, owner=owner, since=since,
+                               prerequisite=placement.TokenNotRequired(),
+                               constraints=replace(base.constraints, candidates=(local,)))
+
+            def service(request: wire.Request, *arguments: object, **options: object) -> wire.Reply:
+                del arguments, options
+                reply, = fixture.server.handle_request(request)
+                return reply
+
+            held = {local_request(f"held-{run}", base.since + run, base.owner): run for run in range(4)}
+            for request in held:
+                _ = fixture.server.handle_request(request)
+            # One owner and one source: the four requests wait side by side.
+            self.assertEqual({request.episode for request in held} - set(fixture.server.placement_requests), set())
+            waiting = dict(held)
+            runs: dict[str, int] = {}
+            running: list[wire.LocalPlacementGranted] = []
+            folders: set[int] = set()
+            highest = 0
+            with (mock.patch.object(client, "_query", side_effect=service),
+                  mock.patch.object(client, "_mutation", side_effect=service)):
+                for _ in range(20):
+                    for request in sorted(waiting, key=lambda request: request.since):
+                        fixture.allow_next_start()
+                        reply, = fixture.server.handle_request(request)
+                        if not isinstance(reply, wire.LocalPlacementGranted):
+                            continue
+                        run = waiting.pop(request)
+                        runs[request.episode] = run
+                        if request not in held:
+                            running.append(reply)
+                            continue
+                        folders.add(run)
+                        highest = max(highest, len(folders))
+                        step = first_step.HeldVerifyStep(request, CopyQueuePosition(request.episode, request.since),
+                                                         fixture.root / f"held-{run}.json")
+                        step.state = first_step.StepGranted(reply)
+                        client.write_assignment(step.assignment_file, reply)
+                        if step.handoff().get("BUILDLOG_FIRST_STEP_ASSIGNMENT"):
+                            step.adopted()
+                            running.append(reply)
+                        else:
+                            verify = fixture.proc.spawn()
+                            waiting[local_request(f"step-{run}", fixture.clock.now(), placement.SubmittingOwner(
+                                fixture.server.host, verify.pid, verify.start_time))] = run
+                    for reply in running:
+                        _ = client.finish_local(reply, 0)
+                        folders.discard(runs[reply.assignment.episode])
+                    running.clear()
+                    if not waiting:
+                        break
+            self.assertEqual(([request.episode for request in waiting], folders, highest), ([], set(), 1))
 
     def test_a_held_verify_step_that_leaves_the_queue_is_refused(self) -> None:
         with PlacementFixture() as fixture:
@@ -1084,7 +1149,7 @@ class FirstStepTests(unittest.TestCase):
                   self.assertRaises(first_step.FirstStepRefused)):
                 held.wait(lambda: True)
             self.assertTrue(cast(Callable[[], bool], wait.call_args.kwargs["leave"])())
-            self.assertIsNone(held.grant)
+            self.assertEqual(held.state, first_step.StepWaiting())
 
     def test_close_propagates_a_coordinator_mismatch(self) -> None:
         with PlacementFixture() as fixture:

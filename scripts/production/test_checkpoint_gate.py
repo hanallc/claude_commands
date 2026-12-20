@@ -296,13 +296,16 @@ class CheckpointGateTests(unittest.TestCase):
     def test_a_held_first_step_goes_to_the_first_verify_command_only(self) -> None:
         folder = Path("/fixture")
         command = ["verify.sh", "test", "hana"]
-        handoff = checkpoint_gate.FirstStepHandoff({"BUILDLOG_FIRST_STEP_ASSIGNMENT": "/fixture/assignment.json"})
+        adopted = mock.Mock()
+        handoff = checkpoint_gate.FirstStepHandoff({"BUILDLOG_FIRST_STEP_ASSIGNMENT": "/fixture/assignment.json"},
+                                                   adopted)
         completed = subprocess.CompletedProcess(command, 0, "", "")
         with (mock.patch.dict(os.environ, {}, clear=True), checkpoint_gate.first_step_handoff(handoff),
               mock.patch.object(subprocess, "run", return_value=completed) as run):
             _ = checkpoint_gate.run_test_command(command, folder)
             _ = checkpoint_gate.run_test_command(command, folder)
-        self.assertTrue(handoff.used)
+        self.assertIs(handoff.state, checkpoint_gate.HandoffState.TAKEN)
+        adopted.assert_called_once_with()
         first, second = (cast(dict[str, str], call.kwargs["env"]) if "env" in call.kwargs else {}
                          for call in run.call_args_list)
         self.assertEqual(first, {"BUILDLOG_FIRST_STEP_ASSIGNMENT": "/fixture/assignment.json"})

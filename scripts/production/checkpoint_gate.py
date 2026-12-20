@@ -11,11 +11,12 @@ import signal
 import subprocess
 import sys
 import tomllib
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
@@ -356,12 +357,31 @@ def merge_test_environment() -> dict[str, str]:
     return {}
 
 
+class HandoffState(Enum):
+    """OPEN: no command took the environment yet. TAKEN: one verify command took it."""
+
+    OPEN = "open"
+    TAKEN = "taken"
+
+
 @dataclass
 class FirstStepHandoff:
-    """The environment that lets the first verify command of a run adopt a grant that its caller holds (List 2714)."""
+    """The environment that lets the first verify command of a run adopt a grant that its caller holds (List 2714).
+
+    take tells the grant holder through adopted, so the holder alone records that a process owns its grant.
+    """
 
     environment: Mapping[str, str]
-    used: bool = False
+    adopted: Callable[[], None]
+    state: HandoffState = HandoffState.OPEN
+
+    def take(self) -> Mapping[str, str] | None:
+        """Give the environment once; later callers get None."""
+        if self.state is HandoffState.TAKEN:
+            return None
+        self.state = HandoffState.TAKEN
+        self.adopted()
+        return self.environment
 
 
 _FIRST_STEP_HANDOFF = ContextVar[FirstStepHandoff | None]("checkpoint_first_step_handoff", default=None)
@@ -491,10 +511,10 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
                                   env={**supervisor_environment(os.environ), **merge_test})
         handoff = _FIRST_STEP_HANDOFF.get()
-        if handoff is not None and not handoff.used and not use_copy and not isinstance(verify_command(command), OtherCommand):
-            handoff.used = True
+        if (handoff is not None and not use_copy and not isinstance(verify_command(command), OtherCommand)
+                and (adopted := handoff.take()) is not None):
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
-                                  env={**os.environ, **merge_test, **handoff.environment})
+                                  env={**os.environ, **merge_test, **adopted})
         if os.environ.get("BUILDLOG_FIRST_STEP_ASSIGNMENT") and not isinstance(verify_command(command), OtherCommand):
             # Give the prepared assignment to one Verify process. Later commands request their own placement.
             environment = {**os.environ, **merge_test}

@@ -452,13 +452,14 @@ class GroupGateCall(NamedTuple):
 class AdmittedVerifyStep:
     """A held first verify step that the queue admits at once, for fixtures with no build queue."""
 
-    adopted: bool = False
-
     def wait(self, leave: Callable[[], bool]) -> None:
         del leave
 
     def handoff(self) -> dict[str, str]:
         return {}
+
+    def adopted(self) -> None:
+        pass
 
 
 @contextmanager

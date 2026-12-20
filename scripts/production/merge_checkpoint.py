@@ -5074,14 +5074,11 @@ def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merg
                 subprocess.CalledProcessError) as error:
             return _group_no_verdict(str(error), merged.tip, selected.tree)
         steps = {command: step._replace(folder=folder / command.cwd) for command, step in selected.steps.items()}
-        handoff = checkpoint_gate.FirstStepHandoff(held.handoff() if held is not None else {})
-        try:
-            with checkpoint_gate.first_step_handoff(handoff):
-                return _run_group_steps(_tree_production(folder, log), _SelectedSteps(selected.tree, steps),
-                                        merged.tip, log, None)
-        finally:
-            if held is not None:
-                held.adopted = handoff.used
+        if held is not None:
+            _ = stack.enter_context(checkpoint_gate.first_step_handoff(
+                checkpoint_gate.FirstStepHandoff(held.handoff(), held.adopted)))
+        return _run_group_steps(_tree_production(folder, log), _SelectedSteps(selected.tree, steps),
+                                merged.tip, log, None)
 
 
 @dataclass(frozen=True, slots=True)
