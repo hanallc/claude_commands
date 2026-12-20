@@ -895,6 +895,10 @@ def parent_run_index(record: staff.StaffSnapshot, *,
                 if folder not in seen:
                     seen.add(folder)
                     folders.append(directory / name)
+    for unit in unit_runs.unit_folders(root_override):
+        if (real := os.path.realpath(unit)) not in seen:
+            seen.add(real)
+            folders.append(unit)
     found: dict[str, list[str]] = {}
     for folder in folders:
         if (includes is not None and not includes(folder)) or not (folder / unit_runs.STATE_FILE).is_file():

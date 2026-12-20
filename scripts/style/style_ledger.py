@@ -5994,7 +5994,7 @@ class Ledger:
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
             if folder is not None and any(
-                    phase_reservation.phase_directory_name(phase_id) == folder.name
+                    phase_reservation.phase_directory_name(phase_id) == phase_reservation.phase_name(folder)
                     for phase_id in recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))):
                 raise LedgerError(f"ticket {id}: phase {folder} is still open")
             release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name, keep_work=True)

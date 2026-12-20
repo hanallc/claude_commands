@@ -35,11 +35,13 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
   - Removal of a new kind starts only after nate's yes to its first list and three clean trial lists (nate's removal rule).
   - The history in `~/.local/state/plan-delegate` stays, and its readers still read it.
   - A start keeps its own history file. The recorder state names the file, so no reader uses a folder name. One file never holds two starts, so a reader of the first start line stays correct.
+  - Style tickets as items are List 5720, not this plan. A style ticket keeps its `style-<n>` folder and its end time in `work.json`.
+  - The cleanup follows later folder changes of the work queue plan (List 5722). Folder names can change.
   - Removal of the old run folders is List 5700 (builds), not this plan.
 
 ## Phases
 
-### Phase 1 — One definition for the work folder and its history file  · status: todo
+### Phase 1 — One definition for the work folder and its history file  · status: built
 
 #### Work Order
 
@@ -78,7 +80,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** A new test starts a run, renames its folder and gives the same history, phase table and repair round. The affected gate passes.
 
-### Phase 2 — Readers accept the new tree  · status: todo
+### Phase 2 — Readers accept the new tree  · status: built
 
 **Depends on:** Phase 1
 
@@ -88,33 +90,39 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Spec:**
 - In the new tree the run folder is `/session/<unit>/unit`. The staff row's run field points to it. Its state file, board, heartbeat, logs and `tmp/` keep their names inside it.
-- Add `UNIT = "unit"` to `scripts/lib/session_folder.py`, beside `RUN`.
-- `phase_directory(run, phase)`: when the run folder is a session folder's `unit`, return `<run>/../<work name>`. The work name comes from the phase record in the recorder state (`work_name`), else from `phase_directory_name(phase)`.
-- `run_directory(work)`: when the parent is a session folder, return `<parent>/unit`.
-- `unit_runs`: `run_folders`, `live_run_folders`, `is_unit_run` and the users of `run_roots` also find `/session/*/unit`. Change the callers from a root to the run folders themselves, so no caller adds `/*` to a root.
-- A path check must not accept the session folder itself, `claude-<uid>` or another folder as work. A work folder holds `work.json`, or an open phase in the state names it.
-- Code that names something from `run.name` uses `recorder_state.run_id(run)`: `astra_review.py` (118, 133), `assign_claude.py` (232), `remove_run_scratch.py` (72).
-- Code that finds a run folder from its run id searches the run folders, not `<root>/<run id>`: `progress_history.py` (7453) and `checkpoint_store.py` (286).
-- `session_sweep.py` rule A ignores `unit` and each work folder, as it ignores `run` today.
-- `proposals_table.py` (363) also reads `/session/<unit>/unit/next_items_pending.md`.
+- `session_folder.UNIT` is the name, and `session_folder.is_unit_folder(run)` tells the two trees apart.
+- The recorder state has `work_names`: the folder name of each phase, for example `{"48": "L2899", "49": "L2899/reviewer"}`. `recorder_state.work_names(run)` reads it. Phase 5 writes it.
+- `phase_paths.py` is the one place that knows both trees:
+  - `phase_directory(run, phase)` gives `<session folder>/<work name>`, else the phase name. A phase with no usable name is refused, so it never gives the session folder.
+  - `run_directory(work)` gives `<session folder>/unit` for a work folder or its part.
+  - `phase_name(work)` gives the phase of a folder. No code reads the phase from the folder name.
+  - `work_directories(run)` and `phase_files(run, pattern)` read only the folders that the state names, never another folder of the session.
+  - `phase_paths.py <run> <phase>` prints the folder for the shell scripts.
+- `unit_runs.unit_folders()` finds `/session/*/unit`. `run_folders`, `live_run_folders` and `is_unit_run` include them. `named_runs(run_id)` finds a run from its saved id.
+- Code that shows or uses a run id reads `recorder_state.run_id(run)`, not `run.name`.
+- `proposals_table.py` also reads `/session/<unit>/unit/next_items_pending.md`.
+- A scratch folder never takes the name `unit`.
 
 **Files:**
 - `scripts/direct/phase_paths.py` — both shapes
+- `scripts/direct/recorder_state.py` — `work_names`
+- `scripts/direct/phase_reservation.py` — phase names and folder lists
+- `scripts/direct/worker_state.py` — status files
+- `scripts/agents/shutdown.py`, `scripts/herdr/turn_end.py` — the run id in a message
+- `scripts/hooks/direct_run.py` — an unreadable state
+- `scripts/lib/scratch.py` — free names
+- `scripts/message/unit_labels.py` — heartbeats
+- `scripts/style/style_ledger.py` — the phase of a saved folder
 - `scripts/lib/session_folder.py` — `UNIT`
 - `scripts/lib/unit_runs.py` — find both shapes
 - `scripts/direct/progress_history.py` — run lookups
 - `scripts/herdr/worker_panes.py` — run lookups
-- `scripts/lint/tmp_sweep.py` — run lookups
-- `scripts/lint/session_sweep.py` — rule A
 - `scripts/message/roster.py` — run lookups
 - `scripts/production/checkpoint_store.py` — run lookups
 - `scripts/production/proposals_table.py` — pending add-ons
 - `scripts/production/staff_sources.py` — run lookups
 - `scripts/production/unit_move.py` — run lookups
-- `scripts/production/worker.py` — run lookups
 - `scripts/usage/agents_log.py` — run lookups
-- `scripts/backup/state_backup_peer.py` — run and phase paths
-- `scripts/astra/astra_review.py` — name from the run id
 - `scripts/direct/assign_claude.py` — name from the run id
 - `scripts/direct/remove_run_scratch.py` — name from the run id
 - `scripts/direct/clear_phase_review.sh` — both shapes
@@ -129,7 +137,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** Each reader has a test with one unit in each tree, and both give the same result. The affected gate passes.
 
-### Phase 3 — A record in each work folder  · status: todo
+### Phase 3 — A record in each work folder  · status: built
 
 **Depends on:** Phase 1
 
@@ -138,13 +146,10 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 **Goal:** Each new piece of work has a `work.json` that says what it is and when it ended. It works in today's folders.
 
 **Spec:**
-- The record is `{"kind": "phase", "id": "rich-text 48", "item": "L2899", "start": "<ISO time>", "end": ""}`. A merge group also has `"items": [...]`, for information only.
-- One module, `scripts/direct/work_record.py`, has a frozen dataclass, `read`, `write` (atomic) and `work_name(record)` for the naming rule. An unreadable record is its own type, not an empty record.
-- `_start_phase` writes the record. `start-phase --item L<n>` gives the item. With no option, a phase id `l<n>` gives the item, then a "List <n>" line in the phase's Work Order. Else `item` is empty.
-- `_finish_phase` with status `completed` writes `end`. This one function serves the checkpoint, the ticket close and the merge end. An interrupted phase keeps `end` empty. A phase that starts again clears `end`.
+- The record is `{"kind": "phase", "id": "rich-text 48", "item": "L2899", "start": "<ISO time>", "end": ""}`.- One module, `scripts/direct/work_record.py`, has a frozen dataclass, `read`, `write` (atomic) and `write_end`. An unreadable record is its own type, not an empty record.
+- `_start_phase` writes the record. `start-phase --kind` gives the kind. `start-phase --item L<n>` gives the item. With no option, a phase id `l<n>` gives the item, then a "List <n>" line in the phase's Work Order. Else `item` is empty.
+- `_finish_phase` with status `completed` writes `end`. This one function serves the checkpoint, the ticket close and the merge end. `drop-phase` also writes `end`. A stopped phase keeps `end` empty. A phase that starts again clears `end`.
 - `_finish_run` writes `end` only for the phases that it completes.
-- Save `work_name` in the phase record of the recorder state for phase 2's path function.
-- Two open pieces of work with the same item get different folders: the second is a part, for example `L3061/reviewer`.
 
 **Files:**
 - `scripts/direct/work_record.py` — new
@@ -172,15 +177,18 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Spec:**
 - Add `config/work_folder.conf` with `keep_days=7`. Code reads it as `work_folder.keep_days`. This is a working name; bob brings the name to nate.
+- Before this phase starts, send morty the fields of `work.json` for List 5722.
+- The rule reads only `work.json` and the List, never the folder name.
 - The rule for one folder, in one function that the timed sweep and the command by hand both call:
   1. The work ended. With an item: the item is Closed, and the time is its close time. With no item: `end` has a time.
   2. `keep_days` passed after that time.
-  3. No process, worker, running command or file claim uses the folder.
+  3. No open phase, process, worker, running command or file claim uses the folder. An open phase keeps its folder also when its item is Closed.
   4. The folder has no `KEEP` file.
   5. Git work in the folder is saved (the check that the sweep has today).
 - A folder with an unreadable record or an item that the List cannot find stays, and the sweep reports it. A folder with no `work.json` is outside this kind.
 - Add one `RemovalKind`, `ended-work-folder`, with its proof rule, beside `ended-phase-data`. `first-run`, `prove` and `approve` then work for it. It covers all kinds of work.
-- By hand: name the work, for example `L5692`. The exact list and the log stay as today.
+- The sweep finds each work folder below a session folder by its `work.json`. `session_sweep.py` and the bulk rule of `tmp_sweep.py` use `unit_runs` and `phase_paths` for both trees.
+- By hand: name the work, for example `L5692`. The command finds it from the `item` or `id` field. The exact list and the log stay as today.
 - Send the first list to bob for nate. Run `prove` only after nate's yes and three clean trial lists.
 
 **Files:**
@@ -199,7 +207,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Constraints from prior phases:** Phase 3 gives `work_record.read`.
 
-**Acceptance gate:** Tests cover each step of the rule, Delivered, an unknown item and an unreadable record. One trial list on natedev removes nothing. The affected gate passes.
+**Acceptance gate:** Tests cover each step of the rule, Delivered, an unknown item and an unreadable record. A test renames a folder, and the result is the same. One trial list on natedev removes nothing. The affected gate passes.
 
 ### Phase 5 — New starts use the new tree  · status: todo
 
@@ -212,6 +220,9 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 **Spec:**
 - `prepare_session.sh` gives `/session/<unit>/unit` and no random folder name. With an open run it gives that run, so a second start continues it.
 - `_start_run` makes a new `run_id` and a new history file when the state in `unit/` has ended. It moves the ended state aside in one step, so a stop between the steps leaves a readable state. Pending add-ons stay.
+- The naming rule gives the folder name: `L2899`, `rich-text-phase-8`, `style-2066`, `merge-415`, `task-x`. A second open piece of work with the same item is a part, for example `L3061/reviewer`.
+- Write the name in `work_names` of the recorder state before the first file of the phase. A new start in `unit/` keeps the names of open work.
+- The state backup of `state_backup_peer.py` checks that each saved path is inside the run folder. Change these checks to accept the work folders of the unit.
 - A `unit/` folder that another staff member's open run uses is refused with the name of that member.
 - `end_session.sh` ends the run and keeps `unit/`.
 - TMPDIR, and the temporary files of Claude and Chrome, are in `unit/tmp/`.
@@ -224,6 +235,8 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 - `scripts/direct/end_session.sh` — keep `unit/`
 - `scripts/direct/progress_history.py` — a new start in a used folder
 - `scripts/direct/phase_reservation.py` — claims of an edit with no phase
+- `scripts/direct/recorder_state.py` — `work_names`
+- `scripts/backup/state_backup_peer.py` — run and work folder paths
 - `scripts/lib/build_folders.py` — `stable --unit-root`
 - `scripts/lib/unit_runs.py` — `new_run_root`
 - `scripts/lib/session_folder.py` — the temporary folder
@@ -237,7 +250,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **State:** The staff run field, the recorder state and the history file of a new start.
 
-**Constraints from prior phases:** Phase 2 readers accept both trees. Phase 3 saves `work_name`.
+**Constraints from prior phases:** Phase 2 readers accept both trees and read `work_names`. Phase 3 writes `work.json`.
 
 **Acceptance gate:** A test starts, ends and starts a unit again, and each start has its own history file. One real unit start on natedev shows the new tree. The affected gate passes.
 

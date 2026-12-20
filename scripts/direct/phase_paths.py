@@ -1,5 +1,21 @@
-"""Find phase files without loading reservation or worktree code."""
+#!/usr/bin/env python3
+"""Find phase files without loading reservation or worktree code.
+
+A run folder under a `run` folder keeps its phases in `phases`.
+A unit with no run level has its run folder at <session folder>/unit and its work folders beside it.
+The recorder saves the work folder name of each phase.
+"""
+from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
+import sys
 from pathlib import Path
+
+from scripts.direct import recorder_state
+from scripts.lib import session_folder, unit_runs
 
 PHASES_DIR = "phases"
 WORKTREE_FILE = "worktree"
@@ -12,9 +28,65 @@ def phase_directory_name(phase: str) -> str:
 
 
 def phase_directory(session_dir: Path, phase: str) -> Path:
-    return session_dir / PHASES_DIR / phase_directory_name(phase)
+    """Return the folder of a phase. It does not have to exist."""
+    name = phase_directory_name(phase)
+    if not session_folder.is_unit_folder(session_dir):
+        return session_dir / PHASES_DIR / name
+    if not name:
+        raise ValueError(f"phase {phase!r} gives no folder name")
+    return session_dir.parent / recorder_state.work_names(session_dir).get(name, name)
 
 
 def run_directory(directory: Path) -> Path:
     """Return the run folder that holds a phase folder."""
+    root = session_folder.session_root()
+    if directory.parent.name != PHASES_DIR and root is not None and directory.is_relative_to(root):
+        match directory.relative_to(root).parts:
+            case (unit, name) | (unit, name, _) if name not in (session_folder.RUN, session_folder.UNIT):
+                return root / unit / session_folder.UNIT
+            case _:
+                pass
     return directory.parent.parent
+
+
+def phase_name(directory: Path) -> str:
+    """Return the phase name of a phase folder, as phase_directory_name gives it."""
+    run = run_directory(directory)
+    if not session_folder.is_unit_folder(run):
+        return directory.name
+    folder = str(directory.relative_to(run.parent))
+    return next((phase for phase, name in recorder_state.work_names(run).items() if name == folder), directory.name)
+
+
+def work_directories(run: Path) -> tuple[Path, ...]:
+    """List the phase folders of a run that exist."""
+    if not session_folder.is_unit_folder(run):
+        return unit_runs.directory_children(run / PHASES_DIR)
+    folders = {run.parent / name for name in recorder_state.work_names(run).values()}
+    return tuple(sorted(folder for folder in folders if folder.is_dir()))
+
+
+def phase_files(run: Path, pattern: str) -> list[Path]:
+    """List the files in the phase folders of a run whose names match the pattern."""
+    if not session_folder.is_unit_folder(run):
+        return sorted(run.glob(f"{PHASES_DIR}/*/{pattern}"))
+    return sorted(path for folder in work_directories(run) for path in folder.glob(pattern))
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print("usage: phase_paths.py <run folder> <phase id>", file=sys.stderr)
+        return 2
+    if not phase_directory_name(argv[1]):
+        print(f"ERROR: phase id names no directory: {argv[1]}", file=sys.stderr)
+        return 2
+    try:
+        print(phase_directory(Path(argv[0]), argv[1]))
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        print(f"phase_paths: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

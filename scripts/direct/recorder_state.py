@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
 from scripts.lib import unit_runs
@@ -15,23 +18,45 @@ from scripts.lib.recorder_snapshot import (
 )
 
 OPEN_PHASES_KEY = "open_phases"
+# The folder name of each phase in a unit that has no run level.
+WORK_NAMES_KEY = "work_names"
+
+
+@dataclass(frozen=True)
+class RunNames:
+    """The names that the recorder saved for a run and its work folders."""
+
+    run_id: str
+    work: Mapping[str, str]
 
 
 @lru_cache(maxsize=256)
-def _recorded_run_id(path: Path, _modified: int, _size: int, _file: int) -> str:
+def _recorded_names(path: Path, _modified: int, _size: int, _file: int) -> RunNames:
     """Parse one version of a state file once. The board reads every open run."""
-    value = read_state(path).get("run_id")
-    return value if isinstance(value, str) and value else path.parent.name
+    state = read_state(path)
+    value, raw = state.get("run_id"), state.get(WORK_NAMES_KEY)
+    names = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+    return RunNames(value if isinstance(value, str) and value else path.parent.name, MappingProxyType(
+        {phase: name for phase, name in names.items() if isinstance(name, str) and name}))
+
+
+def _names(run: Path) -> RunNames:
+    path = run / STATE_FILENAME
+    try:
+        status = path.stat()
+        return _recorded_names(path, status.st_mtime_ns, status.st_size, status.st_ino)
+    except FileNotFoundError:
+        return RunNames(run.name, MappingProxyType({}))
 
 
 def run_id(run: Path) -> str:
     """Return the run id that the recorder saved, else the folder name."""
-    path = run / STATE_FILENAME
-    try:
-        status = path.stat()
-        return _recorded_run_id(path, status.st_mtime_ns, status.st_size, status.st_ino)
-    except FileNotFoundError:
-        return run.name
+    return _names(run).run_id
+
+
+def work_names(run: Path) -> Mapping[str, str]:
+    """Return the saved work folder name of each phase."""
+    return _names(run).work
 
 
 def run_events_path(run: Path) -> Path:

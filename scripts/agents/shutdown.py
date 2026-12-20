@@ -1860,7 +1860,7 @@ def retirement_run_processes(owner: staff.StaffRow, inside: list[int], *, record
             pid = run_record.get("pid")
             if (run_record.get("status") == "running" and isinstance(pid, int) and not isinstance(pid, bool)
                     and pid > 0 and str(path) in retirement_command_line(pid, settings=settings)):
-                leaders[pid] = f"run supervisor {pid} of {run_record.get('label', path.stem)} in run {folder.name}"
+                leaders[pid] = f"run supervisor {pid} of {run_record.get('label', path.stem)} in run {recorder_state.run_id(folder)}"
                 # The command leads its own session; a live session ID is never reused, so its members are this run's.
                 group = run_record.get("command_group")
                 if isinstance(group, int) and not isinstance(group, bool) and group > 0:
