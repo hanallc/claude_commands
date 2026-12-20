@@ -394,6 +394,12 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
         self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
 
+    def test_gate_accepts_an_expanded_shorthand_use(self) -> None:
+        from scripts.style.test_approved_renames import LINT_RUN, RENAMED_LINT_RUN
+        ticket, _, _, _, path = self.outer_binding_ticket(LINT_RUN, line=1, old="status", new="lint_run_status")
+        self.write(path, RENAMED_LINT_RUN)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
     def test_gate_and_checkpoint_accept_a_precisely_proved_format_capture_rename(self) -> None:
         from scripts.style.test_approved_renames import CAPTURE_BINDING_ITEM
         ticket, ledger, finding, issue, path = self.outer_binding_ticket(CAPTURE_BINDING_ITEM)
