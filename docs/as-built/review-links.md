@@ -160,7 +160,9 @@ A closed question with an unread reply stays under Answered and counts there.
 A link to a closed item in an open item still opens it.
 An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
-The card lists each machine as unlocked until a time with the days left, locked, or unknown.
+The card shows the last saved check for each machine.
+It shows the unlock end and days left, locked, or unknown.
+A late check shows unknown.
 A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
 The Settings page refreshes the dates as soon as the save succeeds.
 It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
@@ -689,7 +691,9 @@ Each open card shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
 The close line names the check or says the user clears the card when it is done.
-A GitHub access card closes after the saved unlock check reports access on its machine.
+A new or updated GitHub access step clears the last attempt time for the other machine if the step names it.
+The notes timer checks that machine on its next pass.
+The card closes when a current check after filing confirms access on that machine.
 The Clear button hides the card and decreases the badge count at once.
 Undo restores the card and count until the hold time in Settings ends.
 After the hold, Clear records completion for an action or saves a receipt for the rebuild occurrence.
@@ -1758,7 +1762,10 @@ Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
 The **GitHub access** card shows one line per machine that needs attention.
 Each refresh uses the saved check time for each machine.
-The reader marks a check late when its age exceeds three intervals from `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+The local check is late after 15 minutes.
+The other check is late after three intervals of `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+The timer uses the configured interval only for a current unlock.
+Otherwise, it uses the shorter of five minutes and the configured interval.
 A late check shows its age in muted text. The warm-up instruction appears only for a current locked check.
 A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
