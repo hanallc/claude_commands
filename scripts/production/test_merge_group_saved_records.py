@@ -87,8 +87,7 @@ class SavedGroupRecordTests(unittest.TestCase):
         self.assertEqual(len(alone), 2)
         self.assertEqual(_outcome(plan, _RED), bisect.Outcome.SENT_BACK)
         self.assertNotIn(_RED, {row for run in runs[alone[-1] + 1:] for row in run.rows})
-        # One main run, two conflict runs, both halves at each of five levels, two runs alone and one run of the
-        # rest (List 2714).
+        # One main run, two conflict runs, the parts of each level and two runs alone (List 2714).
         self.assertLessEqual(len(runs), 16)
         self.assertIsNone(plan.hold)
 

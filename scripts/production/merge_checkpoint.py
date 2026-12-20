@@ -4850,9 +4850,14 @@ def _group_gate_ref(run_id: str) -> str:
 
 
 def _search_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
-    """Give the retained private checkout of one search slot, beside the gate checkout."""
+    """Give the retained private checkout of one search slot, in the merge unit's folder on /build.
+
+    A fixture gate root keeps the checkout beside the gate checkout.
+    """
     gate_checkout = batch.production.checkout
-    path = gate_checkout.with_name(f"{gate_checkout.name}-level{slot}")
+    name = f"{gate_checkout.name}-search{slot}"
+    path = (gate_checkout.with_name(name) if os.environ.get("MERGE_CHECKPOINT_GATE_ROOT") else build_folders.unit_folder(
+        build_folders.repo_word(batch.production.showrunner.checkout), gate_checkout.parent.name) / name)
     if not path.exists():
         _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
             path, batch.production.showrunner.checkout,
@@ -4872,10 +4877,6 @@ def _run_search_tree(checkout: Path, plan: merge_bisect.Plan, run: merge_bisect.
 
     return run_tree(run, scope, checkout, merge_tests=commands, log=log, row_commits=plan.row_commits,
                     authorize=authorize)
-
-
-def _search_live_run_limit() -> int:
-    return conf.read_or_repository("merge_checkpoint", missing_keys_from_repository=True).whole("search_live_run_limit")
 
 
 @dataclass(frozen=True, slots=True)
@@ -4917,20 +4918,23 @@ def _record_search_result(batch: _GroupBatch, group: merge_group_record.GroupRec
 
 def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord, scope: frozenset[str],
                       commands: tuple[tuple[str, ...], ...]) -> merge_group_record.GroupRecord:
-    """Run every search run that can start, and act on each result when it arrives (List 2714).
+    """Start every run of the search level at once, and act on each result when it arrives (List 2714).
 
-    No run waits for other runs: a red part splits at once and its halves start when a slot is free. A change that
-    the planner decides goes back to its owner before the next result. A run that the search no longer needs
-    runs to its end, and its result is dropped.
+    The search has no limit of its own: each run is a merge test, and the machine places of the build queue
+    decide how many run at one time. A change that the planner decides goes back to its owner before the next
+    result. A run that the search no longer needs runs to its end, and its result is dropped.
     """
-    limit = _search_live_run_limit()
     live: dict[Future[merge_bisect.GateResult | merge_bisect.MergeConflict], _SearchRun] = {}
     moved = False
-    with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="search") as executor:
+    plan = group.plan
+    assert plan is not None
+    # A level has at most one part for each row, plus the main check, the joint run and the second runs.
+    most = 2 * len(plan.rows) + 2
+    with ThreadPoolExecutor(max_workers=most, thread_name_prefix="search") as executor:
         def start(run: merge_bisect.Run, attempt: int) -> None:
             plan = group.plan
             assert plan is not None
-            slot = min(set(range(1, limit + 1)).difference(entry.slot for entry in live.values()))
+            slot = min(set(range(1, most + 1)).difference(entry.slot for entry in live.values()))
             log = _group_log(group, f"{group.evidence_id(merge_bisect.next_run_id(plan))}-live{slot}")
             checkout = _search_checkout(batch, slot, run.base_commit)
             future = executor.submit(copy_context().run, _run_search_tree, checkout, plan, run, scope, commands, log)
@@ -4945,7 +4949,7 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
                     running = {entry.run for entry in live.values()}
                     for run in merge_bisect.search_runs(plan):
                         cancellation.check()
-                        if len(live) < limit and run not in running:
+                        if run not in running:
                             start(run, 1)
                 if not live:
                     break
@@ -4960,7 +4964,7 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
                     except (checkpoint_gate.Stop, OSError, ValueError) as error:
                         print(f"A search run of {len(entry.run.rows)} rows stopped: {error}", file=sys.stderr)
                         result = _group_no_verdict(str(error))
-                    wanted = not moved and entry.run in merge_bisect.search_runs(plan)
+                    wanted = not moved and merge_bisect.search_wants(plan, entry.run)
                     if wanted and isinstance(result, merge_bisect.GateResult) and not result.complete and entry.attempt == 1:
                         # A run with no verdict runs once more before the planner holds on it.
                         start(entry.run, 2)
@@ -5591,9 +5595,11 @@ def _group_return_log(group: merge_group_record.GroupRecord, plan: merge_bisect.
         return str(_group_log(group, group.conflict_run_id(decision.conflict)))
 
     history = merge_bisect._History(plan)  # pyright: ignore[reportPrivateUsage]
-    # Plain halving decides a row on the tip of the rows merged before it, not on pinned main.
+    merged = frozenset(row.row for row in plan.decided if row.outcome is merge_bisect.Outcome.MERGED)
+    # The search decides a row on a tip that holds no other pending row. Its run can hold rows published since.
     tested = next(observation.gate for (_, rows, scope), observation in history.complete.items()
-                  if rows == (decision.row,) and scope == plan.scope
+                  if decision.row in rows and frozenset(rows).difference((decision.row,)) <= merged
+                  and scope == plan.scope
                   and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
     run_id = next(entry.run_id for entry in reversed(group.ledger)
                   if entry.tree == tested.tree and isinstance(entry.result, merge_bisect.Failed)

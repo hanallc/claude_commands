@@ -271,40 +271,65 @@ class MergeBisectTests(unittest.TestCase):
                                                     bisect.Run(bisect.Purpose.BISECT, _MAIN, ("A", "B")),
                                                     bisect.Run(bisect.Purpose.BISECT, _MAIN, ("C", "D"))))
 
-    def test_a_red_part_splits_at_once_and_the_good_rows_publish_together(self) -> None:
-        # List 2714: no run waits for another; a red part splits when its result comes; all good rows merge in one run.
+    def test_the_one_green_part_of_a_level_publishes_at_once(self) -> None:
+        # List 2714: each level runs to its end; its one green part ran on the present tip and merges at once.
         rows = tuple(f"R{index:02d}" for index in range(16))
         fixture = _GateTable(rows, bad={"R00": "X"})
         plan, starts, _ = fixture.finish_search(fixture.start())
         self.assertEqual([tuple(len(run.rows) for run in start) for start in starts],
-                         [(0, 8, 8), (4, 4), (2, 2), (1, 1), (1,), (15,)])
-        self.assertEqual([action.rows for action in fixture.publications], [rows[1:]])
+                         [(0, 8, 8), (4, 4), (2, 2), (1, 1), (1,)])
+        self.assertEqual([action.rows for action in fixture.publications],
+                         [rows[8:], rows[4:8], rows[2:4], rows[1:2]])
         self._outcomes(plan, R00=bisect.Outcome.SENT_BACK, **dict.fromkeys(rows[1:], bisect.Outcome.MERGED))
         self._no_extra_attempts(fixture)
 
-    def test_two_bad_rows_are_searched_at_the_same_time(self) -> None:
+    def test_two_green_parts_run_together_beside_the_next_level(self) -> None:
+        # List 2714: each run of the next level holds the two green parts; their joint run merges them.
         rows = tuple(f"R{index:02d}" for index in range(8))
         fixture = _GateTable(rows, bad={"R01": "X", "R06": "Y"})
         plan, starts, most = fixture.finish_search(fixture.start())
-        self.assertEqual([tuple(len(run.rows) for run in start) for start in starts],
-                         [(0, 4, 4), (2, 2), (2, 2), (1, 1), (1, 1), (1,), (1,), (6,)])
+        self.assertEqual(starts[2], tuple(bisect.Run(bisect.Purpose.BISECT, _MAIN, rows) for rows in (
+            ("R00", "R02", "R03", "R04", "R05"), ("R01", "R02", "R03", "R04", "R05"),
+            ("R02", "R03", "R04", "R05", "R06"), ("R02", "R03", "R04", "R05", "R07"), ("R02", "R03", "R04", "R05"))))
         self.assertEqual(most, 5)
-        self.assertEqual([action.rows for action in fixture.publications],
-                         [tuple(row for row in rows if row not in ("R01", "R06"))])
+        self.assertEqual(len(fixture.runs), 15)
+        self.assertEqual([action.rows for action in fixture.publications], [rows[2:6], ("R00", "R07")])
         self._outcomes(plan, R01=bisect.Outcome.SENT_BACK, R06=bisect.Outcome.SENT_BACK,
                        **{row: bisect.Outcome.MERGED for row in rows if row not in ("R01", "R06")})
         self._no_extra_attempts(fixture)
 
+    def test_a_red_joint_run_ends_the_level_search(self) -> None:
+        # List 2714: green parts that fail together make the next level void; the parts publish one at a time.
+        fixture = _GateTable(("A", "B", "C", "D"), bad={"B": "X", "D": "Y"},
+                             table={(_MAIN, ("A", "C")): (_red("Z"),)})
+        plan = fixture.start()
+        for _ in range(2):
+            for run in bisect.search_runs(plan):
+                plan = bisect.observe_search(plan, run, fixture.result_for(run))
+                fixture.tries[run.base_commit, run.rows] += 1
+        joint, *confirms = bisect.search_runs(plan)
+        self.assertEqual(joint, bisect.Run(bisect.Purpose.BISECT, _MAIN, ("A", "C")))
+        self.assertEqual(confirms, [bisect.Run(bisect.Purpose.BISECT, _MAIN, (row,)) for row in ("B", "D")])
+        plan = bisect.observe_search(plan, joint, fixture.result_for(joint))
+        self.assertTrue(plan.sequential)
+        self.assertEqual(plan.parts, (("A",), ("B",), ("C",), ("D",)))
+        # The one-at-a-time path decides a red row on the present tip before a publication moves it.
+        self.assertEqual(bisect.next_action(plan), confirms[0])
+
     def test_a_red_row_waits_for_green_main_before_it_goes_back(self) -> None:
         fixture = _GateTable(("A", "B"), bad={"A": "X"})
         plan = fixture.start()
-        main, first, _ = bisect.search_runs(plan)
-        for _ in range(2):
-            plan = bisect.observe_search(plan, first, fixture.result_for(first))
-            fixture.tries[_MAIN, first.rows] += 1
-            self._outcomes(plan, A=bisect.Outcome.PENDING, B=bisect.Outcome.PENDING)
+        main, first, second = bisect.search_runs(plan)
+        for run in (first, second):
+            plan = bisect.observe_search(plan, run, fixture.result_for(run))
+            fixture.tries[run.base_commit, run.rows] += 1
+        self.assertEqual(bisect.search_runs(plan), (main,))
         plan = bisect.observe_search(plan, main, fixture.result_for(main))
-        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.PENDING)
+        plan = fixture.publish(plan, self._publication(plan, "M+B", ("B",)))
+        self.assertEqual(bisect.search_runs(plan), (first,))
+        self._outcomes(plan, A=bisect.Outcome.PENDING, B=bisect.Outcome.MERGED)
+        plan = bisect.observe_search(plan, first, fixture.result_for(first))
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
 
     def test_a_result_the_search_no_longer_needs_is_dropped(self) -> None:
         fixture = _GateTable(("A", "B", "C", "D"), bad={"A": "X"})

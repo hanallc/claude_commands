@@ -1475,13 +1475,18 @@ Then the planner checks the new main.
 The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 
-The planner finds a red row by plain halving, one run at a time:
+The planner finds a red row one level at a time (List 2714):
 
-1. It splits a red part into a first half and a second half, and tests the first half.
-2. A green first half publishes. The second half is then red without a run, because it holds the same tree as the red part.
-3. A red first half splits again.
-4. A row alone that fails twice on the same tree goes back with its stable failures.
-5. After a row goes back, the other pending rows run again as one part.
+1. After the red group run, main and both halves run at the same time.
+2. Each part of a level runs on the same tip. The level ends when its last part ends.
+3. One green part of a level ran on the present tip, so it publishes at once.
+4. A red part splits. Its halves make the next level, on the new tip.
+5. Two or more green parts are carried. Their joint run runs beside the next level, and each run of the next level holds them.
+6. A green joint run publishes the carried parts at the end of that level. A red joint run ends the level search: the pending rows publish one part at a time, each on the tip before it.
+7. A red row alone runs again on the same tree beside the next level. Two failures send it back with its stable failures.
+
+The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
+Each live run uses a retained checkout in the merge unit's folder on /build. A publication waits until the live runs end.
 
 Publish each green part before continuing the bisect:
 
