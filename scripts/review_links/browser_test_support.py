@@ -132,7 +132,7 @@ class Chrome(Browser):
         self.last_method: str = "none"
         self.last_started: float = time.monotonic()
         self.blank: bool = True
-        self.session_storage_written: bool = False
+        self.replace_fixture_tab: bool = False
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
@@ -187,8 +187,8 @@ class Chrome(Browser):
                     self.close_tab(opened["targetId"])
             if not self.blank:
                 self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
+            if self.replace_fixture_tab:
+                # A new tab starts without session storage or scripts from the previous test.
                 old_target = self.target
                 self.open_fixture_tab()
                 self.close_tab(old_target)
@@ -202,7 +202,7 @@ class Chrome(Browser):
                                  {"origin": origin, "storageTypes": "all"}, self.session)
             self.origins.clear()
             self.loaded.clear()
-            self.session_storage_written = False
+            self.replace_fixture_tab = False
 
     def stall_text(self) -> str:
         message = chrome_stall_text(self.process, self.last_method, self.last_started)
@@ -239,7 +239,7 @@ class Chrome(Browser):
                 elif method in {"DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemUpdated"}:
                     storage = cast(dict[str, dict[str, bool]], reply["params"])
                     if not storage["storageId"]["isLocalStorage"]:
-                        self.session_storage_written = True
+                        self.replace_fixture_tab = True
                 if time.monotonic() >= deadline:
                     raise TimeoutError(self.stall_text())
                 return reply
@@ -275,6 +275,8 @@ class Chrome(Browser):
             if reply.get("id") == self.sequence:
                 if "error" in reply:
                     raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
+                if method == "Page.addScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.replace_fixture_tab = True
                 return cast(dict[str, object], reply["result"])
 
     def navigate(self, destination: str) -> None:

@@ -51,6 +51,22 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
 
 
 class ChromeStartTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_removes_scripts_from_later_documents(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument",
+                            {"source": "window.fixtureScript = true"}, browser.session)
+
+        def script_ran() -> object:
+            browser.navigate("data:text/html,<title>Fixture</title>")
+            reply = browser.command("Runtime.evaluate", {"expression": "window.fixtureScript === true",
+                                                         "returnByValue": True}, browser.session)
+            return cast(dict[str, object], reply["result"])["value"]
+
+        self.assertIs(script_ran(), True)
+        browser.close_test_pages()
+        self.assertIs(script_ran(), False)
+
     def test_the_first_chrome_command_waits_for_a_cold_start(self) -> None:
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
