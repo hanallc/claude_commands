@@ -2392,6 +2392,9 @@ def log_kept_locked(item: QueuedMessage, event: str, detail: str) -> None:
     if not active_kept(item) or "kept_id" not in item:
         return
     outcome: Outcome = "sent" if event in ("delivered", "handoff") else "skipped" if event == "removed" else "kept"
+    if event == "handoff" and item["reason"] == RUN_RESULT:
+        outcome = "kept"
+        detail = "The director took the run result. The worker did not confirm delivery."
     try:
         entry: LogEntry = {"time": now().isoformat(), "machine": machine(), "from": item["from"], "to": item["to"],
                            "key": item["key"], "summary": item["summary"], "text": item["text"],
@@ -9338,7 +9341,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
                         acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE,
-                        announcement: bool = False, retry_worker: bool = False, handoff_key: str = "",
+                        announcement: bool = False, retry_worker: bool = False, retry_unknown: bool = False,
+                        handoff_key: str = "",
                         ) -> Result:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import pane_reader, herdr, worker_panes
@@ -9359,6 +9363,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
     if not reason:
         state = next((item for item in worker_panes.observe(holder.id, membership) if item.row.id == worker.id), None)
         if isinstance(state, worker_panes.OpenWorker):
+            if retry_unknown and state.status is herdr.AgentStatus.UNKNOWN:
+                return Result("retry", "worker is unknown")
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
             # The prompt still checks the worker's native identity when the status is unknown.
             open_with_unknown_status = announcement and state.status is herdr.AgentStatus.UNKNOWN
@@ -11445,6 +11451,8 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
     if sends:
         heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
                    f"Check with {row.name} before you act; do not do the work twice.")
+    elif entry["reason"] == RUN_RESULT:
+        heading = f"The retry deadline for {row.name} passed without a confirmed run result."
     else:
         heading = f"The session for {row.name} is not live."
     text = f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
@@ -13118,7 +13126,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                                       if options.kept_entry and "kept_receipt" in options.kept_entry
                                                       else key if key and options.once_per_key else ""),
                                          retry_worker=(options.kept_entry is not None
-                                                       and options.kept_entry["reason"] == WORKER_UNCONFIRMED))
+                                                       and options.kept_entry["reason"] == WORKER_UNCONFIRMED),
+                                         retry_unknown=(options.kept_entry is not None
+                                                        and options.kept_entry["reason"] == RUN_RESULT))
             if (isinstance(result, WorkerMessageUnconfirmed)
                     and _can_keep_transport(options, message, pause_delivery)):
                 if (no_notice := reply_without_notice(message, started, membership)) is not None:
