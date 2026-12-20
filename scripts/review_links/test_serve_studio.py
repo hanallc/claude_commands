@@ -75,6 +75,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _, second = self.list_keeper_item("Original second title")
         path = studio_page.PAGE_PATH
         oldest = self.request(path).headers["etag"]
+        with patch.object(self.server.studio_cache, "build", wraps=self.server.studio_cache.build) as build:
+            for target, reveal in ((first, ""), (second, "&reveal=1")):
+                with self.subTest(item=target.id):
+                    link = path + "?" + urlencode({"item": f"{keeper.id}/{target.id}"}) + reveal
+                    reply = self.request(link, headers=DOCUMENT_NAVIGATION)
+                    self.assertEqual((reply.status, reply.headers["etag"]), (200, oldest))
+                    build.assert_not_called()
         _ = the_list.update(keeper.id, first.id, {"title": "Updated first title"}, source="morty")
         prior = self.request(path).headers["etag"]
         _ = the_list.update(keeper.id, second.id, {"title": "Updated second title"}, source="morty")
@@ -104,6 +111,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                      (200, media, latest.headers["etag"]))
                     if base == oldest:
                         self.assertEqual(reply.body, latest.body)
+                    else:
+                        patch_body = cast(studio_cache.StudioDeltaPayload, json.loads(reply.body))
+                        self.assertEqual(patch_body["base"], prior)
+                        self.assertIn("Another second title", patch_body["rows"])
+                        self.assertNotIn("Updated second title", patch_body["rows"])
 
     def test_saved_links_on_plain_http_without_fetch_metadata(self) -> None:
         _, key, row = self.filed_studio_team_question()
