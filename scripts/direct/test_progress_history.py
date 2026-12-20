@@ -4729,7 +4729,7 @@ with patch.object(fcntl, "flock", admission):
             "finish-pass", "--session-dir", str(session_dir), "--status", "completed", at=20_030
         )
         self.assertNotEqual(unowned.returncode, 0)
-        self.assertIn("launcher", unowned.stderr)
+        self.assertIn("killed a launcher, or a launcher ended before its prompt arrived", unowned.stderr)
         wrong_status = self.run_unowned_command(
             "finish-pass",
             "--session-dir",
@@ -4740,7 +4740,8 @@ with patch.object(fcntl, "flock", admission):
             at=20_040,
         )
         self.assertNotEqual(wrong_status.returncode, 0)
-        self.assertIn("--status canceled", wrong_status.stderr)
+        self.assertIn("that the unit director killed or that ended before its prompt arrived, so it takes --status canceled",
+                      wrong_status.stderr)
         self.assertEqual(status.read_text(), "running\n")
         canceled = self.run_unowned_command(
             "finish-pass",
