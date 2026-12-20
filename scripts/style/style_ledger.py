@@ -11711,14 +11711,44 @@ class LedgerLocation:
     common_directory: Path | UnresolvedGitCommonDirectory = field(default=_UNRESOLVED_GIT_COMMON_DIRECTORY, compare=False)
 
 
+# The tables that save a run or phase folder while a ticket waits for a later step, each with its query.
+_SAVED_RUN_PATHS = (
+    (frozenset({"tickets"}), "SELECT id,reservation_session_dir FROM tickets WHERE reservation_session_dir!=''"),
+    (frozenset({"ticket_publications"}), "SELECT ticket,session_dir FROM ticket_publications WHERE session_dir!=''"),
+    (frozenset({"pending_ticket_drops"}),
+     "SELECT ticket,run FROM pending_ticket_drops UNION SELECT ticket,phase_run FROM pending_ticket_drops"),
+    (frozenset({"ticket_berth_claims", "ticket_berth_claim_work"}),
+     "SELECT c.ticket,w.directory FROM ticket_berth_claims c JOIN ticket_berth_claim_work w USING(reservation) WHERE c.released=0"),
+)
+
+
+def _state_directory() -> Path:
+    return Path(os.environ.get("STYLE_LEDGER_STATE_DIR", str(Path.home() / ".local/state/style"))).expanduser()
+
+
 def ledger_location(repo: Path) -> LedgerLocation:
     repo = repo.expanduser().resolve()
     root, common_directory = _git(repo, "rev-parse", "--path-format=absolute",
                                  "--show-toplevel", "--git-common-dir").splitlines()
     repo, common = Path(root), Path(common_directory)
     main_repo = common.parent
-    state = Path(os.environ.get("STYLE_LEDGER_STATE_DIR", str(Path.home() / ".local/state/style"))).expanduser()
-    return LedgerLocation(repo, state / main_repo.name / "ledger.sqlite", common)
+    return LedgerLocation(repo, _state_directory() / main_repo.name / "ledger.sqlite", common)
+
+
+def tickets_naming_run(run: Path) -> list[str]:
+    """List the tickets of every ledger that save a path in this run folder for a later step."""
+    inside = f"{run}/"
+    tickets: set[str] = set()
+    for database in sorted(_state_directory().glob("*/ledger.sqlite")):
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=BUSY_TIMEOUT_SECONDS)) as connection:
+            tables = {name for (name,) in cast(list[tuple[str]], connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table'").fetchall())}
+            for needed, query in _SAVED_RUN_PATHS:
+                if needed <= tables:
+                    rows = cast(list[tuple[str, str]], connection.execute(query).fetchall())
+                    tickets.update(ticket for ticket, path in rows if f"{path}/".startswith(inside))
+    return sorted(tickets)
 
 
 def open_ledger(repo: Path, *, access: LedgerAccess = LedgerAccess.READ_WRITE,

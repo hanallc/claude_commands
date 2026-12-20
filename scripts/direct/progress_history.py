@@ -1521,6 +1521,15 @@ def _named_work(args: argparse.Namespace, state: dict[str, object], phase_id: st
     return work_names.Work(phase_id, kind, item, pass_recorder.arg_string(args, "phase_title"), work_names.plan_name(plan))
 
 
+def recorded_work(state: dict[str, object], phase: dict[str, object], prompt: Path) -> work_names.Work:
+    """Say what a phase of an old run folder is. Phases that opened before work records existed have no kind."""
+    phase_id, title = pass_recorder.string(phase.get("id")), pass_recorder.string(phase.get("title"))
+    recorded = pass_recorder.string(phase.get("kind")) or ("style" if re.fullmatch(r"style-\d+", title) else "")
+    args = argparse.Namespace(phase_title=title, kind=recorded, item=pass_recorder.string(phase.get("item")))
+    kind, item = _work_identity(args, state, phase_id, "", str(prompt))
+    return _named_work(args, state, phase_id, "", kind, item)
+
+
 def _name_work(session_dir: Path, state: dict[str, object], work: work_names.Work) -> Path:
     """Save the folder name of the work before its first file, and return the folder."""
     phase = phase_paths.phase_directory_name(work.phase)
@@ -2086,6 +2095,15 @@ def _link_dispatch_state(worker_id: staff.StaffId, session_dir: Path) -> None:
         _ = temporary.replace(link)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def move_dispatch_links(old: Path, new: Path) -> None:
+    """Point each worker that has its pass state in the old run folder at the new folder."""
+    target = str(pass_recorder.state_path(old.resolve()))
+    links = _dispatch_state_links()
+    for link in sorted(links.iterdir()) if links.is_dir() else ():
+        if not link.name.startswith(".") and link.is_symlink() and os.readlink(link) == target:
+            _link_dispatch_state(staff.StaffId(link.name), new)
 
 
 @dataclass(frozen=True)
@@ -8541,6 +8559,34 @@ def end_run(session_dir: Path, request: RunEndRequested | RetryRunEnd,
                 return unit_runs.RunExecutionBlocker("the run pointer changed during the execution check")
             _ = staff.clear_run(owner.id, session_dir)
     return RunEndSettled.CLOSED
+
+
+class RunInUse(ValueError):
+    """A worker or a command still uses the run folder."""
+
+
+@contextmanager
+def idle_run(session_dir: Path) -> Generator[dict[str, object]]:
+    """Hold an open run while nothing works in it, and return its state."""
+    detached = cast(DetachedRunEnd, cast(object, import_module("scripts.agents.detached_runs")))
+    with _recorder_lock(session_dir) as lock:
+        worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_EX)
+        with detached.prepared_run_admission(session_dir) as admitted:
+            if not admitted:
+                raise RunInUse("a detached command is starting")
+            state = _read_state(session_dir, resolve_staff=False)
+            record = staff.initial_snapshot()
+            owner = _run_pointer(session_dir, record)
+            if unit_runs.terminal_run(state) or not isinstance(owner, staff.StaffRow):
+                raise RunInUse("the run has ended")
+            reasons = [f"phase {pass_recorder.string((pass_recorder.object_dict(passed.get('phase')) or {}).get('id')) or 'unknown'}: "
+                       + f"pass {slot} is open" for slot, passed in sorted(pass_recorder.open_passes(state).items())]
+            blocker = _run_execution_blocker(session_dir, state, record, owner, admission_lock_held=True)
+            if isinstance(blocker, unit_runs.RunExecutionBlocker):
+                reasons.append(blocker.reason)
+            if reasons:
+                raise RunInUse("; ".join(reasons))
+            yield state
 
 
 def _finish_run(args: argparse.Namespace) -> None:
