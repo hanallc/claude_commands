@@ -170,6 +170,76 @@ class StyleProposalsTests(unittest.TestCase):
         return results[0][0]
 
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_migration_refusals_match(self) -> None:
+        with self.ledger() as ledger:
+            finding = self.hold(ledger)
+            old = self.legacy_issue(ledger, "old", finding)
+            other = self.legacy_issue(ledger, "other", self.hold(ledger, line=2))
+            original = other.read_text()
+            for case, identity in (("unknown findings", "ffffffffffffffff"), ("kept", finding.finding_id),
+                                   ("live build ticket", finding.finding_id)):
+                if case == "live build ticket":
+                    ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "alpha", [finding.path],
+                                      [self.rename], proposal=str(old), finding_ids=(finding.finding_id,))
+                _ = other.write_text(original.replace("style_findings: [", f"style_findings: [{identity}, "))
+                with self._ticket_path(style_config.ReaderSource.PYTHON):
+                    expected = self.migration_lines(ledger, dry_run=True)
+                with self._ticket_path(style_config.ReaderSource.RUST):
+                    self.assertEqual(self.migration_lines(ledger, dry_run=True), expected)
+                if case == "kept":
+                    self.assertIn(f"kept {identity}: filed, not filed to {other}", expected)
+                else:
+                    self.assertIn(f"refused {other}: {case}", expected)
+                if case == "live build ticket":
+                    self.assertIn(f"refused {old}: live build ticket 1 (queued)", expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_duplicate_tie_matches(self) -> None:
+        with self.ledger() as ledger:
+            issue, _, _ = self.bare_duplicate_decision(ledger)
+            rows = ledger.proposal_findings(issue)
+            qualified, = (row for row in rows if "::" in row.before)
+            bare, = (row for row in rows if "::" not in row.before)
+            lower = replace(qualified, line=3, finding_id="0000000000000000", rule=qualified.rule + "#uncovered")
+            ledger.waive_held(bare.finding_id, style_ledger.WaiveByPerson("nate"))
+            waived = replace(next(row for row in ledger.held_findings(style_ledger.AllHeldFindings()) if row.finding_id == bare.finding_id), finding_id="ffffffffffffffff")
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                with self._ticket_path(source):
+                    self.assertEqual(style_proposals.bare_duplicates((bare, waived), (qualified, lower)),
+                                     {bare.finding_id: lower.finding_id})
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_migration_resume_matches(self) -> None:
+        with self.ledger() as ledger:
+            old = self.legacy_issue(ledger, "old", self.hold(ledger))
+            original = style_proposals.proposal_command
+
+            def interrupt(*args: str) -> None:
+                if args[0] == "close":
+                    raise OSError("before close")
+                original(*args)
+
+            with (self._ticket_path(style_config.ReaderSource.RUST),
+                  mock.patch.object(style_proposals, "proposal_command", side_effect=interrupt),
+                  self.assertRaisesRegex(OSError, "before close")):
+                _ = self.migration_lines(ledger, dry_run=False)
+            with self._ticket_path(style_config.ReaderSource.PYTHON):
+                expected = self.migration_lines(ledger, dry_run=True)
+            with self._ticket_path(style_config.ReaderSource.RUST):
+                self.assertEqual(self.migration_lines(ledger, dry_run=False), expected)
+            self.assertEqual(frontmatter(old)["status"], ["closed"])
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_legacy_refile_matches(self) -> None:
+        with self.ledger() as ledger:
+            old, _, missing = self.closed_old_issue(ledger)
+            with self._ticket_path(style_config.ReaderSource.PYTHON), redirect_stdout(io.StringIO()) as output:
+                _ = style_proposals.reopen(ledger, old, "parent", dry_run=True)
+            self.assertIn(f"filed again {missing.finding_id}", output.getvalue())
+            with self._ticket_path(style_config.ReaderSource.RUST):
+                self.assertEqual(self.reopen_output(ledger, old), output.getvalue())
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_ticket_migration_and_duplicates_match(self) -> None:
         with self.ledger() as ledger:
             decision, qualified, bare = self.bare_duplicate_decision(ledger)
