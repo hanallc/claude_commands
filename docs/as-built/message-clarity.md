@@ -125,7 +125,9 @@ At startup, the worker calls `deliver_kept` once for each staff mailbox with kep
 It includes each saved group without an active timer in the startup scan.
 The worker groups startup tasks and inbox requests by recipient. Director groups use the saved staff ID when available.
 Each recipient keeps its request order. Different recipients share a thread pool with the Python default worker limit.
-A single recipient needs no extra thread. Each conversation wait lasts up to `director_batch_retry_seconds`.
+The worker reads the wake pipe during delivery. A free thread can start a new recipient immediately.
+Requests for a busy recipient stay on disk until its current delivery ends.
+Each conversation wait lasts up to `director_batch_retry_seconds`.
 The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
 A busy producer without a timer gets a new timer after the first bounded wait.
@@ -330,6 +332,9 @@ An idle Codex thread needs no new turn for the timer to submit the queued messag
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.
 At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
+Send saves earlier relay receipts for a kept batch before it releases each claim.
+At the copy limit, Send checks all copies of a kept batch until the last attempt reaches `receipt_scan_max_seconds`.
+A match records the relay entry and removes the batch. Send submits no more copies during these checks.
 At the copy limit, Send keeps the director group for receipt checks only.
 Each retry checks the saved receipts from newest to oldest. A match confirms acceptance and records the matching relay entry.
 If no receipt matches within `receipt_scan_max_seconds`, Send records the group as possibly delivered.
