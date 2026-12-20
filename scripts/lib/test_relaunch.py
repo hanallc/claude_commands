@@ -323,7 +323,7 @@ class RelaunchTests(ShutdownTestCase):
         self.assertEqual(child_environment["RELAUNCH_SUPERVISED"], "1")
         self.assertEqual(child_environment["PRESERVED_MARKER"], "keep")
         folder = session_root / Path.cwd().name
-        self.assertEqual(child_environment["TMPDIR"], str(folder))
+        self.assertEqual(child_environment["TMPDIR"], str(session_folder.temp_folder(folder)))
         self.assertEqual(child_environment["CLAUDE_SESSION_FOLDER"], folder.name)
         self.assertEqual(os.readlink(session_root / ".id" / "conversation-id"), folder.name)
 

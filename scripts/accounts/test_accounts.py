@@ -2879,7 +2879,7 @@ class AccountsTests(unittest.TestCase):
             expected.update(named_environment(accounts.account_dir("claude2")))
             del expected["CLAUDE_CODE_OAUTH_TOKEN"]
             folder = self.root / "session" / Path.cwd().name
-            expected.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
+            expected.update(TMPDIR=str(session_folder.temp_folder(folder)), CLAUDE_SESSION_FOLDER=folder.name)
             self.assertEqual(self.run_cli("exec", "claude2", "--resume", "same-id"), (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "same-id"], expected)
 
@@ -3434,7 +3434,7 @@ class AccountsTests(unittest.TestCase):
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "inherited", "UNCHANGED": "value"}), patch.object(os, "execvpe") as launch:
             environment = {**os.environ, **named_environment(accounts.account_dir("claude3"))}
             folder = self.root / "session" / Path.cwd().name
-            environment.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
+            environment.update(TMPDIR=str(session_folder.temp_folder(folder)), CLAUDE_SESSION_FOLDER=folder.name)
             result = self.run_cli("exec", "claude3", "--resume", "conversation id", "-p", "a prompt")
         self.assertEqual(result, (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "conversation id", "-p", "a prompt"], environment)
@@ -3499,10 +3499,9 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual(program, str(self.home / ".local/bin/claude"))
                 self.assertEqual(UUID(arguments[2]).version, 4)
                 self.assertEqual(arguments, [program, "--session-id", arguments[2]])
-                folder = Path(environment["TMPDIR"])
-                self.assertEqual(folder.parent, self.root / "session")
+                folder = self.root / "session" / environment["CLAUDE_SESSION_FOLDER"]
                 self.assertEqual(environment, {**os.environ, **named_environment(accounts.account_dir("claude3")),
-                                                "TMPDIR": str(folder), "CLAUDE_SESSION_FOLDER": folder.name})
+                                                "TMPDIR": str(session_folder.temp_folder(folder)), "CLAUDE_SESSION_FOLDER": folder.name})
                 launch.assert_called_once()
 
     def test_exec_allows_login_before_a_new_label_has_a_note(self) -> None:
@@ -3633,8 +3632,7 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude2")))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_PROBE_SESSION"], "1")
         environment = cast(dict[str, str], launch.call_args.args[2])
-        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
-        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
+        self.assertEqual(Path(environment["TMPDIR"]), session_folder.temp_folder(session_root / environment["CLAUDE_SESSION_FOLDER"]))
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"

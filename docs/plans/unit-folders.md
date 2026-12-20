@@ -264,7 +264,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** A test starts, ends and starts a unit again, and each start has its own history file. One real unit start on natedev shows the new tree. The affected gate passes.
 
-### Phase 6 — Temporary files in the unit folder  · status: todo
+### Phase 6 — Temporary files in the unit folder  · status: built
 
 **Depends on:** Phase 5
 
@@ -276,11 +276,16 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 - TMPDIR, and the temporary files of Claude and Chrome, are in `/session/<name>/unit/tmp/`.
 - Each session folder launcher and each sweep rule that names these folders uses the new path.
 - A live session keeps its temporary folder until its next start.
+- A `unit` folder that holds only `tmp` is no unit run, because each session has one.
+- The sweep keeps a scratch task or a clone in `unit/tmp` until its task ends.
 
 **Files:**
 - `scripts/lib/session_folder.py` — the temporary folder
-- `scripts/lib/unit_runs.py` — `run_temp_path`
+- `scripts/lib/unit_runs.py` — `unit_folders`
 - `scripts/lint/tmp_sweep.py` — the temporary folders
+- `scripts/copies/copies.py` — the clones of an owner
+- `scripts/direct/claude_worker.py` — the folder of a new worker
+- `scripts/worktree/worktree_links.py` — the scratch trees that a unit rename moves
 
 **Workers:** 1 writer: one path with its readers, so nothing splits
 - `impl` — every file

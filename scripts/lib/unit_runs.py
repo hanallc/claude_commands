@@ -30,7 +30,6 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from scripts.production import staff
 
-RUN_TEMP_NAME = "tmp"
 # SCRATCH_ROOT also selects the parent folder for temporary unit runs.
 RUN_ROOT = Path(os.environ.get("SCRATCH_ROOT") or "/tmp/claude/scratch").parent / "unit"
 FORMER_RUN_ROOT = RUN_ROOT.parent / "delegate"
@@ -201,7 +200,26 @@ def session_run_roots(*, strict: bool = False) -> tuple[Path, ...]:
 
 
 def unit_folders(override: str | Path | None = None, *, strict: bool = False) -> tuple[Path, ...]:
-    """The run folder of each unit that has no run level. An override names one run root, so it has none."""
+    """The run folder of each unit that has no run level. An override names one run root, so it has none.
+
+    Each session has a `unit` folder for its temporary files. With nothing else in it, it is no run folder."""
+    return tuple(folder for folder in session_unit_folders(override, strict=strict) if _holds_run_files(folder))
+
+
+def _holds_run_files(folder: Path) -> bool:
+    """Tell if a `unit` folder has more than its temporary folder. An unreadable folder counts as a run folder."""
+    from scripts.lib import session_folder
+
+    try:
+        return any(child.name != session_folder.TEMP for child in folder.iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def session_unit_folders(override: str | Path | None = None, *, strict: bool = False) -> tuple[Path, ...]:
+    """The `unit` folder of each session."""
     from scripts.lib import session_folder
 
     if override:
@@ -272,7 +290,9 @@ def work_root(run: Path) -> Path:
 
 def run_temp_path(run: Path) -> Path:
     """Name the temporary folder that shares the run's lifetime."""
-    return run / RUN_TEMP_NAME
+    from scripts.lib import session_folder
+
+    return run / session_folder.TEMP
 
 
 
