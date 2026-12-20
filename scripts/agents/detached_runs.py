@@ -2895,6 +2895,10 @@ def confirm_worker_park(run: Path, worker: staff.StaffRow, passed: dict[str, obj
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
+class WorkerLockTimeout(TimeoutError):
+    """The parked result needs another attempt after the worker lock opens."""
+
+
 class ResultWake(Enum):
     AFTER_UNLOCK = "The worker lock owns the delivery request."
 
@@ -2913,9 +2917,12 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
             worker_panes.worker_pass(member, run, record=membership)):
         return ""
     # The park guard only tries the transport lock. It releases it before the turn hook releases the worker lock.
-    hold = locks.enter_context(worker_panes.worker_lock(parent.id, staff.WorkerName.parse(member.name), blocking=True))
+    deadline = (worker_lifecycle.NO_LOCK_DEADLINE if _cancels_pass(record)
+                else time.monotonic() + conf.read("staff").number("operation_lock_seconds"))
+    hold = locks.enter_context(worker_panes.worker_lock(
+        parent.id, staff.WorkerName.parse(member.name), blocking=True, deadline=deadline))
     if isinstance(hold, worker_panes.Kept):
-        return "the worker lock is busy"
+        raise WorkerLockTimeout("worker lock timed out")
     passed = worker_panes.worker_pass(member, run)
     if not progress_history.parked_worker_pass(passed) or (_cancels_pass(record)
             and not _read_record(path).get("worker_park_confirmed")):
@@ -2971,6 +2978,8 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
                         wake_after_unlock = True
                     elif reason:
                         print(f"detached_runs: {path.stem}: {reason}", file=sys.stderr)
+            except WorkerLockTimeout:
+                raise
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
     if retry:
@@ -3291,6 +3300,9 @@ def command_finish(args: argparse.Namespace) -> int:
             status = _finish_command(path, first=cast(bool, args.first_attempt), signaled=cast(bool, args.signaled) or path.with_suffix(".signaled").exists())
         except conf.Unusable:
             raise
+        except WorkerLockTimeout as error:
+            print(f"detached_runs: {path.stem}: {error}", file=sys.stderr)
+            return FINISH_RETRY
         except (OSError, ValueError, SystemExit) as error:
             print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
             return FINISH_RETRY

@@ -583,7 +583,8 @@ class TurnEndTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[2] / "config"
         for config in ("detached_runs.conf", "postmaster.conf", "codex_daemon.conf"):
             _ = shutil.copyfile(source / config, self.case.fixture.root / "conf" / config)
-        for case in ("done", "result", "retry-close", "role-change", "held-lock", "stage-one", "during-close", "retry-finish"):
+        for case in ("done", "result", "retry-close", "role-change", "held-lock", "stage-one", "during-close", "retry-finish",
+                     "lock-timeout", "orphan-timeout"):
             with self.subTest(park=case):
                 self.check_parked_pass(case)
 
@@ -665,18 +666,49 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(progress_history.active_dispatch(row.id, run), active)
             return
         with patch.object(review_hold, "request_kept_delivery") as sender:
+            if case in ("lock-timeout", "orphan-timeout"):
+                from scripts.lib.process_stop import run_file_lock
+
+                _ = write_config_fixture(self.case.fixture.root / "conf/staff.conf", "operation_lock_seconds=0.1\n")
+                with ThreadPoolExecutor(max_workers=1) as pool, redirect_stderr(io.StringIO()) as errors:
+                    with worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(name)) as hold:
+                        self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+                        if case == "orphan-timeout":
+                            pool.submit(detached_runs.reap_orphan, path).result(timeout=5)
+                        else:
+                            attempt = pool.submit(detached_runs.main, ["finish", str(path)])
+                            self.assertEqual(attempt.result(timeout=5), detached_runs.FINISH_RETRY)
+                        with run_file_lock(path, path.with_name(f".{path.stem}.transport.lock"), blocking=False) as free:
+                            self.assertTrue(free)
+                        queued, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+                        self.assertIn("The final type check passed.", queued["text"])
+                        self.assertNotIn(pane, self.case.fixture.world.locations)
+                        self.assertEqual(len(self.case.fixture.world.launches), launches)
+                        sender.assert_not_called()
+                prefix = "cannot send the result: " if case == "orphan-timeout" else ""
+                self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: {path.stem}: {prefix}worker lock timed out"])
             if case == "retry-finish":
                 with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
                     self.assertEqual(detached_runs.main(["finish", str(path)]), detached_runs.FINISH_RETRY)
                 self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
                 sender.assert_not_called()
                 self.assertNotIn(pane, self.case.fixture.world.locations)
-            self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
-            if case == "retry-finish":
+            if case == "orphan-timeout":
+                self.assertIs(worker.restore(self.case.fixture.parent.id, only=frozenset({row.id})), worker.ExitCode.OK)
+            else:
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+            if case in ("retry-finish", "lock-timeout"):
                 self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
         sender.assert_called_once_with(row.id)
         entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
         self.assertIn("The final type check passed.", entry["text"])
+        if case in ("lock-timeout", "orphan-timeout"):
+            with patch.object(send, "send", return_value=send.Result("sent", "fixture")) as transport:
+                _ = send.deliver_kept(row.id)
+                _ = send.deliver_kept(row.id)
+            transport.assert_called_once()
+            self.assertEqual(cast(send.Options, transport.call_args.args[0]).text, entry["text"])
+            self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(row.id))), [])
         if case == "stage-one":
             self.assertEqual(len(self.case.fixture.world.launches), launches)
             return

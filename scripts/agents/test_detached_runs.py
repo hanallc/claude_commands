@@ -4308,9 +4308,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(queued["key"], "detached-run:before-done")
             send_result(path, record)
 
-        with (patch.object(detached_runs, "_send_result", new=complete_before_send),
-              patch.object(send, "send", wraps=send.send) as sender):
-            self.assertEqual(finish(path, 23), 0)
+        with patch.object(send, "send", wraps=send.send) as sender:
+            with patch.object(detached_runs, "_send_result", new=complete_before_send):
+                self.assertEqual(finish(path, 23), 0)
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
         calls = [cast(send.Options, call.args[0]) for call in sender.call_args_list]
