@@ -5199,12 +5199,12 @@ def record_verdict(
     path: Path, row: str, verdict: str, day: date, production: Path, *,
     report_warning: Callable[[str], None] = _print_warning,
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
-    commit_warning: Callable[[str], None] | None = None, file_linked_report: bool = False,
+    file_linked_report: bool = False,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
     """Record a verdict once. Remove unused images from unlinked rows."""
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
-                   report_warning=commit_warning or report_warning, publish=publish)
+                   report_warning=report_warning, publish=publish)
     try:
         change.after()
     except Exception as error:
@@ -6095,7 +6095,7 @@ def end_try_folder(path: Path, row: str) -> list[str]:
 
 
 class VerdictDurabilityUnconfirmed(RuntimeError):
-    """The visible verdict needs a directory sync or a Git commit."""
+    """The visible verdict needs a directory sync or its linked List write."""
 
     def __init__(self, cleanup: PendingVerdictCleanup, reason: str) -> None:
         super().__init__(f"{cleanup.path} {cleanup.row}: {reason}")
@@ -6162,7 +6162,6 @@ class PendingVerdictCleanup:
     feature_review: str = ''
     superseded_wait: str = ''
     wait_log: WaitSupersessionDestination | NoSavedWaitLogDestination = NO_SAVED_WAIT_LOG_DESTINATION
-    require_git_commit: bool = True
     list_target: LinkedVerdictTarget | None = None
 
     @classmethod
@@ -6185,8 +6184,7 @@ class PendingVerdictCleanup:
         cleanup = replace(cls.for_row(intent.parent, path, row),
                           verdict=_words('verdict', cast(str, fields['verdict'])),
                           feature_review=cast(str, fields.get('feature_review', '')),
-                          superseded_wait=cast(str, fields.get('superseded_wait', '')),
-                          require_git_commit=fields.get('require_git_commit') is not False)
+                          superseded_wait=cast(str, fields.get('superseded_wait', '')))
         if cleanup.intent != intent:
             raise ChangeReviewError(f"{intent}: invalid scratch cleanup source")
         if 'wait_log' in fields:
@@ -6209,9 +6207,6 @@ class PendingVerdictCleanup:
                 target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
         return cleanup
 
-    def commit_failed(self, reason: str) -> None:
-        raise VerdictDurabilityUnconfirmed(self, reason)
-
     def sync(self) -> None:
         try:
             sync_folder(self.path.parent)
@@ -6221,15 +6216,12 @@ class PendingVerdictCleanup:
     def confirm_durability(self) -> None:
         """Confirm the visible verdict before recovery performs its closeout."""
         self.sync()
-        _commit([self.path], f'{_owner(self.path)} verdict {self.row}',
-                report_warning=self.commit_failed if self.require_git_commit else _print_warning)
+        _commit([self.path], f'{_owner(self.path)} verdict {self.row}')
 
     def save(self) -> None:
         fields: dict[str, object] = {
             'list':str(self.path.resolve()), 'row':self.row, 'verdict':self.verdict,
             'feature_review':self.feature_review, 'superseded_wait':self.superseded_wait}
-        if not self.require_git_commit:
-            fields['require_git_commit'] = False
         if isinstance(self.wait_log, WaitSupersessionDestination):
             fields['wait_log'] = self.wait_log.fields()
         if self.list_target is not None:
@@ -6389,14 +6381,13 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             result = _edit(path, production, day,
                            lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
                            lambda _: f'verdict {local_row}', publish=publish,
-                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+                           report_warning=warnings.append)
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
-                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report,
-                                    commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report)
         if linked and not isinstance(result, VerdictConflict):
             with clear_change_later(path, local_row):
                 write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True,

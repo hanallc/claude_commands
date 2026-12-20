@@ -4720,8 +4720,10 @@ The all-list page returns JSON with status 200 after `change_review.save_verdict
 Older selected-row pages retain their 303 response.
 The server checks whether the feature proposal can accept the verdict before it saves.
 The pending intent records the feature proposal and the reason for replacing a wait.
-The server syncs the list directory and commits the verdict before it closes the feature proposal.
-If the sync or commit fails, recovery confirms both before it closes the proposal.
+The server syncs the Review list directory before it closes the feature proposal.
+If the sync fails, recovery retries the sync before it closes the proposal or sends the verdict.
+If Git cannot commit the list, the server logs a warning and continues.
+The next successful commit of the list includes the verdict.
 Recovery retries temporary closeout failures.
 A permanent conflict alerts the row's showrunner once and ends the closeout.
 Recovery uses the saved reason to write the same production log entry as the request.

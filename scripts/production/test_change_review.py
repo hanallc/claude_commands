@@ -4954,7 +4954,7 @@ class ActionTest(unittest.TestCase):
                         target = change_review.LinkedVerdictTarget(KEEPER_ID, separate, "list-" + "d" * 32,
                                                                     fault_words="The panel is missing.")
                         cleanup = replace(change_review.PendingVerdictCleanup.for_row(root, self.path, row),
-                                          verdict="not works", list_target=target, require_git_commit=False)
+                                          verdict="not works", list_target=target)
                         saved = change_review.save_verdict(self.path, row, "not works", PRODUCTION, cleanup=cleanup)
                         self.assertIsInstance(saved, change_review.VerdictSaved)
                         change_page.apply_saved_linked_verdict(cleanup, change_page.DeliveryStatus(root))

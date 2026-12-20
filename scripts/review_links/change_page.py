@@ -3090,7 +3090,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                     validation.attempt if not isinstance(validation, NoDelivery) else '',
                     fault_words=feedback if outcome == 'not works' else '')
             cleanup = replace(change_review.PendingVerdictCleanup.for_row(status.root, page.review_list, row_id),
-                              verdict=verdict, feature_review=review, require_git_commit=defer_verdict_cleanup or bool(review),
+                              verdict=verdict, feature_review=review,
                               list_target=list_target, superseded_wait=superseded)
             destination = file_work(current)
             try:

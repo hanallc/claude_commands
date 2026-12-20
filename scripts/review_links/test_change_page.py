@@ -6519,7 +6519,7 @@ class ChangePageTests(unittest.TestCase):
         path = urlsplit(published.stdout.strip()).path
         page = change_page.page_at(self.root, path)
         cleanup = replace(change_review.PendingVerdictCleanup.for_row(self.root, self.review_list, "C1"),
-                          verdict="works", require_git_commit=False)
+                          verdict="works")
         with (patch.object(subprocess, "run", wraps=subprocess.run) as commands,
               patch.object(feature_log, "project_of", wraps=feature_log.project_of) as project,
               patch.object(feature_log, "land_review", wraps=feature_log.land_review) as land,
