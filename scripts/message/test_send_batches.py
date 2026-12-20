@@ -4512,6 +4512,18 @@ class SendTests(SendFixture):
         self.assertEqual([(row["key"], row["event"]) for row in events], [(receipt, "release"), (receipt, "queue")])
         self.assertEqual(events[-1]["time"], arrival.isoformat())
 
+    def test_resume_records_both_queue_and_once_markers(self) -> None:
+        paused = self.pause_recipient()
+        keys = ["producer-batch:once", "producer-batch:queue"]
+        for key in keys:
+            message = send.Message("session:recipient", "send.py", "Group", key, key,
+                                   once_per_key=key == keys[0], review_batch=True)
+            send.enqueue(message, "offline", send.now(), recipient=send.StableRecipient("session:recipient"))
+        self.assertEqual(send.pending("session:recipient"), "")
+        self.assertEqual(self.batch_events(), [])
+        self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+        self.assertCountEqual([row["key"] for row in self.batch_events() if row["event"] == "resume"], keys)
+
     def test_queued_batch_arrives_only_after_pause_acceptance(self) -> None:
         member, receipt = self.queue_director_group_for_a_stopped_director()
         paused = self.pause_producer(send.now())

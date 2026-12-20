@@ -364,6 +364,7 @@ class KeyChanges[T](MutableMapping[str, T]):
 
 class _ReleaseKeyState(TypedDict):
     paused_batches: NotRequired[list[str]]
+    paused_receipts: NotRequired[dict[str, str]]
     last: dict[str, str]
     once_accepted: NotRequired[bool]
 
@@ -2616,13 +2617,15 @@ def _record_resumed_queue(files: PauseFiles, directory: Path) -> None:
         if not state or not (batches := state.get("paused_batches")):
             return
         remaining = set(batches)
+        receipts = state.get("paused_receipts", {})
         for key, path in ((files.continuation_key, files.sealed_path), (files.followup_key, files.followup_path)):
             if remaining and _continuation_accepted(keys, key):
                 contents = path.read_text(encoding="utf-8")
                 for batch in sorted(remaining):
-                    if _key_marker(_pause_once_key(batch)) in contents:
+                    if _key_marker(receipts.get(batch, _pause_once_key(batch))) in contents:
                         batch_event(directory, batch, "resume", f"staff:{files.identity}")
                         remaining.remove(batch)
+                        _ = receipts.pop(batch, None)
         if len(remaining) != len(batches):
             state["paused_batches"] = sorted(remaining)
             write_message_keys(directory, keys)

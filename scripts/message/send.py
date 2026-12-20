@@ -619,6 +619,7 @@ class KeyState(CodexBatchReceiptTarget):
     once_delivery_interrupted: NotRequired[bool]
     director_retry: NotRequired[DirectorRetry]
     paused_batches: NotRequired[list[str]]
+    paused_receipts: NotRequired[dict[str, str]]
     delivery_copies: NotRequired[dict[str, int]]
     producer_receipts: NotRequired[list[RelayTranscriptReceipt]]
     kept_receipts: NotRequired[list[RelayTranscriptReceipt]]
@@ -2928,13 +2929,15 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
 
 
 def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.StaffRow | None, *,
-                              wait: HandoffWait | None = None, resume_key: str = "") -> None:
+                              wait: HandoffWait | None = None, resume_key: str = "",
+                             held: Iterable[review_hold.PauseHeldMessage] = ()) -> None:
     keyed = tuple(entry for entry in entries if (key := entry["key"])
                   and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")))
     if not keyed:
         return
     states = read_key_states(require_readable=True)
     changed = False
+    receipts = {item.message.key: item.receipt for item in held}
     for entry in keyed:
         key = entry["key"]
         assert key is not None
@@ -2944,7 +2947,11 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
                 changed = True
             continue
         if wait is HandoffWait.RESUME and resume_key and key.startswith("producer-batch:"):
-            batches = states.setdefault(resume_key, {"last": {}}).setdefault("paused_batches", [])
+            resume = states.setdefault(resume_key, {"last": {}})
+            batches = resume.setdefault("paused_batches", [])
+            if key in receipts and resume.get("paused_receipts", {}).get(key) != receipts[key]:
+                resume.setdefault("paused_receipts", {})[key] = receipts[key]
+                changed = True
             if key not in batches:
                 batches.append(key)
                 changed = True
@@ -5072,9 +5079,11 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 if isinstance(hold, review_hold.DirectorPauseHold):
                     checkpoint.check_current()
                     row = checkpoint.save_identity(remaining, row, identity)
-                    hold.keep((queued_pause_message(entry, identity),), at.timestamp())
+                    paused_entry = queued_pause_message(entry, identity)
+                    hold.keep((paused_entry,), at.timestamp())
                     with locked():
-                        settle_queue_waits_locked((entry,), owner, wait=HandoffWait.RESUME, resume_key=hold.continuation_key)
+                        settle_queue_waits_locked((entry,), owner, wait=HandoffWait.RESUME,
+                                                  resume_key=hold.continuation_key, held=(paused_entry,))
                     if queued_once(entry) and entry["key"] is not None:
                         record_once(entry["key"])
                     finish_socket_reply(checkpoint, remaining, row, f"KEPT: held in {hold.path}")
@@ -5420,7 +5429,8 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 if "kept_id" in entry:
                     outcomes[entry["kept_id"]] = ("paused", "the pause file holds the message")
             hold.keep(tuple(held), now().timestamp())
-            settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME, resume_key=hold.continuation_key)
+            settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME,
+                                      resume_key=hold.continuation_key, held=held)
             record_once_locked(entry["key"] for entry in entries
                                if entry["key"] is not None and queued_once(entry))
             entries = allowed
