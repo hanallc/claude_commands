@@ -4149,6 +4149,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertFalse(send.pending(send.staff_queue_key(row.id)))
         saved, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
         self.assertIn("Detached run: old", saved["text"])
+        deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
+        with patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()):
+            send.release_kept(row.id, {})
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(row.id))))
+        self.assertEqual(self.inputs, [])
 
     def test_finish_sends_one_ordinary_message_to_the_worker(self) -> None:
         self.check_one_send("open")

@@ -11101,29 +11101,56 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *,
 
 def resume_run_results(identity: staff.StaffId) -> None:
     """Give a resumed worker one bounded retry period. Keep the director receipt."""
-    owner = staff_queue_key(identity)
-    path = queue_path(owner)
-    if not path.exists():
-        return
+    reconcile_run_results(identity, resume=True)
+
+
+def _result_dispatch(identity: staff.StaffId) -> tuple[str, str]:
+    """Return the latest pass ID and the closed pass ID when known."""
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
     current = progress_history.recorded_dispatch_run(identity)
-    instance: object = None
     if isinstance(current, progress_history.RecordedDispatchRun):
         member = staff.local_snapshot().by_id(identity)
         if member is not None:
-            instance = worker_panes.worker_pass(member, current.directory).get("instance_id")
+            passed = worker_panes.worker_pass(member, current.directory)
+            instance = passed.get("instance_id")
+            if isinstance(instance, str) and instance:
+                if passed.get("status") in ("completed", "error", "canceled", "interrupted"):
+                    return instance, instance
+                if passed.get("status") in ("active", "refused"):
+                    return instance, ""
+    return "", ""
+
+
+def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ended: str = "") -> None:
+    """Remove only parked results whose pass ended or changed."""
+    owner = staff_queue_key(identity)
+    path = queue_path(owner)
+    if not path.exists():
+        return
     wake = changed = False
     with locked():
         rows = _read_queue_rows(path)
-        for index, row in enumerate(rows):
+        instance, closed = ("", ended) if ended else _result_dispatch(identity)
+        receipts: list[str] = []
+        for index in reversed(range(len(rows))):
+            row = rows[index]
             if not isinstance(row, ReadableQueueRow):
                 continue
             entry = row.message
             if entry["reason"] != RUN_RESULT or _saved_mailbox_key(entry) != owner:
                 continue
-            if "result_pass" in entry and entry["result_pass"] != instance:
+            linked = entry.get("result_pass")
+            if linked and (linked == closed or instance and linked != instance) and not active_kept(entry):
+                if receipt := entry.get("kept_receipt"):
+                    receipts.append(receipt)
+                if "kept_id" in entry:
+                    receipts.append(kept_attempt_key(entry))
+                del rows[index]
+                changed = True
+                continue
+            if not resume or ("result_pass" in entry and (closed or not instance or linked != instance)):
                 continue
             # A timer marker does not guarantee a delivery attempt before the deadline.
             wake = True
@@ -11135,6 +11162,7 @@ def resume_run_results(identity: staff.StaffId) -> None:
                 changed = True
         if changed:
             _rewrite_queue(path, rows)
+            _forget_kept_receipts_locked(receipts)
     if wake:
         review_hold.request_kept_delivery(identity)
 
@@ -11918,6 +11946,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             kept_claim_path(owner).unlink(missing_ok=True)
         if not (worker_result and park):
             _forget_kept_receipts_locked([receipt, *(key for key in keys if key.startswith("kept-attempt:"))])
+    if park and worker_result and entry.get("result_pass") and isinstance(member, staff.StaffRow):
+        # The pass can end before the director receives the result.
+        reconcile_run_results(member.id)
     return 0
 
 

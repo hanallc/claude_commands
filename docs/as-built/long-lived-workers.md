@@ -700,7 +700,9 @@ The sender restores the pane if the worker parked for this run.
 A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
 The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
 At the deadline, the director receives a separate notice. The log records the handoff as `kept`.
-The timer stops. The worker queue retains the result until worker acceptance or explicit pass cancellation.
+The timer stops. The worker queue keeps the result while its pass remains open.
+Completion, cancellation or replacement of the pass removes its parked result.
+A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
 Restore opens a parked pane when the queue contains a matching result for a finished run.
 After the worker lock opens, resume requests immediate delivery even if a retry marker exists.
 An active result keeps its deadline. An inactive result gets one bounded retry period.

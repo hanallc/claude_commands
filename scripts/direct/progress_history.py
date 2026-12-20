@@ -1714,6 +1714,7 @@ def _close_slot_pass(
     current_pass["status"] = status
     current_pass["finished_at"] = now
     _write_state(session_dir, state)
+    pass_recorder.settle_pass_results(current_pass)
     return True
 
 
@@ -2011,6 +2012,9 @@ def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.Work
         try:
             instance_id = _start_pass(args, selection)
             _link_dispatch_state(worker_id, session_dir)
+            from scripts.message import send
+
+            send.reconcile_run_results(worker_id)
             return instance_id
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
