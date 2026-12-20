@@ -4494,6 +4494,22 @@ class SendTests(SendFixture):
         self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()],
                          [(message.key, "release"), (message.key, "relay")])
 
+    def test_batch_events_use_the_postmaster_error_retention(self) -> None:
+        journal = send.STATE / "batch-events.jsonl"
+        archive = send.STATE / "batch-events"
+        archive.mkdir(parents=True, exist_ok=True)
+        expired = archive / "expired.json"
+        recent = archive / "recent.json"
+        for path in (journal, expired, recent):
+            write_text_atomic(path, "{}")
+        for path in (journal, expired):
+            os.utime(path, (1, 1))
+        review_hold.batch_event(send.STATE, "new", "release", "recipient")
+        self.assertFalse(expired.exists())
+        self.assertTrue(recent.exists())
+        self.assertFalse(list(archive.glob("*.jsonl")))
+        self.assertEqual([row["key"] for row in self.batch_events()], ["new"])
+
     def test_busy_batch_journal_keeps_a_separate_event(self) -> None:
         member, receipt = self.queue_director_group_for_a_stopped_director()
         with (send.STATE / "batch-events.jsonl").open("a") as journal, redirect_stderr(io.StringIO()):
