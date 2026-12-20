@@ -4918,7 +4918,12 @@ class Ledger:
                                      "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
                                     text=True, capture_output=True, check=False)
             if result.returncode:
-                raise LedgerError(result.stderr.strip().removeprefix("cargo-style: ") or f"ticket {action} exited {result.returncode}")
+                message = result.stderr.strip()
+                if operation in ("share_checkpoint", "binding_renames", "bulk_release", "ticket_refuse", "recheck_merged"):
+                    message = message.removeprefix("cargo-style: ")
+                if message in ("ledger changed during build checks", "ledger changed during bulk release"):
+                    raise ChangedBeforeLock(message)
+                raise LedgerError(message or f"ticket {action} exited {result.returncode}")
             return style_reader.json_object(cast(object, json.loads(result.stdout)))
         except (OSError, style_reader.ReaderError, json.JSONDecodeError) as error:
             raise LedgerError(str(error)) from error
@@ -6836,8 +6841,34 @@ class Ledger:
         ).fetchall())
         return tuple(self._held(finding_id) for (finding_id,) in rows)
 
+    def _rust_recheck_merged(self) -> tuple[FindingNotBuilt, ...]:
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        reply = self._ticket_read("recheck_merged", policy=str(policy))
+        effect = json_object(reply["effect"])
+        ids = [text(item["identity"]) for item in map(json_object, json_list(effect["recheck"]))]
+        failures: list[FindingNotBuilt] = []
+        for row in map(json_object, json_list(reply["failures"])):
+            cause = style_finding.applied_check(row["cause"])
+            if isinstance(cause, AppliedInCode):
+                raise LedgerError("the recheck reported an applied finding as a failure")
+            failures.append(FindingNotBuilt(text(row["identity"]), cause))
+        with self._connection:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            current = cast(list[tuple[str]], self._connection.execute(
+                "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
+                + "WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
+            ).fetchall())
+            if reply["revision"] != {"revision": self.revision()} or ids != [identity for identity, in current]:
+                raise ChangedBeforeLock("the merged findings changed before the recheck")
+            if ids:
+                self._write_build_change(_now(), effect)
+        return tuple(failures)
+
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
         """Check the build evidence for filed findings with merged proposal tickets."""
+        if self._ticket_snapshot_available():
+            with self.git_operation("held recheck-merged"):
+                return retry_on_change(self._rust_recheck_merged)
         with self.git_operation("held recheck-merged"), self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             rows = cast(list[tuple[str, str]], self._connection.execute(

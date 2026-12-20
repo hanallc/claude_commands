@@ -1053,6 +1053,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("move-issue", "duplicate"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_recheck_cli(self) -> None:
+        seed, _, _, _, checkpoint = self.checkpointed_decision_ticket()
+        self.assertEqual(seed.ticket_merge("1"), ())
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            self._check_writer_rollback(copy, "UPDATE ON held_findings", copy.recheck_merged_findings)
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for commit in (self.initial_tip, checkpoint, checkpoint):
+                    with closing(sqlite3.connect(copy.database)) as db, db:
+                        _ = db.execute("UPDATE tickets SET checkpoint=? WHERE id='1'", (commit,))
+                    result = self.cli("held", "recheck-merged")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            self.assertTrue(replies[-1][0][1])
+            self.assertEqual(replies[-1][1:], [(0, "", "")] * 2)
+
+        self.compare_ticket_writers(seed, ("build-change",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_recheck(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())
@@ -1070,7 +1094,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             unchecked = approved_renames.NoAppliedCheck("rename")
             missing = approved_renames.RenameNotApplied(PARENT_FILE)
             for cause in (unchecked, block, missing):
-                with mock.patch.object(copy, "_built_check", return_value=style_ledger.BuiltEntryEvidence(cause, allowed)):
+                evidence = style_ledger.BuiltEntryEvidence(cause, allowed)
+                results, _ = copy._rust_build_checks(tuple((identity, evidence) for identity in sorted(ids)))
+                raw: dict[str, object]
+                if cause == unchecked:
+                    raw = {"status": "no_applied_check", "kind": "rename"}
+                elif cause == block:
+                    raw = {"status": "blocked", "reason": "conflict", "name": "new", "line": 2, "text": "let new = 1;"}
+                else:
+                    raw = {"status": "not_applied", "path": PARENT_FILE}
+                reply = {"revision": {"revision": copy.revision()}, "effect": {"recheck": results},
+                         "failures": [{"identity": identity, "cause": raw} for identity in sorted(ids)]}
+                with (mock.patch.object(copy, "_built_check", return_value=evidence),
+                      mock.patch.object(copy, "_ticket_read", return_value=reply)):
                     failures = copy.recheck_merged_findings()
                     self.assertEqual([failure.cause for failure in failures], [cause] * 2)
                 if cause == block:
