@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -217,6 +218,8 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     item: ItemPayload
     temp_owner: str
     temp_folder: str
+    temp_root: str
+    temp_name: str
 
 
 def _recorded_item(raw: object) -> ItemRecord:
@@ -234,7 +237,9 @@ def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
                 for key in ("worker_park_confirmed", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
-            and isinstance(fields.get("temp_folder", ""), str))
+            and isinstance(fields.get("temp_folder", ""), str)
+            and isinstance(fields.get("temp_root", ""), str)
+            and isinstance(fields.get("temp_name", ""), str))
 
 
 def _is_run_record(fields: dict[str, object]) -> TypeGuard[RunRecord]:
@@ -523,6 +528,8 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
         _ = fields.pop("slice_cleanup_pending", None)
         _ = fields.pop("temp_owner", None)
         _ = fields.pop("temp_folder", None)
+        _ = fields.pop("temp_root", None)
+        _ = fields.pop("temp_name", None)
         if fields.get("scope_error"):
             _ = fields.pop("finished_at", None)
         elif current["status"] == "running":
@@ -1433,23 +1440,50 @@ def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: 
         os.rmdir(name, dir_fd=parent)
 
 
+SHORT_TEMP_ROOT = "t"
+
+
+def _command_temp_place(path: Path, record: RunRecord) -> tuple[Path, str]:
+    """The parent and name of the command's temporary folder owner.
+
+    A Unix socket path has a limit of 108 bytes. So the owner is a short name in the session folder,
+    not the run record path. A record from before this rule keeps the owner beside the record.
+    """
+    from scripts.lib.session_folder import RUN
+
+    if "temp_root" in record:
+        return Path(record["temp_root"]), record.get("temp_name", "")
+    if "temp_owner" in record:
+        return path.parent, path.stem
+    session = Path(record["session_dir"]).absolute()
+    base = session.parent.parent if session.parent.name == RUN else session
+    return base / SHORT_TEMP_ROOT, hashlib.sha256(record["run_id"].encode()).hexdigest()[:12]
+
+
+def command_temp_folder(path: Path, record: RunRecord) -> Path:
+    """The TMPDIR of the detached command."""
+    root, name = _command_temp_place(path, record)
+    return root / name / "tmp"
+
+
 def _remove_command_temp(path: Path, record: RunRecord) -> None:
     """Use only the two directories that the launcher reserved under the record lock."""
     if "temp_owner" not in record:
         return
-    if path.stem in (".", "..") or path.name != record["run_id"] + ".json":
+    root, name = _command_temp_place(path, record)
+    if name in ("", ".", "..") or "/" in name or path.name != record["run_id"] + ".json":
         raise OSError("invalid temporary directory owner")
-    with _directory(str(path.parent)) as runs:
+    with _directory(str(root)) as parent:
         try:
-            with _directory(path.stem, runs) as owner:
+            with _directory(name, parent) as owner:
                 if _directory_identity(os.fstat(owner)) != record["temp_owner"]:
-                    raise OSError(f"temporary directory owner changed: {path.stem}")
+                    raise OSError(f"temporary directory owner changed: {name}")
                 if "temp_folder" in record:
                     with contextlib.suppress(FileNotFoundError):
                         _remove_owned_directory(owner, "tmp", record["temp_folder"], contents=True)
-            _remove_owned_directory(runs, path.stem, record["temp_owner"], contents=False)
+            _remove_owned_directory(parent, name, record["temp_owner"], contents=False)
         except FileNotFoundError:
-            if os.path.lexists(path.with_suffix("")):
+            if os.path.lexists(root / name):
                 raise
 
 
@@ -1459,10 +1493,14 @@ def prepare_command_temp(path: Path, record: RunRecord) -> None:
         raise ValueError("invalid temporary directory owner")
     if "temp_owner" in record:
         raise FileExistsError(f"{path.stem} already owns a temporary directory")
-    with _directory(str(path.parent)) as runs:
-        os.mkdir(path.stem, 0o700, dir_fd=runs)
+    root, name = _command_temp_place(path, record)
+    root.mkdir(0o700, parents=True, exist_ok=True)
+    with _directory(str(root)) as parent:
+        os.mkdir(name, 0o700, dir_fd=parent)
         try:
-            with _directory(path.stem, runs) as owner:
+            record["temp_root"] = str(root)
+            record["temp_name"] = name
+            with _directory(name, parent) as owner:
                 record["temp_owner"] = _directory_identity(os.fstat(owner))
                 os.mkdir("tmp", 0o700, dir_fd=owner)
                 with _directory("tmp", owner) as folder:
@@ -2250,8 +2288,9 @@ case $DETACHED_WAIT_LOCALE in
 esac
 unset DETACHED_WAIT_LOCALE
 log=$3
-export TMPDIR="${UNIT_DETACHED_RECORD%.json}/tmp"
+export TMPDIR="$UNIT_DETACHED_TEMP"
 export TEMP="$TMPDIR" TMP="$TMPDIR"
+unset UNIT_DETACHED_TEMP
 shift 3
 exec "$@" </dev/null >>"$log" 2>&1
 """
@@ -3042,9 +3081,12 @@ def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], 
         "UNIT_DETACHED_RECORD": str(path.resolve()),
         "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
     })
+    folder = str(command_temp_folder(path.resolve(), record))
+    _ = environment.setdefault(process_stop.DETACHED_OUTER_TEMP_ENV, environment.get("TMPDIR", ""))
     if "temp_owner" in record:
-        folder = str(path.resolve().with_suffix("") / "tmp")
         environment.update(TMPDIR=folder, TEMP=folder, TMP=folder)
+    else:
+        environment["UNIT_DETACHED_TEMP"] = folder
     if "item" in record:
         from scripts.copies.copies import item_environment
 
