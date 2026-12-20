@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
+import select
 import sys
 import threading
 import time
@@ -190,16 +190,58 @@ def reply_waits() -> Waits:
                  config_number(RETRY_DELAY_KEY))
 
 
-class RenderFailed(subprocess.SubprocessError):
-    """statusline.sh ended with an error status."""
+class RenderFailed(Exception):
+    """statusline.sh ended with an error status or ran past its time limit."""
 
 
-def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["sh", "-c", 'statusline=$1; . "$statusline/statusline.sh"', "sh", STATUSLINE],
-        input=payload, cwd=folder, env=env, capture_output=True, text=True, pass_fds=(key_write,),
-        timeout=render_timeout(), check=False,
-    )
+class Finished:
+    """The exit status and the output of one statusline.sh run."""
+
+    __slots__: tuple[str, ...] = ("returncode", "stdout")
+
+    def __init__(self, returncode: int, stdout: str) -> None:
+        self.returncode: int = returncode
+        self.stdout: str = stdout
+
+
+def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: int) -> Finished:
+    """Run statusline.sh in the folder, with the key pipe open in the shell.
+
+    List 2924: os.posix_spawnp and select replace the subprocess module, which costs about 1 MB in the provider.
+    """
+    deadline = time.monotonic() + render_timeout()
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    os.set_inheritable(key_write, True)
+    try:
+        pid = os.posix_spawnp("sh", [
+            "sh", "-c", 'cd "$2" || exit; statusline=$1; . "$statusline/statusline.sh"', "sh", STATUSLINE, folder,
+        ], env, file_actions=[
+            (os.POSIX_SPAWN_DUP2, stdin_read, 0), (os.POSIX_SPAWN_DUP2, stdout_write, 1),
+            (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+        ])
+    finally:
+        os.set_inheritable(key_write, False)
+        os.close(stdin_read)
+        os.close(stdout_write)
+    try:
+        # The payload is far smaller than a pipe buffer, so the write cannot wait for the shell.
+        with os.fdopen(stdin_write, "wb") as stdin:
+            _ = stdin.write(payload.encode())
+    except BrokenPipeError:
+        pass
+    output = bytearray()
+    with os.fdopen(stdout_read, "rb", buffering=0) as stdout:
+        while (remaining := deadline - time.monotonic()) > 0 and select.select([stdout], [], [], remaining)[0]:
+            chunk = stdout.read(65536)
+            if not chunk:
+                break
+            output += chunk
+        else:
+            os.kill(pid, 9)
+            _ = os.waitpid(pid, 0)
+            raise RenderFailed("statusline.sh ran past codex.render_timeout")
+    return Finished(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output.decode(errors="replace"))
 
 
 def footer_reader(payload: FooterPayload) -> tuple[str, str]:
@@ -303,7 +345,7 @@ class FooterRefresh:
             ticket, state, waits = self.next_state()
             try:
                 tree: dict[str, object] | None = render(state)
-            except (OSError, ValueError, subprocess.SubprocessError):
+            except (OSError, ValueError, RenderFailed):
                 tree = None
             with self.changed:
                 if tree is None:
