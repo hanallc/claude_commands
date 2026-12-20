@@ -4816,6 +4816,53 @@ class PaneRunDeliveryTests(unittest.TestCase):
         write_text_atomic(path, json.dumps(record))
         return path
 
+    def linked_run(self) -> tuple[staff.StaffRow, Path]:
+        row = self.fixture.worker("impl", family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        record = self.record(row)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        return row, path
+
+    def test_result_for_an_active_pass_reaches_only_the_worker(self) -> None:
+        row, path = self.linked_run()
+        self.assertEqual(finish(path, 0), 0)
+        (target, body), = self.inputs
+        self.assertEqual(target, row.id)
+        self.assertIn("Result: PASS", body)
+        self.assertFalse(self.notices)
+
+    def test_result_after_pass_cancellation_reaches_the_director_at_once(self) -> None:
+        row, path = self.linked_run()
+        self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
+        self.assertEqual(finish(path, 0), 0)
+        self.assertFalse(self.inputs)
+        self.assertEqual(len(self.notices), 1)
+        target, body = self.notices[0]
+        self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
+        self.assertIn("Result: PASS", body)
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(row.id))))
+
+    def test_canceled_pass_result_never_goes_to_the_duty(self) -> None:
+        row, path = self.linked_run()
+        self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
+        with patch.object(send, "hand_off_kept", return_value=send.DirectorHandoff.RETRY):
+            self.assertEqual(finish(path, 0), 0)
+            queue = send.queue_path(send.staff_queue_key(row.id))
+            saved, = send.read_queue(queue)
+            deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
+            with (patch.object(send, "now", return_value=deadline),
+                  patch.object(send, "keep_for_reader") as duty):
+                send.check_kept_notices(row)
+                send.release_kept(row.id, {})
+                duty.assert_not_called()
+                self.assertFalse(self.notices)
+        send.release_kept(row.id, {})
+        self.assertEqual(len(self.notices), 1)
+        self.assertFalse(send.read_queue(queue))
+
     def test_run_started_after_director_stop_delivers_to_the_director(self) -> None:
         self.check_result_after_stop(change_phase=False)
 
