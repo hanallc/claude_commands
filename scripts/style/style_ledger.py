@@ -5757,6 +5757,8 @@ class Ledger:
     def _reserve_references(self, plan: TicketReservation, commits: frozenset[str]) -> TicketReservation:
         entries = set(plan.entries)
         for commit in sorted(commits):
+            if self._ticket_snapshot_available() and not self._maintaining_findings:
+                self._read_reference_names(commit, plan.reference_names)
             for name in sorted(plan.reference_names):
                 entries.update(ReservedPath(path, ReservationRole.REFERENCE_UPDATE)
                                for path in self.files_naming(commit, name, ("*.rs", "*.md")))
@@ -8743,6 +8745,23 @@ class Ledger:
             self._changed_paths[key] = frozenset(sys.intern(path) for path in changed.split("\0") if path)
         return self._changed_paths[key]
 
+    def _read_reference_names(self, commit: str, names: frozenset[str]) -> None:
+        """Read known reservation names together. Dynamic searches share the word index."""
+        specs = ("*.rs", "*.md")
+        missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
+                         and name.isascii() and re.fullmatch(r"\w+", name))
+        if not missing:
+            return
+        reply = self._ticket_read("files_naming", commit=commit, files="rust_and_markdown",
+                                  names=missing, word_class="ascii")
+        if reply["commit"] != commit:
+            raise ChangedBeforeLock("the reservation commit changed while reading names")
+        groups = json_list(reply["paths"])
+        if len(groups) != len(missing):
+            raise LedgerError("incomplete reference search")
+        for name, paths in zip(missing, groups, strict=True):
+            self._named_files[(commit, name, specs)] = tuple(map(text, json_list(paths)))
+
     def files_naming(self, tip: str, name: str, pathspecs: tuple[str, ...] = ("*.rs",)) -> tuple[str, ...]:
         """The files at tip that match pathspecs and hold name as a whole word, read once for each ledger."""
         key = (tip, name, pathspecs)
@@ -8752,7 +8771,7 @@ class Ledger:
             self._finding_objects.add(domain.group)
             if re.fullmatch(r"\w+", name) and pathspecs in (("*.rs",), ("*.rs", "*.md")):
                 return self._indexed_files_naming(domain, tip, name, pathspecs)
-        if (self._reader_source == style_config.ReaderSource.RUST
+        if ((self._reader_source == style_config.ReaderSource.RUST or self._ticket_writer is not None)
                 and re.fullmatch(r"\w+", name) and pathspecs in (("*.rs",), ("*.rs", "*.md"))
                 and name.isascii()):
             return self._rust_files_naming(self._search_domain(tip, pathspecs), tip, name, pathspecs)
@@ -8783,7 +8802,7 @@ class Ledger:
     def _indexed_files_naming(self, domain: SearchDomain, commit: str, name: str,
                               pathspecs: tuple[str, ...]) -> tuple[str, ...]:
         """Share each search inventory and query word matches together."""
-        if self._reader_source == style_config.ReaderSource.RUST:
+        if self._reader_source == style_config.ReaderSource.RUST or self._ticket_writer is not None:
             return self._rust_files_naming(domain, commit, name, pathspecs)
         results = self._finding_results()
         key = (commit, name, pathspecs)

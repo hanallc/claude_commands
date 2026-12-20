@@ -1089,6 +1089,29 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("follow",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_names(self) -> None:
+        seed, _, _, _, commit = self.checkpointed_decision_ticket()
+        results: list[list[tuple[str, ...]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("1")
+            before = self.ledger_contents(copy)
+            results.append([])
+            for _ in range(2):
+                plan = copy.reservation_plan(ticket, self.initial_tip, frozenset((self.initial_tip, commit)))
+                assert isinstance(plan, style_ledger.TicketReservation)
+                results[-1].append(tuple(sorted(plan.paths)))
+                for name in ("Outcome", "New", "absent_name"):
+                    results[-1].append(copy.files_naming(commit, name))
+                    results[-1].append(copy.files_naming(commit, name, ("*.rs", "*.md")))
+            self.assertEqual(self.ledger_contents(copy), before)
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(commit))
+            copy.tip_done(commit)
+
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
+        self.assertEqual(results[0], results[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_rename_batch(self) -> None:
         seed, _, _, ids, commit = self.checkpointed_decision_ticket()
         replies: list[dict[str, style_ledger.AppliedCheck]] = []
