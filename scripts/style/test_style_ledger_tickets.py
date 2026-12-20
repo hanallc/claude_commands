@@ -102,6 +102,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_writer_listing(self) -> None:
         rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
         ledger = self.ledger()
+        # Commit the independent refill cache before the listing transaction.
+        ledger.set_tip(self.initial_tip, "main")
 
         def exercise(copy: style_ledger.Ledger) -> None:
             self._check_writer_rollback(copy, "INSERT ON listed_sites", lambda: copy.set_tip(self.initial_tip, "main"))
