@@ -127,7 +127,9 @@ A retry can reclaim a relay if its owner exits before the relay records `relay-u
 Resume skips worker restoration for a director paused with `--keep-workers`.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
-Resume starts a stopped paused director on the requested `--to` account and keeps the pause record.
+Resume starts a stopped paused director and keeps the pause record.
+A Codex showrunner or unit starts on the current workers account, also when `--to` names a different account.
+Only an account move starts a paused Codex director on a named account.
 It opens the saved conversation with a pause notice and leaves held messages in place.
 The notice gives the start reason and the pause reason.
 It tells the director to start no work until the pause ends.
@@ -715,10 +717,11 @@ producer=claude:fable:medium
 
 The model name is an alias that the shared model registry resolves.
 `member_account.producer_account(kind, *, to="")` selects the account before admission.
-An admitted producer's same-family resume uses `member_account.resume_account`.
+An admitted producer's same-family resume uses `member_launch.configured_launch`.
+It reads the member's saved account before the group account.
 Both functions select the workers account for Codex.
 Claude uses the producers account, or the showrunners account while the producers group has no selection.
-An explicit `--to` overrides that selection.
+An explicit `--to` overrides that selection before admission, and for an admitted Claude producer.
 
 `accounts.eligible_producers(membership, family)` selects active, unpaused, local producers of the configured family.
 `accounts.producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.

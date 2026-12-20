@@ -480,7 +480,8 @@ Set a group with `agents move units|showrunners|producers claudeN`.
 An unconfigured group refuses with that command.
 Explicit launch overrides must name the configured account.
 New launches retain the selected account and model in herdr pane launch records.
-Shared resume uses the requested target, or the conversation's retained launch account.
+A resumed Claude unit, showrunner or producer uses the account that `--to` names, and keeps it until its group moves.
+Without `--to`, it uses the account that it keeps, or its group account.
 Each selected account uses its resolved account folder and the shared memory directory at `~/.claude`.
 The launch removes an inherited OAuth token.
 Commands accept numbered accounts and launch groups; `default` refuses.
