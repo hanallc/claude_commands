@@ -13,3 +13,8 @@ def phase_directory_name(phase: str) -> str:
 
 def phase_directory(session_dir: Path, phase: str) -> Path:
     return session_dir / PHASES_DIR / phase_directory_name(phase)
+
+
+def run_directory(directory: Path) -> Path:
+    """Return the run folder that holds a phase folder."""
+    return directory.parent.parent

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
+from scripts.lib import unit_runs
 from scripts.lib.recorder_snapshot import (
     STATE_FILENAME as STATE_FILENAME,
     OldRecorderState as OldRecorderState,
@@ -13,6 +15,28 @@ from scripts.lib.recorder_snapshot import (
 )
 
 OPEN_PHASES_KEY = "open_phases"
+
+
+@lru_cache(maxsize=256)
+def _recorded_run_id(path: Path, _modified: int, _size: int, _file: int) -> str:
+    """Parse one version of a state file once. The board reads every open run."""
+    value = read_state(path).get("run_id")
+    return value if isinstance(value, str) and value else path.parent.name
+
+
+def run_id(run: Path) -> str:
+    """Return the run id that the recorder saved, else the folder name."""
+    path = run / STATE_FILENAME
+    try:
+        status = path.stat()
+        return _recorded_run_id(path, status.st_mtime_ns, status.st_size, status.st_ino)
+    except FileNotFoundError:
+        return run.name
+
+
+def run_events_path(run: Path) -> Path:
+    """Return the history file of the run that uses this folder."""
+    return unit_runs.history_root() / "runs" / f"{run_id(run)}.jsonl"
 
 
 def open_phases(state: dict[str, object]) -> list[dict[str, object]]:

@@ -952,11 +952,14 @@ def _current_run_events(
     runs: list[list[dict[str, object]]], record: staff.StaffSnapshot,
 ) -> tuple[list[list[dict[str, object]]], set[str]]:
     """Select the run that its owner's staff pointer names."""
-    opened = {row.run.path.name: row.run.path for row in record.rows if isinstance(row.run, staff.OpenRun)}
     for events in runs:
         start = next((event for event in events if event.get("event_type") == "run_started"), dict[str, object]())
-        folder = opened.get(_text(start.get("run_id")))
-        if folder is not None and unit_runs.run_is_open(folder, record=record):
+        owner = unit_runs.recorded_run_owner(start, record)
+        if not isinstance(owner, staff.StaffRow) or not isinstance(owner.run, staff.OpenRun):
+            continue
+        folder = owner.run.path
+        if (unit_runs.run_is_open(folder, record=record)
+                and recorder_state.run_id(folder) == _text(start.get("run_id"))):
             phases = recorder_state.read_open_phases(folder)
             return [events], recorder_state.open_instance_ids(phases)
     return [], set()

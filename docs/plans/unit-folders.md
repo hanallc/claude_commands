@@ -16,7 +16,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
   - `scripts/style/`: ticket ledger
 - **Key files:**
   - `scripts/direct/phase_paths.py` — the one definition of a work folder path
-  - `scripts/direct/plan_history.py` — `run_events_path`, the one definition of a history file path
+  - `scripts/direct/recorder_state.py` — `run_id` and `run_events_path`, the one definition of a history file path
   - `scripts/direct/progress_history.py` — `_start_run`, `_start_phase`, `_finish_phase`, `_finish_run`
   - `scripts/lib/unit_runs.py` — finds run folders
   - `scripts/lint/tmp_sweep.py`, `scripts/lint/sweep.py`, `scripts/lib/removal_approval.py` — list, proof and approval of a removal
@@ -48,30 +48,26 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 **Spec:**
 - Add `run_directory(work: Path) -> Path` to `scripts/direct/phase_paths.py`. For `<run>/phases/<name>` it returns `<run>`. It is the inverse of `phase_directory`.
 - Replace each `directory.parent.parent` that means "the run of this phase" with `run_directory`: about 26 lines in `scripts/direct/phase_reservation.py`, and 2 lines in `scripts/style/style_ledger.py` (`_drop` code near 5966 and 5998). Lines 937 and 939 of `style_ledger.py` are Rust module paths. Do not change them.
-- Replace each hand-made `"phases"` path with `phase_directory` or `PHASES_DIR`. The list is under **Files**.
-- Make `plan_history.run_events_path(run)` read `history_file` from the run's `progress_history_state.json`. With no state file, it returns `runs/<folder name>.jsonl`, as today. An unreadable state raises; it does not fall back.
-- Add `plan_history.run_id(run)`: `run_id` from the state, else the folder name.
+- Replace each hand-made `"phases"` path in `scripts/lint/tmp_sweep.py` with `PHASES_DIR`. The launchers already use `phase_directory`.
+- Add `run_id(run)` to `scripts/direct/recorder_state.py`: `run_id` from the run's `progress_history_state.json`, else the folder name. An unreadable state raises; it does not fall back.
+- `run_events_path(run)` moves there and uses `run_id`. `plan_history` still exports it.
 - Replace each history path or comparison that uses a folder name with these two functions: `findings.py` (467, 543), `progress_history.py` (520, 8476), `phase_table.py` (955), `unit_lookup.py` (343), `unit_phases.py` (734, 1678).
 - All 50 states under `/session/*/run/` on 2026-12-20 have the folder name as `run_id` and as the history file name. So old runs give the same answer.
 
 **Files:**
 - `scripts/direct/phase_paths.py` — `run_directory`
-- `scripts/direct/plan_history.py` — `run_events_path`, `run_id`
+- `scripts/direct/recorder_state.py` — `run_events_path`, `run_id`
+- `scripts/direct/plan_history.py` — export `run_events_path`
 - `scripts/direct/phase_reservation.py` — use `run_directory`
-- `scripts/direct/progress_history.py` — use both functions
+- `scripts/direct/progress_history.py` — use `run_id`
 - `scripts/direct/findings.py` — use `run_events_path`
 - `scripts/direct/phase_table.py` — compare with `run_id`
-- `scripts/direct/assign.py` — `PHASES_DIR`
-- `scripts/direct/assign_claude.py` — `PHASES_DIR`
 - `scripts/production/unit_lookup.py` — use `run_events_path`
 - `scripts/production/unit_phases.py` — use both functions
-- `scripts/production/checkpoint_store.py` — `phase_directory`
-- `scripts/production/merge_checkpoint.py` — `phase_directory`
 - `scripts/style/style_ledger.py` — use `run_directory`
-- `scripts/style/style_plan.py` — `PHASES_DIR`
 - `scripts/lint/tmp_sweep.py` — `PHASES_DIR`
 - `scripts/direct/test_phase_paths.py` — new tests
-- `scripts/direct/test_progress_history.py` — a run whose folder name is not its run id
+- `scripts/direct/test_phase_table.py` — a run whose folder name is not its run id
 
 **Workers:** 1 writer: the two functions and their callers are one change, so nothing splits
 - `impl` — every file
@@ -97,7 +93,8 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 - `run_directory(work)`: when the parent is a session folder, return `<parent>/unit`.
 - `unit_runs`: `run_folders`, `live_run_folders`, `is_unit_run` and the users of `run_roots` also find `/session/*/unit`. Change the callers from a root to the run folders themselves, so no caller adds `/*` to a root.
 - A path check must not accept the session folder itself, `claude-<uid>` or another folder as work. A work folder holds `work.json`, or an open phase in the state names it.
-- Code that names something from `run.name` uses `plan_history.run_id(run)`: `astra_review.py` (118, 133), `assign_claude.py` (232), `remove_run_scratch.py` (72).
+- Code that names something from `run.name` uses `recorder_state.run_id(run)`: `astra_review.py` (118, 133), `assign_claude.py` (232), `remove_run_scratch.py` (72).
+- Code that finds a run folder from its run id searches the run folders, not `<root>/<run id>`: `progress_history.py` (7453) and `checkpoint_store.py` (286).
 - `session_sweep.py` rule A ignores `unit` and each work folder, as it ignores `run` today.
 - `proposals_table.py` (363) also reads `/session/<unit>/unit/next_items_pending.md`.
 
