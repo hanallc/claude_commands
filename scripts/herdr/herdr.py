@@ -39,6 +39,7 @@ import time
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from threading import BoundedSemaphore, Lock
+from weakref import WeakKeyDictionary
 from functools import cache, cached_property
 from importlib import import_module
 from dataclasses import dataclass, field, replace
@@ -1602,6 +1603,10 @@ class SubmitStarts:
 SUBMIT_UNPROVED = SubmitUnproved()
 
 
+_pane_notice_lock = Lock()
+_pane_notices: WeakKeyDictionary[TextIO, set[str]] = WeakKeyDictionary()
+
+
 def _report_pane_notice(message: str) -> None:
     """Share notices across supervisor processes without sharing stale pane evidence."""
     diagnostics = os.environ.get("DETACHED_SUPERVISOR_LOG")
@@ -1619,7 +1624,13 @@ def _report_pane_notice(message: str) -> None:
                 return
         except (OSError, ValueError):
             pass
-    unit_runs.report_anomaly(message)
+    # Separate commands in one process can have different output streams.
+    with _pane_notice_lock:
+        output = sys.stderr
+        notices = _pane_notices.setdefault(output, set[str]())
+        if message not in notices:
+            print(message, file=output)
+            notices.add(message)
 
 
 class RestorePaneEvidenceRun(pane_reader.PaneEvidenceRun):
