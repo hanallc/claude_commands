@@ -196,6 +196,7 @@ class GateArguments(argparse.Namespace):
     tests_only: bool = False
     promote_only: bool = False
     full: bool = False
+    fail_fast: bool = False
     nightly: bool = False
     nightly_copy_commit: str | None = None
     types_only: bool = False
@@ -2599,11 +2600,12 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT,
                selected: AllModules | SelectedModules | NamedModules = ALL_MODULES,
                imports: tuple[str, ...] = (),
-               time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT) -> GateRun:
+               time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT,
+               fail_fast: bool = False) -> GateRun:
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
                            mode=mode, machine=machine, suite_location=suite_location, local_grant=local_grant,
-                           selected=selected, imports=imports, time_limit=time_limit)
+                           selected=selected, imports=imports, time_limit=time_limit, fail_fast=fail_fast)
 
 
 def _on_local_gate_host() -> bool:
@@ -2626,9 +2628,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 suite_location: GateSuiteLocation,
                 local_grant: LocalGateAssignment | NoLocalGateGrant, selected: AllModules | SelectedModules | NamedModules,
                 imports: tuple[str, ...],
-                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit) -> GateRun:
+                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit,
+                fail_fast: bool = False) -> GateRun:
     from scripts.build_queue.queue_place import HeldReservation, suite_scope_prefix
     from scripts.build_queue.step_estimator import MEMORY_PEAK_MARGIN, TYPE_PEAKS_FILE, read_measures, type_check_reservation_mib
+    fail_fast = fail_fast or GATE_FAIL_FAST.get()
     shared = not isinstance(machine, WholeMachine)
     rerun_failed_modules = shared or isinstance(selected, (SelectedModules, NamedModules)) or machine.rerun_failed_modules
     named = isinstance(selected, NamedModules)
@@ -2773,6 +2777,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     first_runs: dict[tuple[str, str], GateJobResult] = {}
     memory_reruns: dict[tuple[str, str], int] = {}
     rerunning = False
+    # Fail fast (List 2714): a module that fails stops new starts; it runs again alone, and a second failure ends
+    # the run. The modules that did not start wait in fast_held while the failed modules run again.
+    fast_failed = False
+    fast_held: list[GateJobRequest] = []
     suite_started: dict[str, float] = {}
     suite_finished: dict[str, float] = {}
     admission = SampledRSSAdmission(governor_gib * 1024) if shared else None
@@ -2999,6 +3007,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                       + f"(first run exit {first.returncode}, {first.seconds:.2f} s)", flush=True)
                         else:
                             results.append(result)
+                            if (fail_fast and job.kind is GateJobKind.TEST_MODULE and result.returncode
+                                    and not job.killed_for and not result.tripwire_tripped):
+                                fast_failed = True
                         if job.kind is GateJobKind.TEST_MODULE:
                             suite_finished[job.suite] = job.started + result.seconds
                     now = time.monotonic()
@@ -3059,7 +3070,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                                   f"exceeds {module_memory_limit_text}")
                                 print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                                 stop_gate_jobs([job])
-                    while pending and len(running) < max_running_jobs and (not rerunning or not running):
+                    while (pending and len(running) < max_running_jobs and (not rerunning or not running)
+                           and not (fast_failed and not rerunning)):
                         cancellation.check()
                         index = type_reservations.next_index(pending, running)
                         if index is None:
@@ -3137,10 +3149,27 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             _ = suite_started.setdefault(suite, job.started)
                         if admission is not None:
                             admission.reserve(job.process.pid, reservation_mib)
-                    if rerun_failed_modules and not time_limit_report and not pending and not running:
+                    if fast_failed and not running and (not pending if rerunning else not rerun_failed_modules):
+                        fast_failed = False
+                        red = sorted(f"{result.suite}/{result.module}" for result in results
+                                     if result.kind is GateJobKind.TEST_MODULE and result.returncode)
+                        if red:
+                            fast_held.extend(pending)
+                            pending.clear()
+                            print(f"Fail fast: {', '.join(red)} failed; {len(fast_held)} modules did not start",
+                                  flush=True)
+                        else:
+                            rerunning = False
+                            pending.extend(fast_held)
+                        fast_held.clear()
+                    if (rerun_failed_modules and not time_limit_report and (not pending or fast_failed)
+                            and not running and not (fast_failed and rerunning)):
+                        if fast_failed:
+                            fast_held.extend(pending)
+                            pending.clear()
                         failed = [] if rerunning else [result for result in results
                                   if result.kind is GateJobKind.TEST_MODULE and result.returncode and not result.killed_for
-                                  and not result.tripwire_tripped]
+                                  and not result.tripwire_tripped and (result.suite, result.module) not in first_runs]
                         if len(failed) > rerun_limit:
                             print(f"{len(failed)} modules failed; this is a real breakage, not load; no ordinary reruns", flush=True)
                             failed = []
@@ -6051,6 +6080,8 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
 
 # Set while a gate runs named modules on natedev by its own choice: a nested parent, a prepared copy or no targets.
 GATE_CHOSE_NATEDEV: ContextVar[bool] = ContextVar("gate_chose_natedev", default=False)
+# A merge search run ends at its first module that fails twice (List 2714). The AWS request carries it to the box.
+GATE_FAIL_FAST: ContextVar[bool] = ContextVar("gate_fail_fast", default=False)
 
 
 def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
@@ -6120,9 +6151,13 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
             _ = cleanup.enter_context(gate_recovery(repo))
             _ = cleanup.enter_context(admission_records.default_owner(
                 owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
-            result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
-                                     mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
-                                     daily_limit=daily_limit_scope(args.daily_limit_words), imports=args.imports)
+            fail_fast = GATE_FAIL_FAST.set(args.fail_fast)
+            try:
+                result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
+                                         mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
+                                         daily_limit=daily_limit_scope(args.daily_limit_words), imports=args.imports)
+            finally:
+                GATE_FAIL_FAST.reset(fail_fast)
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
             record_main_red(repo, result)
@@ -6167,6 +6202,8 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument("--promote", action="store_true")
     _ = parser.add_argument("--main-repo", "--main-checkout", default=GateArguments.main_repo)
     _ = parser.add_argument("--tests-only", action="store_true")
+    _ = parser.add_argument("--fail-fast", action="store_true",
+                            help="end the run at the first module that fails again alone (merge search runs)")
     _ = parser.add_argument("--affected", action="store_true", help="run affected tests in a temporary test folder")
     _ = parser.add_argument("--nightly", action="store_true", help="fetch and fully test origin/<merge-branch> in a shared clone")
     _ = parser.add_argument("--nightly-copy-commit", help=argparse.SUPPRESS)

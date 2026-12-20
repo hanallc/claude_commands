@@ -1229,6 +1229,13 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A second failure prints both outputs in attempt order.
   Suite verdicts and `GateRun` use the final status.
   Suite wall times and total time include reruns.
+- **Fail fast** (`--fail-fast`, List 2714). A merge group run passes this flag to each gate step.
+  When a test module fails in the parallel pass, the gate starts no new module.
+  When the running jobs end, the failed modules run again alone.
+  A module that fails again alone stops the run. The gate prints `Fail fast: <modules> failed; N modules did not start`.
+  A stopped run is a complete red verdict. The modules that did not start have no result.
+  When every rerun passes, the held modules start and the run continues.
+  The local and cloud routes pass the flag. The cloud request carries `fail_fast`.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
   `run_suites` reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
@@ -1501,12 +1508,31 @@ When main moves, the group first runs `git merge-tree` for each pending row on t
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
 Then the planner checks the new main.
-A row that failed alone on any tree in the group is a candidate after the move.
-The planner confirms each such candidate on the new main before it tests the other rows.
-A candidate that never failed alone runs first, so it can publish before main moves again.
-The split parts of the other pending rows stay, so the bisect does not start again.
+The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
-The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
+
+The planner finds a red row one level at a time (List 2714):
+
+1. After the red group run, main and both halves run at the same time.
+2. Each part of a level runs on the same tip. The level ends when its last part ends.
+3. One green part of a level ran on the present tip, so it publishes at once. The next level starts on the new tip.
+4. A red part splits. Its halves make the next level, on the new tip.
+5. Two or more green parts are carried. Their joint run runs beside the next level, and each run of the next level holds them.
+6. A green joint run publishes the carried parts at the end of that level. A red joint run ends the level search: the pending rows publish one part at a time, each on the tip before it.
+7. A red row alone goes back at once when its gate ran the failed module again alone and it failed again (way B). Its failure is stable.
+8. Another red row alone (a Rust failure, or a module with no rerun alone) runs again on the same tree beside the next level. Two failures send it back with its stable failures.
+
+A group run stops at its first red command (fail fast). Its result holds only the commands that ran.
+Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
+
+The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
+A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`), one run at a time.
+When its first command is a verify command, the run then waits in the build queue for that first step.
+Only after the queue admits the step does the run take a numbered retained checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
+So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant and runs its step under it. A local grant stays held until the verify step adopts it: verify reads the shell grant, uses the sidecar of the held request and sends no new request. If no verify step adopts the grant, the run ends it at close. When the first command returns and its attempt is still current (the verify process died before its finish), the run ends the grant with status 1. When the queue service does not answer for the whole run, the reservation stays until the search process ends. So no other run takes the memory in the gap, and the numbered checkouts are not more than the steps that run at one time.
+A run whose first command is not a verify command takes its numbered checkout at once.
+A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
+At a publication, only second runs of red rows can be live. The longest wait is one gate run.
 
 Publish each green part before continuing the bisect:
 

@@ -95,7 +95,9 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         _ = self.enterContext(patch.object(checkpoint_gate, "run_test_command", side_effect=launch))
 
         def assert_launches() -> None:
-            self.assertEqual(calls, [(command, self.tree_checkout) for command in commands])
+            # Fail fast (List 2714): a red command ends the run, so the later commands do not start.
+            launched = [(command, self.tree_checkout) for command in commands]
+            self.assertEqual(calls, launched[:len(calls)])
 
         self.addCleanup(assert_launches)
         return tuple(merge_bisect.CommandId(".", command) for command in commands)
@@ -123,6 +125,8 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         part = self._tree_result(scope, (a,))
         self.assertEqual(part.selected, (main_command,))
         self.assertFalse((self.tree_checkout / package_b).exists())
+        # A red command ends the run (fail fast, List 2714): the group run passes, so it runs each selected command.
+        self.executable(Path(self.verify), f"#!/bin/sh\nprintf %s {shlex.quote(NEXTEST_PASS)}\n")
         group = self._tree_result(scope, (a, b))
         self.assertEqual(group.selected, (main_command, self._rust_command("crates/only_b", "only_b")))
         self.assertTrue((self.tree_checkout / outside).is_file())
@@ -173,6 +177,18 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         self.assertEqual(result.results, {command: merge_bisect.Failed(frozenset({"lib/test_red.py"}))})
         self.assertEqual(result.retried, frozenset({(command, "lib/test_retry.py")}))
 
+    def test_module_that_failed_again_alone_is_confirmed(self) -> None:
+        # List 2714 way B: a module red again alone in the same run is stable at once. A red module with no rerun is not.
+        command, = self._gate_commands((1, "--- lib/test_red.py first run exit=1 ---\n"
+                                            + "--- lib/test_red.py rerun alone exit=1 ---\n"
+                                            + "--- lib/test_other.py exit=1 ---\n"))
+
+        result = self._tree_result((), commands=(command.args,))
+
+        self.assertEqual(result.results, {command: merge_bisect.Failed(frozenset({"lib/test_red.py",
+                                                                                   "lib/test_other.py"}))})
+        self.assertEqual(result.confirmed, frozenset({(command, "lib/test_red.py")}))
+
     def test_missing_import_in_a_retried_module_does_not_mask_a_red_module(self) -> None:
         output = ("--- lib/test_retry.py passed on rerun alone; first run exit=1 ---\n"
                   "Traceback (most recent call last):\n"
@@ -188,15 +204,14 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         self.assertEqual(result.results, {command: merge_bisect.Failed(frozenset({"lib/test_red.py"}))})
         self.assertEqual(result.retried, frozenset({(command, "lib/test_retry.py")}))
 
-    def test_two_failed_commands_report_their_own_failures(self) -> None:
+    def test_first_failed_command_ends_the_run(self) -> None:
         first, second = self._gate_commands((1, "--- lib/test_first.py exit=1 ---\n"),
                                             (1, "--- lib/test_second.py exit=1 ---\n"))
 
         result = self._tree_result((), commands=(first.args, second.args))
 
-        self.assertEqual(result.selected, (first, second))
-        self.assertEqual(result.results, {first: merge_bisect.Failed(frozenset({"lib/test_first.py"})),
-                                          second: merge_bisect.Failed(frozenset({"lib/test_second.py"}))})
+        self.assertEqual(result.selected, (first,))
+        self.assertEqual(result.results, {first: merge_bisect.Failed(frozenset({"lib/test_first.py"}))})
 
     def test_placement_stop_has_no_verdict(self) -> None:
         command, = self._gate_commands((GATE_PRELAUNCH_REFUSED_STATUS, "REFUSED: no runner\n"))
@@ -226,12 +241,13 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
 
     def test_indented_module_diagnostics_keep_their_verdicts(self) -> None:
         heading = "--- lib/test_red.py exit=1 ---\n"
-        build, runner = self._gate_commands(
-            (1, heading + "  SyntaxError: invalid syntax\n"),
+        # A red command ends the run (fail fast, List 2714), so the command with no verdict runs first.
+        runner, build = self._gate_commands(
             (1, heading + "  ModuleNotFoundError: No module named '_sqlite3'\n"),
+            (1, heading + "  SyntaxError: invalid syntax\n"),
         )
 
-        result = self._tree_result((), commands=(build.args, runner.args))
+        result = self._tree_result((), commands=(runner.args, build.args))
 
         self.assertEqual(result.results[build], merge_bisect.Failed(frozenset({f"build:{shlex.join(build.args)}"})))
         self.assertIsInstance(result.results[runner], merge_bisect.NoVerdict)
@@ -585,7 +601,18 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
                          [part.commit, self.base, a])
         self.assertFalse((self.tree_checkout / path).exists())
         plan = merge_bisect.observe(plan, part_run, part)
+        # Each part runs on main before a publication (List 2714). The example of b is selected in its own run.
+        other_run = merge_bisect.Run(merge_bisect.Purpose.BISECT, self.base, (b,))
+        self.assertEqual(merge_bisect.next_action(plan), other_run)
+        other = self._tree_result(scope, (b,))
+        self.assertEqual(other.selected, (package, example))
+        plan = merge_bisect.observe(plan, other_run, other)
+        # a is the one green part of the level, so it publishes at once.
         publish = merge_bisect.Publish((a,), part.commit)
         self.assertEqual(merge_bisect.next_action(plan), publish)
         plan = merge_bisect.published(plan, publish, part.commit)
         self.assertEqual(merge_bisect.results(plan).rows[0].outcome, merge_bisect.Outcome.MERGED)
+        # The red row runs once more on the same tree to confirm its failure.
+        self.assertEqual(merge_bisect.next_action(plan), other_run)
+        plan = merge_bisect.observe(plan, other_run, self._tree_result(scope, (b,)))
+        self.assertEqual(merge_bisect.results(plan).rows[1].outcome, merge_bisect.Outcome.SENT_BACK)

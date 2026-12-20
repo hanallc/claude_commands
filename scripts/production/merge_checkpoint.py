@@ -29,10 +29,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
-from contextvars import ContextVar
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -192,12 +194,13 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            OutsideDailyLimit, command_daily_limit, daily_limit_scope)
 from scripts.copies import copies
+from scripts.build_queue import placement
 from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import (
     is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic,
 )
-from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
+from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, VerifyCommand, verify_command
 from scripts.production import (behavior_check, change_record_alert, change_review, checkpoint_gate, land_queue,
                                 land_runs, merge_bisect)
 from scripts.production import merge_group_record, production_log, promotion, the_list
@@ -3635,11 +3638,27 @@ def _test_item_groups(steps: Iterable[checkpoint_gate.CheckpointTestStep],
         yield item, tuple(group)
 
 
+class _SelectedSteps(NamedTuple):
+    """The commands that test one merged tree, each with its first step in the selecting checkout."""
+    tree: str
+    steps: dict[merge_bisect.CommandId, checkpoint_gate.CheckpointTestStep]
+
+
 def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
                     merge_tests: tuple[tuple[str, ...], ...], tip: str, base: str,
                     log: Path, *, item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None = None,
                     authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None = None,
                     ) -> merge_bisect.GateResult:
+    selected = _select_group_steps(production, paths, merge_tests, tip, base, log, authorize)
+    if isinstance(selected, merge_bisect.GateResult):
+        return selected
+    return _run_group_steps(production, selected, tip, log, item_for_step)
+
+
+def _select_group_steps(production: ProductionDocument, paths: tuple[str, ...],
+                        merge_tests: tuple[tuple[str, ...], ...], tip: str, base: str, log: Path,
+                        authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None,
+                        ) -> _SelectedSteps | merge_bisect.GateResult:
     checkout = production.checkout
     tree = ""
     try:
@@ -3678,14 +3697,22 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
     selected = tuple(by_command)
     if authorize is not None and not authorize(tip, tree, selected):
         return _group_no_verdict("The planner did not authorize a new gate.", tip, tree)
+    return _SelectedSteps(tree, by_command)
+
+
+def _run_group_steps(production: ProductionDocument, selected: _SelectedSteps, tip: str, log: Path,
+                     item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None,
+                     ) -> merge_bisect.GateResult:
+    tree = selected.tree
     results: dict[merge_bisect.CommandId, merge_bisect.CommandResult] = {}
     retried: set[tuple[merge_bisect.CommandId, str]] = set()
-    for command, step in by_command.items():
+    confirmed: set[tuple[merge_bisect.CommandId, str]] = set()
+    for command, step in selected.steps.items():
         try:
             item = item_for_step(step) if item_for_step is not None else None
             with copies.export_item(item) if item is not None else nullcontext():
                 # A land group tests a merge: mark its gates as merge test runs (List 1670).
-                with checkpoint_gate.merge_test_run():
+                with checkpoint_gate.merge_test_run(), checkpoint_gate.fail_fast_run():
                     (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
                                                             retry_failed_steps=False, merge_head=tip, run_to_end=True)
         except (checkpoint_gate.Stop, OSError, ValueError) as error:
@@ -3693,18 +3720,26 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
         else:
             results[command] = run.result
             retried.update((command, name) for name in run.retried)
-    return merge_bisect.GateResult(tip, tree, selected, results, frozenset(retried))
+            confirmed.update((command, name) for name in run.confirmed)
+            if isinstance(run.result, merge_bisect.Failed):
+                # Fail fast (List 2714): the first red command ends the run. It holds only the commands that ran.
+                break
+    return merge_bisect.GateResult(tip, tree, tuple(results), results, frozenset(retried),
+                                   confirmed=frozenset(confirmed))
 
 
-def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
-             merge_tests: tuple[tuple[str, ...], ...] = (), log: Path | None = None,
-             row_commits: Mapping[str, str] | None = None,
-             item: ItemRecord | None = None,
-             merge_row: Callable[[str], None] | None = None,
-             item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None = None,
-             authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None = None,
-             ) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
-    """Build and test a group run in its private checkout."""
+class _MergedRun(NamedTuple):
+    """The merged tip of a group run in its checkout."""
+    checkout: Path
+    log: Path
+    base: str
+    tip: str
+
+
+def _merge_group_run(run: merge_bisect.Run, checkout: Path, log: Path | None,
+                     row_commits: Mapping[str, str] | None, merge_row: Callable[[str], None] | None,
+                     ) -> _MergedRun | merge_bisect.GateResult | merge_bisect.MergeConflict:
+    """Merge the rows of a group run on its base in checkout."""
     try:
         checkout = checkout.resolve()
         root = good(git(checkout, "rev-parse", "--show-toplevel"), "prepare group")
@@ -3757,9 +3792,28 @@ def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
         tip = good(git(checkout, "rev-parse", "--verify", "HEAD"), "prepare group")
     except (checkpoint_gate.Stop, OSError, ValueError, KeyError) as error:
         return _group_no_verdict(str(error))
-    production = ProductionDocument(checkout, checkout.name, "", checkout, log, ZoneInfo("UTC"))
+    return _MergedRun(checkout, log, base, tip)
+
+
+def _tree_production(checkout: Path, log: Path) -> ProductionDocument:
+    return ProductionDocument(checkout, checkout.name, "", checkout, log, ZoneInfo("UTC"))
+
+
+def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
+             merge_tests: tuple[tuple[str, ...], ...] = (), log: Path | None = None,
+             row_commits: Mapping[str, str] | None = None,
+             item: ItemRecord | None = None,
+             merge_row: Callable[[str], None] | None = None,
+             item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None = None,
+             authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None = None,
+             ) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
+    """Build and test a group run in its private checkout."""
+    merged = _merge_group_run(run, checkout, log, row_commits, merge_row)
+    if not isinstance(merged, _MergedRun):
+        return merged
+    production = _tree_production(merged.checkout, merged.log)
     with copies.export_item(item) if item is not None else nullcontext():
-        return _test_group_tip(production, tuple(sorted(scope)), merge_tests, tip, base, log,
+        return _test_group_tip(production, tuple(sorted(scope)), merge_tests, merged.tip, merged.base, merged.log,
                                item_for_step=item_for_step, authorize=authorize)
 
 
@@ -4937,6 +4991,223 @@ def _group_gate_ref(run_id: str) -> str:
     return f"refs/checkpoint-groups/{run_id}"
 
 
+def _search_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
+    """Give the retained private checkout of one search slot, in the merge unit's folder on /build.
+
+    Slot 0 is the shared checkout where search runs merge and select. A fixture gate root keeps the checkout beside
+    the gate checkout.
+    """
+    gate_checkout = batch.production.checkout
+    name = f"{gate_checkout.name}-search{slot}"
+    path = (gate_checkout.with_name(name) if os.environ.get("MERGE_CHECKPOINT_GATE_ROOT") else build_folders.unit_folder(
+        build_folders.repo_word(batch.production.showrunner.checkout), gate_checkout.parent.name) / name)
+    if not path.exists():
+        _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
+            path, batch.production.showrunner.checkout,
+            build_folders.DetachedWorktreeCommit(base, f"checkpoint-gate-level:{os.urandom(16).hex()}"),
+            allow_empty=True))
+    # A search run that stopped can leave a merge or changed files. The checkout holds nothing else.
+    _ = git(path, "merge", "--abort")
+    _ = good(git(path, "reset", "-q", "--hard"), "search checkout")
+    return path
+
+
+class _SearchFolders:
+    """The checkouts of one group search (List 2714).
+
+    A run merges and selects in the shared slot 0 checkout, one run at a time. It takes a numbered test folder only
+    when the queue admits its first verify step, so memory admission and the /build free space floor bound the
+    folders. A run with no verify step first takes its folder at once.
+    """
+
+    def __init__(self, batch: _GroupBatch) -> None:
+        self.batch: _GroupBatch = batch
+        self.prepare: threading.Lock = threading.Lock()
+        self.leaving: threading.Event = threading.Event()
+        self._lock: threading.Lock = threading.Lock()
+        # Git can refuse two worktree adds of one repository at the same time.
+        self.creating: threading.Lock = threading.Lock()
+        self._taken: set[int] = set()
+
+    @contextmanager
+    def folder(self, tip: str, log: Path) -> Generator[Path]:
+        """Hold the lowest free numbered folder at tip while the run tests in it."""
+        with self._lock:
+            slot = min(set(range(1, len(self._taken) + 2)).difference(self._taken))
+            self._taken.add(slot)
+        try:
+            with self.creating:
+                path = _search_checkout(self.batch, slot, tip)
+            _ = good(git(path, "switch", "--detach", "--no-overwrite-ignore", tip), "search checkout")
+            checkpoint_gate.restore_test_tree(path, tip, log, "Checkout before the search run")
+            yield path
+        finally:
+            with self._lock:
+                self._taken.discard(slot)
+
+
+def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merge_bisect.Run, scope: frozenset[str],
+                     commands: tuple[tuple[str, ...], ...], log: Path) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
+    """Merge and select one search run in the shared checkout, then build and test it in its own folder."""
+    def authorize(_tip: str, tree: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
+        return all(merge_bisect.command_attempts(plan, tree, command) < 2 for command in selected)
+
+    # first_step loads the queue client, which a merge without a search does not need.
+    from scripts.build_queue import admission_protocol as wire, first_step
+
+    with ExitStack() as stack:
+        with folders.prepare:
+            with folders.creating:
+                prepare = _search_checkout(folders.batch, 0, run.base_commit)
+            merged = _merge_group_run(run, prepare, log, plan.row_commits, None)
+            if not isinstance(merged, _MergedRun):
+                return merged
+            selected = _select_group_steps(_tree_production(merged.checkout, merged.log), tuple(sorted(scope)),
+                                           commands, merged.tip, merged.base, log, authorize)
+            if isinstance(selected, merge_bisect.GateResult):
+                return selected
+            first = next(iter(selected.steps.values()), None)
+            held = None
+            if first is not None and isinstance(verify_command(first.command), VerifyCommand):
+                try:
+                    held = stack.enter_context(first_step.held_verify_step(
+                        first.command, first.folder, {placement.MERGE_TEST_RUN_ENV: "1"}))
+                except first_step.FirstStepRefused as error:
+                    return _group_no_verdict(str(error), merged.tip, selected.tree)
+        try:
+            if held is not None:
+                held.wait(folders.leaving.is_set)
+            folder = stack.enter_context(folders.folder(merged.tip, log))
+        except (first_step.FirstStepRefused, wire.AdmissionUnavailable, OSError, ValueError,
+                subprocess.CalledProcessError) as error:
+            return _group_no_verdict(str(error), merged.tip, selected.tree)
+        steps = {command: step._replace(folder=folder / command.cwd) for command, step in selected.steps.items()}
+        if held is not None:
+            _ = stack.enter_context(checkpoint_gate.first_step_handoff(
+                checkpoint_gate.FirstStepHandoff(held.handoff(), held)))
+        return _run_group_steps(_tree_production(folder, log), _SelectedSteps(selected.tree, steps),
+                                merged.tip, log, None)
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchRun:
+    run: merge_bisect.Run
+    number: int
+    log: Path
+    attempt: int
+
+
+def _search_returns_due(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan) -> bool:
+    return any(decision.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE,
+                                    merge_bisect.Outcome.HELD_WITH_ANCESTOR)
+               and any(member.outcome is merge_bisect.Outcome.PENDING
+                       for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided)
+
+
+def _record_search_result(batch: _GroupBatch, group: merge_group_record.GroupRecord, live: _SearchRun,
+                          result: merge_bisect.GateResult | merge_bisect.MergeConflict) -> merge_group_record.GroupRecord:
+    """Save one search result with its log and commit ref, then let the planner act on it at once."""
+    plan = group.plan
+    assert plan is not None
+    run_id = group.evidence_id(merge_bisect.next_run_id(plan))
+    if live.log != (final_log := _group_log(group, run_id)) and live.log.is_file():
+        _ = live.log.replace(final_log)
+    evidence = group.evidence
+    required = group.required_failure_items
+    if isinstance(result, merge_bisect.GateResult):
+        if result.commit:
+            _ = good(git(batch.production.checkout, "update-ref", _group_gate_ref(run_id), result.commit), "batch")
+        evidence = (*evidence, merge_group_record.Evidence(run_id, live.run.base_commit, live.run.purpose, result))
+        if live.run.purpose is merge_bisect.Purpose.MAIN:
+            required = (*required, *(merge_group_record.FailureKey(run_id, result.tree, command, name)
+                                     for command, verdict in result.results.items()
+                                     if isinstance(verdict, merge_bisect.Failed) for name in sorted(verdict.names)))
+    return group.update(plan=merge_bisect.observe_search(plan, live.run, result), evidence=evidence,
+                        required_failure_items=required)
+
+
+@contextmanager
+def _leave_on_exit(leaving: threading.Event) -> Generator[None]:
+    try:
+        yield
+    finally:
+        leaving.set()
+
+
+def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord, scope: frozenset[str],
+                      commands: tuple[tuple[str, ...], ...]) -> merge_group_record.GroupRecord:
+    """Start every run of the search level at once, and act on each result when it arrives (List 2714).
+
+    The search has no limit of its own: each run is a merge test, and the machine places of the build queue
+    decide how many run at one time. A change that the planner decides goes back to its owner before the next
+    result. A run that the search no longer needs runs to its end, and its result is dropped.
+    """
+    live: dict[Future[merge_bisect.GateResult | merge_bisect.MergeConflict], _SearchRun] = {}
+    moved = False
+    plan = group.plan
+    assert plan is not None
+    # A level has at most one part for each row, plus the main check, the joint run and the second runs.
+    most = 2 * len(plan.rows) + 2
+    folders = _SearchFolders(batch)
+    with ThreadPoolExecutor(max_workers=most, thread_name_prefix="search") as executor:
+        def start(run: merge_bisect.Run, attempt: int) -> None:
+            plan = group.plan
+            assert plan is not None
+            number = min(set(range(1, most + 1)).difference(entry.number for entry in live.values()))
+            log = _group_log(group, f"{group.evidence_id(merge_bisect.next_run_id(plan))}-live{number}")
+            future = executor.submit(copy_context().run, _run_search_tree, folders, plan, run, scope, commands, log)
+            live[future] = _SearchRun(run, number, log, attempt)
+
+        # A stop makes each run that still waits for admission leave the queue, so the pool can end.
+        with cancellation.deferred_stops(), _leave_on_exit(folders.leaving):
+            while True:
+                cancellation.check()
+                plan = group.plan
+                assert plan is not None
+                if not moved:
+                    running = {entry.run for entry in live.values()}
+                    for run in merge_bisect.search_runs(plan):
+                        cancellation.check()
+                        if run not in running:
+                            start(run, 1)
+                if not live:
+                    break
+                done, _ = cancellation.interruptible(lambda: wait(live, return_when=FIRST_COMPLETED))
+                for future in done:
+                    cancellation.check()
+                    entry = live.pop(future)
+                    plan = group.plan
+                    assert plan is not None
+                    try:
+                        result = future.result()
+                    except (checkpoint_gate.Stop, OSError, ValueError) as error:
+                        print(f"A search run of {len(entry.run.rows)} rows stopped: {error}", file=sys.stderr)
+                        result = _group_no_verdict(str(error))
+                    wanted = not moved and merge_bisect.search_wants(plan, entry.run)
+                    if wanted and isinstance(result, merge_bisect.GateResult) and not result.complete and entry.attempt == 1:
+                        # A run with no verdict runs once more before the planner holds on it.
+                        start(entry.run, 2)
+                        continue
+                    if not wanted:
+                        with suppress(FileNotFoundError):
+                            entry.log.unlink()
+                        continue
+                    group = _record_search_result(batch, group, entry, result)
+                    plan = group.plan
+                    assert plan is not None
+                    if _search_returns_due(group, plan):
+                        try:
+                            with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
+                                group = _return_group_decisions(batch, group)
+                        except _GroupBaseMoved:
+                            moved = True
+    if moved:
+        group = merge_group_record.load(group.group_id)
+        upstream = fetch_gate_base(batch.production, "return")
+        return _resume_group_base(batch, group, upstream, _group_main(batch.production))
+    return group.begin(merge_group_record.Step.PLANNING)
+
+
 def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
     gate_step = group.progress
     assert isinstance(gate_step, merge_group_record.Gating)
@@ -5007,6 +5278,15 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                 items[request.commit] = _checkpoint_item(request)
             return items[request.commit]
 
+        if plan is not None and not formatted and merge_bisect.searching(plan) and not _initial_gate_needs_verdict(plan, run):
+            with ExitStack() as waits:
+                with cancellation.deferred_stops():
+                    for request in batch.pending(group):
+                        cancellation.check()
+                        if request in gate_rows:
+                            _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
+                                                             request.unit.name, request.commit))
+                return _run_group_search(batch, group, paths, commands)
         with ExitStack() as waits:
             with cancellation.deferred_stops():
                 for request in by_commit.values():
@@ -5529,25 +5809,17 @@ def _publish_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecor
 
 def _group_return_log(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan,
                       decision: merge_bisect.RowResult) -> str:
+    """The log of the run that sent the row back: a conflict, or the row alone on the tip with a stable failure."""
     if decision.conflict is not None:
         return str(_group_log(group, group.conflict_run_id(decision.conflict)))
 
-    main_run = merge_bisect._run(  # pyright: ignore[reportPrivateUsage]
-        plan, merge_bisect.Purpose.CONFIRM_MAIN, (decision.row,), on_main=True)
     history = merge_bisect._History(plan)  # pyright: ignore[reportPrivateUsage]
-    isolated = history.complete[plan.main_commit, main_run.rows, plan.scope]
-    if decision.outcome is merge_bisect.Outcome.NEEDS_REBASE:
-        return str(_group_log(group, group.evidence_id(isolated.run_id)))
-
-    tested = isolated.gate
-    if not decision.evidence <= merge_bisect._stable(history, tested):  # pyright: ignore[reportPrivateUsage]
-        # The planner also accepts a failure on the tip that adds only the row's ancestors to pinned main.
-        ancestors = tuple(row for row in main_run.rows if row != decision.row)
-        base = history.complete[plan.main_commit, ancestors, plan.scope].gate.commit
-        tested = next(observation.gate for (tip, rows, scope), observation in history.complete.items()
-                      if tip == base and scope == plan.scope and decision.row in rows
-                      and all(row in main_run.rows for row in rows)
-                      and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
+    merged = frozenset(row.row for row in plan.decided if row.outcome is merge_bisect.Outcome.MERGED)
+    # The search decides a row on a tip that holds no other pending row. Its run can hold rows published since.
+    tested = next(observation.gate for (_, rows, scope), observation in history.complete.items()
+                  if decision.row in rows and frozenset(rows).difference((decision.row,)) <= merged
+                  and scope == plan.scope
+                  and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
     run_id = next(entry.run_id for entry in reversed(group.ledger)
                   if entry.tree == tested.tree and isinstance(entry.result, merge_bisect.Failed)
                   and any(entry.command == command and name in entry.result.names for command, name in decision.evidence))
