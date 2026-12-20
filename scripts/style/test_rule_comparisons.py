@@ -97,7 +97,7 @@ class RuleComparisons(unittest.TestCase):
             self.assertEqual(results[0], results[1])
             self.assertEqual(results[1][-1][0].see_also_guideline_ids, ("docs/style/second.md",))
 
-    def test_history(self) -> None:
+    def history_fixture(self) -> tuple[rules.Rule, list[str]]:
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.root))
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         path = self.root / "rust/names.md"
@@ -109,6 +109,27 @@ class RuleComparisons(unittest.TestCase):
                                        text=True, input=content, capture_output=True, check=True).stdout.strip())
         _ = path.write_text("---\ntier: C\nfamily: names\n---\n# New\n")
         current, = self.catalog(None)
+        return current, pins
+
+    def test_history_process_count(self) -> None:
+        current, pins = self.history_fixture()
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
+            self.assertTrue(rules.judged_text_unchanged(current.blob, current))
+            self.assertEqual(rules.historical_judgment_identity(current.blob, current), current.judgment_identity)
+            self.assertEqual(starts.call_count, 0)
+            for _ in range(50):
+                self.assertTrue(rules.judged_text_unchanged(pins[0], current, compared_blob=pins[1]))
+                self.assertTrue(rules.historical_judgment_identity(pins[1], current))
+            self.assertLessEqual(starts.call_count, 2)
+            self.assertGreater(starts.call_count, 0)
+            _ = (self.root / ".git").rename(self.root / "previous")
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST):
+            self.assertFalse(rules.judged_text_unchanged(pins[0], current, compared_blob=pins[1]))
+
+    def test_history(self) -> None:
+        current, pins = self.history_fixture()
         results: list[tuple[list[str], list[bool]]] = []
         for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
             with mock.patch.object(style_config, "ticket_source", return_value=source):

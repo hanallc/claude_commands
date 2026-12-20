@@ -17,6 +17,7 @@ import json
 import posixpath
 import subprocess
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal, TypedDict, cast, final, override
@@ -26,7 +27,7 @@ from scripts.lib.git_blob import git_blob_id
 from scripts.style.git_process import GitBlob, read_batch_blob
 
 from scripts.style import _rule_request, style_config, style_rules
-from scripts.style.style_reader import json_list, json_object, json_text
+from scripts.style.style_reader import ReaderError, json_list, json_object, json_text
 from scripts.style._rule_family import Family as Family
 from scripts.style.candidate_generators import CandidatesSpec
 
@@ -207,23 +208,51 @@ def _judgment_identity(text: bytes) -> str:
 
 @final
 class ValidatedRuleHistory:
-    """Validated judgment identities, read through one batch process for this rule repository."""
+    """Cache validated identities for one repository and reader."""
 
-    def __init__(self, repo: Path) -> None:
+    def __init__(self, repo: Path, *, source: style_config.ReaderSource = style_config.ReaderSource.PYTHON) -> None:
         self.identities: dict[tuple[str, RuleOrigin], str] = {}
         self.lock = threading.Lock()
-        self.process: subprocess.Popen[bytes] = subprocess.Popen(
+        self._read: Callable[[str, Rule], str] = self._rust_identity
+        self._close: Callable[[], None] = lambda: None
+        if source is style_config.ReaderSource.PYTHON:
+            self._read, self._close = self._git_reader(repo)
+            _ = atexit.register(self.close)
+
+    def close(self) -> None:
+        self._close()
+
+    @staticmethod
+    def _rust_identity(blob: str, rule: Rule) -> str:
+        reply = _rule_request.read("rule_evaluation", evaluation="history", path=str(rule.path), origin=rule.origin,
+                                   blob=rule.blob, identity=rule.judgment_identity, judged=blob, compared=blob)
+        return json_text(reply["identity"])
+
+    @staticmethod
+    def _git_reader(repo: Path) -> tuple[Callable[[str, Rule], str], Callable[[], None]]:
+        process = subprocess.Popen(
             ["git", "-C", str(repo), "cat-file", "--batch"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        _ = atexit.register(self.close)
+        assert process.stdin is not None and process.stdout is not None
+        requests = cast(BinaryIO, process.stdin)
+        responses = cast(BinaryIO, process.stdout)
 
-    def close(self) -> None:
-        if self.process.stdin is not None and not self.process.stdin.closed:
-            self.process.stdin.close()
-        if self.process.stdout is not None and not self.process.stdout.closed:
-            self.process.stdout.close()
-        _ = self.process.wait()
+        def close() -> None:
+            requests.close()
+            responses.close()
+            _ = process.wait()
+
+        def read(blob: str, rule: Rule) -> str:
+            _ = requests.write(blob.encode() + b"\n")
+            requests.flush()
+            reply = read_batch_blob(responses)
+            if isinstance(reply, GitBlob):
+                return _rule_from_text(rule.path, rule.origin, rule.path.parent, rule.reach,
+                                       reply.content, blob).judgment_identity
+            return ""
+
+        return read, close
 
     def identity(self, blob: str, rule: Rule) -> str:
         if not re.fullmatch(r"[0-9a-f]{40}", blob):
@@ -231,21 +260,12 @@ class ValidatedRuleHistory:
         key = (blob, rule.origin)
         with self.lock:
             if key not in self.identities:
-                identity = ""
                 try:
-                    assert self.process.stdin is not None and self.process.stdout is not None
-                    requests = cast(BinaryIO, self.process.stdin)
-                    responses = cast(BinaryIO, self.process.stdout)
-                    _ = requests.write(blob.encode() + b"\n")
-                    requests.flush()
-                    reply = read_batch_blob(responses)
-                    if isinstance(reply, GitBlob):
-                        identity = _rule_from_text(
-                            rule.path, rule.origin, rule.path.parent, rule.reach, reply.content, blob,
-                        ).judgment_identity
+                    self.identities[key] = self._read(blob, rule)
+                except ReaderError:
+                    return ""
                 except (OSError, ValueError):
-                    pass
-                self.identities[key] = identity
+                    self.identities[key] = ""
             return self.identities[key]
 
 
@@ -267,40 +287,21 @@ class RuleRepositoryIdentity:
         return cls(common_dir, (object_stat.st_dev, object_stat.st_ino))
 
 
-_RULE_BODIES: dict[RuleRepositoryIdentity, ValidatedRuleHistory] = {}
+_RULE_BODIES: dict[tuple[RuleRepositoryIdentity, style_config.ReaderSource], ValidatedRuleHistory] = {}
 _RULE_BODIES_LOCK = threading.Lock()
 
 
 def _validated_rule_history(repo: Path, repository: RuleRepositoryIdentity) -> ValidatedRuleHistory:
+    source = style_config.ticket_source()
+    key = (repository, source)
     with _RULE_BODIES_LOCK:
-        if repository not in _RULE_BODIES:
-            _RULE_BODIES[repository] = ValidatedRuleHistory(repo)
-        return _RULE_BODIES[repository]
-
-
-def _history(rule: Rule, judged: str, compared: str) -> tuple[str, bool]:
-    def evaluate() -> tuple[str, bool]:
-        reply = _rule_request.read("rule_evaluation", evaluation="history", path=str(rule.path), origin=rule.origin,
-                                   blob=rule.blob, identity=rule.judgment_identity, judged=judged, compared=compared)
-        return json_text(reply["identity"]), reply["unchanged"] is True
-
-    if judged == compared == rule.blob:
-        return evaluate()
-    repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
-    if repo is None:
-        return "", False
-    try:
-        repository = RuleRepositoryIdentity.at(repo)
-        result = evaluate()
-        return result if repository == RuleRepositoryIdentity.at(repo) else ("", False)
-    except OSError:
-        return "", False
+        if key not in _RULE_BODIES:
+            _RULE_BODIES[key] = ValidatedRuleHistory(repo, source=source)
+        return _RULE_BODIES[key]
 
 
 def historical_judgment_identity(blob: str, rule: Rule) -> str:
     """Read the validated identity of one rule pin. An empty identity gives no proof."""
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        return _history(rule, blob, blob)[0]
     if blob == rule.blob:
         return rule.judgment_identity
     repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
@@ -322,8 +323,6 @@ def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = 
     A batch reader and validated identities are shared for the life of this run.
     """
     current = compared_blob or rule.blob
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        return _history(rule, judged_blob, current)[1]
     if judged_blob == current == rule.blob:
         return bool(rule.judgment_identity)
     repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
