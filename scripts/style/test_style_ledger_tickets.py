@@ -1540,6 +1540,57 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_decline_manifest(self) -> None:
+        self.set_tip(self.initial_tip)
+        rule = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
+        seed = self.ledger()
+        ids = [seed.hold(rule, path, 1, "Split", "restructure", "before", "after", self.blob(rule), "outside").finding_id
+               for path in self.sources[:2]]
+        seed.record(rule, "crates/alpha", self.initial_tip, self.blob(rule), "held")
+        replies: list[list[str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            def decline(identity: str) -> style_ledger.DeclineOutcome:
+                return copy.decline_findings((identity,), "Keep", style_ledger.WaiveByPerson("ana"))[identity]
+
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown held finding") as error:
+                _ = decline("missing")
+            replies[-1].append(str(error.exception))
+            self.assertIsInstance(decline(ids[0]), style_ledger.CellStillHeld)
+            self._check_writer_rollback(copy, "UPDATE ON judgments", lambda: decline(ids[1]))
+            for expected in (style_ledger.CellWaived, style_ledger.NoHeldJudgment):
+                outcome = decline(ids[1])
+                self.assertIsInstance(outcome, expected)
+                replies[-1].append(repr(outcome))
+
+        self.compare_ticket_writers(seed, ("waive-held",) * 4, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_checkpoint_inputs(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        first, second = self.sources[:2]
+        seed.record(rule, first, base, self.blob(rule), "clean", ticket="1", worker="judge",
+                    input_scope=style_ledger.DeclaredInputScope.RULE, reads=(second,))
+        self.record(rule, second, base, ticket="1", input_scope=style_ledger.DeclaredInputScope.FILE)
+        self.write(second, "pub fn updated() {}\n")
+        end = self.commit("Change the file that both judgments read")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                self._check_writer_rollback(copy, "UPDATE ON tickets", lambda: copy.ticket_checkpoint("1", end))
+                for _ in range(2):
+                    result = self.cli("ticket", "checkpoint", "--id", "1", "--commit", end)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+                self.assertEqual({row.commit for row in copy.latest_ticket_judgments("1")}, {end})
+
+        self.compare_ticket_writers(seed, ("checkpoint",) * 2, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_decline_cells(self) -> None:
         self.set_tip(self.initial_tip)
         ledger = self.ledger()
