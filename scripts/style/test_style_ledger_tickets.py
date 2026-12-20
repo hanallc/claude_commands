@@ -81,6 +81,32 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.execute("DROP TRIGGER fail_write")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_claims(self) -> None:
+        rule = self.rule("claims")
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip)
+        ledger.ticket_add("1", ticket_owner_id("read"), "read", "names", "crates/alpha", [self.sources[0]], [rule])
+        ledger.ticket_assign("1", "main")
+        first = "01900000-0000-7000-8000-000000000001"
+        second = "01900000-0000-7000-8000-000000000002"
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            _ = copy.ticket_base("1")
+            copy.record_berth_claim("1", first, self.repo)
+            copy.record_berth_claim("1", first, self.repo)
+            self._check_writer_rollback(copy, "INSERT ON ticket_berth_claims",
+                                        lambda: copy.record_berth_claim("1", second, self.repo))
+            copy.record_berth_claim("1", second, self.repo)
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT reservation,ticket,released FROM ticket_berth_claims ORDER BY reservation"
+                ).fetchall(), [(first, "1", 0), (second, "1", 0)])
+
+        tables = ("berth-claims-table", "berth-claims-index")
+        insert = tables + ("berth-save-claim",)
+        self.compare_ticket_writers(ledger, ("base", "reservation") + insert + tables + insert * 2, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_status(self) -> None:
         seed = self.ledger()
         style_ledger.record_refill(self.repo, "names", "saved")
@@ -794,7 +820,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             for identity in ("19001", "20001"):
                 self.assertEqual(copy.ticket_get(identity)["state"], "dropped")
 
-        self.compare_ticket_writers(ledger, ("withdraw-superseded",) * 2, exercise)
+        actions = ("berth-drops-table", "berth-queue-drop", "withdraw-superseded")
+        self.compare_ticket_writers(ledger, actions * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_share(self) -> None:
@@ -895,7 +922,9 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             copy.ticket_drop("1")
             copy.ticket_drop_batch("2", owner)
 
-        self.compare_ticket_writers(ledger, ("assign", "base", "reservation", "drop", "recover"), exercise)
+        actions = ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation", "drop")
+        actions += ("berth-drops-table", "berth-queue-drop") * 2 + ("berth-finish-drop", "recover")
+        self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yields(self) -> None:

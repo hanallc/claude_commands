@@ -6143,11 +6143,18 @@ class Ledger:
             return
         owner = self.staff_resolver().record.by_id(staff.StaffId(ticket["unit"]))
         run = str(owner.run.path) if owner is not None and isinstance(owner.run, staff.OpenRun) else ""
-        _ = self._connection.execute(
-            "CREATE TABLE IF NOT EXISTS pending_ticket_drops (ticket TEXT PRIMARY KEY REFERENCES tickets(id), "
-            + "run TEXT NOT NULL, phase_run TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL DEFAULT '')")
-        _ = self._connection.execute("INSERT OR IGNORE INTO pending_ticket_drops(ticket,run) VALUES (?,?)",
-                                     (ticket["id"], run))
+        self._write_row(
+            "berth-drops-table",
+            "CREATE TABLE IF NOT EXISTS pending_ticket_drops (ticket TEXT PRIMARY KEY REFERENCES "
+            + "tickets(id), run TEXT NOT NULL, phase_run TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL "
+            + "DEFAULT '')",
+            (),
+        )
+        self._write_row(
+            "berth-queue-drop",
+            "INSERT OR IGNORE INTO pending_ticket_drops(ticket,run) VALUES (?,?)",
+            (ticket["id"], run),
+        )
 
     def _drop_ticket_phases(self, ticket: TicketRecord) -> None:
         """Only one retry can change the pending phase at a time."""
@@ -6203,8 +6210,11 @@ class Ledger:
                     claims = [row for row in claims if row[0] != claim]
                     claims.append((claim, str(root), str(folder), name))
                 with self._connection:
-                    _ = self._connection.execute(
-                        "UPDATE pending_ticket_drops SET phase_run=?,phase=? WHERE ticket=?", (str(run), phase_id, id))
+                    self._write_row(
+                        "berth-pending-phase",
+                        "UPDATE pending_ticket_drops SET phase_run=?,phase=? WHERE ticket=?",
+                        (str(run), phase_id, id),
+                    )
                 self._record_phase_drop(ticket, run, phase_id)
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
@@ -6218,16 +6228,26 @@ class Ledger:
             if folder is not None:
                 _ = phase_reservation.clear(folder, repo=Path(worktree), dropped_claim=(id, reservation))
             with self._connection:
-                _ = self._connection.execute("UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
-                                             (reservation, id))
+                self._write_row(
+                    "berth-drop-claim",
+                    "UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
+                    (reservation, id),
+                )
 
         # A retry can reach this transaction after clear() removed the phase record.
         with self._write_transaction(immediate=True):
             if session or checkpoint:
-                _ = self._connection.execute(
-                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? "
-                    + "AND reservation_session_dir=? AND reservation_phase=?", (id, session, checkpoint))
-            _ = self._connection.execute("DELETE FROM pending_ticket_drops WHERE ticket=?", (id,))
+                self._write_row(
+                    "berth-clear-phase",
+                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? AND "
+                    + "reservation_session_dir=? AND reservation_phase=?",
+                    (id, session, checkpoint),
+                )
+            self._write_row(
+                "berth-finish-drop",
+                "DELETE FROM pending_ticket_drops WHERE ticket=?",
+                (id,),
+            )
 
     def _record_phase_drop(self, ticket: TicketRecord, run: Path, phase_id: str) -> None:
         from scripts.direct import recorder_state
@@ -6245,7 +6265,11 @@ class Ledger:
         if result.returncode:
             raise LedgerError(f"ticket {id}: cannot drop phase {phase_id}: {result.stderr.strip()}")
         with self._connection:
-            _ = self._connection.execute("UPDATE pending_ticket_drops SET phase_run='',phase='' WHERE ticket=?", (id,))
+            self._write_row(
+                "berth-finish-phase",
+                "UPDATE pending_ticket_drops SET phase_run='',phase='' WHERE ticket=?",
+                (id,),
+            )
 
     @_ticket_operation("assign")
     def ticket_assign(self, id: str, branch: str) -> None:
@@ -6679,12 +6703,19 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             ticket = self._ticket(id)
             # This table is optional at schema 52. The Rust readers do not use it.
-            _ = self._connection.execute(
-                "CREATE TABLE IF NOT EXISTS ticket_berth_claims ("
-                + "reservation TEXT PRIMARY KEY, ticket TEXT NOT NULL REFERENCES tickets(id), "
-                + "worktree TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1)))")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS pending_ticket_berth_claims ON ticket_berth_claims(ticket) WHERE released=0")
+            self._write_row(
+                "berth-claims-table",
+                "CREATE TABLE IF NOT EXISTS ticket_berth_claims (reservation TEXT PRIMARY KEY, ticket TEXT "
+                + "NOT NULL REFERENCES tickets(id), worktree TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0 "
+                + "CHECK(released IN (0,1)))",
+                (),
+            )
+            self._write_row(
+                "berth-claims-index",
+                "CREATE INDEX IF NOT EXISTS pending_ticket_berth_claims ON ticket_berth_claims(ticket) WHERE "
+                + "released=0",
+                (),
+            )
             previous = cast(tuple[str, str] | None, self._connection.execute(
                 "SELECT ticket,worktree FROM ticket_berth_claims WHERE reservation=?", (reservation,)).fetchone())
             if previous is not None and previous != (id, str(root)):
@@ -6692,17 +6723,24 @@ class Ledger:
             if previous is None:
                 if ticket["state"] != expected:
                     raise LedgerError(f"ticket {id}: cannot record a berth claim in state {ticket['state']}")
-                _ = self._connection.execute(
+                self._write_row(
+                    "berth-save-claim",
                     "INSERT INTO ticket_berth_claims(reservation,ticket,worktree) VALUES (?,?,?)",
-                    (reservation, id, str(root)))
+                    (reservation, id, str(root)),
+                )
             if phase_directory is not None:
-                _ = self._connection.execute(
-                    "CREATE TABLE IF NOT EXISTS ticket_berth_claim_work ("
-                    + "reservation TEXT PRIMARY KEY REFERENCES ticket_berth_claims(reservation), "
-                    + "directory TEXT NOT NULL, work_name TEXT NOT NULL)")
+                self._write_row(
+                    "berth-work-table",
+                    "CREATE TABLE IF NOT EXISTS ticket_berth_claim_work (reservation TEXT PRIMARY KEY REFERENCES "
+                    + "ticket_berth_claims(reservation), directory TEXT NOT NULL, work_name TEXT NOT NULL)",
+                    (),
+                )
                 identity = (str(phase_directory), name)
-                _ = self._connection.execute(
-                    "INSERT OR IGNORE INTO ticket_berth_claim_work VALUES (?,?,?)", (reservation, *identity))
+                self._write_row(
+                    "berth-save-work",
+                    "INSERT OR IGNORE INTO ticket_berth_claim_work VALUES (?,?,?)",
+                    (reservation, *identity),
+                )
                 saved = cast(tuple[str, str], self._connection.execute(
                     "SELECT directory,work_name FROM ticket_berth_claim_work WHERE reservation=?", (reservation,)).fetchone())
                 if saved != identity:
@@ -6726,12 +6764,17 @@ class Ledger:
 
     def _save_ticket_berth_worktree(self, ticket: str, worktree: Path) -> None:
         # These tables are optional at schema 52. The Rust readers do not use them.
-        _ = self._connection.execute(
-            "CREATE TABLE IF NOT EXISTS ticket_berth_worktrees ("
-            + "ticket TEXT PRIMARY KEY REFERENCES tickets(id), worktree TEXT NOT NULL)")
-        _ = self._connection.execute(
+        self._write_row(
+            "berth-worktrees-table",
+            "CREATE TABLE IF NOT EXISTS ticket_berth_worktrees (ticket TEXT PRIMARY KEY REFERENCES "
+            + "tickets(id), worktree TEXT NOT NULL)",
+            (),
+        )
+        self._write_row(
+            "berth-save-worktree",
             "INSERT INTO ticket_berth_worktrees VALUES (?,?) ON CONFLICT(ticket) DO NOTHING",
-            (ticket, str(worktree)))
+            (ticket, str(worktree)),
+        )
 
     def _legacy_berth_worktree(self, unit: str) -> Path | None:
         """Get the worktree from the staff record for a ticket that predates worktree recording."""
@@ -6874,12 +6917,18 @@ class Ledger:
 
     def _save_holder_releases(self, id: str, worktree: Path, claims: list[str]) -> None:
         self._save_ticket_berth_worktree(id, worktree)
-        _ = self._connection.execute(
-            "CREATE TABLE IF NOT EXISTS ticket_berth_releases ("
-            + "reservation TEXT PRIMARY KEY, ticket TEXT NOT NULL REFERENCES tickets(id), worktree TEXT NOT NULL)")
-        _ = self._connection.executemany(
-            "INSERT OR IGNORE INTO ticket_berth_releases VALUES (?,?,?)",
-            [(reservation, id, str(worktree)) for reservation in claims])
+        self._write_row(
+            "berth-releases-table",
+            "CREATE TABLE IF NOT EXISTS ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT "
+            + "NOT NULL REFERENCES tickets(id), worktree TEXT NOT NULL)",
+            (),
+        )
+        for reservation in claims:
+            self._write_row(
+                "berth-save-release",
+                "INSERT OR IGNORE INTO ticket_berth_releases VALUES (?,?,?)",
+                (reservation, id, str(worktree)),
+            )
 
     def release_merged_reservations(self, id: str = "") -> tuple[HeldReservationRelease, ...]:
         """Release saved phase and holder claims. Keep failures for retry."""
@@ -6922,12 +6971,18 @@ class Ledger:
                         release = HeldReservationRelease(f"{release.line}; could not clear the phase record: {error}", True)
                     else:
                         with self._connection:
-                            _ = self._connection.execute(
-                                "UPDATE ticket_berth_claims SET released=1 WHERE reservation=?", (reservation,))
+                            self._write_row(
+                                "berth-release-claim",
+                                "UPDATE ticket_berth_claims SET released=1 WHERE reservation=?",
+                                (reservation,),
+                            )
                             if cleared and session and directory == phase_reservation.phase_directory(Path(session), phase):
-                                _ = self._connection.execute(
-                                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? "
-                                    + "AND reservation_session_dir=? AND reservation_phase=?", (ticket, session, phase))
+                                self._write_row(
+                                    "berth-clear-phase",
+                                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? AND "
+                                    + "reservation_session_dir=? AND reservation_phase=?",
+                                    (ticket, session, phase),
+                                )
                 releases.append(release)
 
         saved = cast(list[tuple[str]], self._connection.execute(
@@ -6976,14 +7031,22 @@ class Ledger:
                                                                True, holder_claim=True))
                         continue
                     if needed:
-                        _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
+                        self._write_row(
+                            "berth-finish-release",
+                            "DELETE FROM ticket_berth_releases WHERE reservation=?",
+                            (reservation,),
+                        )
                         if not live:
                             releases.append(HeldReservationRelease(
                                 f"ticket {ticket}: only a phase can release reservation {reservation}", False, holder_claim=True))
                         continue
                     release = self._release_berth_claim(f"ticket {ticket}, holder {worktree}", reservation, Path(worktree))
                     if not release.still_held:
-                        _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
+                        self._write_row(
+                            "berth-finish-release",
+                            "DELETE FROM ticket_berth_releases WHERE reservation=?",
+                            (reservation,),
+                        )
                     releases.append(replace(release, holder_claim=True))
         return tuple(releases)
 
