@@ -121,7 +121,7 @@ class _ChromeCommandError(RuntimeError):
 
 
 class Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
+    """Share the Chrome process and isolate each test."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
@@ -132,7 +132,8 @@ class Chrome(Browser):
         self.last_method: str = "none"
         self.last_started: float = time.monotonic()
         self.blank: bool = True
-        self.replace_fixture_tab: bool = False
+        self.session_written: bool = False
+        self.page_scripts: set[str] = set()
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
@@ -182,27 +183,37 @@ class Chrome(Browser):
         if self.closed:
             return
         with self.stop_on_error():
-            for opened in self.tabs():
-                if opened["targetId"] != self.target:
-                    self.close_tab(opened["targetId"])
-            if not self.blank:
-                self.navigate("about:blank")
-            if self.replace_fixture_tab:
-                # A new tab starts without session storage or scripts from the previous test.
-                old_target = self.target
+            tabs = self.tabs()
+            if self.session_written or self.page_scripts or any(
+                urlsplit(origin).scheme in {"http", "https"} for origin in self.origins
+            ) or any(urlsplit(tab["url"]).scheme in {"http", "https"} for tab in tabs):
+                previous = self.context
+                self.context = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
+                # Keep Chrome open while it closes the old tabs and their connections.
                 self.open_fixture_tab()
-                self.close_tab(old_target)
-            _ = self.command("Page.resetNavigationHistory", {}, self.session)
-            _ = self.command("Emulation.clearDeviceMetricsOverride", {}, self.session)
-            _ = self.command("Emulation.setEmulatedMedia", {"media": "", "features": []}, self.session)
-            _ = self.command("Network.clearBrowserCookies", {}, self.session)
-            _ = self.command("Network.clearBrowserCache", {}, self.session)
-            for origin in sorted(self.origins):
-                _ = self.command("Storage.clearDataForOrigin",
-                                 {"origin": origin, "storageTypes": "all"}, self.session)
+                _ = self.command("Target.disposeBrowserContext", {"browserContextId": previous})
+                self.session_written = False
+                self.page_scripts.clear()
+            else:
+                self.reset_local_pages(tabs)
             self.origins.clear()
             self.loaded.clear()
-            self.replace_fixture_tab = False
+
+    def reset_local_pages(self, tabs: list[dict[str, str]]) -> None:
+        """Reuse the fixture tab after a local page removes its scripts."""
+        for opened in tabs:
+            if opened["targetId"] != self.target:
+                self.close_tab(opened["targetId"])
+        if not self.blank:
+            self.navigate("about:blank")
+        _ = self.command("Page.resetNavigationHistory", {}, self.session)
+        _ = self.command("Emulation.clearDeviceMetricsOverride", {}, self.session)
+        _ = self.command("Emulation.setEmulatedMedia", {"media": "", "features": []}, self.session)
+        _ = self.command("Network.clearBrowserCookies", {}, self.session)
+        _ = self.command("Network.clearBrowserCache", {}, self.session)
+        for origin in sorted(self.origins):
+            _ = self.command("Storage.clearDataForOrigin",
+                             {"origin": origin, "storageTypes": "all"}, self.session)
 
     def stall_text(self) -> str:
         message = chrome_stall_text(self.process, self.last_method, self.last_started)
@@ -239,7 +250,7 @@ class Chrome(Browser):
                 elif method in {"DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemUpdated"}:
                     storage = cast(dict[str, dict[str, bool]], reply["params"])
                     if not storage["storageId"]["isLocalStorage"]:
-                        self.replace_fixture_tab = True
+                        self.session_written = True
                 if time.monotonic() >= deadline:
                     raise TimeoutError(self.stall_text())
                 return reply
@@ -275,9 +286,12 @@ class Chrome(Browser):
             if reply.get("id") == self.sequence:
                 if "error" in reply:
                     raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
+                result = cast(dict[str, object], reply["result"])
                 if method == "Page.addScriptToEvaluateOnNewDocument" and session == self.session:
-                    self.replace_fixture_tab = True
-                return cast(dict[str, object], reply["result"])
+                    self.page_scripts.add(cast(str, result["identifier"]))
+                elif method == "Page.removeScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.discard(cast(str, parameters["identifier"]))
+                return result
 
     def navigate(self, destination: str) -> None:
         self.blank = False
