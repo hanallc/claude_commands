@@ -4331,7 +4331,7 @@ def retire_document_job(native: StaffId, job_id: str) -> bool:
     if not is_owner():
         return _remote(["owner-write", "retire-job"], input_text=json.dumps({"native_session": native, "job_id": job_id})) is True
 
-    def edit(rows: list[StaffRow]) -> bool:
+    def edit(rows: list[StaffRow]) -> bool | StaffRow:
         row = next((member for member in rows if member.current_session == native), None)
         if row is None:
             return not any(member.is_document_worker and isinstance(member.job_binding, DocumentJobBinding)
@@ -4344,9 +4344,10 @@ def retire_document_job(native: StaffId, job_id: str) -> bool:
                 or not isinstance(document_job_reply(row.parent.id, job_id), DocumentJobReply)):
             return False
         rows.remove(row)
-        return True
+        return row
 
-    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+    result = _retirement_transaction(edit, report_unchanged=False)
+    return isinstance(result, StaffRow) or result
 
 
 def set_worker_role(identity: StaffId, role: KnownWorkerRole) -> StaffRow:
@@ -6838,7 +6839,7 @@ def retire(staff_id: StaffId) -> StaffRow | None:
         removed = None if value is None else StaffRow.from_json(value)
     else:
         require_stopped(staff_id)
-        removed = _transaction(lambda rows: _retire_row(rows, staff_id))
+        removed = _retirement_transaction(lambda rows: _retire_row(rows, staff_id))
     if removed is not None:
         _forget_restart([staff_id])
         # A caller with the row lock removes this state after local cleanup.
@@ -7293,6 +7294,34 @@ def _remove_test_fixture(staff_id: StaffId) -> FixtureRemoved | FixtureAlreadyAb
     return removed
 
 
+def _retirement_transaction(edit: Callable[[list[StaffRow]], _Result], *, report_unchanged: bool = True) -> _Result:
+    """Retry only the deferred unit that lost its last worker. Release the staff lock before taking unit locks."""
+    from scripts.agents import worker_lifecycle
+
+    def remove(rows: list[StaffRow], pending: set[StaffId],
+               _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> tuple[_Result, StaffRow | None]:
+        removed = edit(rows)
+        if (isinstance(removed, StaffRow) and base_kind(removed.kind) == "worker"
+                and isinstance(removed.parent, ReportsTo) and removed.parent.id in pending):
+            parent = removed.parent.id
+            row = _row_by_id(rows, parent)
+            if row is not None and base_kind(row.kind) == "unit" and not any(child.reports_to(parent) for child in rows):
+                return removed, row
+        return removed, None
+
+    result, unit = _record_transaction(remove, report_unchanged=report_unchanged)
+    if unit is not None:
+        try:
+            record = authority_snapshot()
+            if record.by_id(unit.id) == unit:
+                _ = _retire_pending(record, (unit.id,))
+        except worker_lifecycle.OperationDeadlineExpired:
+            raise
+        except (StaffRefused, OSError, ValueError) as error:
+            print(f"staff: could not finish retirement of {unit.id}: {error}", file=sys.stderr)
+    return result
+
+
 def _retire_row(rows: list[StaffRow], staff_id: StaffId) -> StaffRow | None:
     row = _row_by_id(rows, staff_id)
     if row is None:
@@ -7423,10 +7452,17 @@ def retire_pending() -> tuple[StaffId, ...]:
             raise StaffUnreadable("invalid pending retirement ids")
         return tuple(StaffId(item) for item in cast(list[str], value))
 
+    record = initial_snapshot()
+    return _retire_pending(record, record.pending_retire)
+
+
+def _retire_pending(record: StaffSnapshot, ids: Sequence[StaffId]) -> tuple[StaffId, ...]:
+    """Check the requested members again under the staff lock."""
     removed: list[StaffId] = []
 
     def edit(rows: list[StaffRow], pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> tuple[StaffId, ...]:
-        ordered = sorted(pending, key=lambda key: (0 if (row := _row_by_id(rows, key)) is None
+        selected = pending.intersection(ids)
+        ordered = sorted(selected, key=lambda key: (0 if (row := _row_by_id(rows, key)) is None
                                                      or base_kind(row.kind) == "unit" else 1, key))
         for staff_id in ordered:
             row = _row_by_id(rows, staff_id)
@@ -7439,8 +7475,7 @@ def retire_pending() -> tuple[StaffId, ...]:
                 pending.remove(staff_id)
         return tuple(sorted(pending))
 
-    record = initial_snapshot()
-    with _lock_deferred_units(record, record.pending_retire) as locked:
+    with _lock_deferred_units(record, ids) as locked:
         remaining = _record_transaction(edit)
     if removed:
         _forget_restart(removed)
@@ -8016,7 +8051,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return apply_seed(SeedInput.from_json(_decode(seed_text)))
     if arguments.row_write and is_owner():
         require_stopped(StaffId(arguments.target))
-        return _transaction(lambda rows: _retire_row(rows, StaffId(arguments.target)))
+        return _retirement_transaction(lambda rows: _retire_row(rows, StaffId(arguments.target)))
     return retire(StaffId(arguments.target))
 
 

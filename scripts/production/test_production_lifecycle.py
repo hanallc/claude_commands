@@ -32,7 +32,7 @@ from scripts.production import fake_unit_host
 from scripts.copies import copies
 from scripts.production import investigation
 from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
-from scripts.production import showrunners
+from scripts.production import showrunners, worker as worker_command
 from scripts.herdr import herdr, worker_panes
 from scripts.agents import shutdown, stop_resume
 from scripts.production import showrunner_tree
@@ -364,12 +364,51 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual(staff.by_id(child.id), child)
         self.assertEqual(staff.snapshot().pending_retire, (alpha.id,))
         self.assertIn("wrapped", self.doc.read_text())
+        second = fixture_member("worker", name="impl2", parent=alpha.id)
         _ = staff.retire(worker.id)
+        self.assertEqual(staff.by_id(alpha.id), alpha)
+        self.assertIn(alpha.id, staff.snapshot().pending_retire)
+        with (mock.patch.object(showrunners, "SHOWRUNNER_STATE_DIR", self.state / "showrunner"),
+              mock.patch.object(worker_panes, "worker_run", return_value=self.root / "run"),
+              mock.patch.object(worker_panes, "worker_pass", return_value={"status": "completed"}),
+              mock.patch.object(worker_command, "_retained_cancellation_before_end", return_value=worker_panes.CloseAllowed()),
+              mock.patch.object(worker_panes, "close", return_value=worker_panes.ClosedWorker(second)),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(worker_command.end(alpha.id, staff.WorkerName.parse(second.name)), 0, errors.getvalue())
+        self.assertIsNone(staff.by_id(second.id))
+        self.assertNotIn(alpha.id, staff.snapshot().pending_retire, errors.getvalue())
+        self.assertIsNone(staff.by_id(alpha.id))
         result = self.run_lifecycle("wrap", "--no-ci")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIsNone(staff.by_id(alpha.id))
         self.assertEqual(staff.by_id(runner.id), replace(runner, doc=staff.WrappedDoc(remote.local_machine(), self.doc)))
         self.assertEqual(staff.snapshot().pending_retire, ())
+
+    def test_worker_end_keeps_a_blocked_retirement_visible(self) -> None:
+        _, alpha, _, _ = self.staff_tree()
+        worker = fixture_member("worker", name="impl1", parent=alpha.id)
+        staff.defer_retire((alpha.id,))
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            _ = staff.retire(worker.id)
+        self.assertIn("the worktree still exists", errors.getvalue())
+        self.assertIsNone(staff.by_id(worker.id))
+        self.assertEqual(staff.by_id(alpha.id), alpha)
+        self.assertIn(alpha.id, staff.snapshot().pending_retire)
+        with (mock.patch.object(worker_command, "list_all_workers", return_value=[]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(worker_command.main(["list", "--all-parents"]), 0)
+        self.assertIn(f"alpha ({alpha.id}) still waits for retirement.", output.getvalue().splitlines())
+
+    def test_worker_end_leaves_a_unit_without_deferred_retirement_alone(self) -> None:
+        _, alpha, beta, _ = self.staff_tree()
+        worker = fixture_member("worker", name="impl1", parent=alpha.id)
+        staff.defer_retire((beta.id,))
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            _ = staff.retire(worker.id)
+        self.assertNotIn("the worktree still exists", errors.getvalue())
+        self.assertIsNone(staff.by_id(worker.id))
+        self.assertEqual(staff.by_id(alpha.id), alpha)
+        self.assertEqual(staff.snapshot().pending_retire, (beta.id,))
 
     def permanent_staff_tree(self) -> tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow, staff.StaffRow, staff.StaffRow]:
         runner, alpha, beta, child = self.staff_tree()
