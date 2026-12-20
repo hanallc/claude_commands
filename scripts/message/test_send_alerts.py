@@ -2657,7 +2657,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(options.sender, "cargo-liner")
         self.assertEqual(send.refusal_report(options).commands, ("save_counts.py --per-unit",))
 
-    def test_a_free_text_auto_mode_refusal_is_held_with_the_record_call_and_the_go_steps(self) -> None:
+    def test_a_free_text_auto_mode_refusal_is_held_with_the_record_call_and_the_showrunner_step(self) -> None:
         self.writer_session()
         for title, text in (("types: auto mode stopped", "It waits."), ("Build stopped", "Auto-mode DENIED two commands in types.")):
             with (self.subTest(title=title), mock.patch.object(send, "run", side_effect=AssertionError("pushed")),
@@ -2668,7 +2668,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(code, 4)
             self.assertTrue(output.getvalue().startswith("HELD: not sent: an auto-mode refusal sends no push."))
             self.assertIn("--text-id auto_mode.refused --value session=<session>", output.getvalue())
-            self.assertIn("Then send the template with the item number.", output.getvalue())
+            self.assertIn("send the block to your showrunner with send.py --urgent", output.getvalue())
+            self.assertNotIn("Then send the template with the item number.", output.getvalue())
             self.assertFalse(self.failure_marker().exists())
             self.assertEqual(self.log()[-1]["outcome"], "held")
         # The hold claims no repeat window: the record of the refusal and a later plain push both go on.
