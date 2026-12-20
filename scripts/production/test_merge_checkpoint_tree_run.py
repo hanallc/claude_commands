@@ -591,10 +591,12 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         other = self._tree_result(scope, (b,))
         self.assertEqual(other.selected, (package, example))
         plan = merge_bisect.observe(plan, other_run, other)
-        # The red row runs once more alone to confirm its failure.
-        self.assertEqual(merge_bisect.next_action(plan), other_run)
-        plan = merge_bisect.observe(plan, other_run, self._tree_result(scope, (b,)))
+        # a is the one green part of the level, so it publishes at once.
         publish = merge_bisect.Publish((a,), part.commit)
         self.assertEqual(merge_bisect.next_action(plan), publish)
         plan = merge_bisect.published(plan, publish, part.commit)
         self.assertEqual(merge_bisect.results(plan).rows[0].outcome, merge_bisect.Outcome.MERGED)
+        # The red row runs once more on the same tree to confirm its failure.
+        self.assertEqual(merge_bisect.next_action(plan), other_run)
+        plan = merge_bisect.observe(plan, other_run, self._tree_result(scope, (b,)))
+        self.assertEqual(merge_bisect.results(plan).rows[1].outcome, merge_bisect.Outcome.SENT_BACK)

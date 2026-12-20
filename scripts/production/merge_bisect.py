@@ -546,9 +546,10 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
     if moved:
         # The split parts stay, so a main that moves often cannot hold a row in the group for ever (group 7, Dec 11).
         # A red that was implied on the old tip is not known on the new one.
+        # A row that waits for its publication runs again as its own part.
         parts = _all_parts(plan)
-        if any(not any(row in part for part in parts) for row in pending):
-            parts = (pending,) if pending else ()
+        if unplaced := tuple(row for row in pending if not any(row in part for part in parts)):
+            parts = tuple(sorted((*parts, unplaced), key=lambda rows: plan.rows.index(rows[0])))
         implied = ()
     else:
         parts, implied = (_all_parts(plan) if plan.level or plan.carry or plan.confirms else plan.parts), plan.implied
@@ -947,9 +948,10 @@ def _end_level(plan: Plan, history: _History,
     if greens:
         joint = _run(decided, Purpose.BISECT, tuple(row for row in decided.rows if any(row in part for part in greens)))
         if _green(history, gate := _gate(decided, history, joint)):
-            # One green part that ran on the present tip publishes at once. The level ends again after it.
+            # One green part that ran on the present tip publishes at once. The next level starts on the new tip.
             assert isinstance(gate, _Observation)
-            return _offer(plan, joint, gate)
+            return _offer(replace(decided, parts=tuple(parts), level=(), carry=(), joint=None,
+                                  confirms=tuple(confirms)), joint, gate)
     return _level(replace(decided, confirms=tuple(confirms)), tuple(parts), tuple(greens))
 
 

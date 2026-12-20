@@ -81,7 +81,8 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
             self.assertEqual(row.get("held_on"), [f"ancestor:{alpha.commit}"])
 
     def test_failed_entry_add_stops_the_good_rows_before_push(self) -> None:
-        # The red row goes back when it is decided, before the good rows publish together (List 2714).
+        # delta is the one green part of the first level and publishes first. Its List write fails, so the group
+        # holds before beta is decided (List 2714).
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
         delta = self.row("delta", 3)
@@ -97,7 +98,7 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         group = self.group()
         assert group.hold is not None
         self.assertIs(group.hold.reason, merge_group_record.HoldReason.ENTRY_FAILED)
-        self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.SENT_BACK,
+        self.outcomes(alpha=merge_bisect.Outcome.PENDING, beta=merge_bisect.Outcome.PENDING,
                       delta=merge_bisect.Outcome.PENDING)
 
     def test_one_bad_row_in_four_returns_with_its_test(self) -> None:
@@ -185,8 +186,9 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         failed = next(entry for entry in group.returns if entry.row.commit == delta.commit)
         self.assertIn(f"--- {GROUP_X} exit=1 ---", Path(failed.log).read_text(encoding="utf-8"))
 
-    def test_row_that_fails_without_a_later_row_goes_back(self) -> None:
-        # A red row alone goes back at once, also when a later row of the group would make it pass (List 2714).
+    def test_row_that_needs_a_later_row_merges_after_it(self) -> None:
+        # beta is the one green part of the first level and merges at once. alpha then passes on the tip that holds
+        # beta, so it merges too (List 2714).
         alpha = self.row("alpha", 1)
         delta = self.row("delta", 2)
         beta = self.row("beta", 3)
@@ -199,11 +201,10 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
 
         with self.gate(gate):
             _ = self.batch(alpha, delta, beta)
-        self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, delta=merge_bisect.Outcome.SENT_BACK,
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.SENT_BACK,
                       beta=merge_bisect.Outcome.MERGED)
-        self.assert_group_entries(beta)
-        self.assertEqual({entry.item: entry.failures for entry in self.group().returns},
-                         {alpha.item: (GROUP_Y,), delta.item: (GROUP_X,)})
+        self.assert_group_entries(alpha, beta)
+        self.assertEqual({entry.item: entry.failures for entry in self.group().returns}, {delta.item: (GROUP_X,)})
 
     def test_green_ancestor_merges_and_descendant_returns(self) -> None:
         alpha = self.row("alpha", 1)

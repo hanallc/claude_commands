@@ -232,32 +232,27 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         rows = self._three_rows()
         first_tip: list[str] = []
 
-        def verdict(call: group_tests.GroupGateCall) -> tuple[int, str]:
-            # alpha and delta are green alone but red together on the first main, so they publish one at a time.
-            if call.main == self.start and {"alpha", "delta"} <= call.present and "beta" not in call.present:
-                return self.red(group_tests.GROUP_Y)
-            return self._verdict(call)
-
         def stop_between_parts(call: group_tests.GroupGateCall) -> tuple[int, str]:
-            if call.main != self.start and "delta" in call.present:
+            if call.main != self.start:
                 first_tip.append(call.main)
                 self.assertEqual(call.promoted, call.main)
                 raise Killed()
-            return verdict(call)
+            return self._verdict(call)
 
         with self.gate(stop_between_parts), self.assertRaises(Killed):
             _ = self.batch(*rows)
-        # alpha merges first. The run of delta on the new tip stops.
+        # delta is the one green part of the first level, so it merges first. The next level on the new tip stops.
         (published,) = set(first_tip)
         one_entry, = self.entries()
-        self.assertEqual(one_entry[0], rows[0].item)
+        self.assertEqual(one_entry[0], rows[2].item)
         interrupted = self.group()
-        with self.gate(verdict):
+        with self.gate(self._verdict):
             result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         group = self.group()
         self.assertEqual(group.group_id, interrupted.group_id)
-        self.assertEqual(group.members[0].published_tip, published)
+        delta = next(member for member in group.members if member.row.commit == rows[2].commit)
+        self.assertEqual(delta.published_tip, published)
         self._check_completed(rows)
 
     def test_group_completes_after_the_push_succeeds_and_promotion_fails(self) -> None:

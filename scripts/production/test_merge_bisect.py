@@ -524,7 +524,8 @@ class MergeBisectTests(unittest.TestCase):
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.MAIN, _MAIN, ()))
         _ = self._run(plan, bisect.Purpose.BISECT, _MAIN, ("A", "D"))
         plan = fixture.finish(plan)
-        self.assertEqual([action.rows for action in fixture.publications], [("A", "B")])
+        # The green second half publishes at once, then A publishes on the new tip.
+        self.assertEqual([action.rows for action in fixture.publications], [("B",), ("A",)])
         self._outcomes(plan, A=bisect.Outcome.MERGED, D=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
 
     def test_sort_places_an_ancestor_before_its_descendant(self) -> None:
@@ -697,8 +698,8 @@ class MergeBisectTests(unittest.TestCase):
 
     def test_main_move_keeps_the_split_parts(self) -> None:
         # Group 7 (Dec 11): each move of main started the search again, so a main that moved often held the row.
-        # A move keeps the split parts: the row that failed alone runs alone again on the new main first.
-        fixture = _GateTable(("A", "B", "C", "D"), bad={"A": "X"})
+        # A move keeps the split parts: each part of the level runs again on the new main.
+        fixture = _GateTable(("A", "B", "C", "D"), bad={"A": "X", "D": "Y"})
         plan = fixture.start()
         while not any(record.run.rows == ("A",) for record in fixture.runs):
             action = bisect.next_action(plan)
@@ -707,19 +708,20 @@ class MergeBisectTests(unittest.TestCase):
         fixture.in_base["N"] = frozenset()
         boundary = len(fixture.runs)
         moved = bisect.main_moved(plan, "N", _SCOPE)
-        self.assertEqual(moved.parts, (("A",), ("B",), ("C", "D")))
+        self.assertEqual(moved.parts, (("A",), ("B",), ("C",), ("D",)))
         self.assertEqual(moved.implied, ())
         plan = fixture.finish(moved)
         self.assertEqual([(record.run.purpose, record.run.rows) for record in fixture.runs[boundary:]],
                          [(bisect.Purpose.MAIN, ()), (bisect.Purpose.BISECT, ("A",)),
-                          (bisect.Purpose.BISECT, ("A",)), (bisect.Purpose.BISECT, ("B",)),
-                          (bisect.Purpose.BISECT, ("C", "D")), (bisect.Purpose.BISECT, ("B", "C", "D"))])
+                          (bisect.Purpose.BISECT, ("B",)), (bisect.Purpose.BISECT, ("C",)),
+                          (bisect.Purpose.BISECT, ("D",)), (bisect.Purpose.BISECT, ("B", "C")),
+                          (bisect.Purpose.BISECT, ("A",)), (bisect.Purpose.BISECT, ("D",))])
         self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED,
-                       D=bisect.Outcome.MERGED)
+                       D=bisect.Outcome.SENT_BACK)
 
     def test_a_green_row_publishes_in_one_run_after_a_main_move(self) -> None:
-        # Group 8 (Dec 12): main moved before the green row published. Plain halving keeps the green row as its own
-        # part, so the new main needs one run of that row before it publishes.
+        # Group 8 (Dec 12): main moved before the green row published. The green row keeps its own part, so the new
+        # main needs one run of that row before it publishes. The red row runs twice on the new main.
         fixture = _GateTable(("A", "B"), bad={"A": "X"})
         plan = fixture.start()
         while not isinstance(bisect.next_action(plan), bisect.Publish):
@@ -729,17 +731,18 @@ class MergeBisectTests(unittest.TestCase):
         fixture.in_base["N"] = frozenset()
         boundary = len(fixture.runs)
         moved = bisect.main_moved(plan, "N", _SCOPE)
-        self.assertEqual(moved.parts, (("B",),))
+        self.assertEqual(moved.parts, (("A",), ("B",)))
         plan = fixture.finish(moved)
         self.assertEqual([(record.run.purpose, record.run.rows) for record in fixture.runs[boundary:]],
-                         [(bisect.Purpose.MAIN, ()), (bisect.Purpose.BISECT, ("B",))])
+                         [(bisect.Purpose.MAIN, ()), (bisect.Purpose.BISECT, ("A",)), (bisect.Purpose.BISECT, ("B",)),
+                          (bisect.Purpose.BISECT, ("A",))])
         self.assertEqual([action.rows for action in fixture.publications], [("B",)])
         self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
         self._no_extra_attempts(fixture)
 
     def test_a_red_row_between_its_two_runs_decides_on_the_next_main(self) -> None:
         # Group 8 (Dec 12): main moved before the red row was decided. The row keeps its part and runs twice on the
-        # new main, then the green row publishes.
+        # new main. The green row runs beside its first run and publishes.
         fixture = _GateTable(("A", "B"), bad={"A": "X"})
         plan = fixture.start()
         while not any(record.run.rows == ("A",) for record in fixture.runs):
@@ -753,7 +756,7 @@ class MergeBisectTests(unittest.TestCase):
         plan = fixture.finish(moved)
         self.assertEqual([(record.run.purpose, record.run.base_commit, record.run.rows) for record in fixture.runs[boundary:]],
                          [(bisect.Purpose.MAIN, "N", ()), (bisect.Purpose.BISECT, "N", ("A",)),
-                          (bisect.Purpose.BISECT, "N", ("A",)), (bisect.Purpose.BISECT, "N", ("B",))])
+                          (bisect.Purpose.BISECT, "N", ("B",)), (bisect.Purpose.BISECT, "N", ("A",))])
         self.assertEqual([action.rows for action in fixture.publications], [("B",)])
         self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
         self._no_extra_attempts(fixture)
@@ -893,13 +896,13 @@ class MergeBisectTests(unittest.TestCase):
         fixture = _GateTable(("A", "B", "C"), table={
             (_MAIN, ("A", "B", "C")): (_red("Y"),),
             (_MAIN, ("A", "B")): (red,),
-            (_MAIN, ("A",)): (red,),
+            (_MAIN, ("C",)): (red,),
             ("N", ()): (red,),
         })
         plan = fixture.start()
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.MAIN, _MAIN, ()))
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, ("A", "B")))
-        plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, ("A",)))
+        plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, ("C",)))
         sources = tuple(entry for entry in plan.ledger if entry.tree == red.tree)
 
         moved = fixture.finish(bisect.main_moved(plan, "N", _SCOPE))

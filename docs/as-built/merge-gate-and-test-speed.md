@@ -1479,7 +1479,7 @@ The planner finds a red row one level at a time (List 2714):
 
 1. After the red group run, main and both halves run at the same time.
 2. Each part of a level runs on the same tip. The level ends when its last part ends.
-3. One green part of a level ran on the present tip, so it publishes at once.
+3. One green part of a level ran on the present tip, so it publishes at once. The next level starts on the new tip.
 4. A red part splits. Its halves make the next level, on the new tip.
 5. Two or more green parts are carried. Their joint run runs beside the next level, and each run of the next level holds them.
 6. A green joint run publishes the carried parts at the end of that level. A red joint run ends the level search: the pending rows publish one part at a time, each on the tip before it.
