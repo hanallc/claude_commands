@@ -9556,6 +9556,8 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         return default, target
 
     def workers_member(self, name: str = "project-review") -> staff.StaffRow:
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": MODELS_RESOLVER_PATH})))
         _ = self.enterContext(patch.object(import_module("scripts.herdr.worker_panes"), "worker_run", return_value=self.root / "worker-run"))
         owner = fixture_member("showrunner", name="worker-owner")
         unit = fixture_member("unit", name="worker-unit", parent=owner.id,
@@ -9905,8 +9907,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             [accounts.AccountRoleBurn("claude3", ("unit directors",), 10, 1)])
 
     def test_workers_swap_records_producer_group_scope_and_retry_keeps_target(self) -> None:
-        _ = shutil.copyfile(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
-                            Path(os.environ["CONF_DIR"]) / "shutdown.conf")
+        (Path(os.environ["CONF_DIR"]) / "shutdown.conf").touch()
         source, _ = self.workers_fixture()
         machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
@@ -9956,18 +9957,70 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
+        showrunner = fixture_member("showrunner", name="east")
+        unit = fixture_member("unit", name="desk", parent=showrunner.id)
+        paused = fixture_member("unit", name="paused", parent=showrunner.id)
+        _ = staff.set_hold(str(paused.id), staff.Paused("now", "user", "hold"))
+        _ = fixture_member("unit", name="west", parent=showrunner.id,
+                           worktree=staff.PresentWorktree(remote.other_machine(), self.root / "west"))
+        _ = fixture_member("showrunner", name="claude-runner")
+        mismatch = fixture_member("showrunner", name="still-claude")
+        broken = fixture_member("showrunner", name="broken")
+        second = fixture_member("showrunner", name="second")
         registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
-            'roles': {'producer': 'codex:gpt-test:high'},
+            "roles": {"producer": "codex:gpt-test:high", "showrunner": "codex:gpt-test:high",
+                      "unit": "codex:gpt-test:high", "showrunner.claude-runner": "claude:opus:high",
+                      "showrunner.broken": "invalid", "showrunner.second": "invalid"},
         })
+        members = (producer, showrunner, unit)
+        for member in members:
+            _ = staff.set_home(member.id, staff.SessionHome(source))
+        (registry.parent / "shutdown.conf").touch()
+        record = staff.local_snapshot()
+        record = replace(record, rows=tuple(
+            replace(row, current_session=staff.StaffId("")) if row.id in (broken.id, second.id) else row
+            for row in record.rows))
+
+        def current_kind(row: staff.StaffRow) -> str:
+            return "claude" if row.id == mismatch.id else "codex"
+
+        def stopped(identity: str, *_args: object, **_kwargs: object) -> stop_results.NotRunning:
+            return stop_results.NotRunning(identity)
+
+        def resumed(identity: str, target: str, *_args: object) -> stop_results.ClaudeUp:
+            return stop_results.ClaudeUp(identity, "w1:p1", target)
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
-              patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
-                  producer.current_session, "codex1", "destination is not ready")]) as producer_move,
+              patch.object(pane_moves, "run_for_worker") as worker,
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(pane_launch, "current_kind", side_effect=current_kind),
+              patch.object(stop_resume, "move_sessions", wraps=stop_resume.move_sessions) as moved_sessions,
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", side_effect=stopped),
+              patch.object(stop_resume, "_retire_prompt"),
+              patch.object(stop_resume, "_resume_move", side_effect=resumed) as resume,
               redirect_stdout(io.StringIO())):
-            _ = accounts.swap("workers", "codex1", why="auto: fixture", cause="auto")
-        producer_move.assert_called_once_with([str(producer.current_session)], "codex1", why="auto: fixture",
-                                             cause="auto", source_accounts={},
-                                             intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=False)
+            with (patch.object(models_registry, "current_launch_snapshot", side_effect=OSError("registry unavailable")),
+                  redirect_stderr(io.StringIO()) as errors):
+                _ = accounts.swap("workers", "codex1", dry_run=True)
+            self.assertEqual(errors.getvalue(), "accounts: anomaly: showrunners and units: registry unavailable\n")
+            with redirect_stderr(io.StringIO()):
+                preview = accounts.swap("workers", "codex1", dry_run=True)
+            assert isinstance(preview, accounts.WorkersSwapDryRun)
+            self.assertCountEqual(preview.lines, [
+                f"{row.name} ({row.id}): would stop and resume the same conversation on codex1" for row in members])
+            moved_sessions.assert_not_called()
+            with redirect_stderr(io.StringIO()) as errors:
+                _ = accounts.swap("workers", "codex1", why="auto: fixture", cause="auto")
+            self.assertCountEqual(errors.getvalue().splitlines(), [
+                f"accounts: anomaly: {row.name} (): expected <family>:<model>:<effort>" for row in (broken, second)])
+        worker.assert_not_called()
+        self.assertCountEqual(moved_sessions.call_args_list, [
+            call([str(row.current_session)], "codex1", why="auto: fixture", cause="auto", source_accounts={},
+                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=False) for row in members])
+        self.assertCountEqual([entry.args[:2] for entry in resume.call_args_list],
+                              [(str(row.current_session), "codex1") for row in members])
 
         launch = cast(Callable[..., None], getattr(accounts, "_launch_worker_moves"))
         for user_command in (False, True):

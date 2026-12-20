@@ -264,7 +264,7 @@ Natedev owns the role map for both machines.
 The map contains the Claude groups `units`, `showrunners`, and `producers`.
 It also contains the Codex `workers` account and an optional timed Claude worker route.
 Claude groups can share an account.
-Codex producers use the workers account.
+Codex showrunners, unit directors and producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
 The `producer` row in `[roles]` sets the producer default.
@@ -553,7 +553,8 @@ Both commands show a fresh batch command for an off-target legacy member.
 The command uses `--group` when the legacy report names a group.
 `retry` starts a new move for each saved request that still needs a move.
 It uses the current selection for a saved group.
-A workers swap also selects eligible Codex producers.
+A workers swap also selects active local Codex showrunners, unit directors and producers without a pause request.
+The selector uses the recorded family and host. For legacy rows, it uses the launch settings and local document and worktree locations.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
@@ -852,6 +853,10 @@ The watcher rate-limits attempts and records their reason.
 A failed renewal remains visible; it does not convert a stale reading into a fresh reading.
 
 ### Worker move results
+
+The preview and the move use the same selection.
+For Codex showrunners, unit directors and producers, `stop_resume.move_sessions` resumes the current thread on the target account.
+Only workers use the worker pane commands.
 
 `accounts.py move workers <target>` stops same-family workers and leaves their restart pending.
 `assign.sh` cannot yet carry both the fixed staff ID and the destination account for this operation.

@@ -1989,6 +1989,9 @@ class WorkerGroupPendingTests(StaffTestCase):
 
 
     def test_account_moves_stop_fixed_workers_and_keep_pending_rows_in_both_families(self) -> None:
+        from scripts.lib.test_models_registry import write_registry
+
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
         for family in ("claude", "codex"):
             for target in ("codex1", "claude1"):
                 with self.subTest(family=family, target=target):
