@@ -800,9 +800,8 @@ def codex_home_display(home: Path) -> str:
     return f"~/{home.relative_to(user_home)}" if home.is_relative_to(user_home) else str(home)
 
 
-def codex_homes(workers_home: Path | NoWorkersHome) -> list[Path]:
-    """List account homes without an empty numbered copy of the default home's login."""
-    default = Path.home() / ".codex"
+def numbered_codex_homes() -> list[Path]:
+    """List numbered Codex directories in account order."""
     numbered: list[tuple[int, Path]] = []
     try:
         for child in Path.home().iterdir():
@@ -811,7 +810,13 @@ def codex_homes(workers_home: Path | NoWorkersHome) -> list[Path]:
                 numbered.append((int(match.group(1)), child))
     except OSError:
         pass
-    homes = [default, *(home for _, home in sorted(numbered))]
+    return [home for _, home in sorted(numbered)]
+
+
+def codex_homes(workers_home: Path | NoWorkersHome) -> list[Path]:
+    """List account homes without an empty numbered copy of the default home's login."""
+    default = Path.home() / ".codex"
+    homes = [default, *numbered_codex_homes()]
     if isinstance(workers_home, Path) and workers_home not in homes:
         homes.append(workers_home)
     identity = codex_account(default)
@@ -1566,11 +1571,10 @@ class ScheduledUsageReads:
     codex_interval_seconds: float
 
 
-async def live_reports(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome, *,
+async def live_reports(selection: ClaudeAccountsInUse, homes: list[Path], *,
                        schedule: ScheduledUsageReads | UnscheduledUsageReads = UNSCHEDULED_USAGE_READS) -> list[Report]:
-    """Live Claude directories and every Codex home, fetched concurrently."""
+    """Read Claude accounts and the supplied Codex homes concurrently."""
     import asyncio
-    homes = codex_homes(workers_home)
     directories = list(dict.fromkeys([
         *(named.directory for named in selection.named_accounts),
         *selection.live_directories,
