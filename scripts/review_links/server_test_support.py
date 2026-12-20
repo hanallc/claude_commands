@@ -6,7 +6,8 @@ import socket
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import cached_property
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -40,48 +41,33 @@ class OpenConnections:
                     request.shutdown(socket.SHUT_RD)
 
 
-class JoiningHTTPServer(ThreadingHTTPServer):
-    daemon_threads: bool = False
+class EndReadsAtClose:
+    """End idle reads before the HTTP server joins its request threads."""
 
-    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
-        self.connections: OpenConnections = OpenConnections()
-        super().__init__(address, handler)
+    @cached_property
+    def connections(self) -> OpenConnections:
+        return OpenConnections()
 
-    @override
     def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
-        return self.connections.accept(cast(tuple[socket.socket, tuple[str, int]], super().get_request()))
+        server = cast(ThreadingHTTPServer, super())
+        return self.connections.accept(cast(tuple[socket.socket, tuple[str, int]], server.get_request()))
 
-    @override
     def close_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
         self.connections.remove(request)
-        super().close_request(request)
+        cast(ThreadingHTTPServer, super()).close_request(request)
 
-    @override
     def server_close(self) -> None:
         self.connections.end_reads()
-        super().server_close()
+        cast(ThreadingHTTPServer, super()).server_close()
 
 
-class ReviewLinksTestServer(serve.ReviewLinksServer):
+class JoiningHTTPServer(EndReadsAtClose, ThreadingHTTPServer):
     daemon_threads: bool = False
 
-    def __init__(self, address: tuple[str, int], root: Path, *, initialize_review: bool = False) -> None:
-        self.connections: OpenConnections = OpenConnections()
-        super().__init__(address, root, initialize_review=initialize_review)
 
-    @override
-    def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
-        return self.connections.accept(cast(tuple[socket.socket, tuple[str, int]], super().get_request()))
-
-    @override
-    def close_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
-        self.connections.remove(request)
-        super().close_request(request)
-
-    @override
-    def server_close(self) -> None:
-        self.connections.end_reads()
-        super().server_close()
+class ReviewLinksTestServer(EndReadsAtClose, serve.ReviewLinksServer):
+    # The test removes the served folder after close. Join all request threads before the test removes it.
+    daemon_threads: bool = False
 
     @override
     def service_actions(self) -> None:
