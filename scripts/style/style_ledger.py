@@ -7246,8 +7246,8 @@ class Ledger:
     def tip_done(self, tip: str, reason: ProcessedTipReason = "linted") -> None:
         tip = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
         with self._connection:
-            _ = self._connection.execute("INSERT INTO processed_tips(tip,processed_at,reason) VALUES (?,?,?) ON CONFLICT(tip) DO NOTHING",
-                                         (tip, _now(), reason))
+            self._write_row("tip-done", "INSERT INTO processed_tips(tip,processed_at,reason) VALUES (?,?,?) "
+                            + "ON CONFLICT(tip) DO NOTHING", (tip, _now(), reason))
 
     def hold(
         self, rule: str, path: str, line: int, text: str, kind: FindingKind, before: str,
@@ -12245,13 +12245,14 @@ def record_split(repo: Path, unit: str, split: RecordedSplit) -> None:
     database = ledger_location(repo).database.resolve()
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True,
                                 timeout=BUSY_TIMEOUT_SECONDS)) as connection, connection:
-        _upsert_split(connection, unit, split)
+        _upsert_split(connection, unit, split, _split_writer(connection))
 
 
 def record_split_at(database: Path, unit: str, split: RecordedSplit, *, deadline: SplitDeadline) -> None:
     """Use the deadline until commit starts, then report the commit result."""
     _ = deadline.remaining_seconds()
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0)) as connection:
+        writer = _split_writer(connection)
         remaining = deadline.remaining_seconds()
         busy_ms = int(1000 * min(BUSY_TIMEOUT_SECONDS, remaining))
         _ = connection.execute(f"PRAGMA busy_timeout = {busy_ms}")
@@ -12265,12 +12266,29 @@ def record_split_at(database: Path, unit: str, split: RecordedSplit, *, deadline
             raise
         _ = deadline.remaining_seconds()
         _ = connection.execute("PRAGMA busy_timeout = 0")
-        _upsert_split(connection, unit, split)
+        _upsert_split(connection, unit, split, writer)
         _ = deadline.remaining_seconds()
         connection.commit()
 
 
-def _upsert_split(connection: sqlite3.Connection, unit: str, split: RecordedSplit) -> None:
+def _split_writer(connection: sqlite3.Connection) -> style_reader.TicketWriter | None:
+    # Check the installation before the exclusive lock and its timeout calculation.
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return style_reader.TicketWriter(connection)
+    return None
+
+
+def _upsert_split(connection: sqlite3.Connection, unit: str, split: RecordedSplit,
+                  writer: style_reader.TicketWriter | None) -> None:
+    if writer is not None:
+        if not connection.in_transaction:
+            _ = connection.execute("BEGIN IMMEDIATE")
+        if writer.write("split", {
+            "unit": unit, "measured_at": split.measured_at, "ready": split.ready,
+            "changed": split.changed, "structure": split.structure, "other": split.other,
+        }) != {"status": "applied"}:
+            raise LedgerError("cargo style ticket split did not apply the checked change")
+        return
     _ = connection.execute(
         "INSERT INTO refill_results(unit,at,outcome,split_at,ready,changed,structure,other) "
         + "VALUES (?,'','',?,?,?,?,?) ON CONFLICT(unit) DO UPDATE SET "
