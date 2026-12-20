@@ -96,9 +96,11 @@ class Duty(StrEnum):
     KEPT_BRANCHES = "kept-branches"
     # The showrunner whose name fills the agent values of push text examples (List 3021).
     SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
+    # The showrunner whose session the Rust release texts name; its checkout gives the pin and the trial revision.
+    RUST_RELEASE_ALERTS = "rust-release-alerts"
 
 
-SHOWRUNNER_DUTIES = frozenset((Duty.SAMPLE_ALERT_MESSAGE_AGENT,))
+SHOWRUNNER_DUTIES = frozenset((Duty.SAMPLE_ALERT_MESSAGE_AGENT, Duty.RUST_RELEASE_ALERTS))
 
 
 @dataclass(frozen=True)

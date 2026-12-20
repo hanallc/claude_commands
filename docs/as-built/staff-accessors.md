@@ -56,6 +56,7 @@ Review retries if neither recipient can receive the alert.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
+| `rust-release-alerts` | `rust_release`: the Rust release texts name the holder's session, and the holder's checkout gives the pin and the trial revision (List 3019). Only a showrunner can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |

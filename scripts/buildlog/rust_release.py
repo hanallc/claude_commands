@@ -26,11 +26,10 @@ from scripts.copies import copies
 from scripts.lib import cargo_output, conf, scratch
 from scripts.notify import review
 from scripts.notify.push_texts import RenderedPush
-from scripts.production import session_staff
+from scripts.production import session_staff, staff
 from scripts.production.production_doc import Refusal
 
 CHANNEL_URL = "https://static.rust-lang.org/dist/channel-rust-stable.toml"
-HANA = Path.home() / "rust/hana"
 HOLD_DIR = Path.home() / ".local/state/build-hold"
 TRIAL_HEADROOM_GIB = 50
 GIB = 2**30
@@ -102,14 +101,27 @@ def fetch_channel_file() -> bytes:
         return response.read()
 
 
+def release_holder() -> str:
+    """Give the name of the showrunner that holds rust-release-alerts; read it at each use."""
+    try:
+        return staff.require_duty_holder(staff.local_snapshot(), staff.Duty.RUST_RELEASE_ALERTS).name
+    except (staff.StaffRefused, OSError, ValueError) as error:
+        raise Refusal(str(error)) from error
+
+
+def release_checkout() -> session_staff.CheckoutGit:
+    """Give the duty holder's checkout: its branch gives the pin and the trial revision."""
+    return session_staff.showrunner_git(session_staff.local_showrunner_document(release_holder()))
+
+
 def pinned_version() -> str | None:
     try:
-        hana = session_staff.showrunner_git(session_staff.local_showrunner_document("hana"))
+        production = release_checkout()
     except Refusal as error:
         print(f"rust release: {error}", file=sys.stderr)
         return None
     result = subprocess.run(
-        ["git", "-C", str(hana.folder), "show", f"refs/remotes/origin/{hana.branch}:rust-toolchain.toml"],
+        ["git", "-C", str(production.folder), "show", f"refs/remotes/origin/{production.branch}:rust-toolchain.toml"],
         capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
     )
     if result.returncode != 0:
@@ -141,10 +153,16 @@ def run_process(args: list[str], cwd: Path | None, env: dict[str, str], timeout:
 
 
 def free_space_gib() -> float:
-    paths = [Path.home(), copies.gates_root(), HANA]
-    roots = cargo_output.read_cargo_output_roots(HANA)
-    if isinstance(roots, cargo_output.CargoOutputRoots):
-        paths.extend((roots.target_directory, roots.build_directory))
+    paths = [Path.home(), copies.gates_root()]
+    try:
+        folder = release_checkout().folder
+    except Refusal as error:
+        print(f"rust release: {error}", file=sys.stderr)
+    else:
+        paths.append(folder)
+        roots = cargo_output.read_cargo_output_roots(folder)
+        if isinstance(roots, cargo_output.CargoOutputRoots):
+            paths.extend((roots.target_directory, roots.build_directory))
     devices: dict[int, float] = {}
     for path in paths:
         while not path.exists() and path != path.parent:
@@ -369,16 +387,16 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
         if toolchain.returncode:
             return failed(first_error(toolchain))
         step = "revision"
-        hana = session_staff.showrunner_git(session_staff.local_showrunner_document("hana"))
-        revision = run("revision", ["git", "-C", str(hana.folder), "rev-parse",
-                                    f"refs/remotes/origin/{hana.branch}"], None, env, 30)
+        production = release_checkout()
+        revision = run("revision", ["git", "-C", str(production.folder), "rev-parse",
+                                    f"refs/remotes/origin/{production.branch}"], None, env, 30)
         if revision.returncode:
             return failed(first_error(revision))
         step = "checkout"
         if held():
             raise TrialDeferred("build hold active")
         # The raw Cargo commands are OtherCommand and have no first queue step.
-        with copies.standing("toolchain-trial", hana.repository, copies.CommittedSource(revision.stdout.strip()), step="toolchain-trial") as checkout:
+        with copies.standing("toolchain-trial", production.repository, copies.CommittedSource(revision.stdout.strip()), step="toolchain-trial") as checkout:
             _ = scratch.save_cargo_outputs(checkout)
             clippy_env = env | {
                 "CARGO_INCREMENTAL": "0", "CARGO_TARGET_DIR": str(checkout / "target"),
@@ -420,18 +438,19 @@ def trial_text(trial: TrialOutcome) -> str:
     return ", ".join(parts)
 
 
-def release_push(version: str, pin: str, trial: TrialOutcome) -> RenderedPush:
+def release_push(version: str, pin: str, trial: TrialOutcome, session: str) -> RenderedPush:
     from scripts.notify.push_texts import render
 
     if trial["status"] != "finished":
         raise ValueError("incomplete compiler trials are log notes, not user pushes")
     if trial["errors"]:
-        return render("rust.errors", version=version, pin=pin, errors=str(trial["errors"]), warnings=str(trial["warnings"]))
+        return render("rust.errors", version=version, pin=pin, session=session, errors=str(trial["errors"]),
+                      warnings=str(trial["warnings"]))
     if not trial["mend_builds"]:
-        return render("rust.repair_failed", version=version, pin=pin)
+        return render("rust.repair_failed", version=version, pin=pin, session=session)
     if trial["warnings"]:
-        return render("rust.warnings", version=version, pin=pin, warnings=str(trial["warnings"]))
-    return render("rust.passed", version=version, pin=pin)
+        return render("rust.warnings", version=version, pin=pin, session=session, warnings=str(trial["warnings"]))
+    return render("rust.passed", version=version, pin=pin, session=session)
 
 
 def report_line() -> list[str]:
@@ -504,7 +523,11 @@ def check_release(
     elif 2 <= today.hour < 5 and state["trial"]["status"] == "failed":
         print(f"Rust {state['stable_version']} trial could not complete: {state['trial']['reason']}")
     elif 2 <= today.hour < 5 and not state["text_sent"]:
-        push = release_push(state["stable_version"], pin, state["trial"])
+        try:
+            push = release_push(state["stable_version"], pin, state["trial"], release_holder())
+        except Refusal as error:
+            store.note_error(f"rust release text: {error}")
+            return 1
         try:
             sent = send_text(push)
         except (OSError, subprocess.SubprocessError) as error:

@@ -52,7 +52,9 @@ def check_release(*, fetch_channel=fetch_channel_file, read_pin=pinned_version,
 
 It returns 0, or 1 when the channel fetch or the text failed.
 
-**Pin.** `pinned_version()` runs `git -C ~/rust/hana show origin/init/catalyst:rust-toolchain.toml` and reads `[toolchain] channel`. hana's checkout is only read: never fetched, checked out or built in. `version_key()` accepts two or three ASCII decimal parts and compares them as integer tuples. Anything else (a missing file, `stable`, `nightly-2026-10-01`) is no pin. With no pin the run returns 0 at once: no fetch, no trial, no text. If a state file exists, its `pin` becomes `None` and the rest of it is kept.
+**Release production.** The showrunner that holds the duty `rust-release-alerts` owns the check. `release_holder()` reads its name from the local staff record at each use. `release_checkout()` gives its production checkout and branch (`session_staff.showrunner_git`). No holder, or no local checkout, is a `Refusal`.
+
+**Pin.** `pinned_version()` runs `git -C <holder checkout> show origin/<holder branch>:rust-toolchain.toml` and reads `[toolchain] channel`. A `Refusal` is no pin. hana's checkout is only read: never fetched, checked out or built in. `version_key()` accepts two or three ASCII decimal parts and compares them as integer tuples. Anything else (a missing file, `stable`, `nightly-2026-10-01`) is no pin. With no pin the run returns 0 at once: no fetch, no trial, no text. If a state file exists, its `pin` becomes `None` and the rest of it is kept.
 
 **Two-part and three-part pins.** `newer_than_pin(stable, pin)` cuts the stable version to the pin's length before comparing. A pin of `1.99` covers every `1.99.z`, since rustup already takes the latest patch for it. A pin of `1.99.0` does not cover `1.99.1`.
 
@@ -62,17 +64,17 @@ It returns 0, or 1 when the channel fetch or the text failed.
 - the local hour is 2, 3 or 4 (02:00–05:00);
 - `build_hold_active()`: no regular file in `~/.local/state/build-hold/`;
 - `cargo_building()`: `pgrep -u <uid> '^(cargo|rustc|cargo-nextest)$'` prints nothing (a pgrep error counts as building);
-- `free_space_gib()` (`os.statvfs` on the home) is at least the floor plus `TRIAL_HEADROOM_GIB`. `free_floor_gib()` reads `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, from `config/lint.conf`, the first value of a key winning, as the sweep reads it.
+- `free_space_gib()` (`os.statvfs` on the home, the gates root and the holder checkout with its Cargo output folders) is at least the floor plus `TRIAL_HEADROOM_GIB`. `free_floor_gib()` reads `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, from `config/lint.conf`, the first value of a key winning, as the sweep reads it.
 
 Otherwise `waiting_reason()` returns the first failing reason (`build hold active`, `cargo build active`, `513 GiB free, needs 550`) and the state holds `TrialWaiting`. A later hourly run tries again. Only `waiting` trials run: a finished or failed trial is never repeated for the same version.
 
-**Trial steps.** `trial_release(version, run_command, held) -> TrialOutcome` uses `copies.standing("toolchain-trial", HANA, sha)`. The checkout keeps its own ignored build files and releases its busy lock on every outcome.
+**Trial steps.** `trial_release(version, run_command, held) -> TrialOutcome` uses `copies.standing("toolchain-trial", <holder repository>, sha)`. The checkout keeps its own ignored build files and releases its busy lock on every outcome.
 
 | Step name | Command | Timeout |
 | --- | --- | --: |
 | `toolchain` | `rustup toolchain install <ver> --profile minimal --component clippy --component rustc-dev` | 1800 s |
-| `checkout` | `copies.standing("toolchain-trial", HANA, sha)` resets the standing checkout | copies API |
-| `revision` | `git -C ~/rust/hana rev-parse origin/init/catalyst`; copies.py resets to that sha | 30 s |
+| `checkout` | `copies.standing("toolchain-trial", <holder repository>, sha)` resets the standing checkout | copies API |
+| `revision` | `git -C <holder checkout> rev-parse origin/<holder branch>`; copies.py resets to that sha | 30 s |
 | `clippy` | in the clone: `nix develop .#ci -c cargo +<ver> clippy --workspace --all-targets --all-features --message-format=json`, with `CARGO_INCREMENTAL=0` and `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"`, enabling FMA; hana's `origin/main` CI still has mold-only flags (see [fused multiply-add](build-followups-mul-add.md)) | 7200 s |
 | `cargo-mend` | in the clone: `cargo +<ver> install --path ~/rust/cargo-liner/crates/cargo-mend --root <clone>/target/mend-root`, with `RUSTC_BOOTSTRAP=1` and `CARGO_TARGET_DIR=<clone>/mend-target` | 3600 s |
 
@@ -88,7 +90,7 @@ Otherwise `waiting_reason()` returns the first failing reason (`build hold activ
 - Any other nonzero step gives `TrialFailed` with the step name and `first_error()`. That is the first stderr line containing "error", else the first rendered line of a JSON compiler error, else the first stdout line containing "error", else the first non-empty line, else `exit N`. An `OSError` or `SubprocessError` (a timeout included) gives `TrialFailed` with the step and the exception's first line.
 - Finished and failed trials record `target_gib` and `mend_target_gib`, the summed file sizes of `<clone>/target` and `<clone>/mend-target`, to calibrate the headroom.
 
-**Text.** In quiet hours, after the gate or the trial, a version whose trial finished and whose text is not yet sent gets one push. `release_push(version, pin, trial)` renders a catalog entry (`docs/as-built/message-clarity.md`): `rust.errors` when the trial found errors, `rust.repair_failed` when cargo-mend does not build, `rust.warnings` when it added warnings, else `rust.passed`. `send_release_text(push)` sends it through `push_texts.user_send_argv` (`send.py --to user --text-id …`), with a timeout of `review.user_send_seconds()` plus 15 s. Success is exit 0. A waiting or failed trial is never pushed: the run prints `Rust <version> trial is waiting: <reason>` or `… trial could not complete: <reason>`, and the result reaches the report. A send error or nonzero exit goes to `store.note_error`, returns 1, and leaves `text_sent` false, so the next quiet-hours run sends again. This module owns no phone credentials; `send.py` owns the user channel.
+**Text.** In quiet hours, after the gate or the trial, a version whose trial finished and whose text is not yet sent gets one push. `release_push(version, pin, trial, session)` renders a catalog entry. `session` is the `release_holder()` name, read at send time, so the action names the session of the current holder. With no holder, the run notes the error and returns 1, and `text_sent` stays false. The entry (`docs/as-built/message-clarity.md`) is `rust.errors` when the trial found errors, `rust.repair_failed` when cargo-mend does not build, `rust.warnings` when it added warnings, else `rust.passed`. `send_release_text(push)` sends it through `push_texts.user_send_argv` (`send.py --to user --text-id …`), with a timeout of `review.user_send_seconds()` plus 15 s. Success is exit 0. A waiting or failed trial is never pushed: the run prints `Rust <version> trial is waiting: <reason>` or `… trial could not complete: <reason>`, and the result reaches the report. A send error or nonzero exit goes to `store.note_error`, returns 1, and leaves `text_sent` false, so the next quiet-hours run sends again. This module owns no phone credentials; `send.py` owns the user channel.
 
 **State.** `ReleaseState` (`check_day`, `stable_version`, `release_date`, `pin: str | None`, `trial: TrialWaiting | TrialFinished | TrialFailed`, `text_sent`) lives in `store.root() / "rust_release.json"`, which `BUILDLOG_DIR` moves. `write_state()` writes `rust_release.json.tmp`, then renames it over the file. `read_state()` returns `None` for a missing or unreadable file.
 

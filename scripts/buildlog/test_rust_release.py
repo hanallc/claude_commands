@@ -19,7 +19,7 @@ from scripts.message import send_budget, session_send
 from unittest import mock
 
 from scripts.buildlog import rust_release
-from scripts.production import session_staff
+from scripts.production import session_staff, staff
 from scripts.lib import build_folders, cargo_output, scratch
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.build_copies_test_support import private_copy_config
@@ -86,14 +86,22 @@ class FakeRunner:
             return subprocess.CompletedProcess(args, 1, "", f"error: {step} broke\n")
         if step == self.killed:
             return subprocess.CompletedProcess(args, self.kill_status, "", self.kill_output)
-        output = subprocess.run(["git", "-C", str(rust_release.HANA), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout if step == "revision" else self.diagnostics if step == "clippy" else ""
+        output = subprocess.run(["git", "-C", args[2], "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout if step == "revision" else self.diagnostics if step == "clippy" else ""
         return subprocess.CompletedProcess(args, self.clippy_exit if step == "clippy" else 0, output, "")
+
+
+def release_record(name: str) -> staff.StaffSnapshot:
+    """Give a staff record whose one showrunner holds rust-release-alerts."""
+    identity = staff.StaffId("00000000-0000-4000-8000-000000000001")
+    return staff.StaffSnapshot((staff.StaffRow(identity, "showrunner", name, staff.StaffRoot(), current_session=identity,
+                                               duties=(staff.Duty.RUST_RELEASE_ALERTS,)),))
 
 
 class RustReleaseTests(unittest.TestCase):
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     scratch: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     config: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    source: Path  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @override
     def setUp(self) -> None:
@@ -119,7 +127,8 @@ class RustReleaseTests(unittest.TestCase):
         _ = (source / "Cargo.toml").write_text("[workspace]\n")
         _ = subprocess.run(["git", "-C", str(source), "add", "."], check=True, capture_output=True)
         _ = subprocess.run(["git", "-C", str(source), "commit", "-qm", "trial source"], check=True, capture_output=True)
-        _ = self.enterContext(mock.patch.object(rust_release, "HANA", source))
+        self.source = source
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=release_record("hana")))
         document = source / "hana-production.md"
         _ = document.write_text("# Production\n")
         _ = self.enterContext(mock.patch.object(session_staff, "local_showrunner_document",
@@ -148,7 +157,8 @@ class RustReleaseTests(unittest.TestCase):
             probes.append(path)
             return os.statvfs_result((1, 1, 0, 0, 30 * rust_release.GIB if path == external else 90 * rust_release.GIB,
                                      0, 0, 0, 0, 0))
-        with (mock.patch.object(rust_release, "HANA", checkout),
+        with (mock.patch.object(rust_release, "release_checkout",
+                                return_value=session_staff.CheckoutGit(checkout, checkout, "main")),
               mock.patch.object(Path, "home", return_value=self.scratch),
               mock.patch.object(Path, "stat", device_stat),
               mock.patch.object(os, "statvfs", side_effect=space),
@@ -234,12 +244,12 @@ class RustReleaseTests(unittest.TestCase):
         trial: rust_release.TrialFinished = {"status": "finished", "version": "1.100.0", "warnings": 0,
             "warning_crates": 1, "errors": 0, "error_crates": 0, "mend_builds": True,
             "target_gib": 1, "mend_target_gib": 1}
-        self.assertEqual(rust_release.release_push("1.100.0", "1.99.0", trial).id, "rust.passed")
+        self.assertEqual(rust_release.release_push("1.100.0", "1.99.0", trial, "hana").id, "rust.passed")
         trial["errors"] = 1
-        self.assertEqual(rust_release.release_push("1.100.0", "1.99.0", trial).id, "rust.errors")
+        self.assertEqual(rust_release.release_push("1.100.0", "1.99.0", trial, "hana").id, "rust.errors")
         trial["errors"] = 0
         trial["mend_builds"] = False
-        self.assertEqual(rust_release.release_push("1.100.0", "1.99.0", trial).id, "rust.repair_failed")
+        self.assertEqual(rust_release.release_push("1.100.0", "1.99.0", trial, "hana").id, "rust.repair_failed")
 
     def test_release_text_uses_user_send_and_only_success_returns_true(self) -> None:
         sender = self.scratch / "scripts/message/send.py"
@@ -248,7 +258,7 @@ class RustReleaseTests(unittest.TestCase):
             "import os\nraise SystemExit(int(os.environ['RELEASE_SEND_EXIT']))\n",
             encoding="utf-8",
         )
-        push = render("rust.passed", version="1.100.0", pin="1.99.0")
+        push = render("rust.passed", version="1.100.0", pin="1.99.0", session="hana")
         command = user_send_argv(push)
         command[1] = str(sender)
         real_run = subprocess.run
@@ -256,13 +266,13 @@ class RustReleaseTests(unittest.TestCase):
               mock.patch.object(review, "user_send_seconds", return_value=85),
               mock.patch.object(subprocess, "run", wraps=real_run) as run,
               mock.patch.dict(os.environ, {"RELEASE_SEND_EXIT": "0"})):
-            self.assertTrue(rust_release.send_release_text(render("rust.passed", version="1.100.0", pin="1.99.0")))
+            self.assertTrue(rust_release.send_release_text(render("rust.passed", version="1.100.0", pin="1.99.0", session="hana")))
             self.assertEqual(run.call_args.args[0], command)
             self.assertEqual(run.call_args.kwargs["timeout"], send_budget.user_seconds(review.user_send_seconds()))
         with (mock.patch.object(session_send, "SEND_SCRIPT", sender),
               mock.patch.object(review, "user_send_seconds", return_value=85),
               mock.patch.dict(os.environ, {"RELEASE_SEND_EXIT": "3"})):
-            self.assertFalse(rust_release.send_release_text(render("rust.passed", version="1.100.0", pin="1.99.0")))
+            self.assertFalse(rust_release.send_release_text(render("rust.passed", version="1.100.0", pin="1.99.0", session="hana")))
 
     def test_every_compiler_decision_names_the_claude_session_that_takes_the_reply(self) -> None:
         wait = "In the hana session, reply wait (recommended) or upgrade."
@@ -281,16 +291,29 @@ class RustReleaseTests(unittest.TestCase):
                 "warning_crates": 1, "errors": errors, "error_crates": 1, "mend_builds": mend_builds,
                 "target_gib": 1, "mend_target_gib": 1}
             with self.subTest(version=version, errors=errors, warnings=warnings, mend_builds=mend_builds):
-                push = rust_release.release_push(version, "1.99.0", trial)
+                push = rust_release.release_push(version, "1.99.0", trial, "hana")
                 self.assertEqual(push.action, ActionRequired(action))
                 self.assertEqual(push.title, title)
                 self.assertEqual(push.body, "")
+
+    def test_a_new_duty_holder_changes_the_session_in_the_text(self) -> None:
+        trial: rust_release.TrialFinished = {"status": "finished", "version": "1.100.0", "warnings": 0,
+            "warning_crates": 0, "errors": 0, "error_crates": 0, "mend_builds": True,
+            "target_gib": 1, "mend_target_gib": 1}
+        texts: list[tuple[str, str]] = []
+        for name in ("kestrel", "osprey"):
+            rust_release.write_state({"check_day": "2026-11-12", "stable_version": "1.100.0", "release_date": "2026-11-10",
+                                      "pin": "1.99.0", "trial": trial, "text_sent": False})
+            with mock.patch.object(staff, "local_snapshot", return_value=release_record(name)):
+                self.assertEqual(0, self.invoke(texts=texts))
+        self.assertEqual([message for _, message in texts],
+                         [f"Action: In the {name} session, reply upgrade (recommended) or wait." for name in ("kestrel", "osprey")])
 
     def test_release_send_wait_includes_the_configured_review_limit(self) -> None:
         _ = write_config_fixture(self.config.with_name("notify.conf"), "review_timeout_seconds=90\n")
         done = subprocess.CompletedProcess(["send.py"], 0, "SENT: to the user", "")
         with mock.patch.object(subprocess, "run", return_value=done) as run:
-            self.assertTrue(rust_release.send_release_text(render("rust.passed", version="1.100.0", pin="1.99.0")))
+            self.assertTrue(rust_release.send_release_text(render("rust.passed", version="1.100.0", pin="1.99.0", session="hana")))
             self.assertEqual(run.call_args.kwargs["timeout"], send_budget.user_seconds(review.user_send_seconds()))
 
     def test_newer_stable_is_fetched_once_per_local_day(self) -> None:
@@ -710,12 +733,12 @@ class RustReleaseTests(unittest.TestCase):
         self.assertIsNone(state["pin"])
         self.assertEqual([], rust_release.report_line())
         result = subprocess.CompletedProcess(["git"], 0, '[toolchain]\nchannel = "nightly-2026-10-01"\n', "")
-        location = session_staff.CheckoutGit(rust_release.HANA, rust_release.HANA, "trial-source")
+        location = session_staff.CheckoutGit(self.source, self.source, "trial-source")
         with (mock.patch.object(session_staff, "showrunner_git", return_value=location),
               mock.patch("scripts.buildlog.rust_release.subprocess.run", return_value=result) as git):
             self.assertIsNone(rust_release.pinned_version())
             git.assert_called_once_with(
-                ["git", "-C", str(rust_release.HANA), "show", "refs/remotes/origin/trial-source:rust-toolchain.toml"],
+                ["git", "-C", str(self.source), "show", "refs/remotes/origin/trial-source:rust-toolchain.toml"],
                 capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
             )
 

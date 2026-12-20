@@ -254,10 +254,11 @@ def rust_result_values(given: dict[str, str], *, hidden: tuple[str, ...], title:
                        short_title: str = "", count_field: str = "") -> TemplateValues:
     """Fit the result in the phone title."""
     values = hide_sender_values(given, hidden=hidden)
-    expected = {"version", count_field} if count_field else {"version"}
+    expected = {"session", "version", count_field} if count_field else {"session", "version"}
     if values.displayed.keys() != expected:
         raise ValueError(f"missing values {sorted(expected - values.displayed.keys())}; "
                          + f"extra values {sorted(values.displayed.keys() - expected)}")
+    session = values.displayed.pop("session")
     if count_field:
         count = values.displayed[count_field]
         word = count_field.removesuffix("s") if count == "1" else count_field
@@ -267,9 +268,9 @@ def rust_result_values(given: dict[str, str], *, hidden: tuple[str, ...], title:
     for form in (title, short_title, versionless_title):
         display_title = form.format_map(values.displayed)
         if len(display_title) <= 44:
-            return TemplateValues({"result": display_title}, values.supplied)
+            return TemplateValues({"result": display_title, "session": session}, values.supplied)
     values.displayed[count_field] = count_field
-    return TemplateValues({"result": versionless_title.format_map(values.displayed)}, values.supplied)
+    return TemplateValues({"result": versionless_title.format_map(values.displayed), "session": session}, values.supplied)
 
 
 def nightly_not_run_values(given: dict[str, str]) -> TemplateValues:
@@ -512,34 +513,34 @@ ENTRIES = (
          PushExample("manual_no_workers", {"account": "codex2", "outcome": "Codex workers are paused."})),
         purpose="Reports a Codex quota refusal and the state of the affected work."),
     PushText("rust.passed", "rust_release", "decision", "{result}",
-        ActionTemplate("In the hana session, reply upgrade (recommended) or wait."),
+        ActionTemplate("In the {session} session, reply upgrade (recommended) or wait."),
         "",
-        (PushExample("typical", {"version": "1.100.0", "pin": "1.99.0"}),
-         PushExample("long_versions", {"version": "100.100.100", "pin": "99.99.99"})),
+        (PushExample("typical", {"session": SAMPLE_AGENT, "version": "1.100.0", "pin": "1.99.0"}),
+         PushExample("long_versions", {"session": SAMPLE_AGENT, "version": "100.100.100", "pin": "99.99.99"})),
         purpose="A new Rust compiler passed its check on Hana. Upgrade or wait.",
         expand_values=partial(rust_result_values, hidden=("pin",),
             title="Hana passes on Rust {version}")),
     PushText("rust.warnings", "rust_release", "decision", "{result}",
-        ActionTemplate("In the hana session, reply wait (recommended) or upgrade."),
+        ActionTemplate("In the {session} session, reply wait (recommended) or upgrade."),
         "",
-        (PushExample("typical", {"version": "1.100.0", "pin": "1.99.0", "warnings": "2"}),
-         PushExample("many_warnings", {"version": "1.100.0", "pin": "1.99.0", "warnings": "14"})),
+        (PushExample("typical", {"session": SAMPLE_AGENT, "version": "1.100.0", "pin": "1.99.0", "warnings": "2"}),
+         PushExample("many_warnings", {"session": SAMPLE_AGENT, "version": "1.100.0", "pin": "1.99.0", "warnings": "14"})),
         purpose="A new Rust compiler adds warnings to Hana. Upgrade or wait.",
         expand_values=partial(rust_result_values, hidden=("pin",), count_field="warnings",
             title="Rust {version} adds {warnings} to Hana")),
     PushText("rust.errors", "rust_release", "decision", "{result}",
-        ActionTemplate("In the hana session, reply wait (recommended) or upgrade."),
+        ActionTemplate("In the {session} session, reply wait (recommended) or upgrade."),
         "",
-        (PushExample("typical", {"version": "1.100.0", "pin": "1.99.0", "errors": "1", "warnings": "2"}),
-         PushExample("many_errors", {"version": "1.100.0", "pin": "1.99.0", "errors": "14", "warnings": "14"})),
+        (PushExample("typical", {"session": SAMPLE_AGENT, "version": "1.100.0", "pin": "1.99.0", "errors": "1", "warnings": "2"}),
+         PushExample("many_errors", {"session": SAMPLE_AGENT, "version": "1.100.0", "pin": "1.99.0", "errors": "14", "warnings": "14"})),
         purpose="A new Rust compiler failed its check on Hana. Upgrade or wait.",
         expand_values=partial(rust_result_values, hidden=("pin", "warnings"), count_field="errors",
             title="Rust {version} fails Hana's check: {errors}", short_title="Rust {version}: {errors} in Hana")),
     PushText("rust.repair_failed", "rust_release", "decision", "{result}",
-        ActionTemplate("In the hana session, reply wait (recommended) or upgrade."),
+        ActionTemplate("In the {session} session, reply wait (recommended) or upgrade."),
         "",
-        (PushExample("typical", {"version": "1.100.0", "pin": "1.99.0"}),
-         PushExample("long_versions", {"version": "100.100.100", "pin": "99.99.99"})),
+        (PushExample("typical", {"session": SAMPLE_AGENT, "version": "1.100.0", "pin": "1.99.0"}),
+         PushExample("long_versions", {"session": SAMPLE_AGENT, "version": "100.100.100", "pin": "99.99.99"})),
         purpose="A new Rust compiler breaks the build repair tool. Upgrade or wait.",
         expand_values=partial(rust_result_values, hidden=("pin",),
             title="Rust {version} breaks the build repair tool", short_title="Rust {version} breaks build repair")),
