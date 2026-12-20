@@ -41,6 +41,8 @@ REPLY_WAIT_KEY = "codex.reply_wait_ms"
 FIRST_WAIT_KEY = "codex.first_wait_ms"
 RETRY_DELAY_KEY = "codex.retry_delay"
 UNAVAILABLE: dict[str, object] = {"type": "text", "children": ["Status line unavailable"]}
+# L5670: a footer older than its minute ends its first row with a gray age, such as "| 3 min old".
+AGE_COLOR = "#808080"
 # The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
 SAVED_KEYS: dict[tuple[str, str], str] = {}
 # The last footer of each session and folder, with the inputs that made it. A read with the same inputs reuses it.
@@ -293,6 +295,25 @@ def render(state: dict[str, object]) -> dict[str, object]:
     return tree
 
 
+def age_text(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    return f"{minutes} min old" if minutes < 60 else f"{minutes // 60} h old"
+
+
+def aged(tree: dict[str, object], seconds: float) -> dict[str, object]:
+    """Add the gray age to the end of the first row when the footer is older than its minute (L5670)."""
+    rows = tree.get("children")
+    if seconds < FOOTER_SECONDS or tree.get("type") != "col" or not isinstance(rows, list) or not rows:
+        return tree
+    rows = cast(list[object], rows)
+    first = fields(rows[0])
+    spans = first.get("children")
+    if not isinstance(spans, list):
+        return tree
+    mark: dict[str, object] = {"type": "text", "props": {"color": AGE_COLOR}, "children": [f" | {age_text(seconds)}"]}
+    return {**tree, "children": [{**first, "children": [*cast(list[object], spans), mark]}, *rows[1:]]}
+
+
 class FooterRefresh:
     """Render footers in one background thread, so that a read never waits longer than its reply wait.
 
@@ -305,12 +326,15 @@ class FooterRefresh:
         self.pending: tuple[int, dict[str, object], Waits] | None = None
         self.asked: int = 0
         self.finished: int = 0
-        self.good: tuple[tuple[str, str], dict[str, object]] | None = None
+        # The reader, its newest good footer, and the monotonic time of that footer's render.
+        self.good: tuple[tuple[str, str], dict[str, object], float] | None = None
         self.retry_at: float = 0.0
         self.worker: threading.Thread | None = None
 
     def footer(self, reader: tuple[str, str]) -> dict[str, object] | None:
-        return self.good[1] if self.good is not None and self.good[0] == reader else None
+        if self.good is None or self.good[0] != reader:
+            return None
+        return aged(self.good[1], time.monotonic() - self.good[2])
 
     def read(self, state: dict[str, object]) -> dict[str, object]:
         waits = reply_waits()
@@ -351,7 +375,7 @@ class FooterRefresh:
                 if tree is None:
                     self.retry_at = time.monotonic() + waits.retry
                 else:
-                    self.good = (footer_reader(footer_payload(state)), tree)
+                    self.good = (footer_reader(footer_payload(state)), tree, time.monotonic())
                     self.retry_at = 0.0
                 self.finished = ticket
                 self.changed.notify_all()

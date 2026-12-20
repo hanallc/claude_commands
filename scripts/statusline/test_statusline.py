@@ -1905,6 +1905,21 @@ class FooterRefreshTests(unittest.TestCase):
         self.assertEqual(self.timed_read(self.state("one", 2))[0], "one 1")
         self.eventually(self.state("one", 2), "one 2")
 
+    def test_a_footer_older_than_its_minute_ends_its_first_row_with_a_gray_age(self) -> None:
+        row: dict[str, object] = {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on"]}
+        tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [row, "second row"]}
+        self.assertIs(codex_footer.aged(tree, 59), tree)
+        mark = {"type": "text", "props": {"color": codex_footer.AGE_COLOR}, "children": [" | 3 min old"]}
+        self.assertEqual(codex_footer.aged(tree, 200), {"type": "col", "props": {"gap": 0}, "children": [
+            {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on", mark]}, "second row"]})
+        self.assertEqual(row["children"], ["code-on"])
+        self.assertEqual(codex_footer.age_text(2 * 3600 + 5), "2 h old")
+        # A stalled render gives the old footer with its age.
+        reader = codex_footer.footer_reader(codex_footer.footer_payload(self.state("one", 1)))
+        self.footers.good = (reader, tree, time.monotonic() - 200)
+        self.footers.retry_at = time.monotonic() + 10
+        self.assertEqual(self.footers.read(self.state("one", 2, stall=True)), codex_footer.aged(tree, 200))
+
     def test_a_new_thread_never_shows_the_footer_of_the_previous_thread(self) -> None:
         self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
         shown, _ = self.timed_read(self.state("two", 1, stall=True))
