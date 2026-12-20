@@ -112,7 +112,53 @@ PARAMETER_CHANGES = (
      "fn label(checkout_info: usize) {\n    map(|g| g + 1)\n}\n", True),
 )
 
+LINT_RUN = """fn run(status: LintRunStatus) -> LintRun {
+    LintRun {
+        run_id: 1,
+        status,
+        commands: Vec::new(),
+        archive_bytes: 0,
+    }
+}
+"""
+RENAMED_LINT_RUN = """fn run(lint_run_status: LintRunStatus) -> LintRun {
+    LintRun {
+        run_id:        1,
+        status:        lint_run_status,
+        commands:      Vec::new(),
+        archive_bytes: 0,
+    }
+}
+"""
+
+
 class AppliedCheckTests(unittest.TestCase):
+    def test_lint_run_shorthand_with_companion(self) -> None:
+        companion = "fn test_run() { let completed = run(done); consume(completed); }\n"
+        source = LINT_RUN + companion
+        edited = RENAMED_LINT_RUN + companion.replace("completed", "completed_lint_run")
+        pairs = (BindingRename(1, source.splitlines()[0], "status", "lint_run_status"),
+                 BindingRename(9, companion.strip(), "completed", "completed_lint_run"))
+        proof = binding_rename_check("usage.rs", source, edited, pairs)
+        self.assertTrue(proof.explained)
+        self.assertEqual(proof.checks, {pair: AppliedInCode() for pair in pairs})
+        self.assertEqual(approved_renames.binding_admission_check(source, pairs, proof, current=edited), proof)
+
+    def test_shorthand_pattern_maps_to_the_binding(self) -> None:
+        source = "fn f() {\n    let Foo { old } = input;\n    consume(old);\n}\n"
+        edited = source.replace("{ old }", "{ old: fresh }").replace("consume(old)", "consume(fresh)")
+        pair = BindingRename(2, source.splitlines()[1], "old", "fresh")
+        anchor = approved_renames.AnchoredRenameSource("base", "lib.rs", 2, source)
+        result = approved_renames.admit_anchored_rename(anchor, "row", pair, "lib.rs", edited)
+        self.assertIsInstance(result, approved_renames.AdmittedLocalRename)
+        assert isinstance(result, approved_renames.AdmittedLocalRename)
+        self.assertIn((source.index("old"), edited.index("fresh")), result.edit_mapping)
+        pending = approved_renames.admit_anchored_rename(
+            anchor, "row", pair, "lib.rs", edited, purpose=approved_renames.RenameAdmissionPurpose.EXECUTE_PENDING_EDIT)
+        self.assertIsInstance(pending, approved_renames.OuterBindingUnproved)
+        assert isinstance(pending, approved_renames.OuterBindingUnproved)
+        self.assertEqual(pending.reason, "recorded declaration no longer has the old name")
+
     def test_only_current_parameters_can_block_an_anchored_local_rename(self) -> None:
         for label, source, current, blocked in PARAMETER_CHANGES:
             for applied in (False, True):

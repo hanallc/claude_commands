@@ -619,7 +619,13 @@ def _map_current_rename(source: str, rename: BindingRename, original: str, *,
     if not aligned:
         reason = admission.reason if isinstance(admission, OuterBindingUnproved) else "current rename's own edits cannot be identified exactly"
         return OuterBindingUnproved(reason, rename.line, rename.text)
-    mapped = locations.get(old_scope.declaration - old_start, -1)
+    # Alignment tracks the field. Admission tracks the binding in an expanded field.
+    expansions = {edit.before: edit.after for edit in edits
+                  if edit.form == "shorthand" and edit.after == locations[edit.before] + 2}
+    declaration_index = old_scope.declaration - old_start
+    restored_position = locations.get(declaration_index, -1)
+    locations.update(expansions)
+    mapped = locations.get(declaration_index, -1)
     scope = scan.scope_at(start + mapped) if mapped >= 0 else NoBindingScope("declaration has no current token")
     if isinstance(scope, NoBindingScope) or scope.kind != old_scope.kind:
         return OuterBindingUnproved("recorded declaration position is not proved", rename.line, rename.text)
@@ -645,6 +651,12 @@ def _map_current_rename(source: str, rename: BindingRename, original: str, *,
                 if span.token.value[begin:finish] == edit.new:
                     replacements.append((span.start + begin, span.start + finish, edit.old))
             continue
+        if (edit.before in expansions and previous.shorthand(before)
+                and _contains(scope.ranges, after) and scan.name_word(after)):
+            # Keep the field and any comments. Remove only the colon and the value.
+            for token in scan.spans[after - 1:after + 1]:
+                replacements.append((token.start, token.end, ""))
+            continue
         if (edit.form != "name" or not _contains(scope.ranges, after) or not previous.name_word(before) or not scan.name_word(after)
                 or previous.shorthand(before) or scan.shorthand(after)):
             return OuterBindingUnproved("current rename's own edits cannot be identified exactly", rename.line, rename.text)
@@ -660,10 +672,15 @@ def _map_current_rename(source: str, rename: BindingRename, original: str, *,
     if not any(start == declaration.offset for start, _, _ in replacements):
         return OuterBindingUnproved("current rename's declaration edit is not proved", rename.line, rename.text)
     restored = source
-    for start, finish, replacement in sorted(set(replacements), reverse=True):
-        restored = restored[:start] + replacement + restored[finish:]
+    for begin, finish, replacement in sorted(set(replacements), reverse=True):
+        restored = restored[:begin] + replacement + restored[finish:]
     restored_scan = _BindingScan(restored)
-    disposition = restored_scan.outer_binding(scope, rename.new)
+    restored_scope = scope
+    if declaration_index in expansions:
+        restored_scope = restored_scan.scope_at(start + restored_position)
+        if isinstance(restored_scope, NoBindingScope) or restored_scope.kind != old_scope.kind:
+            return OuterBindingUnproved("recorded declaration position is not proved", rename.line, rename.text)
+    disposition = restored_scan.outer_binding(restored_scope, rename.new)
     if isinstance(disposition, OuterBindingBlocked | OuterBindingUnproved):
         return disposition
     if not (0 < rename.line <= len(original.splitlines()) and original.splitlines()[rename.line - 1].strip() == rename.text.strip()):
