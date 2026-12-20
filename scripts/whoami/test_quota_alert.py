@@ -238,43 +238,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         capacity.assert_called_once()
         self.assertEqual(signals, [7, 8])
 
-    def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
+    def test_a_failed_stop_with_a_stale_reading_is_tried_again(self) -> None:
         _ = self.note(1, "off")
-        requests: list[codex_hard_stop.MacCodexStopRequest] = []
-
-        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
-            self.assertEqual(machine, "mac")
-            self.assertGreater(lease.seconds, 0)
-            action, payload = arguments
-            self.assertEqual(action, "codex-stop-local")
-            requests.append(codex_hard_stop.MacCodexStopRequest.decode(payload))
-            return '{"killed":[41],"failures":[],"awaiting_exit":[],"unverified":[]}'
-
-        output = StringIO()
-        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
-              mock.patch.object(accounts, "is_mac_stop_authority", return_value=True),
-              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
-              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())),
-              redirect_stdout(output)):
-            _ = self.alert()
-        login = agent_accounts.codex_email_on_disk(self.root / ".codex1")
-        self.assertEqual([(request.weekly_zero.tool, request.weekly_zero.login) for request in requests],
-                         [("Codex", login)])
-        self.assertIn("codex1 on mac", output.getvalue())
-
-    def test_a_failed_mac_stop_with_a_stale_reading_is_tried_again(self) -> None:
-        _ = self.note(1, "off")
-        replies: list[str | None] = [None, '{"killed":[41],"failures":[],"awaiting_exit":[],"unverified":[]}']
-        calls: list[str] = []
         stored_reading = refusals.stored_reading
-
-        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
-            del arguments, machine, lease
-            reply = replies.pop(0)
-            calls.append("mac")
-            if reply is None:
-                raise role_map.RemoteCommandRefused("fixture: Mac refused")
-            return reply
 
         def stale(tool: Literal["claude", "codex"], login: str, now: datetime) -> refusals.StaleReading | refusals.NoReading:
             reading = stored_reading(tool, login, now)
@@ -287,17 +253,16 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 return list(state.get("weekly_zero_stop_accounts", {}))
 
         with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
-              mock.patch.object(accounts, "is_mac_stop_authority", return_value=True),
-              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
-              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())),
+              mock.patch.object(codex_hard_stop, "stop_live", side_effect=[
+                  OSError("fixture"), codex_hard_stop.HardStopReport((), ())]) as stop,
               redirect_stdout(StringIO())):
             _ = self.alert()
-            self.assertEqual((calls, tracked()), (["mac"], [str(self.root / ".codex1")]))
+            self.assertEqual((stop.call_count, tracked()), (1, [str(self.root / ".codex1")]))
             with mock.patch.object(refusals, "stored_reading", side_effect=stale):
                 _ = self.alert()
-                self.assertEqual((calls, tracked()), (["mac", "mac"], []))
+                self.assertEqual((stop.call_count, tracked()), (2, []))
                 _ = self.alert()
-        self.assertEqual(calls, ["mac", "mac"])
+        self.assertEqual(stop.call_count, 2)
 
     def test_weekly_zero_stop_rechecks_time_and_usage_after_the_state_lock(self) -> None:
         _ = self.note(1, "off")

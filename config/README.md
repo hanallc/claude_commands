@@ -263,12 +263,10 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` enables the gate's nightly pushes.
-The gate sends `nightly.unassigned` if a daily type check failure on `main` stays unassigned through the assignment window.
-The push title is `Nightly check failed: no fix assigned`.
-The check must run in `claude-nightly.service` with `--nightly-report`.
-The gate sends `nightly.not_run` if a nightly run on `main` ends without a result.
-The gate reads the setting before it sends either push. Use `off` to disable both.
+`nightly_result_push=on` enables `nightly.not_run` when a nightly run on `main` ends without a result.
+The gate assigns failed scheduled checks to a unit.
+It sends `nightly.unassigned` only if it cannot assign a unit within `nightly_assign_minutes`.
+Use `off` to disable both pushes.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends the module, peak, limit, gate, and next action to the `gate-alerts` duty holder.
@@ -444,6 +442,15 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `suffix_length` | Number of random characters in a scratch folder name. |
 | `repo_skip` | Folder names excluded from repository scans and folder audit scans. |
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
+
+
+## work_folder.conf
+
+`scripts/lint/ended_work.py` reads this setting through `scripts/lib/conf.py` for each cleanup list.
+
+| Key | Meaning |
+| --- | --- |
+| `keep_days` | Days that the cleanup keeps a work folder after its work ended. |
 
 
 ## hana_shot.conf

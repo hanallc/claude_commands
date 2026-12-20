@@ -103,6 +103,13 @@ class CheckpointGateTests(unittest.TestCase):
         self.assertEqual(checkpoint_gate.red_names(command, output), names)
         self.assertEqual(checkpoint_gate.only_tests(command, names), [*command, "--module", "lib/test_gate.py"])
 
+    def test_fail_fast_marks_only_a_gate_command_in_a_fail_fast_run(self) -> None:
+        other = ["./verify.sh", "test", "demo"]
+        self.assertEqual(checkpoint_gate.fail_fast_command(list(GATE)), list(GATE))
+        with checkpoint_gate.fail_fast_run():
+            self.assertEqual(checkpoint_gate.fail_fast_command(list(GATE)), [*GATE, "--fail-fast"])
+            self.assertEqual(checkpoint_gate.fail_fast_command(other), other)
+
     def test_batch_probe_keeps_the_outside_daily_limit_words(self) -> None:
         words = "nate: linus merge runs may break the cap"
         gate = ["env", "HERDR_BIN=/nonexistent/herdr", *GATE[:2], "--checkout", ".", "--tests-only"]
@@ -285,6 +292,33 @@ class CheckpointGateTests(unittest.TestCase):
                   return_value=subprocess.CompletedProcess(GATE, 0, "", "")) as run):
             _ = checkpoint_gate.run_test_command(list(GATE), folder)
         run.assert_called_once_with(list(GATE), cwd=folder, capture_output=True, text=True, check=False, pass_fds=())
+
+    def test_a_held_first_step_goes_to_the_first_verify_command_only(self) -> None:
+        folder = Path("/fixture")
+        command = ["verify.sh", "test", "hana"]
+        events: list[str] = []
+
+        class Holder:
+            def adopted(self) -> None:
+                events.append("adopted")
+
+            def returned(self) -> None:
+                events.append("returned")
+
+        holder = Holder()
+        handoff = checkpoint_gate.FirstStepHandoff({"BUILDLOG_FIRST_STEP_ASSIGNMENT": "/fixture/assignment.json"},
+                                                   holder)
+        completed = subprocess.CompletedProcess(command, 0, "", "")
+        with (mock.patch.dict(os.environ, {}, clear=True), checkpoint_gate.first_step_handoff(handoff),
+              mock.patch.object(subprocess, "run", return_value=completed) as run):
+            _ = checkpoint_gate.run_test_command(command, folder)
+            _ = checkpoint_gate.run_test_command(command, folder)
+        self.assertIs(handoff.state, checkpoint_gate.HandoffState.TAKEN)
+        self.assertEqual(events, ["adopted", "returned"])
+        first, second = (cast(dict[str, str], call.kwargs["env"]) if "env" in call.kwargs else {}
+                         for call in run.call_args_list)
+        self.assertEqual(first, {"BUILDLOG_FIRST_STEP_ASSIGNMENT": "/fixture/assignment.json"})
+        self.assertNotIn("BUILDLOG_FIRST_STEP_ASSIGNMENT", second)
 
     def test_gate_step_arguments_do_not_select_a_supervisor(self) -> None:
         folder = Path("/fixture")

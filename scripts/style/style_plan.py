@@ -3355,7 +3355,8 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
         commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-run",
                          "--session-dir", str(run), "--working-dir", str(worktree)])
     commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-phase",
-                     "--session-dir", str(run), "--phase-id", phase_id, "--phase-title", ticket_id])
+                     "--session-dir", str(run), "--phase-id", phase_id, "--phase-title", ticket_id,
+                     "--kind", "style"])
     if passed.get("status") not in ("active", "completed"):
         if quota_state.no_worker_mode():
             print(f"{slot}: {quota_state.NO_WORKER_START}")

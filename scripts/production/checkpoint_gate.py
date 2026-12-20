@@ -11,15 +11,17 @@ import signal
 import subprocess
 import sys
 import tomllib
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
+from typing import Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.build_queue import placement
@@ -29,7 +31,7 @@ from scripts.direct.verify_metadata import CargoMetadata
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
-    VerifyCommand, command_program, parse_command_program, verify_command,
+    command_program, parse_command_program, verify_command,
 )
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
 from scripts.lib.process_failure import failure_detail
@@ -50,6 +52,24 @@ def merge_test_run() -> Generator[None]:
         yield
     finally:
         _TEST_RUN_KIND.reset(token)
+
+
+_FAIL_FAST = ContextVar[bool]("checkpoint_fail_fast", default=False)
+
+
+@contextmanager
+def fail_fast_run() -> Generator[None]:
+    """End each gate step at its first module that fails again alone (List 2714)."""
+    token = _FAIL_FAST.set(True)
+    try:
+        yield
+    finally:
+        _FAIL_FAST.reset(token)
+
+
+def fail_fast_command(command: list[str]) -> list[str]:
+    """Add --fail-fast to a gate command in a fail fast run. The step keeps its own command and failure names."""
+    return [*command, "--fail-fast"] if _FAIL_FAST.get() and runs_gate(command) else command
 
 
 class Stop(Exception):
@@ -326,12 +346,64 @@ def merge_test_options(command: Sequence[str]) -> tuple[str, ...]:
     return ()
 
 
-def merge_test_environment(command: Sequence[str]) -> dict[str, str]:
-    """Mark a verify command that runs tests in a merge checkpoint (List 1670)."""
-    if (isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun)
-            and isinstance(verify_command(gate_command_words(command)), VerifyCommand)):
+def merge_test_environment() -> dict[str, str]:
+    """Mark every queued step of a command that runs in a merge test (List 1670, List 2714).
+
+    A verify command, a cargo command and a gate with no gate route all get the mark. Each step that they queue
+    is a merge test step, so every step of a merge search run is first in the queue.
+    """
+    if isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun):
         return {placement.MERGE_TEST_RUN_ENV: "1"}
     return {}
+
+
+class HandoffState(Enum):
+    """OPEN: no command took the environment yet. TAKEN: one verify command took it."""
+
+    OPEN = "open"
+    TAKEN = "taken"
+
+
+class FirstStepHolder(Protocol):
+    """The holder of a first-step grant; it alone records what happened to its grant."""
+
+    def adopted(self) -> None: ...
+
+    def returned(self) -> None: ...
+
+
+@dataclass
+class FirstStepHandoff:
+    """The environment that lets the first verify command of a run adopt a grant that its caller holds (List 2714)."""
+
+    environment: Mapping[str, str]
+    holder: FirstStepHolder
+    state: HandoffState = HandoffState.OPEN
+
+    def run(self, launch: Callable[[Mapping[str, str]], subprocess.CompletedProcess[str]]
+            ) -> subprocess.CompletedProcess[str] | None:
+        """Launch the first caller with the environment and tell the holder when it returned; later callers get None."""
+        if self.state is HandoffState.TAKEN:
+            return None
+        self.state = HandoffState.TAKEN
+        self.holder.adopted()
+        try:
+            return launch(self.environment)
+        finally:
+            self.holder.returned()
+
+
+_FIRST_STEP_HANDOFF = ContextVar[FirstStepHandoff | None]("checkpoint_first_step_handoff", default=None)
+
+
+@contextmanager
+def first_step_handoff(handoff: FirstStepHandoff) -> Generator[None]:
+    """Give handoff to the first verify command that this context runs."""
+    token = _FIRST_STEP_HANDOFF.set(handoff)
+    try:
+        yield
+    finally:
+        _FIRST_STEP_HANDOFF.reset(token)
 
 
 class GateStepLaunch(NamedTuple):
@@ -428,6 +500,7 @@ def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ..
 
 def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+    command = fail_fast_command(command)
     locks = copies.COMMAND_LOCKS.get()
     submitted = command
     scripts = Path(__file__).resolve().parents[1]
@@ -441,10 +514,17 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         if not use_copy and is_gate_command(command) and checkpoint_gate_targets(command, folder):
             submitted = gate_step_command(command, folder, locks)
             return run_gate_step_command(submitted, folder, locks)
-        merge_test = merge_test_environment(command)
+        # A copy run with --merge-test marks its own steps.
+        merge_test = {} if use_copy and merge_test_options(command) else merge_test_environment()
         if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
                                   env={**supervisor_environment(os.environ), **merge_test})
+        handoff = _FIRST_STEP_HANDOFF.get()
+        if (handoff is not None and not use_copy and not isinstance(verify_command(command), OtherCommand)
+                and (completed := handoff.run(lambda adopted: subprocess.run(
+                    submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                    env={**os.environ, **merge_test, **adopted}))) is not None):
+            return completed
         if os.environ.get("BUILDLOG_FIRST_STEP_ASSIGNMENT") and not isinstance(verify_command(command), OtherCommand):
             # Give the prepared assignment to one Verify process. Later commands request their own placement.
             environment = {**os.environ, **merge_test}
@@ -492,6 +572,7 @@ def verify_retry_names(output: str) -> frozenset[str]:
 
 # The gate starts its headings at column 0 and indents module output.
 GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(?P<status>-?\d+) ---$", re.MULTILINE)
+GATE_RED_ALONE = re.compile(r"^--- (\S+) rerun alone exit=(?P<status>-?\d+) ---$", re.MULTILINE)
 GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=-?\d+ ---$", re.MULTILINE)
 
 
@@ -762,6 +843,8 @@ class CommandRun(NamedTuple):
     step: CheckpointTestStep
     result: merge_bisect.CommandResult
     retried: frozenset[str] = frozenset()
+    # The red modules that failed again alone in the same run (way B, List 2714).
+    confirmed: frozenset[str] = frozenset()
 
 
 RUST_BUILD_ERROR = re.compile(
@@ -913,7 +996,10 @@ def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkou
         # Each red module passed when it ran again alone. The group merges whole and files each module at once.
         return CommandRun(step, merge_bisect.PASSED, retried)
     if gate:
-        return CommandRun(step, _gate_failure(step, result, checkout, merge_head, retried), retried)
+        failure = _gate_failure(step, result, checkout, merge_head, retried)
+        alone = frozenset(match[1] for match in GATE_RED_ALONE.finditer(output) if match["status"] != "0")
+        names = failure.names if isinstance(failure, merge_bisect.Failed) else frozenset[str]()
+        return CommandRun(step, failure, retried, names & alone)
     names = _nextest_failures(output) - retried
     if names:
         return CommandRun(step, merge_bisect.Failed(names), retried)

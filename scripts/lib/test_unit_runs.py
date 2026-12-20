@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import override
 from unittest.mock import patch
 
-from scripts.lib import session_folder, unit_runs  # noqa: E402
+from scripts.lib import build_folders, session_folder, unit_runs  # noqa: E402
 from scripts.lib.session_folder import Member
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.unit_runs_test_support import bind_private_run_roots, start_new_command
@@ -33,11 +33,28 @@ class UnitRunsTest(StaffTestCase):
             row = fixture_member("showrunner", name=f"owner-{session}", runtime_id=session)
         _ = staff.set_run(row.id, staff.OpenRun(path))
 
+    def assert_run_start_refused(self, sessions: Path, director: str) -> None:
+        environment = {session_folder.ROOT_ENV: str(sessions), "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director}
+        with (patch.dict(os.environ, environment), contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = build_folders.main(["stable", "--unit-root", "--name", "run-1"])
+        created = [root / "run-1" for root in (unit_runs.RUN_ROOT, unit_runs.FORMER_RUN_ROOT) if (root / "run-1").exists()]
+        self.assertEqual((status, output.getvalue(), created), (2, "", []))
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertRegex(errors.getvalue(), r"(?i)session (folder|root|id|identity)")
+
+    def test_run_start_refuses_a_missing_session_root(self) -> None:
+        self.assert_run_start_refused(self.root / "missing-sessions", "director")
+
+    def test_run_start_refuses_a_missing_director_identity(self) -> None:
+        sessions = self.root / "session"
+        sessions.mkdir()
+        self.assert_run_start_refused(sessions, "")
+
     def test_a_new_run_goes_in_the_directors_session_folder(self) -> None:
         sessions = self.root / "session"
         environment = {session_folder.ROOT_ENV: str(sessions), "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "director"}
         with patch.dict(os.environ, environment):
-            self.assertEqual(unit_runs.new_run_root(), unit_runs.RUN_ROOT)
             sessions.mkdir()
             self.assertEqual(unit_runs.run_roots(), (unit_runs.RUN_ROOT, unit_runs.FORMER_RUN_ROOT))
             folder = session_folder.launch_folder(Member("m1", "verify"), "director")
@@ -55,8 +72,25 @@ class UnitRunsTest(StaffTestCase):
             for other in (run_root, folder / "tool", folder):
                 with self.subTest(other=other):
                     self.assertFalse(unit_runs.is_unit_run(other))
-            os.environ["CLAUDE_CODE_SESSION_ID"] = ""
-            self.assertEqual(unit_runs.new_run_root(), unit_runs.RUN_ROOT)
+
+    def test_a_unit_folder_is_a_run_folder_beside_old_runs(self) -> None:
+        sessions = self.root / "session"
+        old, unit = sessions / "demo/run/first", sessions / "demo/unit"
+        for run in (old, unit, sessions / "demo/L2899"):
+            run.mkdir(parents=True)
+        self.write_json(unit / unit_runs.STATE_FILE, {"run_id": "second"})
+        _ = (unit / unit_runs.HEARTBEAT).write_text("", encoding="utf-8")
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(sessions)}):
+            for strict in (False, True):
+                with self.subTest(strict=strict):
+                    self.assertEqual(unit_runs.unit_folders(strict=strict), (unit,))
+                    self.assertEqual(unit_runs.run_folders(strict=strict), [old, unit])
+            self.assertEqual(unit_runs.unit_folders(self.root), ())
+            self.assertEqual([run for run in unit_runs.named_runs("second") if run.is_dir()], [unit])
+            self.assertEqual([run for run in unit_runs.named_runs("first") if run.is_dir()], [old])
+            self.assertEqual(unit_runs.live_run_folders((unit / unit_runs.HEARTBEAT).stat().st_mtime), [unit])
+            self.assertTrue(unit_runs.is_unit_run(unit))
+            self.assertFalse(unit_runs.is_unit_run(sessions / "demo/L2899"))
 
     def test_open_run_reads_the_current_session_and_supplied_record(self) -> None:
         owner = fixture_member("showrunner", name="open-owner")

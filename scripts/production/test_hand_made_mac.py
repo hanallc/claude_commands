@@ -138,6 +138,16 @@ class MacAttemptTests(AttemptCase):
         self.assertGreaterEqual(str(row["run_started_at"]), str(row["placed_at"]))
         self.assertEqual((self.root / "place" / "output.log").read_bytes(), b"mac ran\n")
 
+    def test_a_run_that_the_mac_check_refused_never_runs_on_the_mac(self) -> None:
+        # The queue makes the candidates from its own reading, so it can still give the run to the Mac (L5798).
+        status, errors = self.mac_attempt(remote(), argv=(sys.executable, str(self.repo / "check.py")))
+        self.assertEqual(status, hand_made.REFUSED_EXIT, errors)
+        self.assertIn("names the natedev checkout", self.line.requests[0].local_reason)
+        self.assertEqual(self.line.requests[0].machines, ("natedev",))
+        self.assertEqual((self.mac.copies, self.mac.commands), ([], []))
+        self.assertEqual(self.line.closed, [("mac", None, "hand made: mac cannot take the run")])
+        self.assertIn("the queue gave the run to mac, which cannot take it", str(self.only_row()["refusal"]))
+
     def test_the_mac_program_status_is_the_attempt_status(self) -> None:
         self.mac.exit = 3
         status, _ = self.mac_attempt(remote(), machines=("mac",))

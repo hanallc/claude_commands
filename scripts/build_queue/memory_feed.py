@@ -1795,23 +1795,29 @@ def _merge_tests(group: merge_group_record.GroupRecord, members: list[MergeGroup
             current = group.run_count
     active = group.progress.run if current is not None and isinstance(group.progress, merge_group_record.Gating) else None
     tests = _merge_tree(members, results, rows, current, active.purpose if active else None, bases)
-    if active and active.purpose == merge_bisect.Purpose.CONFIRM_MAIN and active.rows:
+    if active and active.rows:
         tests[-1]["description"] += _confirmation_next(plan, active)
     return rounds, tests
 
 
 def _confirmation_next(plan: merge_bisect.Plan | None, run: merge_bisect.Run) -> str:
-    """Ask the immutable planner what a repeat of the recorded failure would do."""
-    if plan is None or plan.action != run:
+    """Ask the immutable planner what a repeat of the recorded failure would do.
+
+    Only a second run of a red run has a recorded failure to repeat. The search runs a red row alone a second
+    time on the same tree (List 2714).
+    """
+    if plan is None or run not in merge_bisect.search_runs(plan):
         return ""
     previous = next((saved.gate for saved in reversed(plan.gates)
                      if saved.run.base_commit == run.base_commit and saved.run.rows == run.rows
                      and saved.scope == plan.scope and saved.gate.complete), None)
-    if previous is None:
-        return " If it fails, the planner tests it again on main."
-    if previous.green:
+    if previous is None or previous.green:
         return ""
-    after = merge_bisect.observe(plan, run, previous)
+    try:
+        after = (merge_bisect.observe_search(plan, run, previous) if merge_bisect.searching(plan)
+                 else merge_bisect.observe(plan, run, previous))
+    except ValueError:
+        return ""
     if any(d.row == run.rows[-1] and d.outcome == merge_bisect.Outcome.SENT_BACK for d in after.decided):
         return " If it fails the same way again, it goes back to its unit."
     if isinstance(after.action, merge_bisect.Run) and after.action.purpose == merge_bisect.Purpose.CONFIRM_TIP:

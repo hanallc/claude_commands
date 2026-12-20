@@ -2,7 +2,7 @@
 
 ## What it is
 
-The usage ledger stores requests from both machines and both model families in one SQLite database on natedev.
+The usage ledger on natedev stores local Claude and Codex requests and retains earlier Mac records.
 Each request records token classes, model, effort, and the role held at that time.
 The same store records runs, phases, reviews, findings, checkpoints, compactions, readings, and account-role changes.
 Named SQL queries compare usage across roles, models, and outcomes.
@@ -79,7 +79,7 @@ It prints unreadable evidence and continues.
 
 ### Collector: `scripts/usage/collect.py`
 
-`scripts/lib/py scripts/usage/collect.py [--db PATH] [--machine NAME] [--claude-root DIR] [--codex-root DIR] [--agents-log FILE] [--no-mac] [--readings FILE] [--baseline-readings FILE] [--account-roles FILE] [--claude-repo DIR] [--production-docs DIR] [--durability full|off]`
+`scripts/lib/py scripts/usage/collect.py [--db PATH] [--machine NAME] [--claude-root DIR] [--codex-root DIR] [--agents-log FILE] [--readings FILE] [--baseline-readings FILE] [--account-roles FILE] [--claude-repo DIR] [--production-docs DIR] [--durability full|off]`
 
 The timer `usage-collect.timer` in `/etc/nixos/modules/linux/usage-collect.nix` still starts the command without arguments each hour.
 The timer stays until the first NixOS rebuild after nate is home. This start does no work. Without arguments, the command prints
@@ -96,7 +96,7 @@ Four reports call `collect_now()` once before they read the default ledger at `~
 
 An explicit `--db` or `--store` path skips collection. A different store under `USAGE_STATE_DIR` also skips collection.
 The report prints `usage: collecting new usage data first` on stderr.
-It waits for the exclusive lock on `<db>.lock`, then runs a pass with the default sources, including the Mac.
+It waits for the exclusive lock on `<db>.lock`, then reads the default local sources.
 The report omits the source lines from stdout.
 If the pass fails, the report prints one error line on stderr and reads the stored data.
 The report determines its exit status independently.
@@ -118,17 +118,13 @@ The default machine is `natedev`. The collector uses these paths by default.
 4. The collector applies `SCHEMA` and calls `migrate_store`.
    Below version 9, the migration renames stored `account_role_changes` rows with role `seats` to `workers`.
    Below version 10, it adds missing `activity` and `wait_action` columns and clears all cursors.
-   This forces a full local read and a full read on the next successful Mac connection.
+   The collector then reads the local files from the start.
    Below version 11, the migration adds missing agents from `turns` to `attribution_inputs` with empty signatures.
    It keeps version 10 cursors and sets `user_version` to 11.
-5. `collect_mac` sends the Mac cursors, contexts and test IDs through SSH before `collect_local` starts.
-   A reader copies Mac output to a temporary file during local collection.
-   With `--no-mac`, the collector skips SSH and marks each Mac source as `skipped`.
-6. The main thread saves local results first.
-   Then `consume_remote` reads the temporary file and the remaining SSH output in order.
-7. `outcomes.collect` reads baseline readings, live readings, account role changes and checkpoints on natedev.
+5. `collect_local` reads Claude transcripts, Codex rollouts, run history and the role log. It then calls `reattribute`.
+6. `outcomes.collect` reads baseline readings, live readings, account role changes and checkpoints on natedev.
 
-**Reading a file.** `read_file(machine, path, family, previous) -> Iterator[Turn | Compaction | Opening | Edit | Folder | FileCursor]` is the one reader, used on natedev and on the Mac. `cursors(machine, path, offset)` holds each file's offset. A file whose size equals its cursor is skipped; a changed file is read from its start and yields only measurements at or past the cursor, then its new cursor; a file smaller than its cursor is read from zero; a line with no trailing newline waits for the next pass. Session files are read before `subagents/` files. Codex rollouts are parsed by `scripts/usage/rollouts.py` (`decode_rollout`, `token_usage`, `is_compaction`, `is_edit`, `KnownThreadOpening`).
+**Reading a file.** `read_file(machine, path, family, previous) -> Iterator[Turn | Compaction | Opening | Edit | Folder | FileCursor]` reads local files. `cursors(machine, path, offset)` holds each file's offset. A file whose size equals its cursor is skipped; a changed file is read from its start and yields only measurements at or past the cursor, then its new cursor; a file smaller than its cursor is read from zero; a line with no trailing newline waits for the next pass. Session files are read before `subagents/` files. Codex rollouts are parsed by `scripts/usage/rollouts.py` (`decode_rollout`, `token_usage`, `is_compaction`, `is_edit`, `KnownThreadOpening`).
 
 **Keys.**
 
@@ -142,12 +138,11 @@ The collector reads agent identities from the primary key index on `attribution_
 `reattribute` selects the family, parent ID, agent ID and role signature for one machine.
 Codex rows identify threads. A nonempty parent ID identifies a Claude subagent. Other Claude rows identify sessions.
 
-**Request activity** (`scripts/usage/activity.py`, standard library only, shipped to the Mac). Each request is `Working() | Waiting(action) | PostingStatus()`, decided from atoms of the request's items: a final answer or any work atom makes it work; else any wait atom makes it wait, named by the first; else any status atom makes it a status post; else work. A Codex request's items are the `response_item` lines before its `token_count` record (`CodexContext.evidence`, also in the replayed prefix); a Claude request's are the lines of one message key, so a multi-line message takes the merged result and the merge `UPDATE` replaces `activity` and `wait_action`. A re-read Codex row that conflicts sets them with an `UPDATE` and does not count as added.
+**Request activity** (`scripts/usage/activity.py`). Each request is `Working() | Waiting(action) | PostingStatus()`, decided from atoms of the request's items: a final answer or any work atom makes it work; else any wait atom makes it wait, named by the first; else any status atom makes it a status post; else work. A Codex request's items are the `response_item` lines before its `token_count` record (`CodexContext.evidence`, also in the replayed prefix); a Claude request's are the lines of one message key, so a multi-line message takes the merged result and the merge `UPDATE` replaces `activity` and `wait_action`. A re-read Codex row that conflicts sets them with an `UPDATE` and does not count as added.
 
 - Shell commands come from Claude `Bash` and Codex `exec_command` `cmd`. The parser removes heredoc bodies and replaces separators in quoted text with `_`. It removes `/dev/null` redirections and file descriptor duplication. It makes one atom per statement, split at `&&`, `||`, `;`, newline, or `&`. A pipe into a command outside the filter list counts as work. The filters are `grep head tail wc awk sed sort uniq cut tr jq rg cat`. A filter with `>` also counts as work. The commands `sleep`, `wait`, `board.sh read`, and `tail` without `>` count as wait. The commands `cat`, `grep`, `rg`, `wc`, `stat`, and `head` count as wait when they read a status file. Status files include `.log .out .output .status .exit .rc .done .pid .code`, `sentinel`, `marker`, and `exit_code`. These status words match only the file name. `/proc/loadavg` matches anywhere in the path. The commands `test`, `[`, `[[`, `ps`, `pgrep`, and `kill -0` also count as wait. Both `board.sh post <dir> <who> status` and `board.sh post <who> status` count as status posts. An explicit `<dir>` starts with `/`; the form without a folder uses `UNIT_RUN_DIR`. The commands `echo`, `cd`, `done`, and the other neutral words add nothing. All other commands count as work.
 - Codex: an `exec` custom tool call with `setTimeout(` waits; one calling any tool but `exec_command`/`write_stdin` works; an empty `chars` (or a `write_stdin` with none) waits as `empty write_stdin`; each `cmd` is classified as shell. `function_call` `sleep` and `wait` wait (`sleep tool`, `wait tool`); every other item type except messages, reasoning and outputs works.
 - Claude: `Read` of a status file waits (`Read *.output`); every other tool use works; a text-only message is work.
-- The Mac wire carries `activity` and `wait_action`; `remote_measurement` decodes them strictly (`decode_activity`) and a missing or invalid pair is a failed read.
 
 **Token classes.** Claude: `input`, `cache_write_5m`, `cache_write_1h` (cache creation beyond the two `ephemeral_*` classes counts as 5-minute), `cache_read`, `output`. Codex: uncached input is `input`, cached input is `cache_read`, cache writes are 0. `before_first_edit` is 1 until the agent's first `Edit`, `Write` or `NotebookEdit` call (Claude) or the first record `is_edit` accepts (Codex), and the message holding that call is 0.
 
@@ -167,12 +162,13 @@ Every stored time is UTC ISO-8601 text ending `+00:00`.
 | `account_readings(machine, account, at, remaining_state, remaining, credits_state, credits)` | (`machine`, `account`, `at`) | Account meter readings, live and baseline. |
 | `account_role_changes(machine, at, role, label)` | all four | Which account held each role, over time. |
 | `cursors(machine, path, offset)` | (`machine`, `path`) | Read offsets. |
-| `turn_sources(machine, family, state, read_at, last_complete_at)` | (`machine`, `family`) | One row per source family per machine, written every pass. `last_complete_at` moves only on `ready`. |
-| `role_log_sources(machine, problems, state, read_at)` | `machine` | The role log's state; `problems` describes the log only when `state` is `ready`. |
+| `turn_sources(machine, family, state, read_at, last_complete_at)` | (`machine`, `family`) | Each pass updates local sources and preserves historical Mac states and times. Only `ready` advances `last_complete_at`. |
+| `role_log_sources(machine, problems, state, read_at)` | `machine` | Each pass updates the local role log state and preserves the historical Mac row. Only `ready` makes `problems` meaningful. |
 
-`SourceState` is `ready`, `missing`, `unreadable`, `partial`, `skipped` or `unreachable`. Source families: `claude`, `codex`, `history` on both machines; `checkpoints`, `readings`, `baseline_readings`, `account_roles` on natedev.
+Local sources use `ready`, `missing`, `unreadable` or `partial`.
+`SourceState` also accepts `skipped` and `unreachable` for earlier reports.
 
-**Run history** (`history_root()/runs/<run id>.jsonl`, both machines, read through `cursors`). Eleven event types are kept; a start event inserts a row, later events update it, and an update with no row is skipped. `HISTORY_FIELDS` is the one field table behind the local decode, the wire encode and the wire decode. A field an event does not carry is NULL in SQL and `EventFieldNotCarried` in Python.
+**Run history** (`history_root()/runs/<run id>.jsonl`, local files with `cursors`). Eleven event types are kept; a start event inserts a row, later events update it, and an update with no row is skipped. `HISTORY_FIELDS` is the one field table behind local event decoding. A field an event does not carry is NULL in SQL and `EventFieldNotCarried` in Python.
 
 - `run_started`, `run_finished` → `runs`, key (`machine`, `run_id`).
 - `phase_started`, `phase_finished` → `phases`, key (`machine`, `phase_instance_id`).
@@ -220,9 +216,8 @@ A match sets `mapping` to `mapped`. Otherwise, the collector stores `unmapped` w
 - A `review` role with no lens is `lens_state = 'unrecorded'`.
 
 The collector saves the first valid director record per agent and run file in `director_starts`.
-It reads complete lines from a separate `director:` cursor on each machine.
+It uses a separate `director:` cursor to read complete lines from each local file.
 It combines the records in sorted file order and removes duplicate assignments.
-The Mac receives its saved records with the request and returns the updated snapshot.
 
 Each turn writer registers new agents and their role signatures in `attribution_inputs`.
 `known_sessions` combines Claude session paths with registered Claude sessions that have no parent.
@@ -290,22 +285,10 @@ The context-economy database remains separate.
 The first event-store read reparses available sources whose checkpoints contain only old aggregates.
 The reader moves event tables from the earlier combined database into the durable database once.
 
-### The Mac half
+### Historical Mac data
 
-SSH uses `BatchMode=yes`. The SSH configuration limits connection setup to 10 seconds.
-After three unanswered checks at 15-second intervals, SSH disconnects after about 45 seconds of silence.
-A responsive connection has no overall time limit.
-
-`collect_mac` runs `python3 -c REMOTE_BOOTSTRAP` through `ssh -o BatchMode=yes natemccoy@mac`.
-The remote shell appends the exit status to the stream.
-`reader_payload` supplies the Python modules, cursors, contexts and test IDs on standard input.
-The bootstrap loads the modules and calls `read_mac(offsets, contexts, test_ids)`.
-The Mac needs Python 3 and no checkout.
-The reader writes no files on the Mac.
-
-`read_mac` prints one JSON record per line: `manifest`; `agents.jsonl` as base64 `chunk` records; one `director` record per run-history director; `attribution_ready`; then per changed file a `file` record, one `measurement` per turn, compaction, opening, edit or folder (`kind` names which), one `outcome` per kept run-history event, and its `cursor`, or `problem` when the file cannot be read. Transcripts and run-history files never cross the link.
-
-On natedev, `consume_remote` decodes each record strictly (`remote_measurement`, `remote_director`, `remote_history_event`, `remote_string`, `remote_integer`) and raises `RemoteReadFailed` on a missing or invalid field. `receive_measurements` commits one file's rows and its cursor in one transaction. The role snapshot and `reattribute` commit together at `attribution_ready`, before any turn file. A stream with no final `rc=0` line is a failed read. A failed read keeps every file it finished: with none kept, the Mac's sources are `unreachable`, otherwise `partial`. The printed reason is ssh's first non-empty stderr line, or the caught error when ssh wrote nothing; the stored state carries no reason.
+The collector starts no SSH process. It leaves saved Mac usage, source states and last complete times unchanged.
+Reports include those rows for the selected period. A new ledger has no Mac source rows.
 
 ### Weights: `scripts/usage/weights.py`
 
@@ -488,7 +471,7 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 
 ### Worker readout: `scripts/whoami/worker_usage.py`
 
-`scripts/lib/py scripts/whoami/worker_usage.py [--db PATH] (--daily [--t-live WHEN] | --before START END --after START END)` compares Codex usage per checkpointed phase before and after long-lived workers went live (`DEFAULT_T_LIVE` 2026-10-10T18:17Z). The comparison reads the ledger after collection. Rows cover `family = 'codex'` threads on both machines (a thread is one `machine, parent_id, agent_id`). Columns: threads opened, weighted usage, before-first-edit share, compactions with compactions per active thread (a thread with any opening, turn, edit or compaction in the piece), checkpointed phases, account switches per week and credits per day.
+`scripts/lib/py scripts/whoami/worker_usage.py [--db PATH] (--daily [--t-live WHEN] | --before START END --after START END)` compares Codex usage per checkpointed phase before and after long-lived workers went live (`DEFAULT_T_LIVE` 2026-10-10T18:17Z). The comparison reads the ledger after collection. Rows cover `family = 'codex'` threads in local and historical Mac records (a thread is one `machine, parent_id, agent_id`). Columns: threads opened, weighted usage, before-first-edit share, compactions with compactions per active thread (a thread with any opening, turn, edit or compaction in the piece), checkpointed phases, account switches per week and credits per day.
 
 - **Window pieces.** Each window is cut at every instant strictly inside it at which a dated weight entry starts for a model with Codex turns there; each piece is its own row, labelled with its UTC start (`After, from 2026-10-10 21:35Z`). Weights apply as grouped SQL: token classes are summed per weight entry and multiplied once. `Weighting:` names each weight version used; `Unweighted:` names each model with no entry and its turn count.
 - **Verdict.** `Weighted usage per checkpointed phase: before …; after …; <change>` compares the whole `Before` window with the last `After` piece, with notes for different weight versions, unweighted turns left out, and the Mac's freshness (`Mac as of <time>` or `Mac never read in full`). It is the last line, after the `Sources` block from `usage_report.sources(db, UTC)`.
@@ -501,9 +484,9 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 | `scripts/usage/agents_log.py` | Role log: writer, `register_default`, reader, `role_at`, backfill, CLI |
 | `scripts/hooks/session-start-agents-log.py` | `SessionStart` / `SubagentStart` hook: `interactive` or `subagent` |
 | `settings.json` | The two hook registrations |
-| `scripts/usage/collect.py` | Collector: schema, `STORE_VERSION`, keys, attribution, cursors, both halves of the Mac read, pass lock |
-| `scripts/usage/rollouts.py` | Codex rollout parser, standard library only, sent to the Mac |
-| `scripts/usage/activity.py` | Request activity classifier, standard library only, sent to the Mac |
+| `scripts/usage/collect.py` | Collector: schema, `STORE_VERSION`, keys, attribution, cursors, pass lock |
+| `scripts/usage/rollouts.py` | Codex rollout parser, standard library only |
+| `scripts/usage/activity.py` | Request activity classifier, standard library only |
 | `scripts/usage/outcomes.py` | Checkpoints and their mapping, readings, baseline readings, account role changes; `default_sources`, `repositories` |
 | `scripts/usage/weights.py` | `MODEL_WEIGHTS`, `weights_at`, `sql_weights`, `register` |
 | `scripts/usage/usage_report.py` | Metric, dimension and outcome registries; `open_read_store`, `check_store_version`, `sources` |
@@ -517,10 +500,9 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 - Store only what a script cannot look up later. The role log holds id, role, lens and time; kind, machine, worktree, unit and production are looked up when read. Turn rows are measurements and are stored in full.
 - A role is recorded by the code that assigns it, when it assigns it, not inferred afterwards. A role change writes a new line; each request takes the role in force at its time.
 - Recording never breaks the work it records: a failed append prints one `agents_log:` stderr line and the caller carries on with exit 0.
-- Tests never touch the real `~/.local/state/usage-model/`: every path comes from `USAGE_STATE_DIR` or an explicit flag. A collector run in a test names every source and passes `--no-mac` or puts the fixture ssh first on `PATH`; a fixture `HOME` alone does not stop it reaching the real Mac.
+- Collector tests use private source paths and a private ledger. An SSH guard detects any attempt to start SSH.
 - The collector is incremental and idempotent: a rerun adds only new requests and never stores one twice. One file's rows and its cursor commit together.
 - `check_store_key_version` stays ahead of every statement in `collect_pass` that writes. A store stamped 1 through 7 is refused, never read again or rewritten in place. Any change to keys or to what a measurement is raises `STORE_VERSION`.
-- `activity.py`, `agents_log.py`, `rollouts.py` and `collect.py` import only the standard library and each other at module level, because they run on the Mac from ssh stdin. Code the Mac runs lives in those four; `outcomes` is imported inside natedev-only functions. Nothing under `scripts/usage/` imports `scripts/whoami/worker_usage.py`.
 - Weights are applied on read, never stored. A model with no entry in force is in no weighted figure, gets no default weight, and is listed as unweighted. A new model needs its own `MODEL_WEIGHTS` entry before it counts.
 - Nothing runs a Python function per request over the full store: per-request work is SQL (`sql_weights`, `day_sql`).
 - After collection, reports read the ledger through a read-only connection.
@@ -535,9 +517,7 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 ## Calibration / gotchas
 
 - **Store size and speed** (natedev, 2026-10-12): a full pass about 214 s, the next about 31 s, store about 600 MB. An additive report 2.3 to 2.8 s; a per-turn `TurnAggregate` metric 8 to 15 s; the worker readout about 2 s. A Python function called once per request costs minutes on 1.2 million requests.
-- **The Mac link** ran at 0.42 MB/s and at 6 MB/s on the same day. The Mac held 112 MB of Claude logs and 5.4 GB of Codex logs in 1,859 files (largest 754 MB): 5,522 Claude requests, 278,850 Codex requests, 1,660 compactions. A measurement is 477 bytes on the wire. A first full read took about 9 minutes at the slow speed; a pass with nothing new 8.8 s.
-- **The Mac has no `agents.jsonl` yet.** Its role log reads `missing`, and Mac roles come from run history only.
-- **Token counts** outside 0..`MAX_SQLITE_INTEGER` (2**63-1) are never measurements: locally the line is skipped and its cursor advances; on the wire one ends the pass as a failed read.
+- The collector skips token counts outside 0..`MAX_SQLITE_INTEGER` (2**63-1) and advances the cursor.
 - **Listing** uses `os.scandir`, because Python 3.13 `Path.glob` hides listing errors. A nested folder that cannot be listed makes the source `partial`.
 - **Codex key collisions**: the key holds the file's last path component only, so a moved file keeps its keys, and two files of one thread with the same name would share them. Codex names files `rollout-<date-time>-<id>.jsonl`.
 - **Hook order**: the hook writes `interactive` under the full worker UUID before `scripts/direct/claude_worker.py` writes the dispatch role under that id.
@@ -567,7 +547,7 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
   The new-worker row equals `limit 100,000` with 0 new workers: the fitted slope is negative, so the kept size never passes about 84,000. Stored weighted tokens of the same threads: 5,551,641,863; the replay's base is about 4% over it, because it does not cost the compaction request and does not simulate Codex compacting a full context. `unit_compact_above_tokens` stays 100000.
 - **Compaction reread share** by role and model: `gpt-6.1-sol` 4.4% (director) and 6.8% (unassigned); Claude director models 4.9% to 7.0%; `gpt-5.6-sol` 0.4% to 0.5%.
 
-- **Unclassified rows**: a row stored before version 10 whose file is gone (or a Mac file not yet re-read) stays `unclassified`; the report counts such turns in its coverage.
+- Older rows stay `unclassified` if the collector cannot read their files again. This includes historical Mac rows.
 - **The shell classifier is broad**: for Claude it also counts `tail build.log`, `ps -p` and `board.sh read` as waiting. A request that waits and works in one call is work, so the wait share is a lower bound.
 
 ## Why
@@ -582,19 +562,17 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
   The `gpt-6.1-sol` cache window of 500,000 tokens gives a compaction limit of 450,000 tokens.
   Six hours between alerts limits repeated messages.
 
-- **SQLite on natedev.** SQLite joins requests with roles and outcomes. The next successful pass reads any missing Mac data.
+- **SQLite on natedev.** SQLite joins requests with roles and outcomes.
 - **Roles recorded at assignment.** The log preserves role changes after a run folder disappears.
   Current run records do not store role history.
 - **A lens recorded, never inferred from a worker name.** Any worker runs any lens, so the name says nothing.
 - **Every Claude session and subagent records itself by hook.** Worker tooling covers only its own agents; the hook makes interactive sessions and subagents rows of their own, so a subagent's usage counts once, under the subagent.
 - **Claude requests deduplicated by (message id, request id), keeping the largest of each class.** Counting a message once per file or per agent double-counted 0.19% of all tokens; keeping the first copy of a repeated message lost 5.8% of output.
 - **Run-history directors dated from the first event naming them**, not from the run's start: dating from the start backdated a mid-run takeover.
-- **The Mac read on the Mac.** Copying raw logs to natedev would hold transcripts twice, and sending whole files in one transaction hit a 720 s limit twice and kept nothing. Sending run-history files as bytes cost 49.6 MB and 117 s on every pass, so only their kept events cross.
-- **The remote status read from a printed `rc=` line.** ssh's own exit status is always 0 on the Mac, so a stream with no final `rc=0` is the only sign of a failed remote read.
 - **Codex keys carry the session file name.** Two session files of one thread can reach the same byte offset; a bare offset merged them. An older store is refused and rebuilt instead of rewritten, because a rebuild costs one pass and natedev held no store when the change was made.
 - **Weights dated per model, applied on read.** A window that crosses a model change splits by itself, a new entry reweights all history, and a model with no entry is visible as unweighted instead of silently given a default.
 - **Weights as SQL, not a registered function.** A Python callback per request costs minutes over a million requests; grouped SQL costs seconds.
-- **Every figure carries coverage and source states.** Old history is mostly `unassigned` or `estimated`, and the Mac is often unreachable; a figure without those is not readable.
+- **Coverage and source states.** Reports show attribution gaps and the last complete read for each recorded source.
 - **A worker switch is a change in the `workers` role history**, not a reading-label change: two accounts read at the same instants alternate labels and inflate the count about 750 times over. Worker-name conversion in `scripts/accounts/worker_names.py` keeps the journal inode and its append lock. Before rewriting any bytes it saves the complete converted text to `.<journal name>.workers` through a temporary file and `os.replace`. A failed or interrupted rewrite leaves that recovery image for the next conversion; it is removed only after the journal is flushed and synced. Move and role writers recover the image before appending another event. Both auto-move replay readers also recover a pending image under the journal lock (and the role lock for role history) before parsing; without an image they retain their existing read path and lock cost. Malformed historical lines remain unchanged.
 - **The compaction limit stays 100,000.** In the replay every higher limit used more weighted tokens and sent more requests over 272,000 input tokens; no rule came in at least 5% under the base.
 - **A roster revision, not a comparison of status, turn id and size.** A turn's ending write removes its turn id, so a newer turn that ends with the same status and size would pass a field comparison.

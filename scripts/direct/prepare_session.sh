@@ -3,8 +3,7 @@
 #
 # Usage: prepare_session.sh
 #
-# Creates a unique run folder in the director's session folder, <session root>/<name>/run/,
-# or under /tmp/claude/unit/ before the session root exists (unit_runs.new_run_root).
+# A new run requires the director's session folder at <session root>/<name>.
 # Stores the run pointer in the director's staff row.
 # end_session.sh clears the run pointer when the run ends.
 

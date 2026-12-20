@@ -226,10 +226,12 @@ def role_at(log: RoleLog, agent_id: str, at: datetime) -> Assignment | Unassigne
 
 
 def _review_lens(run: Path, name: str) -> Lens | None:
+    from scripts.direct import phase_paths
+
     worker_name = re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])")
     log_name = re.compile(r"review_agent_(?:\d+_)?(" + "|".join(LENSES) + r")(?:-[\w-]+)?\.log")
     evidence_mtimes: dict[Lens, float] = {}
-    for path in sorted([*run.glob("review_agent_*.log"), *run.glob("phases/*/review_agent_*.log")]):
+    for path in sorted([*run.glob("review_agent_*.log"), *phase_paths.phase_files(run, "review_agent_*.log")]):
         match = log_name.fullmatch(path.name)
         if match is None:
             continue
@@ -266,41 +268,38 @@ def _run_assignments(run: Path, membership: staff.StaffSnapshot) -> Iterator[tup
         _report_problem(f"{state_path}: {exc}")
 
 
-def _recover_directors(live: Path, membership: staff.StaffSnapshot,
+def _recover_directors(live: Iterable[Path], units: Iterable[Path], membership: staff.StaffSnapshot,
                        recovered: list[tuple[str, Assignment]]) -> None:
-    """Add a director assignment for each staff run under the live root."""
+    """Add a director assignment for each staff run under a live root or in a unit folder."""
     from scripts.production import staff
 
+    roots, folders = {root.resolve() for root in live}, {unit.resolve() for unit in units}
     for row in membership.rows:
         if not isinstance(row.run, staff.OpenRun) or not row.current_session:
             continue
         run = row.run.path
         try:
-            if run.is_dir() and run.resolve().parent == live.resolve():
+            if run.is_dir() and ((resolved := run.resolve()).parent in roots or resolved in folders):
                 stamp = datetime.fromtimestamp(run.stat().st_mtime, timezone.utc)
                 recovered.append((row.current_session, Assignment(stamp, "director", None, True)))
         except (OSError, ValueError) as exc:
             _report_problem(exc)
 
 
-def backfill(archive: Path, *live: Path) -> int:
-    """Recover assignments from the archive and each live run root."""
+def backfill(archive: Path, *live: Path, units: tuple[Path, ...] = ()) -> int:
+    """Recover assignments from the archive, each live run root and each unit folder."""
     from scripts.production import staff
 
     recovered: list[tuple[str, Assignment]] = []
     try:
         membership = staff.local_snapshot()
-        for root in (archive, *live):
-            if not root.exists():
-                continue
-            for run in sorted(root.iterdir()):
-                if run.is_dir():
-                    try:
-                        recovered.extend(_run_assignments(run, membership))
-                    except (OSError, ValueError) as exc:
-                        _report_problem(exc)
-        for root in live:
-            _recover_directors(root, membership, recovered)
+        runs = [run for root in (archive, *live) if root.exists() for run in sorted(root.iterdir()) if run.is_dir()]
+        for run in (*runs, *units):
+            try:
+                recovered.extend(_run_assignments(run, membership))
+            except (OSError, ValueError) as exc:
+                _report_problem(exc)
+        _recover_directors(live, units, membership, recovered)
     except (OSError, ValueError) as exc:
         _report_problem(f"{staff.record_path()}: {exc}")
     path = state_dir() / "agents.jsonl"
@@ -373,7 +372,9 @@ def main(argv: list[str] | None = None) -> int:
             from scripts.lib import unit_runs
 
             archive = cast(Path | None, args.archive) or unit_runs.run_archive()
-            added = backfill(archive, *(cast(list[Path] | None, args.live) or unit_runs.run_roots()))
+            live = cast(list[Path] | None, args.live)
+            added = (backfill(archive, *live) if live
+                     else backfill(archive, *unit_runs.run_roots(), units=unit_runs.unit_folders()))
             print(f"Backfilled {added} assignments.")
         else:
             _show(assignments(state_dir() / "agents.jsonl"), cast(str | None, args.id))

@@ -99,7 +99,7 @@ class IncrementalTests(unittest.TestCase):
     def test_directors_read_only_appended_complete_lines_in_file_order(self) -> None:
         runs = self.root / "runs"
         runs.mkdir()
-        lines = (FIXTURES / "mac/updates/director-handoff.jsonl").read_bytes().splitlines(keepends=True)
+        lines = (FIXTURES / "history/director-handoff.jsonl").read_bytes().splitlines(keepends=True)
         first = runs / "a.jsonl"
         second = runs / "b.jsonl"
         _ = first.write_bytes(lines[0] + lines[1][:-1])
