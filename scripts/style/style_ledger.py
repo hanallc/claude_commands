@@ -4296,6 +4296,15 @@ class Ledger:
         return self._ticket(ticket_id)
 
     def _check_pin(self, ticket: str, rule: str, rule_blob: str) -> str:
+        if self._ticket_writer is not None:
+            blob, pin, compare = cast(tuple[str, str, bool], _decision(
+                self._ticket_writer, "pin", ticket, rule, rule_blob))
+            definition = self._component_rule(rule)
+            same = not compare or rule_catalog.judged_text_unchanged(blob, definition, compared_blob=pin)
+            current = same and (not pin or rule_catalog.judged_text_unchanged(pin, definition))
+            current = current and rule_catalog.judged_text_unchanged(blob, definition)
+            _ = _decision(self._ticket_writer, "body", ticket, rule, pin, same, current)
+            return blob
         rows = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT rule_blobs,state FROM tickets WHERE id=?", (ticket,)).fetchall())
         if rows:
@@ -4466,6 +4475,10 @@ class Ledger:
 
     def pinned_rule_texts(self, ticket_id: str) -> tuple[PinnedRuleText, ...]:
         ticket = self._ticket(ticket_id)
+        if self._ticket_writer is not None:
+            rows = cast(list[tuple[str, str, list[int]]], _decision(
+                self._ticket_writer, "texts", ticket_id, ticket["rules"], ticket["rule_blobs"]))
+            return tuple(PinnedRuleText(name, blob, bytes(content)) for name, blob, content in rows)
         texts: list[PinnedRuleText] = []
         for rule_id in ticket["rules"]:
             blob = ticket["rule_blobs"][rule_id]
@@ -11602,7 +11615,17 @@ class Ledger:
         self._catalog = self._load_rules()
         return tuple(rule.rule_id for rule in self._catalog if rule.tier == "unclassified")
 
+    def _ticket_rule(self, writer: style_reader.TicketWriter, name: str, *, component: bool) -> Rule:
+        key = base_rule(name) if component else name
+        rule = next((item for item in self._catalog if item.rule_id == key), None)
+        partial = rule is not None and rule.candidates is not None and rule.candidates.surface == "partial"
+        uncovered = _decision(writer, "rule", name, rule.tier if rule else "", partial, component)
+        assert rule is not None
+        return replace(rule, rule_id=name, tier="C") if uncovered else rule
+
     def _rule(self, rule_id: str) -> Rule:
+        if self._ticket_writer is not None:
+            return self._ticket_rule(self._ticket_writer, rule_id, component=False)
         rule = next((rule for rule in self._catalog if rule.rule_id == rule_id), None)
         if rule is None:
             raise LedgerError(f"unknown rule {rule_id}")
@@ -11611,6 +11634,8 @@ class Ledger:
         return rule
 
     def _component_rule(self, rule_id: str) -> Rule:
+        if self._ticket_writer is not None:
+            return self._ticket_rule(self._ticket_writer, rule_id, component=True)
         definition = self._rule(base_rule(rule_id))
         if rule_id.endswith("#uncovered"):
             if definition.tier != "B" or definition.candidates is None or definition.candidates.surface != "partial":

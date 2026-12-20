@@ -551,6 +551,48 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("lint",) * 4, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_pins(self) -> None:
+        seed, rule, _ = self.removed_ticket()
+        other = self.rule("other")
+        legacy = self.rule("legacy", "mechanism: llm\n")
+        blob = self.blob(rule)
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def record(name: str, ticket: str, supplied: str, reason: str) -> None:
+                result = self.cli("record", "--rule", name, "--ticket", ticket, "--rule-blob", supplied,
+                                  "--path", self.sources[0], "--commit", self.initial_tip, "--verdict", "clean",
+                                  "--worker", "judge", "--input-scope", "rule", success=not reason)
+                self.assertEqual(result.returncode, 2 if reason else 0)
+                self.assertIn(reason, result.stderr)
+                replies.append((result.returncode, result.stdout, result.stderr))
+
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                self.assertEqual(copy.pinned_rule_texts("1"), seed.pinned_rule_texts("1"))
+                record(rule, "1", "", "")
+                record(rule, "1", blob, "")
+                record(rule, "2", "", "--rule-blob is required")
+                record(rule, "1", "0" * 40, "differs from ticket pin")
+                record(rule, "2", "0" * 40, "rule body changed")
+                record(other, "1", "", "outside the ticket")
+                record(legacy, "1", "", "unclassified rule")
+                record(rule + "#uncovered", "1", "", "unknown rule")
+                record("missing", "1", "", "unknown rule")
+                with closing(sqlite3.connect(copy.database)) as db:
+                    for state in ("merged", "dropped"):
+                        with db:
+                            _ = db.execute("UPDATE tickets SET state=? WHERE id='1'", (state,))
+                        record(rule, "1", "", f"cannot judge from {state}")
+                    with db:
+                        _ = db.execute("DELETE FROM rule_texts WHERE blob=?", (blob,))
+                with self.assertRaisesRegex(style_ledger.LedgerError, f"1: no pinned text for {blob}"):
+                    _ = copy.pinned_rule_texts("1")
+
+        self.compare_ticket_writers(seed, ("generation", "record") * 2, exercise)
+        self.assertEqual(replies[:11], replies[11:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_record(self) -> None:
         ledger, rule, _ = self.removed_ticket()
         kept, removed = self.sources[:2]
