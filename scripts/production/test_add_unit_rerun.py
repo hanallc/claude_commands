@@ -28,6 +28,7 @@ from scripts.herdr import pane_reader, foreground_test_support, herdr, herdr_typ
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import production_admission, unit_lookup
+from scripts.production.admission_test_support import write_legacy_receipt
 from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry, registry_rows
 from scripts.lib.models_registry import LaunchSettings
@@ -1310,10 +1311,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             locator = staff.record_path().with_name("pilot-launch-intents") / pilot.parent.id / intent.name
             locator.unlink()
             before = pilot.registry.read_bytes()
-            receipt = production_admission.AdmissionReceipt(production.doc, remote.local_machine(), "rollout inventory")
-            folder = production_admission.admission_folder()
-            folder.mkdir(parents=True, exist_ok=True)
-            _ = (folder / f"{pilot.parent.id}.json").write_text(json.dumps(receipt.fields()))
+            write_legacy_receipt(pilot.parent.id)
             destination = staff.LiveDoc(remote.local_machine(), production.doc.with_name("moved-production.md"))
             production_admission.prepare_document_rebind(pilot.parent, destination)
             _ = production.doc.rename(destination.path)
