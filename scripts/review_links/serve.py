@@ -6485,6 +6485,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.image_answer_maintenance: image_store.AnswerMaintenance = image_store.AnswerMaintenance()
+        self.verdict_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_fault_retry: float = 0.0
         self.refusal_index_recovery: threading.Thread | None = None
@@ -7099,7 +7100,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             captures = tuple(self._capture_workers)
         # Delivery recovery also writes receipts and closeout files.
         for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
-                       self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery,
+                       self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery, self.verdict_recovery,
                        self.studio_notice_recovery, *captures):
             if worker is not None:
                 worker.join(max(0, deadline - time.monotonic()))
@@ -7274,6 +7275,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.studio_review_recovery = threading.Thread(
                     target=recover_studio_notices, name="Studio review notice recovery", daemon=True)
                 self.studio_review_recovery.start()
+            if (change_review.deferred_verdict_commits(self.delivery_status.root)
+                    and (self.verdict_recovery is None or not self.verdict_recovery.is_alive())):
+                self.verdict_recovery = threading.Thread(
+                    target=change_review.retry_verdict_commits, args=(self.delivery_status.root,),
+                    kwargs={"stopping": self._stopping.is_set}, name="Review verdict commit", daemon=True)
+                self.verdict_recovery.start()
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):

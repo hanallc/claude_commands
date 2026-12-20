@@ -523,16 +523,21 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
-                       list_keeper: bool = True) -> ReviewPageFixture:
+                       list_keeper: bool = True, use_git: bool = False) -> ReviewPageFixture:
         case = ReviewPageFixture('runTest')
         case.fixture = test_change_page.ChangePageTests("runTest")
         self.addCleanup(case.doCleanups)
         case.addCleanup(case.fixture.doCleanups)
-        # The fixture list is outside a Git checkout.
-        _ = case.enterContext(patch("scripts.production.change_review._commit"))
+        if not use_git:
+            _ = case.enterContext(patch("scripts.production.change_review._commit"))
         project = 'claude' if feature_project else None
         _ = case.enterContext(patch.object(feature_log, "project_of", return_value=project))
         case.fixture.set_up_review(changes=changes, list_keeper=list_keeper)
+        if use_git:
+            root = case.fixture.review_list.parent
+            for args in (('init', '-q', '-b', 'main'), ('config', 'user.name', 'Review'),
+                         ('config', 'user.email', 'review@example.org')):
+                _ = subprocess.run(['git', '-C', str(root), *args], check=True)
         case.configure_review()
         _ = write_config_fixture(conf.path("review_links"), "review_attachments_root=review-attachments\n")
         return case

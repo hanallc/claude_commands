@@ -41,6 +41,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
@@ -1066,6 +1067,10 @@ def _stamp(path: Path, lines: list[str], production: Path, day: date) -> None:
     _set_key(lines, end, PRODUCTIONS, [f"{PRODUCTIONS}:\n", *(f'  - "{item}"\n' for item in [*listed, _shown(production)])])
 
 
+class ListCommitDeferred(str):
+    """Git did not commit the saved list."""
+
+
 def _print_warning(message: str) -> None:
     print(message, file=sys.stderr)
 
@@ -1235,7 +1240,8 @@ def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str],
     except (ChangeReviewError, OSError, UnicodeError) as error:
         reason = next(iter(str(error).splitlines()), type(error).__name__)
         if readiness is None:
-            report_warning(f"change review: {paths[0]} written but not committed: {reason}; the next write commits it")
+            report_warning(ListCommitDeferred(
+                f"change review: {paths[0]} written but not committed: {reason}; the next write commits it"))
         else:
             readiness.failures[paths[0]] = reason
 
@@ -5199,12 +5205,12 @@ def record_verdict(
     path: Path, row: str, verdict: str, day: date, production: Path, *,
     report_warning: Callable[[str], None] = _print_warning,
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
-    commit_warning: Callable[[str], None] | None = None, file_linked_report: bool = False,
+    file_linked_report: bool = False,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
     """Record a verdict once. Remove unused images from unlinked rows."""
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
-                   report_warning=commit_warning or report_warning, publish=publish)
+                   report_warning=report_warning, publish=publish)
     try:
         change.after()
     except Exception as error:
@@ -6095,7 +6101,7 @@ def end_try_folder(path: Path, row: str) -> list[str]:
 
 
 class VerdictDurabilityUnconfirmed(RuntimeError):
-    """The visible verdict needs a directory sync or a Git commit."""
+    """The visible verdict needs a directory sync or its linked List write."""
 
     def __init__(self, cleanup: PendingVerdictCleanup, reason: str) -> None:
         super().__init__(f"{cleanup.path} {cleanup.row}: {reason}")
@@ -6151,6 +6157,41 @@ class LinkedVerdictTarget:
         _list_items_api().apply_linked_change_fault(self.keeper, self.item, key, self.attempt, self.fault_words)
 
 
+class VerdictWork(StrEnum):
+    CLOSEOUT = "closeout"
+    SCRATCH = "scratch"
+    COMMIT = "commit"
+    COMMIT_AND_SCRATCH = "commit_and_scratch"
+
+
+# A List close can save Works outside the HTTP request handler.
+_commit_lock = threading.Lock()
+_verdict_commits: set[Path] = set()
+
+
+def deferred_verdict_commits(root: Path) -> tuple[Path, ...]:
+    with _commit_lock:
+        return tuple(intent for intent in _verdict_commits if intent.parent == root)
+
+
+def retry_verdict_commits(root: Path, *, stopping: Callable[[], bool]) -> None:
+    """Retry Git alone. The scratch lock protects the remaining work in each intent."""
+    for intent in deferred_verdict_commits(root):
+        if stopping():
+            return
+        try:
+            with file_lock.exclusive(root/'.review-link-scratch.lock'), review_delivery_lock(root):
+                if intent.exists():
+                    cleanup = PendingVerdictCleanup.load(intent)
+                    with _list_lock(cleanup.path):
+                        cleanup.retry_commit()
+                else:
+                    with _commit_lock:
+                        _verdict_commits.discard(intent)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ChangeReviewError) as error:
+            _print_warning(f"Verdict commit retry failed for {intent}: {error}")
+
+
 @dataclass(frozen=True)
 class PendingVerdictCleanup:
     """Remove the saved row's scratch folders after the response."""
@@ -6162,8 +6203,8 @@ class PendingVerdictCleanup:
     feature_review: str = ''
     superseded_wait: str = ''
     wait_log: WaitSupersessionDestination | NoSavedWaitLogDestination = NO_SAVED_WAIT_LOG_DESTINATION
-    require_git_commit: bool = True
     list_target: LinkedVerdictTarget | None = None
+    work: VerdictWork = VerdictWork.CLOSEOUT
 
     @classmethod
     def for_row(cls, root: Path, path: Path, row: str) -> PendingVerdictCleanup:
@@ -6183,10 +6224,10 @@ class PendingVerdictCleanup:
         if path != review_list_source(path) or (expected_directory is not None and path.parent != expected_directory):
             raise ChangeReviewError(f"{intent}: invalid scratch cleanup source")
         cleanup = replace(cls.for_row(intent.parent, path, row),
+                          work=VerdictWork(fields.get('work', VerdictWork.CLOSEOUT)),
                           verdict=_words('verdict', cast(str, fields['verdict'])),
                           feature_review=cast(str, fields.get('feature_review', '')),
-                          superseded_wait=cast(str, fields.get('superseded_wait', '')),
-                          require_git_commit=fields.get('require_git_commit') is not False)
+                          superseded_wait=cast(str, fields.get('superseded_wait', '')))
         if cleanup.intent != intent:
             raise ChangeReviewError(f"{intent}: invalid scratch cleanup source")
         if 'wait_log' in fields:
@@ -6209,9 +6250,6 @@ class PendingVerdictCleanup:
                 target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
         return cleanup
 
-    def commit_failed(self, reason: str) -> None:
-        raise VerdictDurabilityUnconfirmed(self, reason)
-
     def sync(self) -> None:
         try:
             sync_folder(self.path.parent)
@@ -6221,15 +6259,32 @@ class PendingVerdictCleanup:
     def confirm_durability(self) -> None:
         """Confirm the visible verdict before recovery performs its closeout."""
         self.sync()
-        _commit([self.path], f'{_owner(self.path)} verdict {self.row}',
-                report_warning=self.commit_failed if self.require_git_commit else _print_warning)
+        self.retry_commit()
+
+    def retry_commit(self) -> None:
+        warnings: list[str] = []
+        _commit([self.path], f'{_owner(self.path)} verdict {self.row}', report_warning=warnings.append)
+        if warnings:
+            with _commit_lock:
+                first = self.intent not in _verdict_commits
+                _verdict_commits.add(self.intent)
+            # The timed retry runs every few seconds. Report a busy lock once.
+            if first:
+                _print_warning(warnings[0])
+            return
+        if self.work is VerdictWork.COMMIT:
+            self.intent.unlink(missing_ok=True)
+        elif self.work is VerdictWork.COMMIT_AND_SCRATCH:
+            replace(self, work=VerdictWork.SCRATCH).save()
+        with _commit_lock:
+            _verdict_commits.discard(self.intent)
 
     def save(self) -> None:
         fields: dict[str, object] = {
             'list':str(self.path.resolve()), 'row':self.row, 'verdict':self.verdict,
             'feature_review':self.feature_review, 'superseded_wait':self.superseded_wait}
-        if not self.require_git_commit:
-            fields['require_git_commit'] = False
+        if self.work is not VerdictWork.CLOSEOUT:
+            fields['work'] = self.work
         if isinstance(self.wait_log, WaitSupersessionDestination):
             fields['wait_log'] = self.wait_log.fields()
         if self.list_target is not None:
@@ -6244,9 +6299,20 @@ class PendingVerdictCleanup:
             with file_lock.exclusive(self.intent.parent/'.review-link-scratch.lock'):
                 if not self.intent.exists():
                     return []
-                closeout(self.load(self.intent, self.path.parent.resolve()))
+                current = self.load(self.intent, self.path.parent.resolve())
+                if current.work is VerdictWork.COMMIT:
+                    return []
+                if current.work is VerdictWork.CLOSEOUT:
+                    closeout(current)
                 lines = end_row_scratch(self.path, self.row)
-                if not any(line.startswith(RETRY_PREFIXES) for line in lines):
+                scratch = any(line.startswith(RETRY_PREFIXES) for line in lines)
+                with _commit_lock:
+                    pending = self.intent in _verdict_commits
+                if pending:
+                    replace(current, work=VerdictWork.COMMIT_AND_SCRATCH if scratch else VerdictWork.COMMIT).save()
+                elif scratch:
+                    replace(current, work=VerdictWork.SCRATCH).save()
+                else:
                     self.intent.unlink(missing_ok=True)
                 return lines
         except Exception as error:
@@ -6389,14 +6455,22 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             result = _edit(path, production, day,
                            lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
                            lambda _: f'verdict {local_row}', publish=publish,
-                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+                           report_warning=warnings.append)
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
-                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report,
-                                    commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report)
+        if not isinstance(result, VerdictConflict) and any(isinstance(w, ListCommitDeferred) for w in warnings):
+            pending = cleanup
+            if isinstance(pending, NoVerdictCleanup):
+                pending = replace(PendingVerdictCleanup.for_row(root, path, local_row),
+                                  verdict=verdict, work=VerdictWork.COMMIT)
+                if not pending.intent.exists():
+                    pending.save()
+            with _commit_lock:
+                _verdict_commits.add(pending.intent)
         if linked and not isinstance(result, VerdictConflict):
             with clear_change_later(path, local_row):
                 write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True,
