@@ -4510,6 +4510,19 @@ class SendTests(SendFixture):
         self.assertFalse(list(archive.glob("*.jsonl")))
         self.assertEqual([row["key"] for row in self.batch_events()], ["new"])
 
+    def test_first_batch_relay_includes_the_earlier_fallback(self) -> None:
+        journal = send.STATE / "batch-events.jsonl"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(review_hold, "time", side_effect=[1, 2, 3, 4]):
+            with journal.open("a") as handle, redirect_stderr(io.StringIO()):
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                review_hold.batch_event(send.STATE, "a", "relay", "recipient", entry_id="first")
+            review_hold.batch_event(send.STATE, "a", "relay", "recipient", entry_id="second")
+            review_hold.batch_event(send.STATE, "b", "relay", "recipient", entry_id="other")
+            review_hold.batch_event(send.STATE, "c", "release", "recipient")
+        first = review_hold.first_batch_relays(send.STATE)
+        self.assertEqual({key: row["entry_id"] for key, row in first.items()}, {"a": "first", "b": "other"})
+
     def test_busy_batch_journal_keeps_a_separate_event(self) -> None:
         member, receipt = self.queue_director_group_for_a_stopped_director()
         with (send.STATE / "batch-events.jsonl").open("a") as journal, redirect_stderr(io.StringIO()):

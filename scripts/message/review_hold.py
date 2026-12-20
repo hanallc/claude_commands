@@ -2360,6 +2360,26 @@ def director_batch_needs_retry(session: str) -> bool:
         return True
 
 
+def first_batch_relays(directory: Path) -> dict[str, dict[str, str]]:
+    """Count the earliest relay confirmation for each batch across all timing files."""
+    first: dict[str, dict[str, str]] = {}
+    for path in (directory / "batch-events.jsonl", *(directory / "batch-events").glob("*.json*")):
+        with suppress(FileNotFoundError), path.open("rb") as rows:
+            for line in rows:
+                try:
+                    row = cast(dict[str, str], json.loads(line))
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("event") != "relay":
+                    continue
+                key = row.get("key")
+                if not key or not isinstance(row.get("time"), str):
+                    continue
+                if key not in first or row["time"] < first[key]["time"]:
+                    first[key] = row
+    return first
+
+
 def batch_event(directory: Path, key: str, event: str, recipient: str, *,
                 entry_id: str = "", replaces: str = "") -> None:
     """Save timing evidence independently of the message log and delivery decisions."""
