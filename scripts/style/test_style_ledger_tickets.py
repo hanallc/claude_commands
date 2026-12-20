@@ -611,6 +611,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("lint",) * 4, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_coverage_cli(self) -> None:
+        rule = self.rule("cli-coverage")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            replies.append([])
+            self._check_writer_rollback(copy, "INSERT ON refill_cells", lambda: copy.rule_counts(style_ledger.WholeRepository()))
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    for flags in (("--json",), ("--crate", "crates/alpha"), ("--rule", "unknown")):
+                        result = self.cli("status", *flags, success="unknown" not in flags)
+                        replies[-1].append((result.returncode, result.stdout, result.stderr))
+            self.assertEqual(replies[-1][:3], replies[-1][3:])
+            self.assertIn("unknown rule", replies[-1][-1][2])
+            self.assertEqual(copy.rule_counts(style_ledger.WholeRepository())[0].current, 1)
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_judgment_history(self) -> None:
         rule = self.rule("history")
         path, current = self.sources[:2]
