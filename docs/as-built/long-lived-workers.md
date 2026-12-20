@@ -679,6 +679,9 @@ The cleanup process removes old records by age. It does not read the worker tran
 The command writes its standard output and errors to `<run>.log`.
 The waiter, stop monitor, finish process and start cleanup write their output and errors to `<run>.supervisor`.
 Cleanup removes both files with the run record.
+If the supervisor cannot start, `start` removes the record and the command log.
+It prints the path to `<run>.supervisor`. This file also receives output from the delivery of old results.
+Cleanup removes this file after the same retention period as a finished run.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
