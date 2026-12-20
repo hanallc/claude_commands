@@ -701,7 +701,9 @@ A closed or stopped pane keeps the result in the worker queue. The same rule app
 The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
 At the deadline, the director receives a separate notice. The log records the handoff as `kept`.
 The timer stops. The worker queue retains the result until worker acceptance or explicit pass cancellation.
-A resume requests delivery after the worker lock opens.
+Restore opens a parked pane when the queue contains a matching result for a finished run.
+After the worker lock opens, resume starts a bounded retry period for the retained result.
+The timer uses the same interval and deadline rules. It sends no second director notice.
 The sender checks the staff ID, run ID and pass ID under the worker lock before delivery.
 After a folder move, the current dispatch link must identify the new folder. The message uses the current log path.
 Ordinary messages still go to the holder if the worker cannot receive them.

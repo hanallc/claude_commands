@@ -3579,7 +3579,8 @@ def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEve
     return _parked_restore_request.get()
 
 
-def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold) -> bool:
+def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold, *,
+                          request: ParkedRestoreRequest | RestoreFromRunEvent = RestoreFromRunEvent.CURRENT) -> bool:
     """Restore the pane for a result without repeating its accepted assignment."""
     record = staff.snapshot()
     current = record.by_id(row.id)
@@ -3603,7 +3604,8 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         return False
     if quota_state.no_worker_mode() and policy.settings.kind == "codex":
         return False
-    request = current_parked_restore_request()
+    if request is RestoreFromRunEvent.CURRENT:
+        request = current_parked_restore_request()
     restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
     account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
     if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
@@ -3859,7 +3861,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if recovery is CompletionRecovery.WAITING_ON_REAP:
                         failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
                         continue
-                    if recovery is CompletionRecovery.WAITING_ON_RUNS and mode is RestoreMode.RESTART:
+                    waiting_result = parked and detached_runs.waiting_worker_result(current, run, passed)
+                    if recovery is CompletionRecovery.WAITING_ON_RUNS and mode is RestoreMode.RESTART and not waiting_result:
                         if isinstance(report, RestoreReport):
                             report.restored.add(state.row.id)
                             report.waiting_for_result.add(state.row.id)
@@ -3873,12 +3876,25 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             continue
                         state = fresh
                     if recovery is not CompletionRecovery.PENDING_CLOSE and parked:
+                        delivery = pass_recorder.dispatch_delivery(passed)
+                        park = worker_panes.ParkWaitingPass(run, str(passed["instance_id"]), delivery.completion_id)
+                        if waiting_result:
+                            if not restore_parked_worker(current, parent, hold, request=request):
+                                failed(current, "The worker could not resume for its finished run")
+                                continue
+                            if not clear_result_park(current, park):
+                                failed(current, "The worker pass changed before park clearance")
+                                continue
+                            if isinstance(started_panes, dict) and current.id in reaped_panes:
+                                started_panes[current.id] = reaped_panes[current.id]
+                            worker_panes.wake_worker_results(hold, current.id)
+                            report_restored(current)
+                            changed = True
+                            continue
                         if isinstance(state, worker_panes.ClosedWorker):
                             if isinstance(report, RestoreReport):
                                 report.skipped[state.row.id] = "The worker waits for a run to restore its pane"
                             continue
-                        delivery = pass_recorder.dispatch_delivery(passed)
-                        park = worker_panes.ParkWaitingPass(run, str(passed["instance_id"]), delivery.completion_id)
                         if isinstance(state, worker_panes.OpenWorker) and state.status.idle:
                             receipt = dispatch_receipt(state.row, delivery.line, park.stage, run=run, require_transcript=True)
                             if isinstance(receipt, DispatchWaitingForRuns) and receipt.can_park:

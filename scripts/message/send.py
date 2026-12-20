@@ -405,7 +405,8 @@ KeyedMessage = TypedDict(
         "recipient_session": NotRequired[str],
         "prior_copies": NotRequired[int],
         "kept_notice_at": NotRequired[float],
-        "result_pass": NotRequired[str],
+        "result_pass": NotRequired[str | Literal[False]],
+        "result_escalated": NotRequired[bool],
     },
 )
 UnkeyedMessage = TypedDict(
@@ -445,7 +446,8 @@ UnkeyedMessage = TypedDict(
         "recipient_session": NotRequired[str],
         "prior_copies": NotRequired[int],
         "kept_notice_at": NotRequired[float],
-        "result_pass": NotRequired[str],
+        "result_pass": NotRequired[str | Literal[False]],
+        "result_escalated": NotRequired[bool],
     },
 )
 
@@ -1684,7 +1686,9 @@ def _queued_message(value: object) -> QueuedMessage | None:
     if not all(isinstance(values.get(field), str) for field in string_fields):
         return None
     key = values.get("key")
-    if "result_pass" in values and not isinstance(values["result_pass"], str):
+    if values.get("result_pass") == "":
+        values["result_pass"] = False
+    if "result_pass" in values and values["result_pass"] is not False and not isinstance(values["result_pass"], str):
         return None
     if "shown_sender" in values and not isinstance(values["shown_sender"], str):
         return None
@@ -1695,7 +1699,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     order = values.get("send_order")
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
-    if any(field in values and not isinstance(values[field], bool) for field in ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender")):
+    if any(field in values and not isinstance(values[field], bool) for field in ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender", "result_escalated")):
         return None
     if "sender_native_id" in values:
         try:
@@ -1852,6 +1856,20 @@ def _notice_windows(at: datetime) -> KeyStates | None:
         return None
 
 
+class ResultWithoutLink(Enum):
+    OUTSIDE_PASS = "The run has no pass."
+    UNKNOWN = "The pass could not be identified."
+
+
+@dataclass(frozen=True)
+class LinkedResultPass:
+    instance: str
+
+    def __post_init__(self) -> None:
+        if not self.instance:
+            raise ValueError("A linked result needs a pass ID.")
+
+
 def enqueue(message: Message, reason: str, at: datetime, *,
             recipient: StableRecipient | TransportQueueOwner = TRANSPORT_QUEUE_OWNER,
             order: QueueOrder | LegacyQueueOrder = LEGACY_QUEUE_ORDER,
@@ -1859,7 +1877,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX,
             generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION,
             director_group: bool = False,
-            result_pass: str | None = None,
+            result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS,
             kept_after_busy: bool = False,
             attempted: bool = False,
             retry_after_failure: bool = False,
@@ -1927,8 +1945,10 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                     and isinstance(target.parent, staff.ReportsTo)):
                 entry["director_id"] = target.parent.id
         entry["kept_id"] = uuid.uuid4().hex
-        if result_pass is not None:
-            entry["result_pass"] = result_pass
+        if isinstance(result_pass, LinkedResultPass):
+            entry["result_pass"] = result_pass.instance
+        elif result_pass is ResultWithoutLink.UNKNOWN:
+            entry["result_pass"] = False
         if peer_host:
             assert isinstance(recipient, StableRecipient)
             entry["peer_host"] = peer_host
@@ -11065,7 +11085,8 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
     return "once_remote" not in state and "producer_receipts" not in state
 
 
-def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, result_pass: str | None = None) -> None:
+def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *,
+                     result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS) -> None:
     """A repeated finish must not replace a queued result or reset its retry budget."""
     address = staff_queue_key(identity)
     message = Message(address, "detached-runs", "Run result", text, "detached-run:" + run_id, once_per_key=True)
@@ -11079,7 +11100,7 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, result_
 
 
 def resume_run_results(identity: staff.StaffId) -> None:
-    """Wake the worker queue once. A director copy never acknowledges the worker receipt."""
+    """Give a resumed worker one bounded retry period. Keep the director receipt."""
     owner = staff_queue_key(identity)
     path = queue_path(owner)
     if not path.exists():
@@ -11093,11 +11114,14 @@ def resume_run_results(identity: staff.StaffId) -> None:
             entry = row.message
             if entry["reason"] != RUN_RESULT or _saved_mailbox_key(entry) != owner:
                 continue
-            wake = True
             if not active_kept(entry):
+                entry["result_escalated"] = True
+                entry["kept_notice_at"] = now().timestamp() + conf.read("send").number("session_batch_minutes") * 60
                 entry["kept_after_busy"] = True
                 rows[index] = _new_queue_row(entry)
-                changed = True
+                wake = changed = True
+            elif not review_hold.kept_marker(identity).exists():
+                wake = True
         if changed:
             _rewrite_queue(path, rows)
     if wake:
@@ -11109,7 +11133,7 @@ class CanceledRunResult(Result):
 
 
 def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result:
-    from scripts.agents import detached_run_record, detached_runs
+    from scripts.agents import detached_runs
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
@@ -11131,18 +11155,12 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
         instance = passed.get("instance_id")
         if not instance or ("result_pass" in entry and instance != entry["result_pass"]):
             return retry
-        path = run / detached_runs.DETACHED_RUNS_DIR / (run_id + ".json")
-        try:
-            record = detached_run_record.read_detached_record_if_present(path)
-        except SystemExit:
-            return retry
-        if (record is None or record["status"] != "finished" or record["run_id"] != run_id
-                or record.get("pane_dispatch_id") != instance
-                or detached_runs.result_pass_ownership(record, member, run, passed) is not detached_runs.ResultPassOwnership.CURRENT):
+        record = detached_runs.matching_finished_result(member, run, passed, run_id)
+        if record is None:
             return retry
         if passed.get("status") == "canceled":
             return CanceledRunResult("skipped", "The director canceled the worker pass.")
-        log = path.with_suffix(".log")
+        log = run / detached_runs.DETACHED_RUNS_DIR / (run_id + ".log")
         entry["text"] = entry["text"].replace(f"\nLog: {record['log']}\n", f"\nLog: {log}\n", 1)
         if entry["text"].endswith(f"\nLog: {record['log']}"):
             entry["text"] = entry["text"].removesuffix(record["log"]) + str(log)
@@ -11666,8 +11684,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     result = Result("pending", "The previous delivery is unconfirmed.")
     worker_result = entry["reason"] == RUN_RESULT and ("result_pass" in entry or
                      isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker")
-    resumed = worker_result and "kept_notice_at" not in entry
-    worker_expired = (not resumed and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)
+    worker_expired = (entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)
                       and now().timestamp() >= entry.get("kept_notice_at", 0))
     if owner == staff_queue_key(PENDING_READER) and (entry["key"] or "").startswith(BROADCAST_RECOVERY):
         result = recover_broadcast_notice(entry)
@@ -11716,12 +11733,12 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     elif worker_result and not accepted:
         if isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
-        if not resumed and not worker_expired and copies < limit:
+        if not worker_expired and copies < limit:
             return EXIT["failed"]
         # After escalation only a resume can trigger another worker attempt.
         park = accepted = True
         event = "parked"
-        if not resumed:
+        if not entry.get("result_escalated"):
             if hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
                 event = "handoff"
             else:
@@ -11915,7 +11932,7 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
             if socket_mailboxes is not None and row.message.get("socket_reply"):
                 socket_mailboxes.add(identity)
             deadline = row.message.get("kept_notice_at")
-            if deadline is None or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
+            if deadline is None or row.message.get("result_escalated") or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
                 continue
             notices[identity] = min(notices.get(identity, deadline), deadline)
     return notices
@@ -11938,7 +11955,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
     states = read_key_states(require_readable=True)
     for entry in entries:
         deadline = entry.get("kept_notice_at")
-        if deadline is None or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
+        if deadline is None or entry.get("result_escalated") or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
             continue
         if time.monotonic() >= worker_lifecycle.effective_deadline():
             # The next worker reads the remaining deadlines from the queue.

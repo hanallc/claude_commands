@@ -897,6 +897,7 @@ Release recalculates the priority of a kept decision.
 - Staff worker delivery resolves the observed pane and its holder.
 - A closed, stopped or unknown pane keeps the detached result in the worker queue. The timer stops at the retry deadline.
 - A director notice leaves the worker copy in the queue. A resume checks the staff ID, run ID and pass ID before delivery.
+- After a resume, the timer retries the retained result for one more period. The director receives no second notice.
 - At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.

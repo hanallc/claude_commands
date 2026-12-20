@@ -4221,6 +4221,31 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual((handoff["kept_event"], handoff["outcome"]), ("handoff", "kept"))
         self.assertIn("director", str(handoff["detail"]))
 
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "now", return_value=deadline) as clock,
+              mock.patch.object(send, "hand_off_kept") as notice,
+              redirect_stderr(io.StringIO())):
+            send.resume_run_results(worker.id)
+            send.release_kept(worker.id, retries)
+            resumed, = send.read_queue(send.queue_path(owner))
+            self.assertEqual(resumed.get("kept_receipt"), saved.get("kept_receipt"))
+            self.assertGreater(retries[worker.id], deadline.timestamp())
+            self.assertLessEqual(retries[worker.id], resumed.get("kept_notice_at", 0))
+            clock.return_value = datetime.fromtimestamp(resumed.get("kept_notice_at", 0), timezone.utc)
+            send.release_kept(worker.id, retries)
+            self.assertNotIn(worker.id, retries)
+            send.resume_run_results(worker.id)
+            send.release_kept(worker.id, retries)
+            world.locations[pane]["agent_status"] = "idle"
+            clock.return_value = datetime.fromtimestamp(retries[worker.id], timezone.utc)
+            send.release_kept(worker.id, retries)
+            notice.assert_not_called()
+        prompt, = [cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)]
+        self.assertIn("Detached run: expired-run", prompt)
+        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        self.assertNotIn(worker.id, retries)
+
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
         for state in ("blocked", "stopped", "closed", "unknown", "uncertain", "unknown-status"):
             with self.subTest(state=state):

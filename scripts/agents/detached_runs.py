@@ -1482,7 +1482,8 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     dispatch = record.get("pane_dispatch_id")
     if dispatch:
         send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text,
-                              result_pass=dispatch if isinstance(dispatch, str) else "")
+                              result_pass=send.LinkedResultPass(dispatch) if isinstance(dispatch, str)
+                              else send.ResultWithoutLink.UNKNOWN)
     else:
         send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
     record["status"] = "finished"
@@ -1650,6 +1651,7 @@ def _complete_start_cleanup(runs: Path, reaped: OrphanReapResult, *, prune: bool
 def _prune_finished_locked(runs: Path) -> list[str]:
     from scripts.build_hold.override_guard import SharedStateWriteRefused
 
+    pending: dict[staff.StaffId, set[str]] = {}
     removed: list[str] = []
     for path in sorted(runs.glob("*.json")):
         run_id = path.stem
@@ -1666,8 +1668,11 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                 if record.get("pane_dispatch_id"):
                     from scripts.message import send
 
-                    queue = send.queue_path(send.staff_queue_key(staff.StaffId(record["staff_id"])))
-                    if any(item["key"] == "detached-run:" + run_id for item in send.read_queue(queue)):
+                    identity = staff.StaffId(record["staff_id"])
+                    if identity not in pending:
+                        queue = send.queue_path(send.staff_queue_key(identity))
+                        pending[identity] = {item["key"] for item in send.read_queue(queue) if item["key"]}
+                    if "detached-run:" + run_id in pending[identity]:
                         continue
                 if requests := record.get("hold_stop_requests"):
                     try:
@@ -2760,6 +2765,39 @@ def result_pass_ownership(record: CommandRunRecord, worker: staff.StaffRow, run:
             and 0 <= started <= record["started_at"] < math.inf):
         return ResultPassOwnership.CURRENT
     return ResultPassOwnership.UNKNOWN
+
+
+def matching_finished_result(worker: staff.StaffRow, run: Path, passed: dict[str, object],
+                             run_id: str) -> CommandRunRecord | None:
+    """Check the saved result against the worker and its current pass under the worker lock."""
+    if not run_id or Path(run_id).name != run_id:
+        return None
+    try:
+        record = read_detached_record_if_present(run / DETACHED_RUNS_DIR / (run_id + ".json"))
+    except SystemExit:
+        return None
+    if (record is None or record["status"] != "finished" or not record.get("pane_dispatch_id")
+            or record.get("pane_dispatch_id") != passed.get("instance_id")
+            or result_pass_ownership(record, worker, run, passed) is not ResultPassOwnership.CURRENT):
+        return None
+    return record
+
+
+def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, object]) -> bool:
+    from scripts.direct import progress_history
+    from scripts.message import send
+
+    current = progress_history.recorded_dispatch_run(worker.id)
+    if not isinstance(current, progress_history.RecordedDispatchRun) or current.directory.resolve() != run.resolve():
+        return False
+    owner = send.staff_queue_key(worker.id)
+    for entry in send.read_queue(send.queue_path(owner)):
+        key = entry["key"] or ""
+        if (entry["reason"] == send.RUN_RESULT and entry["to"] == owner and key.startswith("detached-run:")
+                and ("result_pass" not in entry or entry["result_pass"] == passed.get("instance_id"))
+                and matching_finished_result(worker, run, passed, key.removeprefix("detached-run:")) is not None):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
