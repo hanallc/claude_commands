@@ -752,7 +752,7 @@ class TicketWriter:
         if connection.execute("SELECT style_ticket_protocol()").fetchone() != (TICKET_PROTOCOL,):
             raise ReaderError(f"{extension} does not support ticket protocol {TICKET_PROTOCOL}")
 
-    def write(self, action: str, request: dict[str, object]) -> dict[str, object]:
+    def write(self, action: str, request: dict[str, object] | tuple[str, ...]) -> dict[str, object]:
         row = cast(tuple[object] | None, self.connection.execute(
             "SELECT style_ticket_write(?, ?)", (action, json.dumps(request))).fetchone())
         if row is None:

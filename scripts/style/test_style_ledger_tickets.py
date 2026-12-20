@@ -70,6 +70,73 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_merge(self) -> None:
+        ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self.assertEqual(copy.ticket_merge("1"), ())
+            self.assertEqual(copy.ticket_merge("1"), ())
+            self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
+
+        self.compare_ticket_writers(ledger, ("merge",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_blocked_merge(self) -> None:
+        original = "fn label() {\n    map(|g| g + 1)\n}\n"
+        ledger, issue, _ = self.binding_ticket(original, ((2, "g", "checkout_info"),))
+        self.write(self.sources[0], original.replace("label()", "label(checkout_info: usize)"))
+        checkpoint = self.commit("Add the conflicting parameter")
+        ledger.set_tip(checkpoint, "main")
+        ledger.ticket_checkpoint("1", checkpoint)
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            failures = copy.ticket_merge("1")
+            assert isinstance(failures, tuple)
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0].cause, style_ledger.OuterBindingBlocked)
+            finding, = copy.proposal_findings(issue)
+            self.assertIsInstance(finding.build_ticket, style_ledger.NoBuildTicket)
+
+        self.compare_ticket_writers(ledger, ("merge",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_withdrawal(self) -> None:
+        ledger, rule, finding = self.site_fixture()
+        ledger.ticket_add("19001", ticket_owner_id("build"), "proposal", "names", "crates/alpha",
+                          [finding.path], [rule], proposal=str(self.root / "decision.md"), finding_ids=(finding.finding_id,))
+        ledger.ticket_assign("19001", "main")
+        ledger.ticket_add("20001", ticket_owner_id("queued"), "read", "names", "crates/beta", [self.sources[2]], [rule])
+        rule_file = self.rule_dir / "site-rule.md"
+        _ = rule_file.write_text(rule_file.read_text() + "New requirement.\n")
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            plan = copy.withdraw_superseded(definitions)
+            self.assertEqual([item.finding.finding_id for item in plan.withdrawn], [finding.finding_id])
+            self.assertEqual(copy.withdraw_superseded(definitions).withdrawn, ())
+            for identity in ("19001", "20001"):
+                self.assertEqual(copy.ticket_get(identity)["state"], "dropped")
+
+        self.compare_ticket_writers(ledger, ("withdraw-superseded",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_share(self) -> None:
+        first, second = self.fixed_style_units()
+        rule = self.rule("read")
+        ledger = self.ledger()
+        for identity, row in (("1", first), ("2", second)):
+            ledger.ticket_add(identity, str(row.id), "read", "names", ".", list(self.sources[:2]), [rule])
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE tickets SET kind='proposal',state='checkpointed',base=?,branch='main',checkpoint=?",
+                                   (self.initial_tip, self.initial_tip))
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.bulk_share_checkpoint(("2", "1"))
+            copy.bulk_share_checkpoint(("1", "2"))
+
+        self.compare_ticket_writers(ledger, ("share-checkpoint", "share-checkpoint"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_checkpoint(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")

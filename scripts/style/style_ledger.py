@@ -4230,7 +4230,7 @@ class Ledger:
             raise LedgerError(f"{ticket}: rule body changed for {rule}; ordinary refill must judge it again")
         return rule_blob
 
-    def _write_rust_ticket(self, action: str, request: dict[str, object]) -> dict[str, object]:
+    def _write_rust_ticket(self, action: str, request: dict[str, object] | tuple[str, ...]) -> dict[str, object]:
         try:
             if self._ticket_writer is None:
                 self._ticket_writer = style_reader.TicketWriter(self._connection)
@@ -4241,6 +4241,10 @@ class Ledger:
     def _apply_rust_ticket(self, action: str, request: dict[str, object]) -> None:
         if self._write_rust_ticket(action, request) != {"status": "applied"}:
             raise LedgerError(f"cargo style ticket {action} did not apply the checked change")
+
+    def _ensure_rust_ticket(self, action: str, request: dict[str, object] | tuple[str, ...]) -> None:
+        if self._write_rust_ticket(action, request) not in ({"status": "applied"}, {"status": "matching"}):
+            raise LedgerError(f"cargo style ticket {action} did not confirm the change")
 
     @_ticket_operation("add")
     def ticket_add(
@@ -4923,9 +4927,12 @@ class Ledger:
             if existing and (set(id for id, _ in existing) != set(members)
                              or any(batch != members[0] for _, batch in existing)):
                 raise LedgerError("workspace ticket already belongs to another proof group")
-            _ = self._connection.executemany(
-                "INSERT OR IGNORE INTO bulk_workspace_tickets VALUES (?,?)", [(id, members[0]) for id in members],
-            )
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._ensure_rust_ticket("share-checkpoint", members)
+            else:
+                _ = self._connection.executemany(
+                    "INSERT OR IGNORE INTO bulk_workspace_tickets VALUES (?,?)", [(id, members[0]) for id in members],
+                )
         self._binding_proofs.clear()
 
     def _binding_renames(self, ticket: TicketRecord, path: str, commit: str) -> tuple[BindingRename, ...]:
@@ -5016,11 +5023,8 @@ class Ledger:
                 entries: list[dict[str, object]] = []
                 for identity, reason in pending.items():
                     block = blocks.get(identity)
-                    entries.append({"identity": identity, "reason": reason, "disposition": None if block is None else {
-                        "name": block.name if isinstance(block, OuterBindingBlocked) else "",
-                        "line": block.line, "text": block.text, "reason": block.reason,
-                        "kind": "blocked" if isinstance(block, OuterBindingBlocked) else "unproved",
-                    }})
+                    entries.append({"identity": identity, "reason": reason,
+                                    "disposition": None if block is None else self._rust_disposition(block)})
                 self._rust_ticket_edit(ticket, "refuse", now, {
                     "entries": entries, "decision_rules": decision_rules if keep_decisions else None,
                 })
@@ -5687,6 +5691,12 @@ class Ledger:
         except (KeyError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
 
+    @staticmethod
+    def _rust_disposition(block: OuterBindingBlocked | OuterBindingUnproved) -> dict[str, object]:
+        return {"name": block.name if isinstance(block, OuterBindingBlocked) else "",
+                "line": block.line, "text": block.text, "reason": block.reason,
+                "kind": "blocked" if isinstance(block, OuterBindingBlocked) else "unproved"}
+
     def _record_rename_block(self, finding_id: str, block: OuterBindingBlocked | OuterBindingUnproved) -> None:
         """Idempotent structured evidence; the finding remains filed, never built or waived."""
         _ = self._connection.execute(
@@ -5926,6 +5936,13 @@ class Ledger:
                     self._apply_rust_ticket("checkpoint", request)
                     self._check_ticket_pipelines(ticket["unit"])
                     return ()
+                if target == "merged" and self._ticket_source is style_config.ReaderSource.RUST:
+                    self._check_ticket_pipelines(ticket["unit"])
+                    failures = self._merge_rust_ticket(ticket, verdicts, carry, checks)
+                    self._check_ticket_pipelines(ticket["unit"])
+                    if holder_release_pending:
+                        return MergedWithPendingHolderRelease(failures, holder_release_pending)
+                    return failures
                 for verdict in verdicts:
                     _ = self._connection.execute(
                         'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
@@ -5985,6 +6002,31 @@ class Ledger:
             if ticket["branch"]:
                 self._drop_ticket_phases(ticket)
         return result
+
+    def _merge_rust_ticket(self, ticket: TicketRecord, verdicts: tuple[CarriedVerdict, ...], carry: BindingCarryForward,
+                           checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[FindingNotBuilt, ...]:
+        results: list[dict[str, object]] = []
+        failures: list[FindingNotBuilt] = []
+        for identity, evidence in checks:
+            check = evidence.outcome
+            outcome: str | dict[str, object]
+            if isinstance(check, AppliedInCode):
+                outcome = "applied"
+            else:
+                failures.append(FindingNotBuilt(identity, check))
+                if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
+                    outcome = {"blocked": self._rust_disposition(check)}
+                else:
+                    outcome = "not_applied" if isinstance(check, RenameNotApplied) else "unchecked"
+            results.append({"identity": identity, "outcome": outcome})
+        self._apply_rust_ticket("merge", {
+            "id": ticket["id"], "checkpoint": ticket["checkpoint"], "revision": self.revision(),
+            "recorded_at": _now(), "restamps": [asdict(row) for row in verdicts], "checks": results,
+            "moves": [{"identity": item.finding.finding_id, "path": item.finding.path, "old_line": item.finding.line,
+                       "from_commit": self._coordinate_commit(item.finding), "line": item.line, "text": item.text}
+                      for item in carry.findings],
+        })
+        return tuple(failures)
 
     def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
                             previous: TicketReservation, actual: frozenset[str]) -> dict[str, object]:
@@ -6502,9 +6544,7 @@ class Ledger:
         with self._connection:
             if self._ticket_source is style_config.ReaderSource.RUST:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                result = self._write_rust_ticket("finish-publication", {"id": publication.ticket, "candidate": publication.commit})
-                if result not in ({"status": "applied"}, {"status": "matching"}):
-                    raise LedgerError("cargo style ticket did not finish publication")
+                self._ensure_rust_ticket("finish-publication", {"id": publication.ticket, "candidate": publication.commit})
                 return
             _ = self._connection.execute("DELETE FROM ticket_publications WHERE ticket=? AND candidate=?",
                                          (publication.ticket, publication.commit))
@@ -6540,7 +6580,11 @@ class Ledger:
         answer = " ".join((result.stdout if result.returncode == 0 else result.stderr).split())
         if result.returncode == 0:
             with self._connection:
-                _ = self._connection.execute("UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=?", (id,))
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    self._ensure_rust_ticket("release-berth", {"id": id, "session_dir": session_dir, "phase": phase})
+                else:
+                    _ = self._connection.execute("UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=?", (id,))
         return HeldReservationRelease(f"ticket {id}: {answer or f'phase_reservation.py exited {result.returncode}'}",
                                       result.returncode != 0)
 
@@ -8043,6 +8087,19 @@ class Ledger:
                 for ticket in cancelled:
                     self._check_publication_mutation(ticket["id"])
                     self._queue_ticket_drop(ticket)
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("withdraw-superseded", {
+                        "revision": self.revision(), "recorded_at": now, "cancelled": [ticket["id"] for ticket in cancelled],
+                        "generations": [{"rule": change.rule, "generation": change.generation,
+                                         "current_blob": change.current_blob, "fresh_judgments": change.fresh_judgments}
+                                        for change in generations],
+                        "withdrawn": [{"identity": item.finding.finding_id,
+                                       "reason": ({"superseding_judgment": item.verdict.judgment_id}
+                                                  if isinstance(item.verdict, SupersedingJudgment)
+                                                  else {"rule_body_changed": item.verdict.rule_blob})}
+                                      for item in plan.withdrawn],
+                    })
+                    return plan
                 # Drop obsolete tickets before withdrawing their findings in the same transaction.
                 _ = self._connection.executemany("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?",
                                                  [(now, ticket["id"]) for ticket in cancelled])
