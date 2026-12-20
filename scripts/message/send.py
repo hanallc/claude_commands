@@ -11114,14 +11114,14 @@ def resume_run_results(identity: staff.StaffId) -> None:
             entry = row.message
             if entry["reason"] != RUN_RESULT or _saved_mailbox_key(entry) != owner:
                 continue
+            # A timer marker does not guarantee a delivery attempt before the deadline.
+            wake = True
             if not active_kept(entry):
                 entry["result_escalated"] = True
                 entry["kept_notice_at"] = now().timestamp() + conf.read("send").number("session_batch_minutes") * 60
                 entry["kept_after_busy"] = True
                 rows[index] = _new_queue_row(entry)
-                wake = changed = True
-            elif not review_hold.kept_marker(identity).exists():
-                wake = True
+                changed = True
         if changed:
             _rewrite_queue(path, rows)
     if wake:

@@ -702,7 +702,8 @@ The release timer retries the worker until the existing deadline. A status check
 At the deadline, the director receives a separate notice. The log records the handoff as `kept`.
 The timer stops. The worker queue retains the result until worker acceptance or explicit pass cancellation.
 Restore opens a parked pane when the queue contains a matching result for a finished run.
-After the worker lock opens, resume starts a bounded retry period for the retained result.
+After the worker lock opens, resume requests immediate delivery even if a retry marker exists.
+An active result keeps its deadline. An inactive result gets one bounded retry period.
 The timer uses the same interval and deadline rules. It sends no second director notice.
 The sender checks the staff ID, run ID and pass ID under the worker lock before delivery.
 After a folder move, the current dispatch link must identify the new folder. The message uses the current log path.

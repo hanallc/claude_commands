@@ -4029,6 +4029,37 @@ class PaneRunDeliveryTests(unittest.TestCase):
             pass_recorder.DispatchDelivery(str(prompt), dispatch, str(reply)))
         return dispatch, reply
 
+    def test_unknown_pass_ownership_keeps_the_result_out_of_the_open_pane(self) -> None:
+        row = self.fixture.worker("impl", family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row, "unknown-owner")
+        record.update(pid=DEAD_PID, pane_dispatch_id={"unavailable": "No dispatch evidence."})
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.assertEqual(finish(path, 23), 0)
+        owner = send.staff_queue_key(row.id)
+        queued, = send.read_queue(send.queue_path(owner))
+        self.assertIs(queued.get("result_pass"), False)
+        self.assertFalse(send.pending(owner))
+        self.assertFalse(self.inputs)
+
+    def test_prune_reads_each_worker_queue_once_for_multiple_finished_runs(self) -> None:
+        runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
+        queues: list[Path] = []
+        for name in ("alpha", "beta"):
+            row = self.fixture.worker(name, family="codex")
+            queues.append(send.queue_path(send.staff_queue_key(row.id)))
+            for suffix in ("pending", "accepted"):
+                record = self.record(row, name + "-" + suffix)
+                record.update(status="finished", pane_dispatch_id="pass-" + name,
+                              finished_at="2000-01-01T00:00:00+00:00")
+                write_text_atomic(Path(record["log"]).with_suffix(".json"), json.dumps(record))
+            send.queue_run_result(row.id, name + "-pending", "Result: PASS",
+                                  result_pass=send.LinkedResultPass("pass-" + name))
+        with patch.object(send, "read_queue", wraps=send.read_queue) as read:
+            self.assertEqual(detached_runs.prune_finished(runs), ["alpha-accepted", "beta-accepted"])
+        self.assertCountEqual([item.args[0] for item in read.call_args_list], queues)
+
     def test_parked_result_follows_only_its_linked_dispatch_after_a_move(self) -> None:
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)

@@ -2879,8 +2879,12 @@ def confirm_worker_park(run: Path, worker: staff.StaffRow, passed: dict[str, obj
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
+class ResultWake(Enum):
+    AFTER_UNLOCK = "The worker lock owns the delivery request."
+
+
 def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, membership: staff.StaffSnapshot,
-                         locks: contextlib.ExitStack) -> str:
+                         locks: contextlib.ExitStack) -> str | ResultWake:
     """Resume only a worker that parked for this pass."""
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
@@ -2912,7 +2916,8 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
         return "the parked pane could not resume"
     if not clear(member, worker_panes.ParkWaitingPass(run, stage.instance, stage.completion)):
         return "the parked pass changed"
-    return ""
+    worker_panes.wake_worker_results(hold, member.id)
+    return ResultWake.AFTER_UNLOCK
 
 
 def result_message(record: CommandRunRecord, result: CommandResult) -> str:
@@ -2935,6 +2940,7 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
 def _send_result(path: Path, record: RunRecord) -> None:
     from scripts.message import review_hold
 
+    wake_after_unlock = False
     with contextlib.ExitStack() as locks:
         if record.get("pane_dispatch_id"):
             try:
@@ -2943,14 +2949,17 @@ def _send_result(path: Path, record: RunRecord) -> None:
                 member = membership.by_id(staff.StaffId(record["staff_id"]))
                 if member is not None and base_kind(member.kind) == "worker":
                     reason = _restore_result_pane(path, record, member, membership, locks)
-                    if reason:
+                    if reason is ResultWake.AFTER_UNLOCK:
+                        wake_after_unlock = True
+                    elif reason:
                         print(f"detached_runs: {path.stem}: {reason}", file=sys.stderr)
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
-    try:
-        review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
-    except (Exception, SystemExit) as error:
-        print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
+    if not wake_after_unlock:
+        try:
+            review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
+        except (Exception, SystemExit) as error:
+            print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
     if _cancels_pass(record):
         _complete_stopped_run(path, record)
 

@@ -4149,6 +4149,36 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertFalse(send.read_queue(send.queue_path(director)))
         self.assertNotIn(worker.id, retries)
 
+    def test_resume_requests_delivery_during_the_last_retry_interval(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        owner = send.staff_queue_key(worker.id)
+        queue = send.queue_path(owner)
+        world = self.fixture.world
+        world.locations[pane]["agent_status"] = "unknown"
+        retries: dict[staff.StaffId, float] = {}
+        send.queue_run_result(worker.id, "last-interval", "Result: PASS")
+        original, = send.read_queue(queue)
+        deadline = datetime.fromtimestamp(original.get("kept_notice_at", 0), timezone.utc)
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery") as request,
+              mock.patch.object(send, "now", return_value=deadline - timedelta(seconds=2)) as clock,
+              redirect_stderr(io.StringIO())):
+            send.release_kept(worker.id, retries)
+            self.assertEqual(retries[worker.id], deadline.timestamp())
+            self.assertTrue(review_hold.kept_marker(worker.id).exists())
+            before = queue.read_bytes()
+            request.reset_mock()
+            clock.return_value += timedelta(seconds=1)
+            world.locations[pane]["agent_status"] = "idle"
+            send.resume_run_results(worker.id)
+            request.assert_called_once_with(worker.id)
+            self.assertEqual(queue.read_bytes(), before)
+            send.release_kept(worker.id, retries, ready=True)
+        self.assertFalse(send.read_queue(queue))
+        self.assertNotIn(worker.id, retries)
+        prompt, = [cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)]
+        self.assertIn("Result: PASS", prompt)
+
     def test_run_result_waits_if_status_becomes_unknown_before_submission(self) -> None:
         worker, pane, observed = self.live_codex_worker()
         self.fixture.world.locations[pane]["agent_status"] = "idle"
