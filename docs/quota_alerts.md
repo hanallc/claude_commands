@@ -78,11 +78,9 @@ A fresh zero also blocks the move when the reset time is unknown and credits can
 The move check uses the saved Claude balance only when credit use is on.
 The queued move stays in place if this check refuses the destination before the selection changes.
 
-natedev uses Accounts stored status to read the Mac's saved weekly readings by login.
-It validates each account and weekly window independently.
-It uses the newest fresh reading for both the prepared move check and the stop decision.
-When observation times match, a reading above zero prevents a stop.
-If the Mac usage read fails, natedev uses its local readings and defers Mac stops.
+natedev uses only its own fresh weekly reading for the prepared move and the stop decision.
+If the Mac detects zero first, the next fresh zero on natedev triggers the check.
+natedev checks the local reading again before each stop.
 natedev stops verified Claude processes on the exhausted account unless a move covers them.
 natedev stops its local processes first.
 It sends the Mac the account home, login, zero reading time, and protected sessions through the account command transport.
@@ -92,7 +90,7 @@ An active move claim also protects its members.
 The Mac checks the home and applies the stop. It returns a JSON report.
 Before each signal, the Mac reads the saved weekly usage for that login.
 A newer reading with weekly allowance causes the Mac to refuse the signal and report the reason.
-The Mac uses the Accounts transport rules to validate each window and check its age.
+The Mac checks the weekly window and its age before it uses the reading.
 If the Mac gives no confirmation, natedev records the stop as incomplete and retries on the next eligible pass.
 Both stops skip processes with an authentication, provider, or network override.
 They use the same variable names as the Mac token relay, including `CLAUDE_CODE_USE_FOUNDRY`.
