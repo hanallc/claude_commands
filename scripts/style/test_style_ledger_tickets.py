@@ -796,20 +796,23 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_history_boundaries(self) -> None:
-        seed, _, restored, checkpoint = self.removed_by_another_ticket()
+        seed, rule, restored, checkpoint = self.removed_by_another_ticket()
         kept = self.sources[0]
         original = (self.repo / kept).read_text()
         _ = self.git("checkout", "-q", "-b", "outside", self.initial_tip)
-        self.write(kept, "pub fn outside() {}")
-        outside = self.commit("Change the first file outside the ticket")
+        peer = self.sources[2]
+        self.write(peer, "pub fn outside() {}")
+        outside = self.commit("Change the other crate outside the ticket")
         _ = self.git("checkout", "-q", "main")
         self.write(kept, "pub fn temporary() {}")
         _ = self.commit("Change the first file")
         self.write(kept, original)
         end = self.commit("Revert the first file")
+        seed.ticket_add("5001", ticket_owner_id("other"), "read", "names", "crates/beta", [peer], [rule])
         with closing(sqlite3.connect(seed.database)) as db, db:
-            _ = db.execute("UPDATE tickets SET checkpoint=? WHERE id='8001'", (outside,))
-            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','8001')")
+            _ = db.execute("UPDATE tickets SET state='checkpointed',branch='refs/heads/outside',base=?,checkpoint=? WHERE id='5001'",
+                           (self.initial_tip, outside))
+            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','5001')")
         _ = self.git("branch", "style-base", self.initial_tip)
         seed.set_tip(self.initial_tip, "style-base")
 
