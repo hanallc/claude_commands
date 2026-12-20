@@ -1301,9 +1301,7 @@ esac
         self.assertIn("input: failed — --no-ci excludes the verdict flags", incompatible.stdout)
 
     def test_wrap_accepts_exact_close_out_completion(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         item = "Archive records to safe location."
         self.production_doc("running", close_out=f"- {item}")
         _ = self.git("add", str(self.doc))
@@ -1370,7 +1368,7 @@ esac
     def test_wrap_preserves_new_origin_work_at_each_deletion_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = Path(temporary) / "snapshot"
-            _ = shutil.copytree(self.root, snapshot)
+            self.save_case_state(snapshot)
             staff_bytes = self.staff.staff_file.read_bytes()
             for change in ("local ref appears", "before check", "before lookup", "stale lease", "timeout", "absent",
                            "incorrect old value provided", "reference does not exist", "other ref rejected"):
@@ -1378,9 +1376,7 @@ esac
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
                     _ = self.staff.staff_file.write_bytes(staff_bytes)
-                    self.running()
-                    alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-                    beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+                    alpha, beta = self.local_unit_merges()
                     ref = "refs/heads/alpha-branch"
                     advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
                     retire = production_lifecycle.retire_wrap_branch
@@ -1476,9 +1472,7 @@ esac
                                 self.assertIn(change, result.stdout)
 
     def test_wrap_completes_when_origin_ref_disappears_during_push(self) -> None:
-        self.running()
-        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        alpha, _ = self.local_unit_merges()
         ref = "refs/heads/alpha-branch"
         suffix = f"refs/heads/archive/{ref}"
         _ = self.git("update-ref", suffix, alpha, cwd=self.origin)
@@ -1503,9 +1497,7 @@ esac
         self.assertIn("PRODUCTION — wrapped", self.doc.read_text())
 
     def test_wrap_keeps_unmerged_protected_ref_and_ignores_suffix_match(self) -> None:
-        self.running()
-        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        alpha, beta = self.local_unit_merges()
         ref = "refs/heads/alpha-branch"
         advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
         _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
@@ -1591,10 +1583,7 @@ esac
         self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), alpha)
 
     def test_wrap_reports_already_retired_unit_with_no_branches(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         self.park_fixture_unit("alpha", self.alpha, "alpha-branch")
         row = unit_membership("example", "alpha")
         _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), self.alpha, staff.ParkedBranch("alpha-branch")), expected=row.worktree)
@@ -1607,9 +1596,7 @@ esac
         self.assertIn("already retired", result.stdout)
 
     def test_wrap_keeps_an_origin_tip_that_advances_after_promotion(self) -> None:
-        self.running()
-        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        alpha, _ = self.local_unit_merges()
         remote_tip = self.git("commit-tree", f"{alpha}^{{tree}}", "-p", alpha, "-m", "Extra origin commit")
         capture = production_lifecycle.capture_release
 
@@ -1627,10 +1614,7 @@ esac
         self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), remote_tip)
 
     def test_wrap_releases_reservation_from_unit_worktree_through_python_wrapper(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         scopes = [{"kind": "file", "path": "alpha.txt"}]
         alpha = {"reservation_id": "alpha-reservation", "target": "refs/heads/production",
                  "holder": {"worktree_root": str(self.alpha), "branch": "alpha-branch"},
@@ -1695,10 +1679,7 @@ esac
         self.assertNotIn("retire: skipped", result.stdout)
 
     def test_wrap_resumes_after_final_push_rejection_without_second_commit(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         marker = self.root / "reject-production"
         marker.touch()
         hook = self.origin / "hooks/pre-receive"
@@ -1754,7 +1735,7 @@ esac
     def test_wrap_without_ci_retires_units_removes_notifier_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = Path(temporary) / "snapshot"
-            _ = shutil.copytree(self.root, snapshot)
+            self.save_case_state(snapshot)
             staff_bytes = self.staff.staff_file.read_bytes()
             for landed in ("ancestor", "equal-patch", "separate-promotion", "enrolled", "protected local branch",
                            "protected origin ref", "legacy branch from HEAD", "document edit at replace",
@@ -1763,10 +1744,10 @@ esac
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
                     _ = self.staff.staff_file.write_bytes(staff_bytes)
-                    self.running()
                     if landed != "equal-patch":
-                        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+                        alpha, _ = self.local_unit_merges()
                     else:
+                        self.running()
                         self.write(self.alpha / "alpha-1.txt", "alpha work\n")
                         _ = self.git("add", "alpha-1.txt", cwd=self.alpha)
                         _ = self.git("commit", "-m", fixture_review_message("alpha work"), cwd=self.alpha)
@@ -1774,7 +1755,7 @@ esac
                         _ = self.git("push", "origin", "alpha-branch", cwd=self.alpha)
                         _ = self.git("cherry-pick", "--no-commit", alpha)
                         _ = self.git("commit", "-m", "Copy alpha patch")
-                    _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+                        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     if landed in ("equal-patch", "other unit branch", "branch in use"):
                         _ = self.git("push", "origin", "production", "production:main")
                         if landed == "equal-patch":
@@ -2020,9 +2001,7 @@ esac
             _ = production_admission.complete_document_rebind(owner, binding)
 
     def test_wrap_moves_a_doc_out_of_productions_into_the_archive(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         kept = self.checkout / "productions/example-production.md"
         kept.parent.mkdir()
         self.move_fixture_document(kept)
@@ -2048,9 +2027,7 @@ esac
         self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/production"))
 
     def test_same_wrap_command_finishes_after_the_doc_was_moved(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         kept = self.checkout / "productions/example-production.md"
         kept.parent.mkdir()
         self.move_fixture_document(kept)
@@ -2079,9 +2056,7 @@ esac
         self.assertIn("wrapped", (self.checkout / "archive/checkout/example/example-production.md").read_text())
 
     def test_wrap_recovers_the_archive_move_before_staff_document_publication(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         kept = self.checkout / "productions/different-production.md"
         kept.parent.mkdir()
         self.move_fixture_document(kept)
@@ -2305,10 +2280,7 @@ esac
         self.assertIn("**Status: PRODUCTION — wrapped.**", self.doc.read_text())
 
     def test_wrap_archives_owned_phase_note_and_keeps_other_files(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         owned = self.write_phase_note("alpha", "example", next(row.id for row in staff.find(kind="unit") if row.name == "alpha"))
         owned_bytes = owned.read_bytes()
         other = self.write_phase_note("other", "other", unit_membership("other", "alpha").id)
@@ -2333,10 +2305,7 @@ esac
         self.assertEqual(handwritten.read_text(encoding="utf-8"), "kept by a person\n")
 
     def test_wrap_stays_running_when_phase_note_archive_fails(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         alpha = unit_membership("example", "alpha")
         note = self.write_phase_note("alpha", "example", alpha.id)
         archive = self.phase_table_vault.parent / "archive"
