@@ -21,7 +21,7 @@ import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, redirect_stdout
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from functools import cached_property
@@ -33,7 +33,7 @@ from urllib.parse import quote
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.style import rules, style_config, style_reader
-from scripts.style.style_reader import json_object, json_text
+from scripts.style.style_reader import json_list, json_object, json_text
 from scripts.style import style_footprint
 from scripts.style import style_ledger
 from scripts.style import style_rules
@@ -46,7 +46,7 @@ from scripts.production.proposal_issue import (GOAL, INHERITED_FIELDS, STAR, App
                             UnansweredDecision, staff_reference, approve_unanswered, decision_answer, decision_file, fill_ranking,
                             proposal_store_issues, refresh_decision, require_generated_body)
 from scripts.style.unit_files import file_text, git, unit_file_holders
-from scripts.style.unit_plans import PilotScope, crate_in_scope, family_pilot_scopes
+from scripts.style.unit_plans import PilotCrates, PilotScope, crate_in_scope, family_pilot_scopes
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.lib.user_zone import user_zone
@@ -320,6 +320,13 @@ def project_goal(proposals: Path, project: str, *, owner: staff.StaffId | None =
 
 
 def proposed_ranking(kind: style_ledger.FindingKind, finding_count: int, goal: str) -> str:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _proposal_request({"operation": "priority", "rename": kind == "rename", "count": finding_count,
+                                   "goal": goal, "star": STAR}, "ticket-work")
+        try:
+            return json_text(reply.get("ranking"))
+        except style_reader.ReaderError as error:
+            raise style_ledger.LedgerError(f"invalid priority: {error}") from error
     effort = 1 if finding_count <= 3 else 2 if finding_count <= 15 else 3
     impact = 1 if kind == "rename" else 2
     return (f"goal {goal} · alignment {STAR * 2} · impact {STAR * impact} "
@@ -590,8 +597,12 @@ class RankedWork:
     """The families with open work at each file."""
     families: Mapping[str, frozenset[rules.Family]]
 
+    _planned: Mapping[rules.Family, dict[str, RankWait]] = field(default_factory=dict, compare=False)
+
     def waits(self, family: rules.Family) -> dict[str, RankWait]:
         """Each file where family waits, with the highest family ranked above it that has open work there."""
+        if family in self._planned:
+            return self._planned[family].copy()
         above = rules.ranked_above(family)
         return {path: RankWait(family, path, next(higher for higher in above if higher in present))
                 for path, present in self.families.items() if not present.isdisjoint(above)}
@@ -724,6 +735,31 @@ def print_finding_waits(issue: Path, waits: Mapping[tuple[str, str], int]) -> No
         print(f"waiting {issue}: {path} {reason} ({count} {noun})")
 
 
+def _rank_family(value: object) -> rules.Family:
+    if value in (*rules.FAMILY_RANKS, "modules"):
+        return cast(rules.Family, value)
+    raise style_ledger.LedgerError(f"unknown family in the ranking plan: {value!r}")
+
+
+def _rust_ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.Cell],
+                      scopes: Mapping[rules.Family, PilotScope]) -> RankedWork:
+    request = {"operation": "ranking", "repo": str(ledger.repo), "ledger": str(ledger.database),
+               "ranked": rules.FAMILY_RANKS,
+               "cells": [asdict(cell) for cell in cells],
+               "scopes": {family: ({"kind": "crates", "crates": sorted(scope.members)} if isinstance(scope, PilotCrates)
+                                   else {"kind": "all_crates"}) for family, scope in scopes.items()}}
+    reply = _ledger_plan(ledger, request, "ticket-work")
+    try:
+        families = {path: frozenset(map(_rank_family, json_list(values)))
+                    for path, values in json_object(reply["families"]).items()}
+        waits = json_object(reply["waits"])
+        return RankedWork(families, {family: {path: RankWait(family, path, _rank_family(higher))
+                                            for path, higher in json_object(waits[family]).items()}
+                                     for family in rules.FAMILY_RANKS})
+    except (KeyError, style_reader.ReaderError) as error:
+        raise style_ledger.LedgerError(f"invalid proposal ranking: {error}") from error
+
+
 def ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.Cell],
                 scopes: Mapping[rules.Family, PilotScope], *,
                 reader: ProposalGitReader | DefaultProposalReads = _DEFAULT_PROPOSAL_READS) -> RankedWork:
@@ -733,6 +769,9 @@ def ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.Cell],
     built), or an unfiled finding judged at the file the synced tip has. A finding takes its family from its own rule
     in the catalog, so it counts also when its rule has no cell.
     """
+
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return _rust_ranked_work(ledger, cells, scopes)
 
     def counts(family: rules.Family, crate: str) -> bool:
         return family in scopes and crate_in_scope(scopes[family], crate)
@@ -1260,6 +1299,15 @@ def unwaive(ledger: style_ledger.Ledger, proposals: Path, names: tuple[str, ...]
 
 def sites(ledger: style_ledger.Ledger, issue: Path) -> None:
     """Print every finding filed to the issue with its state, the withdrawn ones too."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _ledger_plan(ledger, {"operation": "proposal_sites", "ledger": str(ledger.database),
+                                     "issue": str(issue)}, "ticket-work")
+        try:
+            for line in map(json_text, json_list(reply.get("sites"))):
+                print(line)
+        except style_reader.ReaderError as error:
+            raise style_ledger.LedgerError(f"invalid proposal sites: {error}") from error
+        return
     for finding in ledger.proposal_findings(issue):
         print(f"{finding.finding_id} {style_ledger.held_state_name(finding.state)} {finding.path}:{finding.line}\nBefore: {finding.before}\nAfter: {finding.after}")
 

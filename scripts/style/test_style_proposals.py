@@ -135,6 +135,32 @@ def measure_stored_filing(root: Path) -> int:
 @final
 class StyleProposalsTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_proposal_ranks_and_sites_match_for_filed_and_unfiled_work(self) -> None:
+        with self.ledger() as ledger:
+            filed = self.hold(ledger, record=False)
+            issue, = self.file(ledger)
+            pending = self.hold(ledger, crate="beta", record=False)
+            scopes: dict[rules.Family, unit_plans.PilotScope] = {
+                "names": unit_plans.AllCrates(), "types": unit_plans.PilotCrates(frozenset({"alpha"}))}
+            cells = tuple(style_ledger.Cell("types", item.path, item.path.split("/")[0], "C", "types", "stale")
+                          for item in (filed, pending))
+
+            def read(source: style_config.ReaderSource) -> tuple[style_proposals.RankedWork, dict[str, style_proposals.RankWait], str]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    work = style_proposals.ranked_work(ledger, cells, scopes)
+                    style_proposals.sites(ledger, issue)
+                    print(style_proposals.proposed_ranking("rename", 4, "2"))
+                    return work, work.waits("names"), output.getvalue()
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(set(expected[1]), {filed.path})
+            self.assertIn(pending.path, expected[0].families)
+            self.assertIn(filed.finding_id, expected[2])
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_destinations_and_filing_match_on_the_same_tip(self) -> None:
         with self.ledger() as ledger:
             moved, _, tip = self.moved_parent(ledger)
