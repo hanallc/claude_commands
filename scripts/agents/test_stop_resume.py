@@ -9351,6 +9351,7 @@ class StopResumeTests(unittest.TestCase):
                     if batch_setup_unavailable:
                         _ = faults.enter_context(patch.object(
                             review_hold, "producer_batch_minutes", side_effect=batch_setup_failure))
+                    wake = faults.enter_context(patch.object(review_hold, "request_kept_delivery"))
                     run_timer = faults.enter_context(patch.object(review_hold, "_run_timer", return_value=False))
                     result = stop_resume.move_sessions([identity], "claude4", why="maintenance")
                     queued_messages = send.read_queue(send.queue_for(f"session:{identity}"))
@@ -9446,9 +9447,19 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(entry["reason"], reason)
                         self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
                     else:
-                        self.assertEqual(queued_messages, [])
+                        entry, = queued_messages
+                        self.assertEqual(entry["initial_receipt"]["session"], identity)
+                        self.assertEqual(entry["text"], deliveries[0][1].text)
+                        wake.assert_called_once_with(f"session:{identity}")
                         self.assertEqual(relay_errors, [
-                            f"{identity}: prompt anomaly: resume message relay failed: {reason}; delivery unconfirmed"])
+                            f"{identity}: prompt anomaly: resume message kept: {reason}; delivery unconfirmed"])
+                elif isinstance(transport, send.UncertainRelayDelivery):
+                    entry, = queued_messages
+                    self.assertEqual(entry["initial_receipt"]["session"], identity)
+                    self.assertEqual(entry["text"], deliveries[0][1].text)
+                    wake.assert_called_once_with(f"session:{identity}")
+                    self.assertEqual(relay_errors, [
+                        f"{identity}: prompt anomaly: resume message kept: {transport.detail}"])
                 elif transport.outcome == "queued":
                     self.assertEqual(len(queued_messages), 1)
                     self.assertEqual(queued_messages[0]["to"], f"session:{identity}")

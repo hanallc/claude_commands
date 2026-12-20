@@ -1964,7 +1964,9 @@ class SendTests(SendFixture):
             result = send.send(options)
             self.assertIsInstance(result, send.UncertainRelayDelivery)
             self.assertFalse(send.once_accepted(key))
-            self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
+            self.assertEqual(self.log()[-2]["outcome"], "unconfirmed")
+            self.assertEqual(self.log()[-1]["kept_event"], "reader")
+            self.assertEqual(self.log()[-1]["outcome"], "kept")
             wake.assert_called_once_with(reader.id)
             notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
             self.assertIn("Read the report.", notice["text"])
@@ -1980,6 +1982,8 @@ class SendTests(SendFixture):
                 check.assert_called_once_with({"host": "mac", "recipient": "session:recipient"}, key)
             submit.assert_called_once()
             self.assertTrue(send.once_accepted(key))
+            self.assertEqual(self.log()[-1]["outcome"], "sent")
+            self.assertEqual(self.log()[-1]["kept_event"], "delivered")
 
     def test_once_key_survives_an_ssh_refusal_and_a_lost_retry_reply(self) -> None:
         key = "peer-report"
