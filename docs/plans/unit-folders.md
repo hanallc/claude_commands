@@ -296,7 +296,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** A new session on natedev has only work folders and `unit/` in its folder. The affected gate passes.
 
-### Phase 7 — Move open runs  · status: todo
+### Phase 7 — Move open runs  · status: built
 
 **Depends on:** Phase 5
 
@@ -305,9 +305,12 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 **Goal:** Each unit with an open run uses the new tree. Its finished work stays in the old run folder.
 
 **Spec:**
-- One command moves one unit. It refuses when the unit has a working worker, a running command or a file claim, and it names each one.
-- It moves the open work folders to their work names and the unit files to `unit/`. It changes the recorder state, the phase reservation records, the style ledger's saved folders and the staff run field. The history file keeps its path.
-- Write a journal first. A rerun after a stop completes the move or restores the old state.
+- `move_to_unit_folder.py <staff id or unit name>` moves one unit. It refuses when the unit has an open pass, a running worker or a running command, and it names each open pass.
+- It refuses while a style ticket waits for a step that uses a saved folder of the run. So the style ledger does not change. No ticket waits now.
+- A file claim does not stop the move. The claim record holds no path, and it moves with its work folder.
+- It moves the open work folders to their work names and the unit files to `unit/` in the owner's session folder. It changes the recorder state, the links of the workers' pass states and the staff run field. The history file keeps its path.
+- It writes `work.json` in each moved folder that has none.
+- The journal is the first write. A rerun after a stop completes the move.
 - `--dry-run` prints each move and changes nothing.
 - The old run folder goes on List 5700's removal list. Three ended runs have pending add-ons with text; save that text before their folders go.
 - Each showrunner runs the command for its own units, at a time when the unit has no work in progress.
@@ -315,7 +318,8 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 **Files:**
 - `scripts/direct/move_to_unit_folder.py` — new
 - `scripts/direct/test_move_to_unit_folder.py` — new
-- `scripts/style/style_ledger.py` — change the saved folders
+- `scripts/direct/progress_history.py` — hold an idle run, name old work, move the worker links
+- `scripts/style/style_ledger.py` — list the tickets that name a run
 
 **Workers:** 1 writer: one command, so nothing splits
 - `impl` — every file
