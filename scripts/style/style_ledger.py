@@ -5584,7 +5584,7 @@ class Ledger:
                                 text=True, capture_output=True, check=False)
         if result.returncode:
             raise LedgerError(result.stderr.strip())
-        return json.loads(result.stdout)
+        return cast(object, json.loads(result.stdout))
 
     def _check_ticket_pipelines(self, unit: str = "") -> None:
         """Check each peer pair with an open ticket under the caller's write lock."""
