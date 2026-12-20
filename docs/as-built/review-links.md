@@ -2451,6 +2451,7 @@ A typed word of 4 to 7 letters can have one error, and a word of 8 or more lette
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 Studio marks the matching letters in gold in List rows, Org chart items and the title and description of an open item (List 1217).
 For example, `stdio` marks `St` and `dio` in `Studio`.
+The List marks the rows in view and a few nearby rows. It updates the marks as you scroll.
 A refresh keeps the marks. Clearing the search removes them.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total adds the Needs me, Question, and Answered chip counts.

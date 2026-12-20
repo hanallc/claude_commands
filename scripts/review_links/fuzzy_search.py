@@ -140,6 +140,11 @@ function fuzzyComparison(pairs,word,candidate,limit){
  return comparison;
 }
 function fuzzyWordMatch(pairs,word,candidate,limit,preferCloser=false){
+ // With one edit, at least one of the first two letters must survive in the first two positions.
+ if(limit===1){
+  const [first,second]=candidate;
+  if(first!==word[0] && first!==word[1] && second!==word[0] && second!==word[1]) return null;
+ }
  const full=fuzzyComparison(pairs,word,candidate,limit);
  if(full && !preferCloser) return full;
  const prefix=[...candidate].slice(0,word.length).join('');
@@ -154,11 +159,16 @@ function fuzzyMatches(words,texts){
  if(!words || shown.some(text=>text.includes(words))) return true;
  const typed=words.split(fuzzyWordBreak).filter(Boolean);
  if(!typed.length) return false;
- const textWords=new Set(shown.flatMap(text=>text.split(fuzzyWordBreak)).filter(Boolean));
  return typed.every(joined=>{
-  if(shown.some(text=>text.includes(joined))) return true;
+  if(joined!==words && shown.some(text=>text.includes(joined))) return true;
   const word=[...joined],limit=fuzzyAllowedErrors(word);
-  return limit>0 && [...textWords].some(candidate=>fuzzyWordMatch(pairs,word,candidate,limit));
+  if(!limit) return false;
+  for(const text of shown){
+   for(const candidate of text.split(fuzzyWordBreak)){
+    if(candidate.length>=word.length-limit && fuzzyWordMatch(pairs,word,candidate,limit)) return true;
+   }
+  }
+  return false;
  });
 }
 ''')

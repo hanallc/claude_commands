@@ -7876,7 +7876,6 @@ async function readStudioBatches(){
    if(list!==content) return;
    let linked=false,opened=false;
    tableView.preserveRecordRowTop(()=>{
-    const highlight=listSearchQuery && listHighlighter();
     for(const row of rows.splice(0,size)){
      const key=decodeURIComponent(row.dataset.key),item=pendingStudioRows.get(key);
      if(!batch.delete(item)) throw new Error('Studio row changed.');
@@ -7884,12 +7883,12 @@ async function readStudioBatches(){
      row.hidden=item.hidden;
      item.anchor.replaceWith(row);
      item.loaded=row;
-     if(highlight && !row.hidden) markListItem(row,highlight);
      pendingStudioRows.delete(key);
      if(key===tableView.linkedItem) linked=true;
      if(tableView.opened.has(key)) opened=true;
     }
    });
+   if(listSearchQuery) updateSearchWindow();
    if(linked) tableView.followItemLink({inheritFilters:true,revealInView:true});
    else if(opened) tableView.apply(false);
    resumeQuestionFocus();
@@ -8306,6 +8305,8 @@ function loadRowSearch(active){
  })();
 }
 function matchesWords(data,search){
+ // Most short searches match the title. Avoid reading the other fields for these rows.
+ if(data.title?.includes(search)) return true;
  const savedMarks=itemMarks(data);
  const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
  const pill=hiddenStateMark ? undefined : replyPills[data.replyPill];
@@ -8324,18 +8325,60 @@ function selectedListText(){
  const selection=getSelection();
  return selection?.isCollapsed ? null : selection;
 }
-function listHighlighter(selection=selectedListText()){
+function listHighlighter(selection=selectedListText(),query=listSearchQuery){
  const mark=fuzzyHighlighter(listSearchQuery,foldSearchCharacter,selection);
- const digits=listSearchQuery.replace(searchNumberPrefix,'');
+ const digits=query.replace(searchNumberPrefix,'');
  function number(element){
-  mark(element,digits!==listSearchQuery && element.textContent.includes(digits) ? digits : listSearchQuery);
+  mark(element,digits!==query && element.textContent.includes(digits) ? digits : query);
  }
  function fields(scope,selector){
-  for(const field of scope.querySelectorAll(selector)) mark(field);
+  for(const field of scope.querySelectorAll(selector)) mark(field,query);
  }
  return {number,fields};
 }
+// Measure only after a scroll. At the top, allow for the shortest row and the next few rows.
+const minimumSearchRowHeight=44,searchMargin=4;
+let searchRows=[],searchTop=0;
+const markedItems=new Set();
+function updateSearchWindow(selection=selectedListText(),moved=false){
+ const rows=pendingStudioRows.size ? searchRows.filter(row=>!row.anchor || row.loaded) : searchRows;
+ const rowAt=index=>rows[index].loaded ?? rows[index];
+ let first=0,last=rows.length;
+ if(searchTop>0){
+  while(first<last){
+   const middle=(first+last)>>>1;
+   if(rowAt(middle).getBoundingClientRect().bottom<0) first=middle+1;
+   else last=middle;
+  }
+ }
+ const visible=new Set();
+ const end=Math.min(rows.length,first+Math.ceil(innerHeight/minimumSearchRowHeight)+searchMargin);
+ for(let i=Math.max(0,first-searchMargin);i<end;i++) visible.add(rowAt(i));
+ if(listSearchQuery){
+  if(tableView.openItem) visible.add(tableView.openItem);
+  const card=activeListCard()?.item;
+  if(card) visible.add(card);
+ }
+ const clear=listHighlighter(selection,'');
+ for(const row of markedItems){
+  if(visible.has(row)) continue;
+  if(row.isConnected) highlightItemFields(row,clear);
+  markedItems.delete(row);
+ }
+ const highlight=listHighlighter(selection);
+ for(const row of visible) if(!moved || !markedItems.has(row)) markListItem(row,highlight);
+}
+function moveSearchWindow(){
+ searchTop=scrollY;
+ if(listSearchQuery) updateSearchWindow(selectedListText(),true);
+}
+addEventListener('scroll',moveSearchWindow,{passive:true});
+addEventListener('resize',moveSearchWindow);
 function markListItem(item,highlight=listHighlighter()){
+ markedItems.add(item);
+ highlightItemFields(item,highlight);
+}
+function highlightItemFields(item,highlight){
  const row=item.querySelector('.list-row');
  highlight.number(row.querySelector('.list-toggle-number'));
  highlight.fields(row,'[data-label="Item"] strong,.list-owner-name,[data-label="State"] .list-state');
@@ -9049,7 +9092,7 @@ const tableView=createRecordTable({content:()=>content,
   return closedRowsFailed ? 'Item #'+number+' is closed' : '';
  },
  readTextSelection:query=>query || listSearchQuery ? selectedListText() : null,
- applied:(_items,active,{rows,matches,count,textSelection})=>{
+ applied:(items,active,{rows,matches,count,textSelection})=>{
   closedRowsSelection={active,matches,count};
   loadRowSearch(active);
   const showRow=filterControl.row(content,'show');
@@ -9075,27 +9118,23 @@ const tableView=createRecordTable({content:()=>content,
   if(active.query || listSearchQuery){
    const changed=active.query!==listSearchQuery;
    listSearchQuery=active.query;
-   const highlight=listHighlighter(textSelection);
-   for(const row of rows)
-    if(row instanceof Element && (!row.hidden || row.querySelector(fuzzyMarkSelector))) markListItem(row,highlight);
-   const card=activeListCard()?.item;
-   if(card) markListItem(card,highlight);
+   searchRows=listSearchQuery ? items.filter(item=>!item.hidden) : [];
+   updateSearchWindow(textSelection);
    if(changed){
     for(const copy of content.querySelectorAll('[data-record-motion]')) clearFuzzyMarks(copy);
     const org=document.querySelector('[data-org-view]');
-    if(org) markOrgSearch(org,highlight);
+    if(org) markOrgSearch(org,listHighlighter(textSelection));
    }
   }
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters,show})=>{
-  if(search && !matchesWords(data,search)) return;
+  if(closedHidden(data) || search && !matchesWords(data,search)) return;
   const tags=listTagSelection(filters.tag);
   if(tags.length){
    const itemTags=data.tags ? JSON.parse(data.tags) : [];
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
-  if(closedHidden(data)) return;
   return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,

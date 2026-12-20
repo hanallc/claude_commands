@@ -4861,6 +4861,38 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(anchors[-1].get("rel"), "noopener")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check search marks.")
+    def test_browser_marks_rows_on_scroll_and_clears_the_whole_list(self) -> None:
+        for number in range(1, 49):
+            _ = self.add(f"Studio item {number}")
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const search=document.querySelector('#list-search');
+ const filter=value=>{
+  search.value=value;
+  search.dispatchEvent(new CustomEvent('filterchange',{detail:value,bubbles:true}));
+ };
+ const marks=row=>[...row.querySelectorAll('strong mark[data-search-match]')].map(m=>m.textContent).join('|');
+ const rows=document.querySelectorAll('[data-list-item]');
+ const first=rows[0],last=rows[rows.length-1];
+ filter('stdio');
+ check(marks(first)==='St|dio','The first row has marks when the filter returns.');
+ check(last.getBoundingClientRect().top>innerHeight && !marks(last),'The last row has no marks before the scroll.');
+ const scrolled=new Promise(resolve=>addEventListener('scroll',resolve,{once:true}));
+ last.scrollIntoView({block:'center',behavior:'instant'});
+ await scrolled;
+ check(marks(last)==='St|dio','The last row has marks when the scroll ends.');
+ filter('');
+ check(!document.querySelector('mark[data-search-match]'),'The clear removes the marks from every row.');
+ const result=document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>"""
+        self.browser_actions(markup, "", probe, reduced_motion=True, window_size=(1440, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check search marks.")
     def test_browser_fuzzy_search_marks_the_list_chart_and_open_item(self) -> None:
         item = self.add("Studio view", number=41)
         description = "Read https://example.invalid/Studio?x=1&y=2.\n\nCheck the Stduio view."
