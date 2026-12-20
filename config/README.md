@@ -281,7 +281,8 @@ The alert names the missing duty.
 | `aws-cost-changes` | Billed Spot hours gaps, changes to settled costs, and the paid-read limit. |
 | `build-queue-alerts` | Queue outages, stall and space alerts, admission faults, and Mac queue repairs. |
 | `machine-outage-alerts` | Machine outages and memory stops. |
-| `disk-floor-alerts` | Disk floor, lock, folder walk, and sweep alerts. |
+| `disk-floor-alerts` | Disk floor, lock, folder walk, and sweep alerts. The phone text names the holder's session. |
+| `rust-release-alerts` | Rust release texts name the holder's session. The holder's checkout gives the pin and the trial revision. Only a showrunner holds it. With no holder, the check reads no pin and sends nothing; there is no console owner fallback. |
 | `no-worker-mode-notices` | Copies of no-worker mode notices for information only. |
 | `go-copies` | Copies of List Go messages. The ask target receives the main Go. |
 | `change-record-alerts` | Reserved for change record alerts. Checkpoint failures go to the unit that sent the checkpoint. |
