@@ -53,6 +53,16 @@ setUpModule = support.setUpModule
 
 
 class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
+    def test_mac_reports_weekly_zero_without_stopping_codex(self) -> None:
+        _ = self.note(1, "off")
+        with (mock.patch.object(quota_alert, "sys", platform="darwin"),
+              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())) as stop):
+            _ = self.alert()
+        self.assertEqual([push.id for push in self.zero_pushes()], ["quota.codex_workers_stay"])
+        stop.assert_not_called()
+        with quota_alert.state_file() as state:
+            self.assertFalse(state.get("weekly_zero_stop_accounts"))
+
     def assert_quota_state_unlocked(self) -> None:
         with quota_alert.STATE.with_name(f".{quota_alert.STATE.name}.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

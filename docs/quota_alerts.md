@@ -290,7 +290,7 @@ If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
 Without room, or after a failed move at weekly zero, the pass starts no-worker mode.
-The pass checks every Codex account at weekly zero with credits off.
+Only natedev selects Codex accounts for a stop at weekly zero with credits off.
 The quota pass takes the workers move run lock without waiting.
 It skips the stop if the move holds the lock.
 It holds the lock until the stop completes.
@@ -340,7 +340,7 @@ The quota pass retries a failed cleanup.
 A failed move counts as no room. It writes its `failed` record and no `no room` record.
 The notice `quota.codex_workers_stay` reports the wait or pause.
 The pass saves the earliest known reset for the wait.
-With credits off and a workers entry queued, the stop also applies at weekly zero.
+On natedev, the weekly stop also applies when credits are off and a workers entry waits in the queue.
 The entry stays queued and the notice says that workers wait for their queued move.
 Turning credits on permits recovery when the selected account can work.
 An account with credits off cannot buy room from its credit balance.
@@ -362,7 +362,9 @@ Unknown capacity cannot confirm exhaustion.
 At weekly zero with credits off, a failed move counts as no room, so it can start the mode.
 On the refusal path, a failed move alone does not start the mode.
 Starting the mode sends the no-capacity notice.
-The weekly-zero path starts its account stop before the notice. Other paths start the worker stop with the notice.
+At weekly zero, only natedev starts the account stop before the notice.
+The Mac continues to send notices.
+Other paths start the worker stop with the notice.
 Capacity recovery ends the mode without a timer or delay.
 An off-to-on change is recorded in the episode, so a later on-to-off change acts again.
 

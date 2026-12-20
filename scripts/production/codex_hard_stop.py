@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import errno
 import math
 import os
 import select
@@ -11,23 +10,21 @@ import stat
 import subprocess
 import sys
 import time
-from _thread import start_new_thread
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, closing
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from functools import cache
 from importlib import import_module
 from pathlib import Path
-from typing import Literal, NotRequired, Protocol, TYPE_CHECKING, TypedDict, cast, final
+from typing import Literal, NotRequired, Protocol, TYPE_CHECKING, TypedDict, cast
 from uuid import UUID
 
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.herdr.pane_reader import proc_root
 from scripts.herdr.herdr import codex_managed_daemon, is_claude_process, is_codex_process
-from scripts.lib import agent_program, conf, operation_deadline, process_start
-from scripts.lib.mac_process_executable import MacProcessExecutable
+from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
 from scripts.production.development_roles import base_kind
@@ -425,7 +422,6 @@ AccountSignalStep = Callable[[tuple[ProcessLifetime, ...]], None]
 
 
 if TYPE_CHECKING:
-    from scripts.accounts import moves
     from scripts.production import staff
 
 
@@ -684,18 +680,6 @@ def _wait_for_exit(observer: select.poll, pending: dict[int, int], deadline: flo
 
 def unconfirmed_exits(processes: set[ProcessLifetime]) -> tuple[ProcessLifetime, ...]:
     """Check whether any recorded process lifetime still exists."""
-    if sys.platform == "darwin":
-        reader = MacProcesses()
-        remaining: list[ProcessLifetime] = []
-        for process in sorted(processes, key=lambda process: process.pid):
-            try:
-                current = reader.identity(process.pid)
-            except OSError:
-                remaining.append(process)
-            else:
-                if isinstance(current, MacSignalTarget) and current.lifetime == process:
-                    remaining.append(process)
-        return tuple(remaining)
     return _remaining_processes(processes, proc_root())
 
 
@@ -716,8 +700,6 @@ def stop_live(home: Path | ClaudeConfigHome, *,
               recovery: tuple[ProcessLifetime, ...] = (),
               ) -> HardStopReport:
     """Verify account processes, send SIGKILL, and check their exits."""
-    if sys.platform == "darwin":
-        return _stop_mac(home, before_signal, after_signals)
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
     root = proc_root()
@@ -794,353 +776,6 @@ def stop_live(home: Path | ClaudeConfigHome, *,
     unconfirmed_pids = {failure.pid for failure in unconfirmed}
     awaiting = tuple(process for process in pending.values() if process.pid in unconfirmed_pids)
     return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified), plan.deferred)
-
-
-@final
-class _MacBSDIdentity(ctypes.Structure):
-    """Match the fields used from Darwin's proc_bsdinfowithuniqid."""
-
-    _fields_ = [
-        ("flags", ctypes.c_uint32), ("status", ctypes.c_uint32), ("exit_status", ctypes.c_uint32),
-        ("pid", ctypes.c_uint32), ("parent_pid", ctypes.c_uint32), ("uid", ctypes.c_uint32),
-        ("bsd_fields", ctypes.c_byte * 96), ("seconds", ctypes.c_uint64), ("microseconds", ctypes.c_uint64),
-        ("executable_uuid", ctypes.c_byte * 16), ("unique_id", ctypes.c_uint64), ("parent_id", ctypes.c_uint64),
-        ("version", ctypes.c_int32), ("parent_version", ctypes.c_int32), ("reserved", ctypes.c_uint64 * 2),
-    ]
-    status: int = 0
-    pid: int = 0
-    parent_pid: int = 0
-    uid: int = 0
-    seconds: int = 0
-    microseconds: int = 0
-    unique_id: int = 0
-    version: int = 0
-
-
-@dataclass(frozen=True)
-class MacSignalTarget:
-    lifetime: ProcessLifetime
-    pid_version: int
-    # A parent can exit and leave its child to launchd; the child stays the same process.
-    parent: int = field(default=0, compare=False)
-
-
-@final
-class MacProcesses:
-    """Read and signal macOS processes through libproc and kqueue."""
-
-    def __init__(self) -> None:
-        library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-        try:
-            self.list_pids = cast(Callable[[int, int, object, int], int], library.proc_listpids)
-            self.read_info = cast(Callable[[int, int, object, object, int], int], library.proc_pidinfo)
-            self._executable = MacProcessExecutable(library)
-            self.send_signal = cast(Callable[[object, int], int], library.proc_signal_with_audittoken)
-        except AttributeError as error:
-            raise HardStopUnsupported("macOS process identity or signal support is unavailable") from error
-
-    def pids(self) -> tuple[int, ...]:
-        uid_only = 4  # PROC_UID_ONLY
-        uid = os.getuid()
-        size = self.list_pids(uid_only, uid, None, 0)
-        pid_size = ctypes.sizeof(ctypes.c_int)
-        if size <= 0 or size % pid_size:
-            raise OSError("cannot size the macOS process list")
-        buffer = (ctypes.c_int * (2 * size // pid_size))()
-        used = self.list_pids(uid_only, uid, buffer, ctypes.sizeof(buffer))
-        if used < 0 or used >= ctypes.sizeof(buffer) or used % pid_size:
-            raise OSError("cannot read the full macOS process list")
-        return tuple(buffer[:used // pid_size])
-
-    def identity(self, pid: int) -> MacSignalTarget | process_start.Gone:
-        info = _MacBSDIdentity()
-        size = ctypes.sizeof(info)
-        _ = ctypes.set_errno(0)
-        bsd_info_with_unique_id = 18  # PROC_PIDT_BSDINFOWITHUNIQID
-        count = self.read_info(pid, bsd_info_with_unique_id, ctypes.c_uint64(1), ctypes.byref(info), size)
-        if count != size:
-            error = ctypes.get_errno()
-            if error in (errno.ESRCH, errno.ENOENT):
-                return process_start.Gone()
-            raise OSError(error, "cannot read macOS process identity")
-        if (info.pid != pid or info.uid != os.getuid() or not info.seconds or info.microseconds >= 1_000_000
-                or not info.unique_id or not info.version):
-            raise OSError("cannot verify macOS process identity")
-        if info.status == 5:  # SZOMB
-            return process_start.Gone()
-        return MacSignalTarget(ProcessLifetime(pid, f"{info.seconds}.{info.microseconds:06d}/{info.unique_id}"),
-                               info.version, info.parent_pid)
-
-    def executable(self, pid: int) -> str:
-        return self._executable(pid)
-
-    def arguments(self, pid: int) -> bytes:
-        try:
-            sysctl = cast(Callable[[object, int, object, object, object, int], int],
-                          ctypes.CDLL(None, use_errno=True).sysctl)
-        except AttributeError as error:
-            raise OSError("kernel process reader unavailable") from error
-        limit = ctypes.c_int()
-        size = ctypes.c_size_t(ctypes.sizeof(limit))
-        argmax = (ctypes.c_int * 2)(1, 8)  # CTL_KERN, KERN_ARGMAX
-        if sysctl(argmax, len(argmax), ctypes.byref(limit), ctypes.byref(size), None, 0) != 0:
-            raise OSError(ctypes.get_errno(), "kernel argument limit unavailable")
-        if size.value != ctypes.sizeof(limit) or limit.value <= ctypes.sizeof(ctypes.c_int):
-            raise OSError("kernel argument limit is invalid")
-        buffer = ctypes.create_string_buffer(limit.value)
-        size.value = limit.value
-        query = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
-        if sysctl(query, len(query), buffer, ctypes.byref(size), None, 0) != 0:
-            raise OSError(ctypes.get_errno(), "kernel process record unavailable")
-        if size.value >= limit.value:
-            raise OSError("kernel process record may be truncated")
-        return ctypes.string_at(buffer, size.value)
-
-    def exit_queue(self) -> select.kqueue:
-        return select.kqueue()
-
-    def watch_exit(self, queue: select.kqueue, pid: int) -> None:
-        _ = queue.control([select.kevent(pid, select.KQ_FILTER_PROC,
-            select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)], 0)
-
-    def exits(self, queue: select.kqueue, count: int, timeout: float) -> set[int]:
-        return {int(event.ident) for event in queue.control([], count, timeout)
-                if event.filter == select.KQ_FILTER_PROC and event.fflags & select.KQ_NOTE_EXIT
-                and not event.flags & select.KQ_EV_ERROR}
-
-    def kill(self, target: MacSignalTarget) -> None:
-        token = (ctypes.c_uint32 * 8)()
-        token[5], token[7] = target.lifetime.pid, target.pid_version
-        error = self.send_signal(ctypes.byref(token), signal.SIGKILL)
-        if error:
-            raise OSError(error, "cannot signal the verified macOS process")
-
-
-@dataclass(frozen=True)
-class _MacSelection:
-    """The Mac stop checks each selected Codex home again before the signal."""
-
-    checked: dict[AccountStopProcess, MacSignalTarget]
-    unverified: list[ProcessStopFailure]
-    verify: Callable[[bytes], None]
-
-
-# Waits before each new read of a macOS process that failed a read. A process that exits
-# during the scan fails its reads for a short time before libproc reports it gone.
-_MAC_REREAD_WAITS_SECONDS = (0.0, 0.05, 0.2)
-
-
-def _read_mac_process[Row](reader: MacProcesses, pid: int,
-                           read: Callable[[MacSignalTarget], Row]) -> Row | process_start.Gone:
-    """Read one listed macOS process, and skip a short-lived process that exits during the read.
-
-    A failed read is tried again after each wait; the failure after the last wait propagates.
-    """
-    def read_once() -> Row | process_start.Gone:
-        target = reader.identity(pid)
-        return read(target) if isinstance(target, MacSignalTarget) else target
-
-    for wait in _MAC_REREAD_WAITS_SECONDS:
-        try:
-            return read_once()
-        except (OSError, ValueError):
-            time.sleep(wait)
-    return read_once()
-
-
-@dataclass(frozen=True)
-class _MacCodexRow:
-    target: MacSignalTarget
-    process: AccountProcess
-    home: AccountDirectory | ProcessNotEligible
-
-
-def _mac_codex_environment(payload: bytes) -> tuple[tuple[str, ...], Path | ProcessNotEligible]:
-    """Read the arguments and the Codex home of one macOS process, as the Linux scan reads them."""
-    from scripts.whoami.account import procargs2_parts
-
-    counts: dict[str, int] = {}
-
-    def keep(name: str) -> bool:
-        if name not in {"HOME", "CODEX_HOME"}:
-            return False
-        counts[name] = counts.get(name, 0) + 1
-        if name == "CODEX_HOME" and counts[name] > 1:
-            raise ValueError("the process has more than one CODEX_HOME")
-        return True
-
-    parts = procargs2_parts(payload, keep)
-    if "CODEX_HOME" in parts.environment:
-        directory = parts.environment["CODEX_HOME"]
-        if not os.path.isabs(directory):
-            raise ValueError("CODEX_HOME is relative")
-        return parts.arguments, Path(directory)
-    default = parts.environment.get("HOME", "")
-    if counts.get("HOME") != 1 or not os.path.isabs(default):
-        return parts.arguments, ProcessNotEligible.NO_LIVE_MATCH
-    return parts.arguments, Path(default) / ".codex"
-
-
-def _mac_codex_home(directory: Path | ProcessNotEligible, homes: dict[Path, AccountDirectory | ProcessNotEligible]
-                    ) -> AccountDirectory | ProcessNotEligible:
-    if isinstance(directory, ProcessNotEligible):
-        return directory
-    if directory not in homes:
-        try:
-            homes[directory] = AccountDirectory.from_stat(directory.stat())
-        except FileNotFoundError:
-            homes[directory] = ProcessNotEligible.NO_LIVE_MATCH
-    return homes[directory]
-
-
-def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, account_config: conf.ConfigRead
-                             ) -> moves.ObservedAdmittedMoveClaim | moves.NoAdmittedMemberMove:
-    """Read an admitted claim for this exact leader within its own deadline."""
-    from scripts.accounts import moves
-    from scripts.herdr import pane_reader
-    from scripts.production import staff
-
-    pid = leader.lifetime.pid
-    try:
-        check_seconds = account_config.number("move.mac_codex_claim_check_seconds")
-        with operation_deadline.within(time.monotonic() + check_seconds):
-            if not any(moves.member_move_claim_folder().glob("native-*")):
-                return moves.NoAdmittedMemberMove.NONE
-            if reader.identity(pid) != leader:
-                return moves.NoAdmittedMemberMove.NONE
-            identity = pane_reader.native_process(pid, "codex").current_identity
-            operation_deadline.check()
-            if not identity:
-                return moves.NoAdmittedMemberMove.NONE
-            try:
-                row = staff.local_snapshot().by_current_session(identity)
-            except (OSError, ValueError, staff.StaffRefused, RecursionError):
-                row = None
-            lease_seconds = account_config.number("move.admitted_claim_lease_seconds")
-            claim = (moves.observe_member_move_claim(row.id, identity, lease_seconds)
-                     if row is not None else moves.NoAdmittedMemberMove.NONE)
-            if isinstance(claim, moves.NoAdmittedMemberMove):
-                claim = moves.observe_native_group_claim(identity, lease_seconds)
-            if isinstance(claim, moves.ObservedAdmittedMoveClaim) and reader.identity(pid) == leader:
-                operation_deadline.check()
-                return claim
-    except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError, RecursionError):
-        pass
-    return moves.NoAdmittedMemberMove.NONE
-
-
-def _mac_codex_selection(reader: MacProcesses, account: AccountDirectory,
-                         start_claim_check: Callable[[MacSignalTarget], None]) -> _MacSelection:
-    """Select each process whose own Codex home and nearest Codex ancestor both use the account."""
-    rows: dict[int, _MacCodexRow] = {}
-    unverified: list[ProcessStopFailure] = []
-    homes: dict[Path, AccountDirectory | ProcessNotEligible] = {}
-    for pid in reader.pids():
-        if pid <= 1 or pid == os.getpid():
-            continue
-        def read_row(target: MacSignalTarget) -> _MacCodexRow:
-            executable = reader.executable(pid)
-            arguments, directory = _mac_codex_environment(reader.arguments(pid))
-            return _MacCodexRow(target, AccountProcess(target.lifetime, executable, arguments),
-                                _mac_codex_home(directory, homes))
-
-        try:
-            row = _read_mac_process(reader, pid, read_row)
-            if not isinstance(row, process_start.Gone):
-                rows[pid] = row
-                if row.home == account and row.process.runs_codex() and not row.process.runs_claude():
-                    start_claim_check(row.target)
-        except (OSError, ValueError) as error:
-            unverified.append(ProcessStopFailure(pid, str(error)))
-    checked: dict[AccountStopProcess, MacSignalTarget] = {}
-    for pid, row in rows.items():
-        if row.home != account or row.process.runs_claude():
-            continue
-        branch, visited = pid, {pid}
-        while (current := rows.get(branch)) is not None:
-            if current.process.runs_codex() and not current.process.runs_claude():
-                if current.home == account:
-                    checked[AccountStopProcess(row.process, current.target.lifetime)] = row.target
-                break
-            branch = current.target.parent
-            if branch <= 1 or branch in visited:
-                break
-            visited.add(branch)
-
-    def verify(payload: bytes) -> None:
-        try:
-            _, directory = _mac_codex_environment(payload)
-        except ValueError as error:
-            raise PermissionError("the macOS process arguments changed before the signal") from error
-        if _mac_codex_home(directory, {}) != account:
-            raise PermissionError("the macOS process no longer uses the Codex account home")
-
-    return _MacSelection(checked, unverified, verify)
-
-
-def _stop_mac(home: Path | ClaudeConfigHome,
-              before_signal: AccountCleanupStep | StopWithoutCleanup,
-              after_signals: AccountSignalStep | StopWithoutCleanup) -> HardStopReport:
-    account = _account_directory(home)
-    shutdown = conf.read("shutdown")
-    grace = shutdown.whole("kill_grace_seconds")
-    reader = MacProcesses()
-    claim_checks: dict[ProcessLifetime, moves.ObservedAdmittedMoveClaim] = {}
-
-    def start_claim_check(leader: MacSignalTarget) -> None:
-        def check() -> None:
-            from scripts.accounts import moves
-
-            claim = _observe_mac_codex_claim(reader, leader, account_config)
-            if isinstance(claim, moves.ObservedAdmittedMoveClaim):
-                claim_checks[leader.lifetime] = claim
-
-        # Submit the check without waiting for the thread to start.
-        try:
-            _ = start_new_thread(check, ())
-        except RuntimeError:
-            return
-
-    if isinstance(account, AccountDirectory):
-        account_config = conf.read("accounts")
-        selection = _mac_codex_selection(reader, account, start_claim_check)
-    else:
-        raise ValueError("a Codex stop needs a Codex home")
-    checked = selection.checked
-    with closing(reader.exit_queue()) as queue:
-        for target in checked.values():
-            reader.watch_exit(queue, target.lifetime.pid)
-        if checked and _account_directory(home) != account:
-            raise PermissionError("the account home changed during the process check")
-
-        def signal_match(match: AccountStopProcess) -> None:
-            """Account or move state can change between verification and the signal."""
-            target = checked[match]
-            if reader.identity(target.lifetime.pid) != target:
-                raise ProcessLookupError("the macOS process identity changed before the signal")
-            if reader.executable(target.lifetime.pid) != match.member.executable:
-                raise PermissionError("the macOS executable changed before the signal")
-            selection.verify(reader.arguments(target.lifetime.pid))
-            claim = claim_checks.get(match.leader)
-            if claim is not None and claim.still_held():
-                raise PermissionError("an account move owns the session")
-            reader.kill(target)
-
-        report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)
-        pending = set(report.killed)
-        deadline = time.monotonic() + grace
-        exit_failure = "exit not confirmed after SIGKILL"
-        try:
-            while pending:
-                ready = reader.exits(queue, len(checked), max(0, deadline - time.monotonic()))
-                pending.difference_update(ready)
-                if not ready or time.monotonic() >= deadline:
-                    break
-        except OSError:
-            exit_failure = "kqueue exit check failed"
-    awaiting = tuple(match.member.lifetime for match in checked if match.member.lifetime.pid in pending)
-    failures = tuple(ProcessStopFailure(process.pid, exit_failure) for process in awaiting)
-    return HardStopReport(report.killed, (*report.failures, *failures), awaiting, tuple(selection.unverified))
 
 
 @dataclass(frozen=True)
