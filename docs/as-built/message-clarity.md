@@ -232,6 +232,14 @@ A retry checks the current conversation and sends the saved group after a confir
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
+Send records each new reservation as a `release` in `message/batch-events.jsonl`.
+The `key` field links that event to the first `relay`, `queue` or `resume` event. The `time` field uses UTC.
+A queue read counts when the reader takes the body. A pause transfer waits for acceptance of the snapshot.
+A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
+For a direct batch relay, `keys.json` retains the session and receipt text in `batch_transport` after the pending claim ends.
+A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
+Send reports the separate file or both write errors. The timing records do not control delivery.
+
 After an unconfirmed Claude relay, Send checks the producer transcript from each saved offset for the corresponding batch receipt.
 A match for any copy confirms the group.
 Send skips malformed complete lines. It waits for a final line without a newline.

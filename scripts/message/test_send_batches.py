@@ -4159,6 +4159,15 @@ class SendTests(SendFixture):
         self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()],
                          [(message.key, "release"), (message.key, "relay")])
 
+    def test_busy_batch_journal_keeps_a_separate_event(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        with (send.STATE / "batch-events.jsonl").open("a") as journal, redirect_stderr(io.StringIO()):
+            fcntl.flock(journal, fcntl.LOCK_EX)
+            self.assertIn("Original report.", send.pending(send.staff_queue_key(member.id)))
+        saved, = (send.STATE / "batch-events").glob("*.json")
+        row = send.as_dict(send.loads(saved.read_text()))
+        self.assertEqual((row["key"], row["event"]), (receipt, "queue"))
+
     def test_queue_read_records_the_batch_arrival(self) -> None:
         member, receipt = self.queue_director_group_for_a_stopped_director()
         arrival = send.now() + timedelta(minutes=2)

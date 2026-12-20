@@ -109,6 +109,8 @@ The director stays held until the continuation has an acceptance receipt, includ
 After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
 The sender also seals the follow-up before delivery.
 Each snapshot carries the IDs of the groups it contains.
+For a queued group, the continuation record lists its batch key in `paused_batches`.
+The `resume` event uses the original batch key only after an accepted snapshot contains the matching marker.
 A retry checks each receipt against its own snapshot and settles the groups in that snapshot.
 A read error keeps the transfer for a retry.
 Resume matches a saved transfer by staff ID and continuation key before it seals the file.
