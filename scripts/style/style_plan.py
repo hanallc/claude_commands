@@ -1368,21 +1368,59 @@ def verify_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, view:
         raise style_ledger.LedgerError(f"{ticket_id}: verification requires an assigned ticket")
     snapshot = view.commit if view.isolated else style_footprint.worktree_commit(repo)
     tree = git(repo, "rev-parse", f"{snapshot}^{{tree}}").strip()
-    sources = style_footprint.RevisionTree(ledger.repo, snapshot)
     changed = ledger.ticket_changed_paths(ticket, snapshot)
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        steps = _rust_verification_steps(ledger.repo, snapshot, tree, ticket["crate"], changed)
+    else:
+        steps = _verification_steps(ledger, ticket, snapshot, changed)
+    for stage, package in steps:
+        status = run_verification_step(view.repo, stage, package).returncode
+        if status:
+            return status
+        current = ticket_snapshot(ledger, ticket, repo) if view.isolated else style_footprint.worktree_commit(repo)
+        if git(repo, "rev-parse", f"{current}^{{tree}}").strip() != tree:
+            raise style_ledger.LedgerError(f"{ticket_id}: tree changed during {stage}")
+    return 0
+
+
+def _ticket_work(operation: str, **inputs: object) -> dict[str, object]:
+    """Use the installed reader for one ticket plan."""
+    try:
+        result = subprocess.run([str(style_reader.reader_binary()), "ticket-work"],
+                                input=json.dumps({"operation": operation, **inputs}),
+                                text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise style_reader.ReaderError(result.stderr.strip() or f"ticket-work exited {result.returncode}")
+        return style_reader.json_object(cast(object, json.loads(result.stdout)))
+    except (OSError, ValueError, style_reader.ReaderError) as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work {operation}: {error}") from error
+
+
+def _rust_verification_steps(repo: Path, snapshot: str, tree: str, crate: str,
+                             changed: frozenset[str]) -> tuple[tuple[str, str], ...]:
+    reply = _ticket_work("verify_plan", repo=str(repo), snapshot=snapshot, crate=crate, changed=sorted(changed))
+    try:
+        if reply.get("tree") != tree:
+            raise style_reader.ReaderError("verification tree differs from the ticket snapshot")
+        rows = map(style_reader.json_object, style_reader.json_list(reply.get("steps")))
+        steps = tuple((style_reader.json_text(row.get("stage")), style_reader.json_text(row.get("package")))
+                      for row in rows)
+        packages = tuple(package for stage, package in steps if stage == "check")
+        if not packages or steps != tuple((stage, package) for stage in ("check", "lint", "test") for package in packages):
+            raise style_reader.ReaderError("incomplete or unordered verification steps")
+        return steps
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work verify_plan: {error}") from error
+
+
+def _verification_steps(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, snapshot: str,
+                        changed: frozenset[str]) -> tuple[tuple[str, str], ...]:
+    sources = style_footprint.RevisionTree(ledger.repo, snapshot)
     crates = {ticket["crate"]} | {sources.crate(path) for path in changed
                                   if path.endswith((".rs", "Cargo.toml", "Cargo.lock"))}
     names = {verified_package(sources, crate) for crate in crates}
     packages = [""] if "" in names else sorted(names)
-    for stage in ("check", "lint", "test"):
-        for package in packages:
-            status = run_verification_step(view.repo, stage, package).returncode
-            if status:
-                return status
-            current = ticket_snapshot(ledger, ticket, repo) if view.isolated else style_footprint.worktree_commit(repo)
-            if git(repo, "rev-parse", f"{current}^{{tree}}").strip() != tree:
-                raise style_ledger.LedgerError(f"{ticket_id}: tree changed during {stage}")
-    return 0
+    return tuple((stage, package) for stage in ("check", "lint", "test") for package in packages)
 
 
 def verified_package(sources: style_footprint.RevisionTree, crate: str) -> str:
