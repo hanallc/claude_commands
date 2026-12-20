@@ -18,7 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from dataclasses import replace
 from typing import cast, final
@@ -665,6 +665,64 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.ledger_contents(copy), before)
 
         self.compare_ticket_writers(ledger, ("migrate-staff",) * 2, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_staff_cli(self) -> None:
+        first, second = self.fixed_style_units()
+        seed = self.ledger()
+        rule = self.rule("read")
+        for ticket, member in (("1", first), ("2", second)):
+            seed.ticket_add(ticket, str(member.id), "read", "names", ".", list(self.sources[:2]), [rule])
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET id='old-a',unit=?,created_at='2026-02-02' WHERE id='1'", (first.name,))
+            _ = db.execute("UPDATE tickets SET id='old-z',unit='missing',created_at='2026-02-01' WHERE id='2'")
+            _ = db.executemany("INSERT INTO bulk_workspace_tickets VALUES (?, 'old-a')", [("old-a",), ("old-z",)])
+            _ = db.execute("UPDATE ticket_counter SET value=8")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            folder = copy.database.parent / "bulk_review"
+            folder.mkdir(exist_ok=True)
+            reference = folder / "old-a.json"
+            target = folder / "10.json"
+            _ = reference.write_text('["old-a", "old-z"]')
+            _ = target.write_text("conflict")
+            before = self.ledger_contents(copy)
+
+            def migrate(path: Path, refusal: str = "") -> None:
+                with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                    result = self.cli("migrate-staff-ids", "--reference", str(path), success=not refusal)
+                self.assertEqual(result.returncode, 2 if refusal else 0)
+                if refusal:
+                    self.assertIn(refusal, result.stderr)
+                    self.assertEqual(self.ledger_contents(copy), before)
+                replies[-1].append((result.returncode, result.stdout.replace(str(copy.database), "ledger"), result.stderr))
+
+            migrate(reference, "migration target has different content")
+            target.unlink()
+            with mock.patch.object(copy, "_migration_owners", side_effect=[{first.name: str(first.id)}, {}]):
+                migrate(reference, "staff ownership changed")
+            def change_ticket(_owners: object) -> None:
+                db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                _ = db.execute("UPDATE tickets SET unit='changed'")
+
+            with mock.patch.object(copy, "_check_migration_owners", side_effect=change_ticket):
+                migrate(reference, "tickets changed")
+            self.assertEqual(json.loads(target.read_text()), ["10", "9"])
+            migrate(target)
+            self.assertIn("anomaly: missing:", replies[-1][-1][1])
+            self.assertEqual(copy.ticket_get("9")["unit"], "missing")
+            self.assertEqual(copy.ticket_get("10")["unit"], str(first.id))
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute("SELECT ticket,batch FROM bulk_workspace_tickets ORDER BY ticket").fetchall(),
+                                 [("10", "10"), ("9", "10")])
+            migrate(target)
+            self.assertTrue(replies[-1][-1][1].endswith("unchanged\n"))
+            target.unlink()
+
+        self.compare_ticket_writers(seed, ("migrate-staff",), exercise)
+        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_handoff(self) -> None:

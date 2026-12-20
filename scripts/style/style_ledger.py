@@ -3584,26 +3584,15 @@ class Ledger:
     @contextmanager
     def selection_effect(self) -> Generator[None]:
         """Roll back the ledger writes of a failed effect during a selection write."""
-        if self._ticket_writer is not None:
-            with self._write_transaction(effect=True):
-                yield
-        elif self._publishing_selection:
+        if self._publishing_selection:
             with self._write_transaction():
                 yield
         else:
             yield
 
     @contextmanager
-    def _write_transaction(self, *, immediate: bool = False, effect: bool = False) -> Generator[None]:
-        savepoint = self._publishing_selection
-        if self._ticket_writer is not None:
-            mode = _decision(self._ticket_writer, "transaction", savepoint, immediate, effect)
-            if mode == "outside":
-                yield
-                return
-            savepoint = mode == "savepoint"
-            immediate = mode == "immediate"
-        if not savepoint:
+    def _write_transaction(self, *, immediate: bool = False) -> Generator[None]:
+        if not self._publishing_selection:
             with self._connection:
                 if immediate:
                     _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -3640,13 +3629,6 @@ class Ledger:
         try:
             yield
         except GitReadFailed as error:
-            if self._ticket_writer is not None:
-                try:
-                    error.operations = tuple(cast(list[str], _decision(
-                        self._ticket_writer, "git-error", self._git_operation_depth, context, error.operations, str(error))))
-                except LedgerError as refusal:
-                    raise refusal from error
-                raise
             if self._git_operation_depth > 1:
                 error.operations = (context, *error.operations)
                 raise
@@ -4300,10 +4282,11 @@ class Ledger:
             blob, pin, compare = cast(tuple[str, str, bool], _decision(
                 self._ticket_writer, "pin", ticket, rule, rule_blob))
             definition = self._component_rule(rule)
-            same = not compare or rule_catalog.judged_text_unchanged(blob, definition, compared_blob=pin)
-            current = same and (not pin or rule_catalog.judged_text_unchanged(pin, definition))
-            current = current and rule_catalog.judged_text_unchanged(blob, definition)
-            _ = _decision(self._ticket_writer, "body", ticket, rule, pin, same, current)
+            if compare and not rule_catalog.judged_text_unchanged(blob, definition, compared_blob=pin):
+                raise LedgerError(f"{ticket}: rule blob for {rule} differs from ticket pin {pin}")
+            if ((pin and not rule_catalog.judged_text_unchanged(pin, definition))
+                    or not rule_catalog.judged_text_unchanged(blob, definition)):
+                raise LedgerError(f"{ticket}: rule body changed for {rule}; ordinary refill must judge it again")
             return blob
         rows = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT rule_blobs,state FROM tickets WHERE id=?", (ticket,)).fetchall())
@@ -4557,15 +4540,19 @@ class Ledger:
         """Resolve proven legacy owners and keep unavailable owner text unchanged."""
         record = self.staff_resolver().record
         owners: dict[str, str] = {}
-        rows = cast(list[tuple[str, int, int]], self._connection.execute(
-            "SELECT t.unit,count(*),count(b.ticket) FROM tickets t "
-            + "LEFT JOIN ticket_batch_owners b ON b.ticket=t.id GROUP BY t.unit",
-        ).fetchall())
-        references = {reference: count == batched for reference, count, batched in rows}
-        for table in ("sync_waits", "rule_candidates"):
-            for (reference,) in cast(list[tuple[str]], self._connection.execute(
-                    f'SELECT DISTINCT unit FROM "{table}"').fetchall()):
-                _ = references.setdefault(reference, False)
+        writer = self._ticket_writer
+        if writer is not None:
+            references = dict(cast(list[tuple[str, bool]], _decision(writer, "staff-references")))
+        else:
+            rows = cast(list[tuple[str, int, int]], self._connection.execute(
+                "SELECT t.unit,count(*),count(b.ticket) FROM tickets t "
+                + "LEFT JOIN ticket_batch_owners b ON b.ticket=t.id GROUP BY t.unit",
+            ).fetchall())
+            references = {reference: count == batched for reference, count, batched in rows}
+            for table in ("sync_waits", "rule_candidates"):
+                for (reference,) in cast(list[tuple[str]], self._connection.execute(
+                        f'SELECT DISTINCT unit FROM "{table}"').fetchall()):
+                    _ = references.setdefault(reference, False)
         for reference, bulk_label in references.items():
             row = record.by_member_reference(reference)
             try:
@@ -4574,40 +4561,58 @@ class Ledger:
                     row = found.row if isinstance(found, session_staff.MemberFound) else None
                 if row is None and bulk_label:
                     row = self.bulk_holder()
-                if row is None or row.kind not in ("unit", "showrunner"):
+                if writer is None and (row is None or row.kind not in ("unit", "showrunner")):
                     raise LedgerError(f"{reference}: staff ticket ownership is unavailable")
             except (LedgerError, staff.StaffUnreadable) as error:
-                owners[reference] = reference
-                if report:
-                    print(f"anomaly: {reference}: " + " ".join(str(error).splitlines()))
+                reason: str | None = str(error)
             else:
-                owners[reference] = str(row.id)
+                reason = None
+            if writer is not None:
+                owners[reference], reason = cast(tuple[str, str | None], _decision(
+                    writer, "staff-owner", reference, row.kind if row else "", str(row.id) if row else "", reason))
+            else:
+                owners[reference] = str(row.id) if row and reason is None else reference
+            if report and reason is not None:
+                print(f"anomaly: {reference}: " + " ".join(reason.splitlines()))
         return owners
 
     def _migrate_staff_ids(self, references: tuple[Path, ...], stop_after_first: bool) -> tuple[str, ...]:
         # A migration cannot reuse ownership from before a clear or a rename.
         self._staff_resolver = None
-        tickets = cast(list[tuple[str, str]], self._connection.execute(
-            "SELECT id,unit FROM tickets ORDER BY created_at,id",
-        ).fetchall())
-        highest = max((int(ticket[0]) for ticket in tickets if TICKET_NUMBER.fullmatch(ticket[0])), default=0)
-        counter = cast(tuple[int], self._connection.execute("SELECT value FROM ticket_counter WHERE id=1").fetchone())
-        highest = max(highest, counter[0])
-        identities: dict[str, str] = {}
-        owners = self._migration_owners()
-        for identity, _owner in tickets:
-            if not TICKET_NUMBER.fullmatch(identity):
-                highest += 1
-                identities[identity] = str(highest)
-        groups: dict[str, list[str]] = {}
-        for ticket, batch in cast(list[tuple[str, str]], self._connection.execute(
-                "SELECT ticket,batch FROM bulk_workspace_tickets").fetchall()):
-            groups.setdefault(batch, []).append(ticket)
-        batches = {batch: min(identities.get(ticket, ticket) for ticket in members)
-                   for batch, members in groups.items()}
-        if (not identities and all(old == new for old, new in owners.items())
-                and all(old == new for old, new in batches.items())):
-            return ()
+        writer = self._ticket_writer
+        updates: list[tuple[str, str]] = []
+        if writer is not None:
+            tickets = cast(list[tuple[str, str]], _decision(writer, "staff-tickets"))
+            owners = self._migration_owners()
+            changed, pairs, updates, highest = cast(tuple[bool, list[tuple[str, str]], list[tuple[str, str]], int],
+                                                   _decision(writer, "staff-plan", tickets, owners))
+            if not changed:
+                return ()
+            identities = dict(pairs)
+        else:
+            tickets = cast(list[tuple[str, str]], self._connection.execute(
+                "SELECT id,unit FROM tickets ORDER BY created_at,id",
+            ).fetchall())
+            highest = max((int(ticket[0]) for ticket in tickets if TICKET_NUMBER.fullmatch(ticket[0])), default=0)
+            counter = cast(tuple[int], self._connection.execute("SELECT value FROM ticket_counter WHERE id=1").fetchone())
+            highest = max(highest, counter[0])
+            identities = dict[str, str]()
+            owners = self._migration_owners()
+            for identity, _owner in tickets:
+                if not TICKET_NUMBER.fullmatch(identity):
+                    highest += 1
+                    identities[identity] = str(highest)
+            groups: dict[str, list[str]] = {}
+            for ticket, batch in cast(list[tuple[str, str]], self._connection.execute(
+                    "SELECT ticket,batch FROM bulk_workspace_tickets").fetchall()):
+                groups.setdefault(batch, []).append(ticket)
+            batches = {batch: min(identities.get(ticket, ticket) for ticket in members)
+                       for batch, members in groups.items()}
+            if (not identities and all(old == new for old, new in owners.items())
+                    and all(old == new for old, new in batches.items())):
+                return ()
+            updates = [(identities.get(ticket, ticket), batches[batch])
+                       for batch, members in groups.items() for ticket in members]
         changes: list[str] = []
         paths = set(references)
         if identities:
@@ -4683,17 +4688,16 @@ class Ledger:
         self._check_migration_owners(owners)
         with self._connection:
             _ = self._connection.execute("PRAGMA defer_foreign_keys=ON")
+            if writer is not None:
+                _ = _decision(writer, "staff-current", tickets)
+                self._apply_rust_ticket("migrate-staff", {
+                    "revision": self.revision(), "owners": list(owners.items()), "identities": list(identities.items()),
+                    "batches": updates, "highest": highest,
+                })
+                return (*changes, str(self.database))
             if cast(list[tuple[str, str]], self._connection.execute(
                     "SELECT id,unit FROM tickets ORDER BY created_at,id").fetchall()) != tickets:
                 raise LedgerError("tickets changed; rerun the migration")
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                self._apply_rust_ticket("migrate-staff", {
-                    "revision": self.revision(), "owners": list(owners.items()), "identities": list(identities.items()),
-                    "batches": [(identities.get(ticket, ticket), batches[batch])
-                                for batch, members in groups.items() for ticket in members],
-                    "highest": highest,
-                })
-                return (*changes, str(self.database))
             tables = cast(list[tuple[str]], self._connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'",
             ).fetchall())
@@ -4712,10 +4716,9 @@ class Ledger:
                     for old, new in mapping.items():
                         if old != new:
                             _ = self._connection.execute(f'UPDATE {quoted} SET "{column}"=? WHERE "{column}"=?', (new, old))
-            for batch, members in groups.items():
-                for ticket in members:
-                    _ = self._connection.execute("UPDATE bulk_workspace_tickets SET batch=? WHERE ticket=? AND batch!=?",
-                        (batches[batch], identities.get(ticket, ticket), batches[batch]))
+            for ticket, batch in updates:
+                _ = self._connection.execute("UPDATE bulk_workspace_tickets SET batch=? WHERE ticket=? AND batch!=?",
+                                             (batch, ticket, batch))
             _ = self._connection.execute("UPDATE ticket_counter SET value=max(value,?) WHERE id=1", (highest,))
             for old, new in identities.items():
                 _ = self._connection.execute(
@@ -7490,10 +7493,6 @@ class Ledger:
 
     def selection_version(self) -> tuple[int, int, bool]:
         """Identify local writes, external commits, and transaction boundaries."""
-        if self._ticket_writer is not None:
-            version, changes, writing = cast(tuple[int, int, bool], _decision(
-                self._ticket_writer, "version", self._refill_changes))
-            return version, changes, writing
         return (cast(tuple[int], self._connection.execute("PRAGMA data_version").fetchone())[0],
                 self._connection.total_changes - self._refill_changes, self._connection.in_transaction)
 
@@ -11615,17 +11614,7 @@ class Ledger:
         self._catalog = self._load_rules()
         return tuple(rule.rule_id for rule in self._catalog if rule.tier == "unclassified")
 
-    def _ticket_rule(self, writer: style_reader.TicketWriter, name: str, *, component: bool) -> Rule:
-        key = base_rule(name) if component else name
-        rule = next((item for item in self._catalog if item.rule_id == key), None)
-        partial = rule is not None and rule.candidates is not None and rule.candidates.surface == "partial"
-        uncovered = _decision(writer, "rule", name, rule.tier if rule else "", partial, component)
-        assert rule is not None
-        return replace(rule, rule_id=name, tier="C") if uncovered else rule
-
     def _rule(self, rule_id: str) -> Rule:
-        if self._ticket_writer is not None:
-            return self._ticket_rule(self._ticket_writer, rule_id, component=False)
         rule = next((rule for rule in self._catalog if rule.rule_id == rule_id), None)
         if rule is None:
             raise LedgerError(f"unknown rule {rule_id}")
@@ -11634,8 +11623,6 @@ class Ledger:
         return rule
 
     def _component_rule(self, rule_id: str) -> Rule:
-        if self._ticket_writer is not None:
-            return self._ticket_rule(self._ticket_writer, rule_id, component=True)
         definition = self._rule(base_rule(rule_id))
         if rule_id.endswith("#uncovered"):
             if definition.tier != "B" or definition.candidates is None or definition.candidates.surface != "partial":
@@ -12444,31 +12431,21 @@ def record_split_at(database: Path, unit: str, split: RecordedSplit, *, deadline
     _ = deadline.remaining_seconds()
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0)) as connection:
         writer = _split_writer(connection)
-        def budget() -> tuple[int, bool]:
-            if writer is None:
-                remaining = deadline.remaining_seconds()
-                return int(1000 * min(BUSY_TIMEOUT_SECONDS, remaining)), remaining <= BUSY_TIMEOUT_SECONDS
-            try:
-                milliseconds, limited = cast(tuple[float, bool], _decision(
-                    writer, "split", deadline.at - deadline.clock(), BUSY_TIMEOUT_SECONDS, f"{deadline.timeout_minutes:g}"))
-            except LedgerError as error:
-                raise SplitTimedOut(str(error)) from error
-            return int(milliseconds), limited
-
-        busy_ms, limited = budget()
+        remaining = deadline.remaining_seconds()
+        busy_ms = int(1000 * min(BUSY_TIMEOUT_SECONDS, remaining))
         _ = connection.execute(f"PRAGMA busy_timeout = {busy_ms}")
         # The ledger uses rollback journaling. An exclusive lock covers both the write and commit.
         try:
             _ = connection.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as error:
             # SQLite rounds the busy timeout to milliseconds.
-            if limited and error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+            if remaining <= BUSY_TIMEOUT_SECONDS and error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
                 raise deadline.timeout_error() from error
             raise
-        _ = budget()
+        _ = deadline.remaining_seconds()
         _ = connection.execute("PRAGMA busy_timeout = 0")
         _upsert_split(connection, unit, split, writer)
-        _ = budget()
+        _ = deadline.remaining_seconds()
         connection.commit()
 
 
