@@ -3440,18 +3440,6 @@ def _resume_source_pane(original: pane_launch.LaunchPublication, source_client: 
     return pane_launch.ResumeSourceAbsent.CURRENT
 
 
-def _paused_codex_move_launch(row: StaffRow | None, kind: Literal["claude", "codex"], target: str
-                              ) -> member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff:
-    account = note_file.parse_account_label(target)
-    if row is None or kind != "codex" or not isinstance(account, note_file.NumberedAccountLabel) or account.tool != "codex":
-        return member_launch.LaunchWithoutStaff()
-    if is_test_kind(row.kind):
-        _ = moves.test_member_account("workers", requested=target)
-    role = "director" if base_kind(row.kind) == "unit" else "showrunner"
-    settings = models_registry.launch_settings("production", role, "codex")
-    return member_launch.ConfiguredLaunch(account, member_launch.ModelId(settings.model), member_launch.Effort(settings.effort))
-
-
 def _start_codex_resume(client: herdr.Herdr, tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch,
                         prepared: herdr.PreparedAgentEnvironment, message: str,
                         configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff
@@ -3652,7 +3640,15 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             kind = pane_launch.saved_kind(entry)
         else:
             kind = pane_launch.current_kind(row) if row is not None else "claude"
-        codex_launch = _paused_codex_move_launch(row, kind, (to or "") if paused_move else "")
+        codex_launch = member_launch.LAUNCH_WITHOUT_STAFF
+        if row is not None and kind == "codex" and base_kind(row.kind) in ("unit", "showrunner"):
+            codex_launch = member_launch.configured_launch(row.id, resume_family="codex")
+            if paused_move and to:
+                target = note_file.parse_account_label(to)
+                if isinstance(target, note_file.NumberedAccountLabel) and target.tool == "codex":
+                    if is_test_kind(row.kind):
+                        _ = moves.test_member_account("workers", requested=to)
+                    codex_launch = replace(codex_launch, account=target)
         if entry is None and row is not None and not pending and isinstance(codex_launch, member_launch.ConfiguredLaunch):
             from scripts.agents import restart
 

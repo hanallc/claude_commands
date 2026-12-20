@@ -2118,6 +2118,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                         and environment.get(models_registry.OPERATION_ENVIRONMENT[0])):
                     configuration = models_registry.launch_snapshot(environment)
                     configured = member_launch.configured_launch(row.id, worker_family=tool, configuration=configuration)
+                elif tool == "codex" and member_launch.session_reference(tool, arguments):
+                    configured = member_launch.configured_launch(row.id, worker_family=tool, resume_family="codex")
                 else:
                     configured = member_launch.configured_launch(row.id, worker_family=tool)
                 name = row.name
