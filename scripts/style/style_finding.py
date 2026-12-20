@@ -44,19 +44,28 @@ def _read_rows(repo: Path, database: Path, ids: Sequence[str],
         reply = json_object(cast(object, json.loads(result.stdout)))
         if reply["schema"] != schema:
             raise ValueError(f"expected finding schema {schema}, got {reply['schema']!r}")
-        observed = json_object(reply["observed"])
-        rows = tuple(map(json_object, json_list(reply["findings"])))
-        if tuple(row["id"] for row in rows) != tuple(ids):
-            raise ValueError("finding reply IDs differ from the request")
-        tip = observed["synced_tip"]
-        return FindingReplies(NoSyncedTip() if tip is None else text(tip), observed["ledger_revision"], rows)
+        return _decode(reply, ids)
     except (KeyError, OSError, ValueError) as error:
         raise style_reader.ReaderError(f"cannot read cargo style finding proofs: {error}") from error
 
 
-def rename_proofs(repo: Path, database: Path, identity: str, target: str) -> FindingReplies:
-    """Read the rename proofs for one finding at the caller's target."""
-    return _read_rows(repo, database, (identity,), _RENAME_SCHEMA, ("--rename-only", "--rename-target", target))
+def _decode(reply: dict[str, object], ids: Sequence[str]) -> FindingReplies:
+    observed = json_object(reply["observed"])
+    rows = tuple(map(json_object, json_list(reply["findings"])))
+    if tuple(row["id"] for row in rows) != tuple(ids):
+        raise ValueError("finding reply IDs differ from the request")
+    tip = observed["synced_tip"]
+    return FindingReplies(NoSyncedTip() if tip is None else text(tip), observed["ledger_revision"], rows)
+
+
+def rename_proofs(repo: Path, database: Path, identity: str | Sequence[str], target: str, *,
+                  ticket: Callable[..., dict[str, object]] | None = None) -> FindingReplies:
+    """Read the rename proofs for the requested findings at one target."""
+    ids = (identity,) if isinstance(identity, str) else tuple(identity)
+    if ticket is not None:
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        return _decode(ticket("rename_proofs", ids=ids, commit=target, policy=str(policy)), ids)
+    return _read_rows(repo, database, ids, _RENAME_SCHEMA, ("--rename-only", "--rename-target", target))
 
 
 def rename_refusal(row: Mapping[str, object]) -> approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved:
@@ -108,12 +117,15 @@ def _rule_snapshot(catalog: Sequence[rules.Rule], pins: Mapping[str, set[str]]) 
 
 
 def follow_proofs(repo: Path, database: Path, ids: Sequence[str], catalog: Sequence[rules.Rule],
-                  pins: Mapping[str, set[str]], approved: Callable[[Path], bool]) -> FindingReplies:
+                  pins: Mapping[str, set[str]], approved: Callable[[Path], bool], *,
+                  outside: Callable[..., dict[str, object]] | None = None) -> FindingReplies:
     """Read every declaration and request approval only for decisions that affect a proof."""
     with tempfile.TemporaryDirectory(prefix="style-finding-") as folder:
         rules_path = Path(folder) / "rules.json"
         approvals_path = Path(folder) / "approvals.json"
         _ = rules_path.write_text(json.dumps(_rule_snapshot(catalog, pins)), encoding="utf-8")
+        if outside is not None:
+            return _decode(outside("outside_rename", rules=str(rules_path), ids=ids), ids)
         decisions: dict[str, str] = {}
         while True:
             _ = approvals_path.write_text(json.dumps({"decisions": decisions}), encoding="utf-8")

@@ -1089,6 +1089,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("follow",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_rename_batch(self) -> None:
+        seed, _, _, ids, commit = self.checkpointed_decision_ticket()
+        replies: list[dict[str, style_ledger.AppliedCheck]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            findings = tuple(copy.named_held(ids))
+            for _ in range(2):
+                before = self.ledger_contents(copy)
+                answers = copy.proposal_applied_check(findings, commit)
+                self.assertEqual(tuple(answers), tuple(item.finding_id for item in findings))
+                self.assertTrue(all(isinstance(answer, style_ledger.AppliedInCode) for answer in answers.values()))
+                self.assertEqual(self.ledger_contents(copy), before)
+                replies.append(answers)
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(commit))
+            copy.tip_done(commit)
+
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
+        self.assertEqual(replies[:2], replies[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())

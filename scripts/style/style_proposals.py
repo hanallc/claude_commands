@@ -1644,26 +1644,29 @@ def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, 
     applied: list[style_ledger.HeldFinding] = []
     unchecked_renames: list[style_ledger.HeldFinding] = []
     unjudged_restructures: list[style_ledger.HeldFinding] = []
+    def needs_check(item: style_ledger.HeldFinding) -> bool:
+        if item.finding_id in verdicts.not_applied:
+            return False
+        if item.finding_id in verdicts.applied:
+            return True
+        if isinstance(item.state, style_ledger.Built):
+            return not isinstance(item.reading, style_ledger.ReadByPerson)
+        return not decision and isinstance(item.state, style_ledger.Filed)
+
+    checks = ledger.proposal_applied_check(tuple(filter(needs_check, findings)), commit)
     for finding in findings:
-        # A person's verdict comes before the check, so the check does not run for it.
         if finding.finding_id in verdicts.not_applied:
             unbuilt.append(finding)
             continue
+        if finding.finding_id not in checks:
+            continue
+        check = checks[finding.finding_id]
         if finding.finding_id in verdicts.applied:
-            # The check is certain when the old name is still declared, so it refuses a verdict of applied.
-            if isinstance(ledger.proposal_applied_check(finding, commit), RenameNotApplied):
+            if isinstance(check, RenameNotApplied):
                 raise style_ledger.LedgerError(
                     f"{issue}: finding {finding.finding_id}: the check finds the rename not applied; use --finding")
             applied.append(finding)
             continue
-        # A run that stopped before the move leaves an old issue's findings filed to it.
-        if not (isinstance(finding.state, style_ledger.Built)
-                or not decision and isinstance(finding.state, style_ledger.Filed)):
-            continue
-        # A person who read the code of a built finding settled it, so the check does not judge it again.
-        if isinstance(finding.state, style_ledger.Built) and isinstance(finding.reading, style_ledger.ReadByPerson):
-            continue
-        check = ledger.proposal_applied_check(finding, commit)
         if isinstance(check, RenameNotApplied):
             unbuilt.append(finding)
         elif isinstance(check, NoAppliedCheck) and isinstance(finding.state, style_ledger.Built):
