@@ -2840,7 +2840,11 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
     completion = 'Manual'
     if row.completion == 'automatic':
         completion = 'Automatic after rebuild' if rebuild else 'Automatic'
+    asked = for_you.requested_at(row, inputs.zone)
+    stamp = (f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
+             if asked else 'Not recorded')
     fields = (
+        ('Asked at', stamp),
         ('Machine', html.escape(row.machine)),
         ('Working directory', html.escape(row.cwd or 'Not recorded')),
         *request_fields,
