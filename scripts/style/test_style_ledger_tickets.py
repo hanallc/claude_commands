@@ -1112,8 +1112,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                       style_ledger.Ledger(self.repo, path), closing(sqlite3.connect(path)) as db):
                     self.assertEqual(db.execute("SELECT finding_id,built_at FROM held_findings").fetchall(), [("saved", "built-time")])
                     self.assertEqual(db.execute("SELECT verdict,verdict_detail FROM judgments").fetchall(), [("held", "detail")])
-                    snapshots.append(tuple(line for line in db.iterdump() if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
-                                        and not (coverage and _python_coverage_fact(line))))
+                    snapshots.append(tuple(line for line in db.iterdump() if line.startswith("INSERT INTO") and '"ledger_revision"' not in line))
         self.assertEqual(snapshots, [snapshots[0]] * 4)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

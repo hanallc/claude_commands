@@ -12518,6 +12518,9 @@ class Ledger:
         _ = self.synced_commit()
         report = self._ticket_coverage(coverage={"rule": rule, "member": crate, "cells": cells})
         self._refresh_sites(self._synced_tip())
+        if self._maintain_judgments:
+            self._judgment_facts().observe_sources()
+            self._flush_refill_writes()
         return report
 
     def cells(self, rule: str | None = None, crate: str | None = None) -> Iterator[Cell]:
