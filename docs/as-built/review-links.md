@@ -3155,6 +3155,7 @@ The page uses signed forms and rejects invalid fields or tokens with HTTP 400.
 The List record saves the request ID, action, and words with each change in one locked write.
 The same write saves the pending notice and its recipient for actions that send a notice.
 Action messages add box text under `Nate's words:`. An empty box leaves the message text the same.
+A notice names the real author of other words (List 5767). The assignee copy of an item that an agent filed with its own words uses `<agent>'s words:`. The Task notice of a converted question puts each question and answer under its author.
 For Tell, the recipient is the producer named when the page renders the form.
 For Close and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, Unpause, and Make top priority send words from the box to the producer.

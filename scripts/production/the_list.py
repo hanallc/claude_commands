@@ -8313,15 +8313,28 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
     def notify(before: ListItem, item: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         if not isinstance(assignment, TaskAssignment):
             return ()
-        words = [item_description(before) or item.title]
+        # Each part names its author. A question that an agent filed is not Nate's words (List 5767).
+        author = new_item_dialog.filing_author(item_filing(before))
+        names = staff.snapshot()
+
+        def name(person: staff.StaffId | list_exchange.Nate | list_exchange.RecordedAnswerer) -> str:
+            if isinstance(person, list_exchange.RecordedAnswerer):
+                return person.name
+            return new_item_dialog.NATE_AUTHOR if person is list_exchange.Nate.USER else names.page_name(person, unavailable=person)
+
+        parts = {item_description(before) or item.title: author}
         for exchange in question_item_exchanges(before):
             if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
-                words.extend((exchange.question, exchange.answer.text))
+                _ = parts.setdefault(exchange.question, author if exchange.asker is list_exchange.Nate.USER else name(exchange.asker))
+                _ = parts.setdefault(exchange.answer.text, name(exchange.answerer))
         for question in before.questions:
             if isinstance(question.answer, question_record.Answer):
-                words.extend((question.words, question.answer.text))
-        message = new_item_dialog.append_feedback(
-            f"New Task List item {item.number}. You are the assignee.", "\n\n".join(dict.fromkeys(words)))
+                _ = parts.setdefault(question.words, new_item_dialog.NATE_AUTHOR)
+                _ = parts.setdefault(question.answer.text, name(question.recipient_id(
+                    before.producer if isinstance(before.owner, UnassignedOwner) else before.owner)))
+        message = f"New Task List item {item.number}. You are the assignee."
+        for text, writer in parts.items():
+            message = new_item_dialog.append_feedback(message, text, author=writer)
         notice = PageFeedback(request_id(assignment.request), message, action="action-words", recipient=assignment.assignee)
         return (ItemChange(moment, notice, PAGE_SOURCE),)
 
