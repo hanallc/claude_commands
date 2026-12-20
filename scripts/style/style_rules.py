@@ -13,10 +13,12 @@ import json
 import os
 import re
 import subprocess
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.lib.git_blob import git_blob_id
 from scripts.style import _rule_request, style_config
 from scripts.style.style_reader import json_integer, json_list, json_object, json_text
 
@@ -180,6 +182,12 @@ class RuleFrontmatter:
         return [value] if isinstance(value, str) else value
 
 
+def _metadata(path: Path) -> dict[str, object]:
+    content = path.read_bytes()
+    text = content.decode().replace("\r\n", "\n").replace("\r", "\n")
+    return _rule_request.metadata(path, git_blob_id(content), text)
+
+
 def _evaluation(kind: str, **inputs: object) -> dict[str, object]:
     reply = _rule_request.read("rule_evaluation", evaluation=kind, **inputs)
     if "invalid" in reply:
@@ -196,8 +204,10 @@ def parse_frontmatter(path: Path) -> RuleFrontmatter:
     Delimiters must occupy their own unindented line. Bodies are not interpreted.
     """
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        reply = _evaluation("metadata", path=str(path), text=path.read_text())
-        return RuleFrontmatter(cast(MetadataFields, json_object(reply["fields"])))
+        reply = _metadata(path)
+        if "invalid" in reply:
+            raise ValueError(json_text(reply["invalid"]))
+        return RuleFrontmatter(deepcopy(cast(MetadataFields, json_object(reply["fields"]))))
     lines = path.read_text().splitlines()
     fields: MetadataFields = {}
     if lines and (lines[0].startswith("\ufeff") or (lines[0].strip() == "---" and lines[0] != "---")):
@@ -255,7 +265,7 @@ def parse_frontmatter(path: Path) -> RuleFrontmatter:
 
 def extract_title(path: Path) -> str:
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        return json_text(_evaluation("title", path=str(path), text=path.read_text())["title"])
+        return json_text(_metadata(path)["title"])
     for line in path.read_text().splitlines():
         if line.startswith("#"):
             return line.lstrip("#").strip()
@@ -269,7 +279,11 @@ def read_pre_filter(path: Path) -> str:
     quotes (single or double) so the value can be passed directly to ripgrep.
     """
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        return json_text(_evaluation("prefilter", path=str(path), text=path.read_text())["pre_filter"])
+        reply = _metadata(path)
+        for key in ("invalid", "invalid_filter"):
+            if key in reply:
+                raise ValueError(json_text(reply[key]))
+        return json_text(reply["pre_filter"])
     value = parse_frontmatter(path).fields.get("pre_filter", "")
     if not isinstance(value, str):
         raise ValueError(f"{path}: pre_filter must be a scalar")

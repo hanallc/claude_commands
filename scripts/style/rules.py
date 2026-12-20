@@ -126,6 +126,9 @@ class RuleText:
     def read_text(self) -> str:
         return self.text
 
+    def read_bytes(self) -> bytes:
+        return self.text.encode()
+
     @override
     def __str__(self) -> str:
         return str(self.path)
@@ -561,8 +564,11 @@ def _catalog_rule(row: dict[str, object]) -> Rule:
     family = cast(Family | None, row["family"])
     approval = AlwaysApproved(family) if row["approval"] and family else UserApproves()
     candidates = None
-    if row["candidates"] is not None:
-        fields = style_rules.RuleFrontmatter(cast(style_rules.MetadataFields, json_object(row["candidates"])))
+    metadata = json_object(row["metadata"])
+    _rule_request.remember(path, json_text(row["blob"]), metadata)
+    block = json_object(metadata["fields"]).get("candidates")
+    if block is not None:
+        fields = style_rules.RuleFrontmatter(cast(style_rules.MetadataFields, json_object(block)))
         candidates = CandidatesSpec(
             kind=json_text(fields.fields["kind"]), origin=str(path),
             surface=cast(Literal["whole", "partial", "unclassified"], row["surface"]),
@@ -574,7 +580,7 @@ def _catalog_rule(row: dict[str, object]) -> Rule:
         )
     return Rule(json_text(row["rule_id"]), reach, json_text(row["name"]), path,
                 cast(Tier | Literal["unclassified"], row["tier"]), family, cast(InputScope, row["input_scope"]),
-                row["mode_propose"] is True, candidates, cast(str | None, row["pre_filter"]) or None,
+                row["mode_propose"] is True, candidates, json_text(metadata["pre_filter"]) or None,
                 json_text(row["blob"]), json_text(row["body_identity"]), json_text(row["judgment_identity"]),
                 cast(RuleOrigin, row["origin"]), approval)
 

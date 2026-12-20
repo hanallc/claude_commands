@@ -152,3 +152,27 @@ class RuleComparisons(unittest.TestCase):
                         _ = style_rules.parse_frontmatter(path)
                     messages.append(str(error.exception))
                 self.assertEqual(messages[0], messages[1])
+
+    def test_catalog_supplies_all_rule_metadata_in_one_request(self) -> None:
+        _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.root))
+        folder = self.root / "rust"
+        folder.mkdir()
+        for tool in ("clippy", "rustfmt", "mend"):
+            _ = (folder / f"{tool}.md").write_bytes(
+                f"---\r\ntier: A\r\nmechanism: {tool}\r\npre_filter: {tool}\r\n---\r\n# {tool}\r\n".encode())
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
+            catalog = rules.load_rules(None)
+            self.assertEqual(len(catalog), 3)
+            for rule in catalog:
+                self.assertEqual(style_rules.parse_frontmatter(rule.path)["mechanism"], [rule.name])
+                self.assertEqual(style_rules.extract_title(rule.path), rule.name)
+                self.assertEqual(style_rules.read_pre_filter(rule.path), rule.name)
+            self.assertEqual(starts.call_count, 1)
+            changed = catalog[0].path
+            _ = changed.write_text("---\npre_filter: [invalid]\n---\n# Edited\n")
+            self.assertEqual(style_rules.extract_title(changed), "Edited")
+            self.assertEqual(style_rules.parse_frontmatter(changed)["pre_filter"], ["invalid"])
+            with self.assertRaisesRegex(ValueError, "pre_filter must be a scalar"):
+                _ = style_rules.read_pre_filter(changed)
+            self.assertEqual(starts.call_count, 2)
