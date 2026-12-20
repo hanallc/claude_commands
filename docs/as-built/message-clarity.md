@@ -322,7 +322,8 @@ For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
 Send checks the saved receipts before it submits another copy.
 If a batch receipt check is incomplete, Send waits up to `receipt_scan_max_seconds` before it permits another submission.
 The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
-After the deadline, Send permits another copy if the receipt remains unreadable. The copy limit still applies.
+Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
+After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
 Each delay doubles up to four minutes or the batch interval, whichever is shorter.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.

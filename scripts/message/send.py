@@ -3360,6 +3360,14 @@ def receipt_scan_expired(started: str) -> bool:
     return now().timestamp() >= datetime.fromisoformat(started).timestamp() + limit
 
 
+def scan_kept_receipt(receipt: RelayTranscriptReceipt, started: str) -> bool | None:
+    if receipt_scan_expired(started):
+        return False
+    # Reserve time for claim recovery and submission.
+    with operation_deadline.within(shared_deadline(math.inf, 3)):
+        return relay_transcript_received(receipt)
+
+
 def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float, *,
                        retry_kept: bool = False, batch_key: str | None = None) -> bool | None:
     """Return None when an incomplete receipt check prevents a retry."""
@@ -3391,13 +3399,12 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
                 receipt["sent_at"] = attempt["started"]
             if receipt is None or "body_sha256" not in receipt:
                 continue
-            received = relay_transcript_received(receipt)
-            if received is None:
-                if not retry_kept:
-                    continue
-                if not receipt_scan_expired(attempt["started"]):
+            if retry_kept:
+                received = scan_kept_receipt(receipt, attempt["started"])
+                if received is None:
                     return None
-                # After the deadline, prefer another copy to an indefinite wait.
+            else:
+                received = relay_transcript_received(receipt)
             if not received and not (retry_kept and (_owns_attempt(reservation) or _owner_released(reservation))):
                 continue
             with locked():
@@ -11791,13 +11798,14 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     worker_expired = entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) and now().timestamp() >= entry.get("kept_notice_at", 0)
     initial = entry.get("initial_receipt")
     confirmed = False
-    if initial is not None:
-        # Leave time for the retry and its notice even on a large transcript.
+    if initial is not None and keys[0].startswith("producer-batch:"):
+        status = scan_kept_receipt(initial, entry["time"])
+        if status is None:
+            return EXIT["failed"]
+        confirmed = status
+    elif initial is not None:
         with operation_deadline.within(shared_deadline(math.inf, 3)):
-            status = relay_transcript_received(initial)
-            if status is None and keys[0].startswith("producer-batch:") and not receipt_scan_expired(entry["time"]):
-                return EXIT["failed"]
-            confirmed = bool(status)
+            confirmed = bool(relay_transcript_received(initial))
     if confirmed:
         result = Result("sent", "The recipient transcript confirms the original relay message.")
     elif initial is not None and initial.get("wait_for_resume") and copies == 1 and not receipt_scan_expired(entry["time"]):
