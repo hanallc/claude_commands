@@ -858,8 +858,12 @@ The stop deadline adds `stop_grace_seconds` and `kill_grace_seconds` from `confi
 The [quota guide](../quota_alerts.md) owns phone episodes, forecasts, routing notices, and delivery retries.
 
 Login renewal uses named success and failure results.
-The watcher rate-limits attempts and records their reason.
-A failed renewal remains visible; it does not convert a stale reading into a fresh reading.
+On natedev, the quota pass calls `agent_notes.renew_logins` before it checks Claude reminders.
+It reads the clock again to include usage that the probe saves during the pass.
+The refusal watcher starts no probes.
+On the Mac, `usage-only` starts `renew-logins` when an account needs renewal.
+Both paths use the `login-renewal` lock and limit attempts to one per account per hour.
+A failed or skipped renewal leaves the stale reading in place for the reminder check.
 
 ### Worker move results
 

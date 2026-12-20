@@ -2338,7 +2338,7 @@ def run_auto_moves(now: datetime, *, dry_run: bool = False,
 
 
 def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
-    """Probe local noted accounts before any move takes the queue lock."""
+    """Probe local accounts with missing or expired login tokens."""
     account_config = accounts.read_account_settings(account_config)
     stored = usage_store.load()
     attempts = accounts.login_renewal_attempts()
@@ -2375,15 +2375,11 @@ def run(now: datetime | None = None, *, dry_run: bool = False, proof_group: froz
 
     at = now or datetime.now(timezone.utc)
     if dry_run:
-        lines = [*renew_expired_logins(at, True, account_config=account_config),
-                 *_run(at, True, proof_group, account_config=account_config),
+        lines = [*_run(at, True, proof_group, account_config=account_config),
                  *(unit_watchdog.run(at, dry_run=True) if not proof_group and recover_units else [])]
     else:
         with _watch_lock():
-            renewed = renew_expired_logins(at, False, account_config=account_config)
-            # A probe can save a reading after the pass started.
-            at = max(at, datetime.now(timezone.utc)) if renewed else at
-            lines = [*renewed, *_run(at, False, proof_group, refresh_usage=refresh_usage, account_config=account_config),
+            lines = [*_run(at, False, proof_group, refresh_usage=refresh_usage, account_config=account_config),
                      *(unit_watchdog.run(at, dry_run=False) if not proof_group and recover_units else [])]
     if not proof_group and socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST:
         try:

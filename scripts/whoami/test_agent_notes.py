@@ -179,10 +179,12 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
               patch.object(agent_notes, "live_reports", return_value=[report]),
               patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
+              patch.object(agent_notes, "renew_logins") as renew,
               patch.object(quota_alert, "enforce_claude_credit_use") as check,
               patch.object(agent_notes, "complete_local_groups", side_effect=complete_usage) as complete):
             agent_notes.usage_only()
         check.assert_not_called()
+        renew.assert_not_called()
         complete.assert_called_once()
         self.assertEqual(note.path.read_bytes(), before)
 

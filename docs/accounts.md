@@ -920,12 +920,13 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-The natedev refusal watcher and the Mac usage refresher check local Claude accounts after saving usage.
+The natedev quota pass and the Mac usage refresher check local Claude accounts.
 They start a quiet probe for a missing or expired login token at most once an hour per account.
 The probe has a 120 s limit.
 A successful probe reads usage again.
-The refusal watcher probes before it locks the move log and checks due moves.
-Dry runs skip probes.
+On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
+The refusal watcher does not wait for probes.
+Test roles and dry runs skip probes.
 Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
