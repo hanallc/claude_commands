@@ -265,7 +265,8 @@ FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
 STAFF_FILTERS = ("owner", "producer")
 # The shared place script keeps its own fields, so the review page reads its type as before.
 LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
-SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
+SEARCH_NUMBER_PREFIX = r"^#?l?(?=[0-9])"
+SEARCH_FIELDS = {"number": SEARCH_NUMBER_PREFIX, "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
 STATE_SEARCH_TEXT: dict[str, str] = {state: search_fold.fold(state.value)
@@ -6458,6 +6459,7 @@ max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 @media(960px < width <= 1100px){.list-number-column{width:62px}}
 .list-owner-column{width:var(--list-owner-width,4.5rem)}
 .list-next-step-column{width:23%}
+mark[data-search-match]{background:light-dark(#ffe08a,#ffce66);color:#231600;border-radius:2px}
 .list-owner-name{display:block;overflow-wrap:anywhere;hyphens:none}
 .list-table td[data-label="Next step"]>:first-child{margin-top:0}.list-table td[data-label="Next step"]>:last-child{margin-bottom:0}
 .list-command{contain:inline-size}
@@ -7399,6 +7401,7 @@ async function saveListTag(key,edit,draft,undo){
 # Use the Python case-folding table for browser search.
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
           + page_frame.LIST_ROW_TOGGLE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
+          + fuzzy_search.HIGHLIGHT_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
@@ -7430,8 +7433,9 @@ const [foldRanges,searchCaseFold]=''' + json.dumps(
     (search_fold.RANGES, search_fold.EXCEPTIONS), ensure_ascii=False, separators=(",", ":")) + r''';
 for(const [start,end,step,offset] of foldRanges)
  for(let point=start;point<=end;point+=step) searchCaseFold[point]=String.fromCodePoint(point+offset);
+const foldSearchCharacter=character=>searchCaseFold[character.codePointAt(0)] ?? character;
 const normalizeWords=words=>words.trim().replace(/\r\n?/g,'\n').replace(/\0/g,'\ufffd')
- .replace(/[A-Z\u0080-\u{10ffff}]/gu,character=>searchCaseFold[character.codePointAt(0)] ?? character);
+ .replace(/[A-Z\u0080-\u{10ffff}]/gu,foldSearchCharacter);
 const repairWordWhitespace=''' + json.dumps(the_list.REPORT_WORD_WHITESPACE) + r''';
 function normalizeRepairWords(words){
  let start=0,end=words.length;
@@ -7441,6 +7445,7 @@ function normalizeRepairWords(words){
 }
 const searchFields=Object.entries(''' + json.dumps(SEARCH_FIELDS) + r''').map(([field,pattern])=>
  [field,pattern && new RegExp(pattern)]);
+const searchNumberPrefix=new RegExp(''' + json.dumps(SEARCH_NUMBER_PREFIX) + r''');
 const deliveryParking=''' + json.dumps(list_records.ParkUntilDelivered.DELIVERED) + r''';
 const questionFromNate=''' + json.dumps(list_records.QuestionItemKind.FROM_NATE) + r''';
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
@@ -7830,6 +7835,7 @@ async function readStudioBatches(){
    if(list!==content) return;
    let linked=false,opened=false;
    tableView.preserveRecordRowTop(()=>{
+    const highlight=listSearchQuery && listHighlighter();
     for(const row of rows.splice(0,size)){
      const key=decodeURIComponent(row.dataset.key),item=pendingStudioRows.get(key);
      if(!batch.delete(item)) throw new Error('Studio row changed.');
@@ -7837,6 +7843,7 @@ async function readStudioBatches(){
      row.hidden=item.hidden;
      item.anchor.replaceWith(row);
      item.loaded=row;
+     if(highlight && !row.hidden) markListItem(row,highlight);
      pendingStudioRows.delete(key);
      if(key===tableView.linkedItem) linked=true;
      if(tableView.opened.has(key)) opened=true;
@@ -8270,6 +8277,36 @@ function matchesWords(data,search){
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
+let listSearchQuery='';
+// Read the selection before the rows move. A later read forces a layout.
+function selectedListText(){
+ const selection=getSelection();
+ return selection?.isCollapsed ? null : selection;
+}
+function listHighlighter(selection=selectedListText()){
+ const mark=fuzzyHighlighter(listSearchQuery,foldSearchCharacter,selection);
+ const digits=listSearchQuery.replace(searchNumberPrefix,'');
+ function number(element){
+  mark(element,digits!==listSearchQuery && element.textContent.includes(digits) ? digits : listSearchQuery);
+ }
+ function fields(scope,selector){
+  for(const field of scope.querySelectorAll(selector)) mark(field);
+ }
+ return {number,fields};
+}
+function markListItem(item,highlight=listHighlighter()){
+ const row=item.querySelector('.list-row');
+ highlight.number(row.querySelector('.list-toggle-number'));
+ highlight.fields(row,'[data-label="Item"] strong,.list-owner-name,[data-label="State"] .list-state');
+ const detail=recordDetails(item);
+ if(detail?.firstChild) highlight.fields(detail,'[data-description-text] > *');
+}
+function markOrgSearch(org,highlight=listHighlighter()){
+ for(const row of org.querySelectorAll('[data-org-row]')){
+  highlight.number(row.querySelector('.org-num'));
+  highlight.fields(row,'.org-title,.org-item .list-state');
+ }
+}
 function hasUnreadReply(data){
  return data.unreadAnswer==='true' || data.unreadChange==='true';
 }
@@ -8327,6 +8364,7 @@ function installListDetail(item,view=tableView){
    void loadListDetail(item,view);return;
   }
   hidePendingPictureRows(detail);
+  if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
   const sequence=detail.querySelector('[data-sequence]');
   if(sequence) installSequenceHolds(sequence);
@@ -8969,7 +9007,8 @@ const tableView=createRecordTable({content:()=>content,
   }
   return closedRowsFailed ? 'Item #'+number+' is closed' : '';
  },
- applied:(_items,active,{rows,matches,count})=>{
+ readTextSelection:query=>query || listSearchQuery ? selectedListText() : null,
+ applied:(_items,active,{rows,matches,count,textSelection})=>{
   closedRowsSelection={active,matches,count};
   loadRowSearch(active);
   const showRow=filterControl.row(content,'show');
@@ -8992,6 +9031,20 @@ const tableView=createRecordTable({content:()=>content,
   selectUnseenDeliveries(rows,active,matches);
   mountTitleControls(tableView.openItem);
   mountOpenTagEditor(tableView.openItem);
+  if(active.query || listSearchQuery){
+   const changed=active.query!==listSearchQuery;
+   listSearchQuery=active.query;
+   const highlight=listHighlighter(textSelection);
+   for(const row of rows)
+    if(row instanceof Element && (!row.hidden || row.querySelector(fuzzyMarkSelector))) markListItem(row,highlight);
+   const card=activeListCard()?.item;
+   if(card) markListItem(card,highlight);
+   if(changed){
+    for(const copy of content.querySelectorAll('[data-record-motion]')) clearFuzzyMarks(copy);
+    const org=document.querySelector('[data-org-view]');
+    if(org) markOrgSearch(org,highlight);
+   }
+  }
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters,show})=>{
@@ -11797,6 +11850,7 @@ function showListTitle(key,title,titleSort){
    if(!item) continue;
    setTitleText(item.querySelector('[data-label="Item"] strong'),title);
    item.dataset.title=normalizeWords(title);
+   if(listSearchQuery) markListItem(item);
    const sort=JSON.parse(item.dataset.sortValues);
    sort[4]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
   }
@@ -11988,6 +12042,7 @@ async function submitDescriptionEditor(form){
   saved=true;
   section.dataset.description=result.description;
   text.innerHTML=result.description_html;
+  if(listSearchQuery) markListItem(item);
  }catch(reason){
   text.replaceChildren(...previous);
   text.hidden=true;
