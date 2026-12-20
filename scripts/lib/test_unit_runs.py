@@ -58,6 +58,25 @@ class UnitRunsTest(StaffTestCase):
             os.environ["CLAUDE_CODE_SESSION_ID"] = ""
             self.assertEqual(unit_runs.new_run_root(), unit_runs.RUN_ROOT)
 
+    def test_a_unit_folder_is_a_run_folder_beside_old_runs(self) -> None:
+        sessions = self.root / "session"
+        old, unit = sessions / "demo/run/first", sessions / "demo/unit"
+        for run in (old, unit, sessions / "demo/L2899"):
+            run.mkdir(parents=True)
+        self.write_json(unit / unit_runs.STATE_FILE, {"run_id": "second"})
+        _ = (unit / unit_runs.HEARTBEAT).write_text("", encoding="utf-8")
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(sessions)}):
+            for strict in (False, True):
+                with self.subTest(strict=strict):
+                    self.assertEqual(unit_runs.unit_folders(strict=strict), (unit,))
+                    self.assertEqual(unit_runs.run_folders(strict=strict), [old, unit])
+            self.assertEqual(unit_runs.unit_folders(self.root), ())
+            self.assertEqual([run for run in unit_runs.named_runs("second") if run.is_dir()], [unit])
+            self.assertEqual([run for run in unit_runs.named_runs("first") if run.is_dir()], [old])
+            self.assertEqual(unit_runs.live_run_folders((unit / unit_runs.HEARTBEAT).stat().st_mtime), [unit])
+            self.assertTrue(unit_runs.is_unit_run(unit))
+            self.assertFalse(unit_runs.is_unit_run(sessions / "demo/L2899"))
+
     def test_open_run_reads_the_current_session_and_supplied_record(self) -> None:
         owner = fixture_member("showrunner", name="open-owner")
         path = self.root / "open-run"

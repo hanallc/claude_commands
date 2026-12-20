@@ -24,7 +24,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
-from typing import final, TextIO, cast
+from typing import Protocol, final, TextIO, cast
 from unittest import mock
 from scripts.adhoc_review import migrate_legacy
 from scripts.lib import file_lock, operation_deadline
@@ -559,7 +559,7 @@ class SendTests(SendFixture):
         self.assertIn(body, hold.path.read_text(encoding="utf-8"))
 
     def test_failed_pause_notice_releases_the_lock_before_reporting_the_lookup(self) -> None:
-        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"})))
         identity = staff.StaffId("sdlc")
         paused = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
         self.staff_rows[identity] = staff.StaffRow(
@@ -1381,7 +1381,7 @@ class SendTests(SendFixture):
             self.assertEqual(send.read_queue(pending), [entry])
 
     def test_retired_staff_targets_keep_only_reader_notices(self) -> None:
-        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"})))
         retired = staff.StaffRow(staff.StaffId("producer-fixed"), "producer", "planner", staff.StaffRoot(),
                                  current_session=staff.StaffId("producer-current"),
                                  unknown_fields={staff.LEGACY_PRODUCER_MARK: "claude:sonnet:high"})
@@ -2832,7 +2832,7 @@ class SendTests(SendFixture):
         with mock.patch.object(send, "send", side_effect=[blocked, blocked, send.Result("sent", "accepted")]) as deliver:
             self.assertEqual(send.release_producer_batch(key, urgent_id=urgent.message_id).outcome, "sent")
         self.assertEqual(deliver.call_count, 3)
-        self.assertIn("Now.", deliver.call_args.args[0].text)
+        self.assertIn("Now.", cast(send.Options, deliver.call_args.args[0]).text or "")
         self.assertEqual(len(review_hold.reservation_snapshot(key).reservations), 2)
 
     def test_expired_reservation_timer_has_no_known_retry_time(self) -> None:
@@ -2861,8 +2861,8 @@ class SendTests(SendFixture):
                                                           send.Result("sent", "accepted")]) as deliver):
             self.assertEqual(send.release_producer_batch(key).outcome, "sent")
         first, second = deliver.call_args_list
-        self.assertEqual(first.args[0].key, older.receipt)
-        self.assertNotEqual(second.args[0].key, older.receipt)
+        self.assertEqual(cast(send.Options, first.args[0]).key, older.receipt)
+        self.assertNotEqual(cast(send.Options, second.args[0]).key, older.receipt)
         self.assertEqual(review_hold.reservation_snapshot(key).reservations, (older,))
         row, = [entry for entry in self.log() if entry.get("batch_receipt") == older.receipt]
         self.assertEqual(row["detail"], "receipt incomplete")
@@ -3115,9 +3115,13 @@ class SendTests(SendFixture):
             elapsed += interval - 1
             return codex_daemon.BatchReceipt.ABSENT
 
-        def discover(_socket: Path, *, deadline: object) -> list[codex_daemon.DaemonSession]:
+        class Deadline(Protocol):
+            @property
+            def duration_seconds(self) -> float: ...
+
+        def discover(_socket: Path, *, deadline: Deadline) -> list[codex_daemon.DaemonSession]:
             nonlocal elapsed
-            seconds = float(getattr(deadline, "duration_seconds"))
+            seconds = deadline.duration_seconds
             self.assertEqual(seconds, 1.0)
             elapsed += seconds
             return []
@@ -3249,7 +3253,7 @@ class SendTests(SendFixture):
                                                   review_hold.ReviewMessage("job", send.now().timestamp(), "Report."),
                                                   urgent=False)
         launch.assert_called_once()
-        command = launch.call_args.args[0]
+        command = cast(list[str], launch.call_args.args[0])
         self.assertEqual(command, [sys.executable, str(Path(send.__file__).resolve()), "release-worker", "start",
                                    "release-producer-batch", "recipient", ""])
         request, = folder.glob("*.json")
@@ -3403,7 +3407,7 @@ class SendTests(SendFixture):
 
         def deliver(options: send.Options) -> send.Result:
             self.assertLessEqual(options.timeout, limit)
-            clock.return_value += limit
+            clock.return_value = cast(float, clock.return_value) + limit
             return send.Result("sent", "Delivered.")
 
         with (mock.patch.object(time, "monotonic", return_value=0) as clock,

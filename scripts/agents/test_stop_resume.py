@@ -9557,7 +9557,8 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
                     else:
                         entry, = queued_messages
-                        assert "initial_receipt" in entry
+                        if "initial_receipt" not in entry:
+                            self.fail("The queued message has no initial receipt.")
                         self.assertEqual(entry["initial_receipt"]["session"], identity)
                         self.assertEqual(entry["text"], deliveries[0][1].text)
                         wake.assert_called_once_with(f"session:{identity}")
@@ -9565,7 +9566,8 @@ class StopResumeTests(unittest.TestCase):
                             f"{identity}: prompt anomaly: resume message kept: {reason}; delivery unconfirmed"])
                 elif isinstance(transport, send.UncertainRelayDelivery):
                     entry, = queued_messages
-                    assert "initial_receipt" in entry
+                    if "initial_receipt" not in entry:
+                        self.fail("The queued message has no initial receipt.")
                     self.assertEqual(entry["initial_receipt"]["session"], identity)
                     self.assertEqual(entry["text"], deliveries[0][1].text)
                     wake.assert_called_once_with(f"session:{identity}")

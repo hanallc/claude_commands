@@ -13,8 +13,10 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import time as system_time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterator, MutableMapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
@@ -27,13 +29,14 @@ from itertools import chain
 from pathlib import Path
 from threading import get_ident
 from time import monotonic, sleep, time
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.user_zone import user_zone
+from scripts.message import repeat_guard
 
 if TYPE_CHECKING:
     from scripts.production.staff import Kind, StaffId, StaffRow
@@ -1680,6 +1683,60 @@ def enqueue_old_timer(key: BatchRecipientKey, unit: str) -> None:
     _start_release([*_release_command(key), unit])
 
 
+def now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def machine() -> str:
+    return socket.gethostname().split(".")[0]
+
+
+release_clock: Callable[[], datetime] = now
+release_log_directory: Callable[[], Path] = message_state_directory
+_lost_release_rows = 0
+
+
+ReleaseWaitEntry = TypedDict("ReleaseWaitEntry", {
+    "time": str, "machine": str, "from": str, "to": str, "key": None, "summary": str,
+    "text": str, "outcome": Literal["pending", "measured"], "batch_receipt": str | None,
+    "detail": str, "worker_pid": int, "next_retry": str | None, "wait_seconds": NotRequired[float],
+})
+
+
+def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
+                     inbox_ns: int | None = None, summary: str = "") -> None:
+    global _lost_release_rows
+    # A busy message lock can cause the wait. Only take the log lock here.
+    at = release_clock()
+    if deadline is not None and deadline <= at.timestamp():
+        deadline = None
+    entry: ReleaseWaitEntry = {
+        "time": at.isoformat(), "machine": machine(), "from": "send.py", "to": recipient,
+        "key": None, "summary": summary or ("Deferred batch" if receipt else "Release worker past lifetime"),
+        "text": "", "outcome": "pending", "batch_receipt": receipt, "detail": reason, "worker_pid": os.getpid(),
+        "next_retry": None if deadline is None else datetime.fromtimestamp(deadline, at.tzinfo).isoformat(),
+    }
+    if inbox_ns is not None:
+        entry["summary"] = "Release inbox wait"
+        entry["wait_seconds"] = max(0, system_time.time_ns() - inbox_ns) / 1_000_000_000
+    if entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
+        entry["outcome"] = "measured"
+    directory = release_log_directory()
+    try:
+        try:
+            repeat_guard.append_jsonl(directory / "log.jsonl", entry)
+        except BlockingIOError:
+            repeat_guard.append_jsonl(directory / "log.jsonl", entry)
+    except OSError as error:
+        _lost_release_rows += 1
+        repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
+
+
+def report_release_error(recipient: str, detail: str) -> None:
+    log_release_wait(recipient, None, detail, None, summary="Release worker error")
+    print(detail, file=sys.stderr)
+
+
 def batches_without_timers() -> list[BatchRecipientKey]:
     """Read each atomic snapshot. One bad file must not hide the other groups."""
     waiting: list[BatchRecipientKey] = []
@@ -1699,8 +1756,7 @@ def batches_without_timers() -> list[BatchRecipientKey]:
             if not _has_release_timer(state):
                 waiting.append(key)
         except BATCH_READ_ERRORS as error:
-            from scripts.message import send
-            send.report_release_error(path.stem, f"release scan: {path}: {error}")
+            report_release_error(path.stem, f"release scan: {path}: {error}")
     return waiting
 
 
@@ -1734,9 +1790,7 @@ def defer_timer_retries(save: Callable[[Path, str], None]) -> Generator[None]:
 
 
 def _timer_failure(key: BatchRecipientKey, detail: str, require_timer: bool) -> None:
-    from scripts.message import send
-
-    send.log_release_wait(key.value, None, detail, None, summary="Batch timer failure")
+    log_release_wait(key.value, None, detail, None, summary="Batch timer failure")
     if require_timer:
         raise DirectorTimerUnavailable()
     save = _timer_retry.get()
@@ -1904,11 +1958,9 @@ def _start_release(command: list[str]) -> None:
                 except OSError as error:
                     if attempt or descriptor == subprocess.DEVNULL:
                         raise
-                    from scripts.message import send
-                    send.report_release_error("release worker", f"Retrying the worker launch. {error}")
+                    report_release_error("release worker", f"Retrying the worker launch. {error}")
     except OSError as error:
-        from scripts.message import send
-        send.report_release_error("release worker", f"producer batch release: {error}")
+        report_release_error("release worker", f"producer batch release: {error}")
 
 
 def director_retry_unit(identity: StaffId) -> str:

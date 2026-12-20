@@ -544,6 +544,7 @@ class ForYouTests(unittest.TestCase):
         self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
 
     def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
+        _ = self.github_observation_folder()
         key = self.add_action("github-access")
         other = self.add_action("other")
         saved = self.store.get(key)

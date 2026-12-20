@@ -862,12 +862,12 @@ FILES = collect(Path(__file__).parent)
             "issue_score/test_score_issues.py:config/issue_score.conf",
             "maintenance/test_vault_commit.py:config/agent_notes.conf",
             "review_links/test_review_link.py:scripts/lib/py",
-            "usage/test_collect_mac.py:scripts/lib/py",
+            "usage/test_collect.py:scripts/lib/py",
         ]
         data_inputs = (
             ("config/issue_score.conf", ("issue_score/test_experiment.py", "issue_score/test_score_issues.py")),
             ("config/agent_notes.conf", ("maintenance/test_vault_commit.py",)),
-            ("scripts/lib/py", ("review_links/test_review_link.py", "usage/test_collect_mac.py")),
+            ("scripts/lib/py", ("review_links/test_review_link.py", "usage/test_collect.py")),
             ("outside/subject.md", ("agents/test_models_conf_publish.py", "lint/test_style_review.py")),
         )
         for changed, names in data_inputs:

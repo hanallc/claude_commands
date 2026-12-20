@@ -2,7 +2,8 @@
 
 The session root is build_folders.conf roots.session (/session on natedev, ~/session on the Mac).
 A session folder holds the session's TMPDIR, its Claude Code scratchpad (claude-<uid>), its tool
-folders, its scratch folders (scripts/lib/scratch.py) and, in `run`, a unit's run folders. The folder name is the staff member's name (`verify`, `builds`);
+folders, its scratch folders (scripts/lib/scratch.py) and a unit's run folders in `run`.
+A unit with no run level has its run folder in `unit` and its work folders beside it. The folder name is the staff member's name (`verify`, `builds`);
 a worker adds its unit (`demo-impl`); a session with no staff row takes its working folder's name.
 A name gets `-2`, `-3` and so on only while a live session holds the plain name (user decision 2,
 2026-11-15).
@@ -55,6 +56,8 @@ LOCK = ".lock"
 HOLDS = ".holds"
 # The run root in a session folder (scripts/lib/unit_runs.py); no other folder takes this name.
 RUN = "run"
+# The run folder of a unit that has no run level; its work folders are beside it.
+UNIT = "unit"
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -104,6 +107,11 @@ def in_session_folder(path: Path) -> bool:
     """Check whether the path is a direct child of a session folder."""
     root = session_root()
     return root is not None and path.parent.parent == root
+
+
+def is_unit_folder(path: Path) -> bool:
+    """Check whether the path is the run folder of a unit that has no run level."""
+    return path.name == UNIT and in_session_folder(path)
 
 
 def former_root() -> Path:

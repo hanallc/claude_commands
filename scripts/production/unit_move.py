@@ -827,8 +827,8 @@ def folder_move_runs(row: staff.StaffRow, record: staff.StaffSnapshot) -> Folder
             if member.id in members:
                 unit_runs_owned.add(path.parent)
     runs.update(path.parent for path in dispatches)
-    paths = {path for root in unit_runs.run_roots()
-             for path in root.glob(f"*/{worker_lifecycle.DETACHED_RUNS_DIR}/*.json")}
+    paths = {path for run in unit_runs.run_folders()
+             for path in (run / worker_lifecycle.DETACHED_RUNS_DIR).glob("*.json")}
     paths.update(path for run in runs for path in (run / worker_lifecycle.DETACHED_RUNS_DIR).glob("*.json"))
     return FolderMoveRuns(tuple(sorted(runs)), tuple(sorted(dispatches)), tuple(sorted(paths)), tuple(sorted(unit_runs_owned)))
 
