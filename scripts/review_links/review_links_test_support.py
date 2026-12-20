@@ -3856,9 +3856,11 @@ STEPS
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='800px';
   await nextFrame(2);
-  const pageFetch=window.fetch;
+  const pageFetch=window.fetch,originalRow=row(2);
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
+   // Hold the reply until the table removes the original row.
+   await until(()=>!originalRow.isConnected,'the original row to leave');
    shown='fresh';
    return Response.json({answer:'saved',words_saved:true,version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',REPLY});
   };
@@ -3874,9 +3876,13 @@ STEPS
   check(log.scrollTop>0,'The log scrolls before the save.');
   form.elements.feedback.value='Check the log.';
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  let restored=false;
+  window.addEventListener('review-log-restored',event=>{
+   if(event.detail===originalRow.dataset.key) restored=true;
+  });
   form.requestSubmit(form.querySelector('[value="feedback"]'));
-  await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
-  await nextFrame(2);
+  await until(()=>restored && openLog()?.querySelectorAll('[data-log-index]').length>entries,
+   'Review to restore the log position with the saved entry');
   const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
   check(savedLog!==log,'The saved detail replaces the log.');
