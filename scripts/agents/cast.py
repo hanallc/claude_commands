@@ -107,7 +107,7 @@ def _recover(saved: dict[str, object]) -> Target:
         return pane_reader.json_text(saved.get(key), key)
 
     kind = field("kind")
-    if kind not in ("claude", "codex"):
+    if kind != "claude" and kind != "codex":
         raise ValueError("Unknown producer family in the saved cast")
     settings = models_registry.LaunchSettings(kind, field("model"), field("effort"), "")
     return Target(field("pane"), field("tab"), field("identity"), settings, Path(field("home")), field("account"))
