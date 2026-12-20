@@ -1349,12 +1349,15 @@ class WorkerPaneTests(StaffTestCase):
         _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
         _ = self.enterContext(patch.object(send, "STATE", self.root / "message-state"))
         _ = write_config_fixture(self.root / "conf/send.conf", "# range: 0.001..\nsession_batch_minutes=15\n")
-        for index, state in enumerate(("closed", "stopped", "idle", "live", "working", "late", "queued"), start=2):
+        _ = write_config_fixture(self.root / "conf/direct.conf", "# range: 1..600\nworker_settle_seconds=1\n")
+        cases = ("closed", "stopped", "idle", "live", "working", "late", "queued", "turn")
+        for index, state in enumerate(cases, start=2):
             with self.subTest(state=state):
                 member = self.worker(f"test{index}", family="codex")
                 pane = f"w1:p{index}"
                 if state != "closed":
                     self.world.add(member, pane, family="codex", live=state != "stopped")
+                self.world.first_turn_timeout = state == "working"
                 if state == "working":
                     self.world.locations[pane]["agent_status"] = "working"
                 instance = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
@@ -1380,8 +1383,12 @@ class WorkerPaneTests(StaffTestCase):
                 assert isinstance(backend, staff.CodexBackend)
                 entries = [json.dumps({"type": "event_msg", "payload": {"type": kind, "message": text}})
                            for kind, text in messages]
-                entries.append(json.dumps({"type": "event_msg", "payload": {"type": "task_complete",
+                # The next result can start a turn before the pane reports it.
+                entries.insert(2 if state == "turn" else len(entries), json.dumps({"type": "event_msg", "payload": {"type": "task_complete",
                     "last_agent_message": None, "error": {"message": "Turn failed."}}}))
+                if state == "turn":
+                    entries.append(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(),
+                        "type": "event_msg", "payload": {"type": "task_started"}}))
                 if state == "late":
                     entries.append(json.dumps({"type": "event_msg", "payload": {"type": "agent_message",
                         "message": f"Verified.\nDONE {instance}"}}))
@@ -1390,15 +1397,22 @@ class WorkerPaneTests(StaffTestCase):
                 with (patch.object(send, "send", return_value=send.Result("sent", "fixture director")) as notice,
                       redirect_stderr(io.StringIO()) as errors,
                       live_detached_run(run, member) if state == "live" else nullcontext()):
+                    with redirect_stderr(io.StringIO()) as admission_errors:
+                        selection = worker.admit_dispatch(self.parent.id, staff.WorkerName.parse(member.name),
+                            "impl", run / "next.md", session_dir=run, slot="impl", phase="earlier",
+                            launcher_command=["assign.sh"], work=progress_history.DispatchWork("impl", "", 0),
+                            prompt_source=b"Next assignment.", record=staff.snapshot())
                     code = worker.restore(self.parent.id, only=frozenset({member.id}),
                         runs={str(self.parent.current_session): [str(run)]})
-                if state in ("live", "working", "queued"):
+                if state in ("live", "working", "queued", "turn"):
+                    self.assertEqual(selection, worker.ExitCode.BUSY, admission_errors.getvalue())
                     if state == "live":
                         self.assertIn(worker.CompletionRecovery.WAITING_ON_RUNS.value, errors.getvalue())
                     else:
                         self.assertEqual(code, worker.ExitCode.UNCERTAIN, errors.getvalue())
                     self.assertIn(pane, self.world.locations)
                     continue
+                self.assertIsInstance(selection, pass_recorder.DispatchSelection, admission_errors.getvalue())
                 self.assertEqual(code, worker.ExitCode.OK, errors.getvalue())
                 self.assertNotIn("awaits a matching DONE", errors.getvalue())
                 self.assertNotIn(pane, self.world.locations)

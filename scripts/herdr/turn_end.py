@@ -820,17 +820,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     if completion == TurnOutcome.WAITING_ON_REAP:
         return worker.CompletionRecovery.WAITING_ON_REAP
     if completion == TurnOutcome.WAITING_ON_REPLY:
-        # Only an open pane can receive a queued result for this interrupted pass.
-        if passed.get("status") == "interrupted":
-            if detached_runs.live_runs(run / detached_runs.DETACHED_RUNS_DIR, row.name, identity=row.id):
-                return worker.CompletionRecovery.WAITING_ON_RUNS
-            state = worker_panes.observe_worker(parent.id, row, record)
-            if isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
-                return worker.CompletionRecovery.NO_PENDING_NOTICE
-            if (isinstance(state, worker_panes.OpenWorker) and state.status.idle
-                    and not detached_runs.waiting_worker_result(row, run, passed)):
-                return worker.CompletionRecovery.NO_PENDING_NOTICE
-        return worker.CompletionRecovery.WAITING_ON_REPLY
+        return worker.reply_wait(row, run, passed, lambda: worker_panes.observe_worker(parent.id, row, record))
     if isinstance(completion, (worker.DispatchWaitingForRuns, worker.DispatchAwaitingReply)):
         waiting = worker.waiting_recovery(completion)
         before_done = (isinstance(completion, worker.DispatchWaitingForRuns)

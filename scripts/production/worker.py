@@ -1543,8 +1543,26 @@ def _awaiting_dispatch_hook(passed: dict[str, object], *, same_pass: bool) -> bo
 ENDED_PASS_STATUSES = ("completed", "error", "canceled", "interrupted")
 
 
+def reply_wait(row: staff.StaffRow, run: Path, passed: dict[str, object],
+               observe: Callable[[], worker_panes.WorkerPane | worker_panes.WorkerNotObserved]) -> CompletionRecovery:
+    """End an interrupted pass's reply wait only when no turn can provide the reply."""
+    if passed.get("status") != "interrupted":
+        return CompletionRecovery.WAITING_ON_REPLY
+    if detached_runs.live_runs(run / detached_runs.DETACHED_RUNS_DIR, row.name, identity=row.id):
+        return CompletionRecovery.WAITING_ON_RUNS
+    state = observe()
+    if isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
+        return CompletionRecovery.NO_PENDING_NOTICE
+    if (isinstance(state, worker_panes.OpenWorker) and state.status.idle
+            and not _live_transcript_turn(row, passed)
+            and not detached_runs.waiting_worker_result(row, run, passed)):
+        return CompletionRecovery.NO_PENDING_NOTICE
+    return CompletionRecovery.WAITING_ON_REPLY
+
+
 def _pending_dispatch_completion(row: staff.StaffRow, run: Path, passed: dict[str, object], *,
-                                 same_pass: bool) -> CompletionRecovery:
+                                 same_pass: bool, observed: worker_panes.WorkerPane | worker_panes.WorkerNotObserved,
+                                 ) -> CompletionRecovery:
     """Read the receipt that can prevent recovery before a new dispatch."""
     if _awaiting_dispatch_hook(passed, same_pass=same_pass):
         return CompletionRecovery.NO_PENDING_NOTICE
@@ -1574,6 +1592,8 @@ def _pending_dispatch_completion(row: staff.StaffRow, run: Path, passed: dict[st
         raise ValueError(receipt.reason)
     if isinstance(receipt, (DispatchWaitingForRuns, DispatchAwaitingReply)):
         waiting = waiting_recovery(receipt)
+        if waiting is CompletionRecovery.WAITING_ON_REPLY:
+            return reply_wait(row, run, passed, lambda: observed)
         if (waiting is CompletionRecovery.WAITING_ON_RUNS and isinstance(receipt, DispatchWaitingForRuns)
                 and not saved_done and not isinstance(receipt.reply, (DispatchComplete, DispatchAwaitingReply))):
             return CompletionRecovery.NO_PENDING_NOTICE
@@ -1654,12 +1674,14 @@ def admit_dispatch(parent: StaffId, name: WorkerName | progress_history.Dispatch
             ready = _dispatch_ready(parent, pane, _client(), read_receipt=read_receipt)
             if isinstance(ready, ExitCode):
                 return ready
+            if isinstance(ready, worker_panes.OpenWorker):
+                observed = ready
     recorded = progress_history.recorded_dispatch_run(row.id)
     if isinstance(recorded, progress_history.RecordedDispatchRun):
         previous = worker_panes.worker_pass(row, recorded.directory, record=record)
         try:
             pending = _pending_dispatch_completion(row, recorded.directory, previous,
-                same_pass=_same_dispatch_pass(selection.action, previous))
+                same_pass=_same_dispatch_pass(selection.action, previous), observed=observed)
         except (OSError, ValueError, staff.StaffUnreadable) as error:
             print(f"anomaly: {row.name}: completion recovery for pass {previous.get('instance_id')}: {error}", file=sys.stderr)
             return ExitCode.UNCERTAIN

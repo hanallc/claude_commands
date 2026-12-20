@@ -970,10 +970,11 @@ Wait for the result unless you intend to cancel the run.
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
-Recovery saves a matching DONE for an interrupted pass as a late reply.
-If no run holds the pass, a stopped worker or a closed pane ends the reply wait.
-An idle worker still waits if the queue holds a matching result.
-Restore closes an idle or stopped pane without a new notice.
+Recovery saves a matching DONE for an interrupted pass as a late reply and follows the normal notice procedure.
+A live detached run keeps the reply wait open.
+Otherwise, a stopped worker or a closed pane ends the wait.
+An idle pane ends the wait only if the transcript shows no live turn and the queue holds no matching result.
+Restore closes the released pane. Release without a reply sends no notice.
 Pruning uses the age of the finished run.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
