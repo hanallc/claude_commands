@@ -1157,7 +1157,6 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions
         from scripts.accounts import accounts
-        from scripts.agents import stop_resume
 
         kinds: tuple[Literal["claude", "codex"], ...] = ("claude", "codex")
         for kind in kinds:
@@ -1222,7 +1221,7 @@ print(finished_output.staff_home_output_use(path, root))
                       mock.patch.object(restart, "stop_row", side_effect=stop),
                       mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
                       mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
-                      mock.patch.object(stop_resume, "heal_account_trust"),
+                      mock.patch.object(herdr, "trust_claude_launch"),
                       mock.patch.object(sessions, "session_liveness", side_effect=liveness),
                       mock.patch.object(herdr, "prepare_session_environment", side_effect=prepare),
                       mock.patch.object(herdr, "launch_prepared_agent", side_effect=launch),
@@ -1372,7 +1371,6 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions as native_sessions
         from scripts.accounts import accounts
-        from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
         proc = Path(os.environ["HERDR_PROC"])
@@ -1380,7 +1378,7 @@ print(finished_output.staff_home_output_use(path, root))
                                           "terminal_id": "kept-terminal", "workspace_id": "w1", "label": self.owner.name}]
         with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
               mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
-              mock.patch.object(stop_resume, "heal_account_trust"),
+              mock.patch.object(herdr, "trust_claude_launch"),
               mock.patch.object(client, "saved_row_tab", return_value=herdr.NewTab("w1", self.owner.name)),
               mock.patch.object(client, "panes", return_value=panes),
               mock.patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("editor",))),

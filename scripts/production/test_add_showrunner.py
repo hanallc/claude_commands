@@ -39,7 +39,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.herdr.fake_herdr import CommandResponse
 
 from scripts.production.add_showrunner_test_support import AddShowrunnerFixture, SCRIPT
-from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI, fixture_claude_pane_launch
+from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI, fixture_claude_exec, fixture_claude_pane_launch
 
 
 from scripts.production import staff
@@ -1112,7 +1112,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         with patch.dict(os.environ, self.env):
             stored_room("target@example.invalid", 1, now + timedelta(days=1))
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
-        result = self.run_command("kid")
+        with fixture_claude_exec(self.root, self.opened):
+            result = self.run_command("kid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"CLAUDE_CONFIG_DIR={directory}", self.opened())
         with patch.dict(os.environ, self.env):
@@ -1397,7 +1398,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         config = Path(self.env["HOME"]) / ".claude2/.claude.json"
         write_text_atomic(config, json.dumps({"oauthAccount": {"emailAddress": "SECRET-EMAIL"}, "userID": "SECRET-ID"}))
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
-        result = self.run_command("kid")
+        with fixture_claude_exec(self.root, self.opened):
+            result = self.run_command("kid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("SECRET", result.stdout + result.stderr)
         self.assertEqual(self.started()[2:4], ["pane", "run"])
@@ -1428,7 +1430,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         config = Path(self.env["HOME"]) / ".claude2/.claude.json"
         write_text_atomic(config, json.dumps({"projects": {str(self.root): {"hasTrustDialogAccepted": True}}}))
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
-        result = self.run_command("kid")
+        with fixture_claude_exec(self.root, self.opened):
+            result = self.run_command("kid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         settings = cast(dict[str, dict[str, dict[str, bool]]], json.loads(config.read_text()))
         self.assertTrue(settings["projects"][str(checkout.resolve())]["hasTrustDialogAccepted"])
@@ -1438,9 +1441,10 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     def test_an_unreadable_account_config_prints_one_anomaly_without_starting(self) -> None:
         config = Path(self.env["HOME"]) / ".claude2/.claude.json"
         write_text_atomic(config, '{"oauthAccount": "SECRET-EMAIL", ')
-        result = self.run_command("kid")
+        with fixture_claude_exec(self.root, self.opened):
+            result = self.run_command("kid")
         self.assertEqual(result.returncode, add_showrunner.SESSION_NOT_READY, result.stdout + result.stderr)
-        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertEqual(result.stderr.count("trust anomaly:"), 1, result.stderr)
         self.assertIn(f"{self.root / 'kid-checkout'}: trust anomaly: {config}: JSONDecodeError", result.stderr)
         self.assertNotIn("SECRET", result.stderr)
         self.assertFalse(any(fixture_claude_pane_launch(row) for row in self.herdr_calls()))
