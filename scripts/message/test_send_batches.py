@@ -4284,7 +4284,7 @@ class SendTests(SendFixture):
         self.assertEqual((first["key"], second["key"]), (batch.receipt, replacement.receipt))
         self.assertEqual(second["replaces"], batch.receipt)
 
-    def test_accepted_batch_keeps_the_transcript_receipt(self) -> None:
+    def test_accepted_batch_records_the_relay_entry_after_the_claim_ends(self) -> None:
         _ = self.director_batch()
         self.assertEqual(self.send_director("Receipt test.").outcome, "kept")
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
@@ -4293,7 +4293,8 @@ class SendTests(SendFixture):
         assert isinstance(claim, send.DirectRelayClaim)
         state = send.read_key_states()[claim.key]
         self.assertFalse(send.pending_deliveries(state))
-        self.assertEqual(state.get("batch_transport"), {"session": "recipient", "text": send.relay_batch_receipt_text(claim)})
+        event, = (row for row in self.batch_events() if row["event"] == "relay")
+        self.assertEqual((event["key"], event["entry_id"]), (claim.key, claim.entry_id))
 
     def test_relay_batch_timing_survives_a_busy_message_log(self) -> None:
         _ = self.director_batch()

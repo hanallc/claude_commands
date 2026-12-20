@@ -615,7 +615,6 @@ class KeyState(CodexBatchReceiptTarget):
     once_remote_notified: NotRequired[bool]
     once_delivery_interrupted: NotRequired[bool]
     director_retry: NotRequired[DirectorRetry]
-    batch_transport: NotRequired[RelayTranscriptReceipt]
     paused_batches: NotRequired[list[str]]
     delivery_copies: NotRequired[dict[str, int]]
     producer_receipts: NotRequired[list[RelayTranscriptReceipt]]
@@ -3357,8 +3356,8 @@ def relay_recovery_receipt(message: Message, options: Options, result: Result, s
 
 
 def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float, *,
-                       retry_kept: bool = False, batch_key: str | None = None) -> bool:
-    """Confirm a transcript match only if the saved attempt still matches."""
+                       retry_kept: bool = False, batch_key: str | None = None) -> bool | None:
+    """Return None when an incomplete receipt check prevents a retry."""
     key = message.key
     if key is None:
         return False
@@ -3388,6 +3387,10 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
             if receipt is None or "body_sha256" not in receipt:
                 continue
             received = relay_transcript_received(receipt)
+            if received is None:
+                if retry_kept:
+                    return None
+                continue
             if not received and not (retry_kept and (_owns_attempt(reservation) or _owner_released(reservation))):
                 continue
             with locked():
@@ -4043,10 +4046,6 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
             return True
         if result.outcome not in ("sent", "queued", "kept"):
             return False
-        if message.key.startswith("producer-batch:") and result.outcome == "sent":
-            transport = director_attempt_receipt(message.key, message.to.removeprefix(SESSION_PREFIX),
-                                                 message.to, marker, entry_id)
-            state["batch_transport"] = RelayTranscriptReceipt(session=transport["session"], text=transport["text"])
         later = state["last"].get(recipient.value)
         newer = later is not None and datetime.fromisoformat(later) > at
         wait = result_wait(result)
@@ -11339,8 +11338,10 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
         native = (conversation_recipient(recipient).address if isinstance(recipient, StaffClaudeRecipient)
                   else SESSION_PREFIX + str(director.current_session))
         addresses = tuple(dict.fromkeys((attempt.value, staff_queue_key(director.id), native)))
-        _ = recover_relay_body(message, stable, addresses, options.timeout, retry_kept=kept is not None,
-                               batch_key=kept["key"] if kept else None)
+        recovered = recover_relay_body(message, stable, addresses, options.timeout, retry_kept=kept is not None,
+                                       batch_key=kept["key"] if kept else None)
+        if recovered is None:
+            return Result("pending", POSTMASTER_UNCONFIRMED)
     with key_states() as states:
         state = states.get(key, {"last": {}})
         if kept is not None and isinstance(kept_key_status(kept, state, addresses), RepeatAccepted):
@@ -12138,8 +12139,11 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
     if key is None:
         owner = _saved_mailbox_key(entry)
         previous = Message(owner, entry["from"], entry["summary"], entry["text"], receipt)
-        if recover_relay_body(previous, StableRecipient(owner), (owner,), options.timeout, retry_kept=True,
-                              batch_key=entry["key"]):
+        recovered = recover_relay_body(previous, StableRecipient(owner), (owner,), options.timeout,
+                                       retry_kept=True, batch_key=entry["key"])
+        if recovered is None:
+            return Result("pending", POSTMASTER_UNCONFIRMED)
+        if recovered:
             return Result("skipped", ONCE_ACCEPTED)
     if entry.get("urgent"):
         # The command line refuses --urgent with --once-per-key for a pause continuation; this is an ordinary send.

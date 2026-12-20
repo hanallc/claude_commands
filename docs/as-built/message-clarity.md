@@ -243,7 +243,8 @@ Exclude that old key from the count of missing arrivals.
 Codex records daemon or pane acceptance, including acceptance that a later check confirms.
 A queue read counts when the reader takes the body. A pause transfer waits for acceptance of the snapshot.
 A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
-For a direct batch relay, `keys.json` retains the session and receipt text in `batch_transport` after the pending claim ends.
+Send appends one line per event. It sets no size limit and does not rotate `batch-events.jsonl`.
+Available disk space limits the file size.
 A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
 Send reports the separate file or both write errors. The timing records do not control delivery.
 
@@ -318,7 +319,7 @@ Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
 Send retries a kept message when the conversation lock opens or the recipient ends a turn.
 If Send misses the event, the timer normally retries after one minute.
 For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
-Send checks the saved receipts before it submits another copy. An incomplete initial receipt check defers the batch.
+Send checks the saved receipts before it submits another copy. If a receipt check is incomplete, Send keeps the pending claim and defers the retry.
 Each delay doubles up to four minutes or the batch interval, whichever is shorter.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
