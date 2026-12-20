@@ -131,18 +131,9 @@ The quota check sends one `quota.token_expiry` reminder per token in each config
 The default windows start 30 and 7 days before the end date in the user's time zone.
 The key `token_expiry.lead_days` in `config/showrunners.conf` contains the day counts as a space-separated list.
 Each `token_expiry.<name>.ends` key supplies a token's end date as `YYYY-MM-DD`.
-The Mac fallback token gets its estimated end date from its metadata.
 If a check misses a window, it uses the current window.
 A missing or invalid date adds an anomaly to the log and leaves other reminders due.
-Saved Mac expiry attempts still apply to the same token and window.
-If two saved attempts refer to the same reminder, the quota check keeps the delivered attempt.
-
-A Mac relay login rejection sends the separate `quota.mac_token_login` reminder.
-A later successful relay suppresses the reminder for an earlier rejection.
-For the same token, a new reminder requires a successful relay after the claimed rejection.
-A check for an older token keeps the claim for a newer token.
-Both reminders say “Read the Accounts page.”
-Both Mac reminders require a Mac observation from the last 24 hours.
+Each reminder says “Read the Accounts page.”
 
 During silence, the quota check skips these reminders and saves no attempt.
 The phone sender refuses these reminders if silence begins after the quota check.

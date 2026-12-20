@@ -1000,16 +1000,11 @@ class UnfoldPlan:
 
 
 @dataclass(frozen=True)
-class NoUnfoldBackup:
-    """No fold needed a change, so the command wrote nothing and copied nothing."""
-
-
-@dataclass(frozen=True)
 class UnfoldedTestFiles:
-    """The per-rule counts, and the ledger copy made before the writes; it was deleted after verification."""
+    """The counts for each rule and the result of the transaction."""
 
     rules: tuple[UnfoldedRule, ...]
-    backup: Path | NoUnfoldBackup
+    status: Literal["unchanged", "verified"]
 
 
 @dataclass(frozen=True)
@@ -7663,18 +7658,12 @@ class Ledger:
                           tuple(UnfoldedRule(rule, *count) for rule, count in sorted(counts.items())))
 
     def unfold_test_files(self) -> UnfoldedTestFiles:
-        """Return wrongly folded item findings to their decisions; copy the ledger first and verify after the writes."""
-        backup = self.database.with_name(self.database.stem + ".before-unfold-test-files" + self.database.suffix)
+        """Return findings to their decisions and verify all changes before the commit."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             plan = self._unfold_plan()
             if not plan.restored and not plan.withdrawn:
-                return UnfoldedTestFiles(plan.rules, NoUnfoldBackup())
-            # A second reader copies the committed ledger; this connection holds the write lock and has not written.
-            with (closing(sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True,
-                                          timeout=BUSY_TIMEOUT_SECONDS)) as source,
-                  closing(sqlite3.connect(backup, timeout=BUSY_TIMEOUT_SECONDS)) as copy):
-                source.backup(copy)
+                return UnfoldedTestFiles(plan.rules, "unchanged")
             now = _now()
             # The row keeps its proposal, so a finding filed before the fold returns to the same decision.
             _ = self._connection.executemany(
@@ -7685,16 +7674,15 @@ class Ledger:
                                              [(now, fold_id) for fold_id in plan.withdrawn])
             _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
                                              [(fold_id, now) for fold_id in plan.withdrawn])
-        after = self._unfold_plan()
-        returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
-        if (after.restored or after.withdrawn
-                or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
-                                      and isinstance(original.state.proposal, Path) else Unfiled)
-                       for finding, original in zip(returned, plan.restored, strict=True))
-                or any(not isinstance(self._held(fold_id).state, Withdrawn) for fold_id in plan.withdrawn)):
-            raise LedgerError(f"held unfold-test-files did not verify; the ledger before it is {backup}")
-        backup.unlink()
-        return UnfoldedTestFiles(plan.rules, backup)
+            after = self._unfold_plan()
+            returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
+            if (after.restored or after.withdrawn
+                    or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
+                                          and isinstance(original.state.proposal, Path) else Unfiled)
+                           for finding, original in zip(returned, plan.restored, strict=True))
+                    or any(not isinstance(self._held(fold_id).state, Withdrawn) for fold_id in plan.withdrawn)):
+                raise LedgerError("held unfold-test-files did not verify. SQLite rolled back the writes. The ledger did not change.")
+        return UnfoldedTestFiles(plan.rules, "verified")
 
     def fold_test_files(self) -> tuple[FoldedTestFile, ...]:
         """Fold pending sibling test file moves in one transaction and retain their item rows as duplicates."""
@@ -12400,8 +12388,7 @@ def main() -> None:
                     unfolded = ledger.unfold_test_files()
                     for item in unfolded.rules:
                         print(unfolded_line(item))
-                    print("unchanged" if isinstance(unfolded.backup, NoUnfoldBackup)
-                          else f"verified; deleted the backup {unfolded.backup}")
+                    print(unfolded.status)
                 elif args.action == "recheck-merged":
                     for item in ledger.recheck_merged_findings():
                         print(not_built_line(ledger.repo, item))

@@ -3961,6 +3961,7 @@ The ask or park log entry saves the previous update fingerprint.
 When **Mark read** closes the Question, it clears all unread updates.
 The Closed card hides ask controls, and Console counts no unread update for the close.
 When **Mark read** leaves the Question open, it reads the shown reply and keeps the newer ask or park unread.
+The Log shows an **Unread** tag on each ask or park line that Mark read kept unread.
 Studio refuses a reply that the form did not show.
 When Studio refuses a stale read and a reply is unread, it says “A new answer arrived. Read it, then press Mark read again.”
 When Studio refuses a stale read with no unread reply, it says “The question changed. Read it, then press Mark read again.”

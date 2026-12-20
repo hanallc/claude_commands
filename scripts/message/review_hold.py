@@ -136,13 +136,13 @@ def lock_message_state(directory: Path, *, timeout: float | None = None) -> Gene
         operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
             if acquired is file_lock.LockResult.BUSY:
-                raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
+                raise MessageStateBusy(f"the lock {path.name} is busy")
             yield
         return
     if wait is not None:
         with file_lock.exclusive_within(path, operation_deadline.remaining(wait)) as acquired:
             if acquired is file_lock.LockResult.BUSY:
-                raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
+                raise MessageStateBusy(f"the lock {path.name} is busy")
             yield
         return
     with path.open("w", encoding="utf-8") as lock:
@@ -635,6 +635,10 @@ class DirectorGroupFull(DirectorTimerUnavailable):
 
 class DirectorReleaseLockBusy(TimeoutError):
     """A lock prevented the director group release."""
+
+
+class MessageStateBusy(DirectorReleaseLockBusy):
+    """The release must drop the conversation lock before it waits for message state."""
 
 
 def producer_batch_minutes() -> float:
