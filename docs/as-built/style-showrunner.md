@@ -177,7 +177,13 @@ Verdicts: `clean | fixed | exception | held | waived | removed`. A `removed` row
 - `held unbuilt --repo <checkout> --id F [--id F ...] --by <who>` clears merged proposal claims and records the reader and time.
 - `held recheck-merged --repo <checkout>` checks filed findings with merged proposal claims.
 - `held fold-test-files --repo <checkout>` folds sibling test file findings and prints each declaring file and the totals.
-- `held unfold-test-files --repo <checkout>` returns item findings that a whole test file move holds although they do not move into its declaring file. It copies the ledger to `ledger.before-unfold-test-files.sqlite` before it writes, and deletes the copy after it verifies the writes. A returned finding goes back to `filed` when its row keeps a proposal, otherwise to `unfiled`. A move that keeps no item finding is withdrawn, and a `fold_withdrawals` row records the time (`FoldUndone`). It skips built moves. It prints `<rule>: restored unfiled N, restored filed N, folds kept N, folds withdrawn N` for each rule, then `unchanged` or the deleted copy.
+- `held unfold-test-files --repo <checkout>` returns item findings that do not move into the declaring file with the whole test file.
+  It skips built moves. A finding with a proposal returns to `filed`. Other findings return to `unfiled`.
+  The command withdraws a move that keeps no item findings. A `fold_withdrawals` row records the time (`FoldUndone`).
+  The command verifies all changes before it commits the transaction. It makes no ledger copy.
+  If verification fails, SQLite rolls back all changes.
+  On success, the command prints `<rule>: restored unfiled N, restored filed N, folds kept N, folds withdrawn N` for each rule.
+  The last line reads `verified` if the command made changes or `unchanged` otherwise.
 
 Filing folds modules findings from a sibling `*_tests.rs` file under one rule.
 The repository tree supplies the declaring file and module name.
