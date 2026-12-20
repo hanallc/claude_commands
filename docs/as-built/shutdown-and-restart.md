@@ -724,6 +724,13 @@ Invalid settings exclude each producer.
 `settings_report_scope` limits its warning to one per operation.
 A workers swap includes active local Codex showrunners, unit directors and producers unless they are paused.
 Each resumes the same Codex thread on the selected account.
+A Codex showrunner or unit director keeps its thread, folder and pane when it resumes after a pause.
+A plain resume uses the current workers pin or, without a pin, the current workers account.
+A paused move uses its target account.
+A change to the workers selection invalidates the previous pin.
+Test members use their test account.
+The director uses the Codex model from its named profile first, then from its role.
+If neither has a Codex model, the resume fails and keeps the session record.
 A producers group move includes eligible Claude producers.
 Claude unit directors and showrunners keep their group selection.
 

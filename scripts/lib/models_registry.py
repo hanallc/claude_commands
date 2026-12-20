@@ -938,12 +938,13 @@ def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str,
     return _profile_keys(role, owner.name, owner.parent, owner.staff_id, owner.task or task, owner.unique_name)
 
 
-def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase) -> ResolvedProfile:
+def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase, *,
+                          requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     """Resolve a profile with the owner's verified addresses and worker pass."""
     role = registry_rows.parse_role_key(owner.key).role
     keys = _owner_profile_keys(role, "", owner)
     _require_owned_profile_available(keys, owner)
-    return _resolve_profile_keys(keys, snapshot)
+    return _resolve_profile_keys(keys, snapshot, requested_family=requested_family)
 
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
