@@ -2989,16 +2989,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIn("done_when: Revise the list field draft.", errors)
             reader.side_effect = None
             reader.return_value = refused
-            # The call omits done_when, so its own field gets its one refusal: the fixed rule and the review.
+            # The item has its one refusal, so the fixed rule applies and the model gives no second review.
             code, _, errors = self.command(*command, "Read /tmp/proof.txt.")
             self.assertEqual(code, 1)
             self.assertIn("omit-file-path: /tmp/proof.txt", errors)
-            self.assertIn("latest_status: Revise the list field draft. Name the panel.", errors)
+            self.assertNotIn("Name the panel.", errors)
             self.assertEqual(list_records.load(MORTY.id, item.id), item)
-            self.assertEqual(reader.call_count, 3)
+            self.assertEqual(reader.call_count, 2)
             status = "It opens on the right."
             self.assertEqual(self.command(*command, status), (0, "", ""))
-            self.assertEqual(reader.call_count, 3)
+            self.assertEqual(reader.call_count, 2)
             self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
 
     def test_one_refusal_covers_all_fields_of_an_item(self) -> None:
@@ -3066,10 +3066,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
             code, _, errors = self.command(*arguments, "--next-step", "Check it.")
             self.assertEqual(code, 1)
             self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            # The item has its one refusal, so the status saves without a model review.
             self.assertEqual(self.command(*arguments, "--latest-status", status), (0, "", ""))
             step = "Check the page."
             self.assertEqual(self.command(*arguments, "--next-step", step), (0, "", ""))
-            self.assertEqual(reader.call_count, 2)
+            self.assertEqual(reader.call_count, 1)
             code, _, errors = self.command(*arguments, "--next-step", "Check the page again.")
             self.assertEqual(code, 1)
             self.assertIn("next_step: Revise the list field draft.", errors)

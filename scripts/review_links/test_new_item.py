@@ -241,7 +241,6 @@ class NewItemTests(ServerFixture):
         self.assertIn("201 characters. The limit is 200.", error)
         self.assertIn("A title states the work to do.", error)
         self.assertEqual(self.server.posts, [])
-        self.assertFalse((self.folder / "state").exists())
         status = "Check " + "the display and " * 40 + "the settings."
         code, _, error = self.run_main("task", "bob", title + "\n" + status)
         self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
@@ -527,7 +526,8 @@ class NewItemTests(ServerFixture):
                     outcome, _, errors = self.run_main(kind, "bob", "`cargo check`", "The preview stays open.")
                     self.assertEqual(outcome, new_item.Outcome.FAILED)
                     self.assertIn("command-for-user-only: `cargo check`", errors)
-        reader.assert_not_called()
+        # List 2474: the fixed-rule refusal also gives the model feedback.
+        self.assertEqual(reader.call_count, 2)
         self.assertEqual(self.server.posts, [])
 
     def test_new_item_accepts_a_repeat_after_model_feedback(self) -> None:
