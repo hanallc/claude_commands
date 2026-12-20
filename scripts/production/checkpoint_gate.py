@@ -1011,6 +1011,7 @@ class BumpGateRecord(TypedDict):
 
     tip: str
     checkpoint: str
+    destination: NotRequired[str]
     production_doc: str
     owner_id: str
     unit_id: str

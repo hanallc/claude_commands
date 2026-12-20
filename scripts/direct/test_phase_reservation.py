@@ -259,6 +259,22 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(work_name.read_work_name(phase_reservation.phase_directory(self.session, "2")),
                          work_name.legacy_work_name("former-session", "work-2"))
 
+    def test_claim_skips_a_sibling_with_two_legacy_keys_and_no_base_key(self) -> None:
+        from scripts.lib import berth_board
+
+        state_file = self.session / plan_history.STATE_FILENAME
+        state = cast(dict[str, object], json.loads(state_file.read_text()))
+        state["open_phases"] = [{"id": name, "instance_id": name, "status": "active"} for name in ("1", "2")]
+        _ = state_file.write_text(json.dumps(state))
+        sibling = self.record_legacy_mapping(work_name.legacy_work_name("former-session", "1"),
+                                             work_name.legacy_work_name("other-session", "1"))
+        with self.assertRaisesRegex(phase_reservation.StateRefused, "several keys"):
+            _ = phase_reservation.read_phase_work_name(sibling, "fixture-session")
+        with mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(())):
+            self.assertEqual(self.claim("2", self.first), (0, ""))
+        self.assertTrue(work_name.has_start_time(work_name.read_work_name(
+            phase_reservation.phase_directory(self.session, "2"))))
+
     def test_claim_uses_a_start_time_after_the_legacy_work_is_released(self) -> None:
         directory, checkpoint = self.record_legacy_work()
         self.assertTrue(phase_reservation.clear(directory, released=checkpoint, repo=self.first))

@@ -574,7 +574,6 @@ class CommandLine(argparse.Namespace):
     direction: McpDirection = "off"
     claude_stop_request: str = ""
     codex_stop_request: str = ""
-    claude_weekly_logins: Sequence[str] = ()
     move_log: Path = Path()
     batch: str = ""
     selection_id: str = ""
@@ -2022,10 +2021,10 @@ def _launch_member(tool: member_launch.Family, arguments: Sequence[str],
 
 def exec_prepared_agent(tool: member_launch.Family, program: str, arguments: list[str],
                         environment: dict[str, str], *,
-                        member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
-                        ) -> int:
+                        member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
+                        prepared_pane: bool = False) -> int:
     """Exec an agent with a prepared environment from a pane or supervisor."""
-    return _exec_program(tool, program, arguments, environment, member=member)
+    return _exec_program(tool, program, arguments, environment, member=member, prepared_pane=prepared_pane)
 
 
 @dataclass(frozen=True)
@@ -2074,6 +2073,7 @@ def configured_launch_account(launch: member_launch.ConfiguredLaunch) -> Account
 def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
                   environment: dict[str, str], *,
                   member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
+                  prepared_pane: bool = False,
                   source: AgentLaunchIdentity | BackgroundClaudeWorker = AgentLaunchIdentity.RESOLVE_FROM_REQUEST,
                   ) -> int:
     from scripts.production import development_roles, staff
@@ -2173,6 +2173,16 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
                 arguments = launch.arguments
+                if (prepared_pane or member != session_folder.FolderOwner.LOOK_UP_SESSION
+                        or isinstance(configured, member_launch.ConfiguredLaunch)
+                        or environment.get("RELAUNCH_PROMPT_DELIVERY") == "pane"):
+                    from scripts.herdr import herdr
+
+                    home = Path(environment.get("CLAUDE_CONFIG_DIR") or environment.get("HOME") or Path.home())
+                    try:
+                        herdr.trust_claude_launch(Path.cwd(), herdr.ClaudeTrustFile(home / ".claude.json"))
+                    except herdr_types.HerdrFailure as error:
+                        raise AccountsError(str(error)) from error
             if tool == "codex":
                 command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
                     environment=environment)
@@ -3237,22 +3247,6 @@ def trust_command(folder: Path, selected: ClaudeLaunchAccount) -> str:
     return f"cd {shlex.quote(str(folder))} && {prefix} claude"
 
 
-def trust_sources(target_dir: Path, source_dir: Path | None) -> list[tuple[str, Path]]:
-    """Every other account's trust file on this machine, the session's own source account first.
-
-    `herdr.heal_claude_trust` copies a folder's trust from the first of them that has it.
-    """
-    home = (accounts_home() / ".claude").resolve()
-    candidates = [NamedAccount(claude_config_label(source_dir), source_dir)] if source_dir is not None else []
-    candidates.extend(_existing_named_accounts())
-    sources: dict[Path, tuple[str, Path]] = {}
-    for named in candidates:
-        directory = named.dir.resolve()
-        if directory != target_dir.resolve() and directory not in sources:
-            sources[directory] = (named.label, accounts_home() / ".claude.json" if directory == home else named.dir / ".claude.json")
-    return list(sources.values())
-
-
 def launch_prefix(role: str) -> str:
     """Return the shell assignment needed before launching this role."""
     return account_prefix(role_account(role))
@@ -4281,6 +4275,12 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
         if keep_claim is not None:
             _ = keep_claim.enter_context(selection.pop_all())
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
+
+
+def stage_group_completion(startup: moves.HandMoveWait, transition: GroupTransition, scope: ExitStack) -> None:
+    """Publish the owner before the watcher releases the selection lock."""
+    _stage_group_startup(startup, transition.move_id, move_origin_fields(transition.origin)["cause"])
+    _ = scope.push(partial(_finish_group_startup, startup))
 
 
 def _stage_group_startup(startup: moves.HandMoveWait, selection_id: str, cause: moves.MoveCause) -> None:
@@ -6809,50 +6809,6 @@ def _noted_labels() -> set[str]:
 def claude_status_labels() -> frozenset[str]:
     """List the Claude labels on the Accounts page without checking sign-in."""
     return frozenset(_noted_labels() | {named.label for named in _existing_named_accounts()})
-
-
-def _stored_claude_weekly(logins: Collection[str], now: datetime, stale_after: timedelta) -> dict[str, usage_store.StoredUsage]:
-    stored = usage_store.load()
-    readings: dict[str, usage_store.StoredUsage] = {}
-    for login in logins:
-        key = usage_store.key("Claude", login)
-        windows = _decode_mac_weekly_usage(stored.get(key, {}), now, stale_after)
-        if windows:
-            readings[key] = windows
-    return readings
-
-
-def _decode_mac_weekly_usage(usage: object, now: datetime, stale_after: timedelta) -> usage_store.StoredUsage:
-    from scripts.production.codex_hard_stop import FreshMacWeeklyWindow, fresh_mac_weekly_window
-
-    windows = usage_store.StoredUsage()
-    if isinstance(usage, dict):
-        fields = cast(dict[str, object], usage)
-        weekly = fresh_mac_weekly_window(fields.get("weekly"), now, stale_after)
-        if isinstance(weekly, FreshMacWeeklyWindow):
-            windows["weekly"] = weekly.stored
-        fable = fresh_mac_weekly_window(fields.get("weekly_fable"), now, stale_after)
-        if isinstance(fable, FreshMacWeeklyWindow):
-            windows["weekly_fable"] = fable.stored
-    return windows
-
-
-def read_mac_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.StoredUsage]:
-    """Read the Mac's saved weekly windows for the requested logins."""
-    requested = frozenset(usage_store.key("Claude", login) for login in logins)
-    if not requested:
-        return {}
-    command = ("status", "--stored", "--json", *(f"--claude-weekly-login={login}" for login in sorted(requested)))
-    value = cast(object, json.loads(role_map.ssh_role_map(command, machine="mac")))
-    if not isinstance(value, dict):
-        raise ValueError("invalid Mac Claude usage reply")
-    now = datetime.now(timezone.utc)
-    stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-    readings: dict[str, usage_store.StoredUsage] = {}
-    for login, usage in cast(dict[str, object], value).items():
-        if login in requested and (windows := _decode_mac_weekly_usage(usage, now, stale_after)):
-            readings[login] = windows
-    return readings
 
 
 def account_statuses() -> list[AccountStatus]:
@@ -11222,7 +11178,7 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     _ = next_hold.add_argument("next_position", type=position)
     _ = next_hold.add_argument("hold_mode", type=next_moves.parse_hold_mode)
     _ = next_hold.add_argument("--expect", dest="next_expect", nargs=2, default=[], metavar=("PERCENT", "TARGET"))
-    parser.set_defaults(action="status", as_json=False, stored=False, claude_weekly_logins=())
+    parser.set_defaults(action="status", as_json=False, stored=False)
     _ = parser.add_argument("--detail", action="store_true")
     for action in ("setup", "check"):
         command = commands.add_parser(action)
@@ -11237,7 +11193,6 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     status = commands.add_parser("status")
     _ = status.add_argument("--json", dest="as_json", action="store_true")
     _ = status.add_argument("--stored", action="store_true")
-    _ = status.add_argument("--claude-weekly-login", dest="claude_weekly_logins", action="append", default=[], help=argparse.SUPPRESS)
     _ = status.add_argument("--detail", action="store_true", default=argparse.SUPPRESS)
     placer = commands.add_parser("placement")
     _ = placer.add_argument("--explain", action="store_true")
@@ -11765,8 +11720,6 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     options = cast(CommandLine, parser.parse_args(argv))
     if options.as_json and options.detail:
         parser.error("--json and --detail cannot be used together")
-    if options.action == "status" and options.claude_weekly_logins and not (options.stored and options.as_json):
-        parser.error("--claude-weekly-login requires --stored and --json")
     if hasattr(options, "label"):
         options.label = note_file.canonical_label(options.label)
     try:
@@ -11982,10 +11935,6 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(problem)
             return 1 if problems else 0
         if options.action == "status":
-            if options.claude_weekly_logins:
-                stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
-                print(json.dumps(_stored_claude_weekly(options.claude_weekly_logins, datetime.now(timezone.utc), stale_after)))
-                return 0
             source: UsageSource = StoredUsageOnly() if options.stored else RefreshStaleUsage()
             diagnostics = StatusDiagnostics()
             diagnostic_scope = _status_diagnostics.set(diagnostics)

@@ -1111,13 +1111,17 @@ gpt-test=medium,high
             home = self.root / ".claude1" if label == "claude1" else self.home
             return accounts.PreparedAccount({"CLAUDE_CONFIG_DIR": str(home)}, frozenset())
 
-        with patch.object(os, "execvpe", side_effect=run_fixture):
+        with (patch.object(os, "execvpe", side_effect=run_fixture),
+              patch.object(herdr, "repository_trust_key", side_effect=Path),
+              patch.object(herdr, "repository_root", side_effect=Path)):
             for source in ("account command", "bare shim", "unit folder", "prepared resume",
                            "relaunch child", "prepared Herdr pane", "showrunner pane", "producer pane",
                            "worker pane", "background worker", "own-pane resume"):
                 directory = self.root if source.endswith("pane") or source == "background worker" else self.unit
                 with self.subTest(source=source), redirect_stderr(io.StringIO()) as errors, chdir(directory):
                     starts = len(readings)
+                    target = self.home / ".claude.json"
+                    target.unlink(missing_ok=True)
                     if source == "account command":
                         _ = accounts.exec_account("claude1", arguments)
                     elif source == "bare shim":
@@ -1151,7 +1155,6 @@ gpt-test=medium,high
                         requested_home = str(self.root / ".claude1")
                         with (patch.object(stop_resume, "_pane_environment",
                                            return_value=([], {"CLAUDE_CONFIG_DIR": requested_home}, staff.NoCodeMode())),
-                              patch.object(herdr, "trust_claude_launch"),
                               patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
                               patch.object(accounts, "prepare_claude_launch", side_effect=prepare_account),
                               self.assertRaises(SystemExit) as stopped):
@@ -1195,6 +1198,9 @@ gpt-test=medium,high
                         _ = accounts.exec_prepared_agent("claude", str(self.program), resume,
                                                         {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")})
                     self.assertEqual(len(readings), starts + 1)
+                    if source != "background worker":
+                        self.assertIsInstance(herdr.claude_trust(Path.cwd(), target), herdr.Trusted)
+                        self.assertFalse((self.root / ".claude1/.claude.json").exists())
                     argv, home, key = readings[-1]
                     self.assertEqual(argv.count("--model"), 1)
                     self.assertEqual(argv.count("--effort"), 1)

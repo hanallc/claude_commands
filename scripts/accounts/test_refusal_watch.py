@@ -1516,6 +1516,38 @@ class RefusalWatchTests(unittest.TestCase):
             self.assertEqual(scans.call_count, 1)
         self.assertEqual(self.moves.calls, [])
 
+    def start_detached_units_move(self) -> moves.TrackedMove:
+        """Leave the scheduled batch active while the next pass sees an off-target member."""
+        _ = self.groups()
+        _ = self.owner("unit", host="unit")
+        self.next_entries(self.low_rule())
+        with (stop_resume.detached_moves(),
+              patch.object(stop_resume, "move_sessions", new=move_live_sessions),
+              patch.object(staff, "initial_snapshot", side_effect=self.membership),
+              patch.object(stop_resume, "_detach") as launch):
+            _ = refusal_watch.run_auto_moves(NOW)
+        launch.assert_called_once()
+        batch, = moves.open_group_batches("units")
+        return batch
+
+    def test_completion_leaves_the_selection_to_its_live_automatic_batch(self) -> None:
+        batch = self.start_detached_units_move()
+        lines = refusal_watch.run(NOW + timedelta(seconds=40), recover_units=False)
+        self.assertEqual(self.moves.batches, [])
+        self.assertEqual(lines, [f"units: move {batch.progress.batch_id} (pid {batch.owner.pid}) is completing this selection"])
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(accounts.main(["move", "units", "claude3"]), 0)
+        self.assertEqual(self.moves.calls, [MoveCall("unit", "claude3", "units moved by hand")])
+
+    def test_completion_resumes_when_the_batch_pid_has_a_different_start_time(self) -> None:
+        batch = self.start_detached_units_move()
+        _ = refusal_watch.run(NOW + timedelta(seconds=40), recover_units=False)
+        self.assertEqual(self.moves.batches, [])
+        moves.write_move_progress(replace(batch, owner=replace(batch.owner, start=batch.owner.start + "0")))
+        _ = refusal_watch.run(NOW + timedelta(minutes=2), recover_units=False)
+        self.assertEqual(self.moves.batches, [["unit"]])
+        self.assertEqual(self.moves.calls[0].target, "claude2")
+
     def test_committed_group_completion_skips_a_member_with_a_live_move(self) -> None:
         _ = self.groups(units="claude3")
         _ = self.owner("claimed", host="unit")

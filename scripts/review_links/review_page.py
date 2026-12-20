@@ -5534,7 +5534,10 @@ function bindForm(row){
     reviewDraftsChanged();
     if(logPosition && pending.departing && view.currentItemRequest(request)){
      if(!row.getClientRects().length) await view.rowSettled(row);
-     if(view.currentItemRequest(request)) view.restoreLog(logPosition);
+     if(view.currentItemRequest(request)){
+      view.restoreLog(logPosition);
+      window.dispatchEvent(new CustomEvent('review-log-restored',{detail:key}));
+     }
     }
     if(isDeferredLink(key)){
      const link=deferredLink;

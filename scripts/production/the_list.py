@@ -1594,6 +1594,25 @@ _LIST_PROJECTION_VERSION = 5
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
+@dataclass(frozen=True)
+class PendingListRevision:
+    path: Path
+    stamp: record_store.FileStamp
+    allowance_stamp: record_store.FileStamp
+    zone: str
+
+    def rejected(self) -> bool:
+        return _projection_rejections.get(self.path) == (self.stamp, self.allowance_stamp, self.zone)
+
+
+class ListProjectionSources(dict[Path, record_store.FileStamp]):
+    """Track file stamps and the revisions that still need validation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: list[PendingListRevision] = []
+
+
 def _projection_path(folder: Path, identity: str) -> Path:
     return _projection_folder(folder) / f"{identity}.json.z"
 
@@ -2003,9 +2022,9 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
                 row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
-            if pending and source_stamps is not None:
-                # Check the row again after the validator accepts or rejects this revision.
-                source_stamps[path] = record_store.MISSING_STAMP
+            if pending and isinstance(source_stamps, ListProjectionSources):
+                # Acceptance replaces the index file. Rejection changes only the in-memory record.
+                source_stamps.pending.append(PendingListRevision(path, source_stamps[path], allowance, zone))
             unindexed |= pending
         except (OSError, ValueError, RecursionError) as error:
             unreadable = True
@@ -7496,6 +7515,36 @@ def require_no_open_producer_items(keeper: staff.StaffId, producer: staff.StaffI
         yield
 
 
+def _stored_proposal_key(selection: ReviewByShownId | ReviewByKey, members: staff.StaffSnapshot) -> str:
+    """Find a numbered proposal even when Review omits its card."""
+    from scripts.production import proposal_issue
+    from scripts.review_links import review_items
+
+    by_key = isinstance(selection, ReviewByKey)
+    if by_key:
+        if not selection.value.startswith("proposal/"):
+            return ""
+    elif not proposal_issue.NUMBER.fullmatch(selection.value):
+        return ""
+    stores = record_store.staff_store_folders(record_store.RecordKind.PROPOSAL, members=members)
+    found = ""
+    for path in record_store.stored_paths((Path.home() / "rust/hanadocs/issues", *stores)):
+        key = review_items.proposal_record_key(path)
+        if by_key and key != selection.value:
+            continue
+        fields = record_store.read_header(path, keys=frozenset({"proposal_id"}))
+        number = fields.get("proposal_id", [])
+        if len(number) != 1 or not proposal_issue.NUMBER.fullmatch(number[0]):
+            continue
+        if by_key:
+            return key
+        if number[0] == selection.value:
+            if found:
+                raise ListError(f"ambiguous review id: {selection.value}; {found}, {key}")
+            found = key
+    return found
+
+
 def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
     """Assign the review keys to this item."""
     chosen = tuple(dict.fromkeys(reviews))
@@ -11237,7 +11286,8 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
     changes = _cli_changes(args, record)
-    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity), changes)
+    # Each caller has its own refusal, so the save of another caller does not clear it (List 2474).
+    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity, caller.member.id), changes)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
     for key in review_keys:
@@ -11559,7 +11609,7 @@ def main(argv: list[str] | None = None) -> int:
             changes = _cli_changes(args, record)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
-            draft = console_text.draft_key("list-field", keeper, identity)
+            draft = console_text.draft_key("list-field", keeper, identity, caller.id)
             saved_title = list_records.load(keeper, identity).title if "title" in changes else None
             review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
@@ -11648,7 +11698,8 @@ def main(argv: list[str] | None = None) -> int:
             resolved: list[str] = []
             for selection in selections:
                 if isinstance(selection, ReviewByKey):
-                    if name == "link" and selection.value not in current.reviews and selection.value not in known:
+                    if (name == "link" and selection.value not in current.reviews and selection.value not in known
+                            and not _stored_proposal_key(selection, record)):
                         raise ListError("unknown review key: " + selection.value)
                     resolved.append(selection.value)
                     continue
@@ -11657,6 +11708,9 @@ def main(argv: list[str] | None = None) -> int:
                     choices = ", ".join(f"{item.key} ({item.type.value})" for item in matches)
                     raise ListError(f"ambiguous review id: {selection.value}; {choices}")
                 if not matches:
+                    if name == "link" and (key := _stored_proposal_key(selection, record)):
+                        resolved.append(key)
+                        continue
                     hint = (f"; use --review-key {selection.value}"
                             if name == "unlink" and selection.value in current.reviews else "")
                     raise ListError(f"unknown review id: {selection.value}{hint}")

@@ -87,6 +87,8 @@ NO_DIRECTOR = roster.NoDirector()
 def setUpModule() -> None:
     unittest.enterModuleContext(foreign_hostname())
     _ = unittest.enterModuleContext(mock.patch("scripts.message.failed_lookup.send_notice"))
+    # A delivery process can write to the shared fixture path after its test ends.
+    _ = unittest.enterModuleContext(mock.patch("scripts.message.review_hold.start_kept_delivery"))
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = unittest.enterModuleContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", root / "astra-runs"))
 

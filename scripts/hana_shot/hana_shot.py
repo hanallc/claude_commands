@@ -50,6 +50,13 @@ from scripts.notify import push_texts
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 STRIP_SCENE_TOOL = Path("scripts/hana_shot/strip_scene.py")
+SCENE_HELP = (
+    "Start Hana with a copy of scene.hana.ron and the adjacent toolbox. "
+    "Remove cameras and the entire outermost assembly that owns each camera. "
+    "Keep other Screens, even those without Capture or Output members. "
+    "Disconnect Screen Capture and Output members before switching them off and clearing their devices and targets. "
+    "Remove Screen Capture and Output tools outside Screens with their descendants and cables."
+)
 # Hana writes these when it replaces a saved scene instead of loading it.
 SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
 # The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
@@ -3657,7 +3664,7 @@ def add_run_flags(parser: argparse.ArgumentParser, port_required: bool = True) -
     _ = parser.add_argument("--remote", help="ssh host of a Hana whose --port is tunnelled here, such as natemccoy@mac")
     _ = parser.add_argument("--worktree")
     _ = parser.add_argument("--binary")
-    _ = parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
+    _ = parser.add_argument("--scene", type=Path, help=SCENE_HELP)
     _ = parser.add_argument("--purpose", default="", help="feature under test; required when launching Hana")
     _ = parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 
@@ -3724,7 +3731,7 @@ def arguments(argv: list[str], *,
     _ = launch_parser.add_argument("--port", type=int, required=True)
     _ = launch_parser.add_argument("--worktree")
     _ = launch_parser.add_argument("--binary")
-    _ = launch_parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
+    _ = launch_parser.add_argument("--scene", type=Path, help=SCENE_HELP)
     _ = launch_parser.add_argument("--purpose", default="", help="feature under test (required)")
     _ = launch_parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 

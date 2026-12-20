@@ -1,21 +1,27 @@
 """Test offload probe."""
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, TextIO, override
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import signal
 import subprocess
+import tempfile
 import time
 import unittest
+import warnings
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
-from scripts.mac_test import claim_state, eligibility, offload
+from scripts.lib.fork_test_support import ForkLeader, GroupStreams, forked_main
+from scripts.lib.process_group import send_process_group
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.mac_test import claim_state, command_capture, eligibility, mac_test, offload
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import caller_admission
 if TYPE_CHECKING:
@@ -30,7 +36,103 @@ from scripts.mac_test.test_floor_sweep import install_floor_sweep_stub
 from scripts.mac_test.offload_command_test_support import MacCommandFixture
 
 
+@dataclass
+class _ClaimChild:
+    leader: ForkLeader
+    stdout: TextIO
+    stderr: TextIO
+    text: bool
+
+    @property
+    def pid(self) -> int:
+        return self.leader.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self.leader.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float = TEST_HANG_GUARD_SECS) -> int:
+        return self.leader.wait(timeout)
+
+    def kill(self) -> None:
+        if self.returncode is None:
+            send_process_group(self.pid, signal.SIGKILL)
+
+    def terminate(self) -> None:
+        if self.returncode is None:
+            send_process_group(self.pid, signal.SIGTERM)
+
+    def close(self) -> None:
+        if self.returncode is None:
+            self.kill()
+            _ = self.wait()
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str] | tuple[bytes, bytes]:
+        _ = self.wait(TEST_HANG_GUARD_SECS if timeout is None else timeout)
+        with self.stdout, self.stderr:
+            _ = self.stdout.seek(0)
+            _ = self.stderr.seek(0)
+            if self.text:
+                return self.stdout.read(), self.stderr.read()
+            return self.stdout.buffer.read(), self.stderr.buffer.read()
+
+
+class _ClaimProcesses:
+    def __init__(self, case: OffloadCommandTests) -> None:
+        self.case: OffloadCommandTests = case
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(subprocess, name))
+
+    def Popen(self, arguments: Sequence[str], **options: object) -> object:
+        script = Path(mac_test.__file__)
+        launcher = (str(script.parents[1] / "lib/py"), str(script))
+        command = tuple(arguments[:3])
+        if not self.case.first_release_started or command not in ((*launcher, "claim"), (*launcher, "release")):
+            process = cast(Callable[..., object], subprocess.Popen)(arguments, **options)
+            if command == (*launcher, "release"):
+                type(self.case).first_release_started = True
+            return process
+
+        assert options["stdout"] == options["stderr"] == subprocess.PIPE
+        assert options.get("stdin") is None and options.get("env") is None
+        admission = caller_admission(self.case, self.case.root, self.case.environment)
+        stdout = self.case.enterContext(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+        stderr = self.case.enterContext(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+        with open(0, encoding="utf-8", closefd=False) as stdin, admission.loop_turn():
+            streams = GroupStreams(stdin, stdout, stderr, cast(tuple[int, ...], options.get("pass_fds", ())))
+            # The admission loop pauses between turns. Keep the parent fork warning out of the command output.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", r"This process \(pid=\d+\) is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.$",
+                    DeprecationWarning, module=r"scripts\.lib\.fork_test_support$",
+                )
+                leader = forked_main(mac_test.main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
+        child = _ClaimChild(leader, stdout, stderr, options.get("text") is True)
+        self.case.addCleanup(child.close)
+        return child
+
+
 class OffloadCommandTests(MacCommandFixture):
+    first_release_started: ClassVar[bool] = False
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # Keep the first claim and release on the real launcher for each suite run.
+        cls.first_release_started = False
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        processes = _ClaimProcesses(self)
+        for module in (offload, command_capture):
+            _ = self.enterContext(mock.patch.object(module, "subprocess", processes))
+
     def test_unreachable_status_sets_backoff_without_a_second_probe(self) -> None:
         self.fixture["probe_status"] = 255
         self.sync_fixture()

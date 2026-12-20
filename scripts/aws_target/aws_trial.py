@@ -52,16 +52,13 @@ from scripts.aws_target.controller_lock import ledger_writer
 LEDGER_WRITER_PROTOCOL = 3
 
 
-NIXOS_LOCK = Path('/etc/nixos/flake.lock')
-
-
 def host_nixpkgs_revision() -> str:
-    """Read the host's locked nixpkgs input before creating trial resources."""
-    lock = ledger.mapping(cast(object, json.loads(NIXOS_LOCK.read_text())))
-    nodes = ledger.mapping(lock['nodes'])
-    inputs = ledger.mapping(ledger.mapping(nodes[ledger.text(lock, 'root')])['inputs'])
-    locked = ledger.mapping(ledger.mapping(nodes[ledger.text(inputs, 'nixpkgs')])['locked'])
-    return ledger.text(locked, 'rev')
+    """Read the nixpkgs revision of the running system."""
+    result = subprocess.run(['/run/current-system/sw/bin/nixos-version', '--json'], capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(f'nixos-version exited with status {result.returncode}')
+    version = ledger.mapping(cast(object, json.loads(result.stdout)))
+    return ledger.text(version, 'nixpkgsRevision')
 
 
 TRIAL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)

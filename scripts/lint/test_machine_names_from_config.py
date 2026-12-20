@@ -157,7 +157,6 @@ OPEN_FILES = frozenset((
     "scripts/usage/context_economy.py",
     "scripts/usage/outcomes.py",
     "scripts/usage/usage_report.py",
-    "scripts/usage/waste_watch.py",
     "scripts/validate_and_push/validate_ci.sh",
     "scripts/whoami/hana_runner_token.py",
     "scripts/whoami/quota_alert.py",

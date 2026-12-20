@@ -306,20 +306,20 @@ Source: nate, 2026-12-02 18:49 EST (Studio page, item 113): split the item into 
 | 1685 | The switch, with nate's go and one day of observation | 1683, 1684 | Dec 8 |
 | 1687 | R1: remove the Python selection | 1685 | Dec 11 |
 | 1688 | R2: use fixed replies in the Python reader tests | 1687 | Dec 12 |
-| 1689 | R3 build: finding proofs in Rust, behind the `finding` setting | 1682 | built Dec 5 |
-| 1703 | R3 removal: the three Python proof files; nate's go | 1687, 1689 | Dec 12 |
+| 1689 | R3 build: finding proofs in Rust, behind the `finding` setting | 1682 | done Dec 19 |
+| 1703 | R3 removal: the three Python proof files; nate's go | 1691, 1692, 1693, 1694, 1695 | after 1695 |
 | 1690 | R4: remove the Python refill cache | 1687 | Dec 14 |
 | 1691 | R5a: Rust writes the tickets (55 to 71 hours after the prototype) | 1689 | Dec 21 |
 | 1692 | R5b: Rust writes the held findings | 1691 | Dec 25 |
 | 1693 | R5c to R5e: Rust writes the rest of the ledger and owns its schema | 1692 | Dec 30 |
 | 1694 | R6: gate, verify, checkpoint and widen in Rust | 1691 | Dec 28 |
-| 1695 | R7. Move the proposal logic to Rust. Use the `cargo style finding --withdraw` reply in the standalone `withdraw` command. | 1703, 1692 | Jan 2 |
+| 1695 | R7. Move the proposal logic to Rust. Use the `cargo style finding --withdraw` reply in the standalone `withdraw` command. | 1692 | Jan 2 |
 | 1696 | R8: rule catalog and setup in Rust | 1693 | Jan 5 |
 | 1697 | R9: lint records and bulk runs in Rust | 1693 (R5d) | Jan 1 |
 | 2432 | Style migration: the python or rust settings are removed when all parts run in Rust. Done when `reader`, `selection`, `membership`, `finding` and `ticket` are gone from `config/style_reader.conf`, no code reads them, and no Python path that a setting selected is left | 1688, 1690, 1694, 1695, 1696, 1697, 1703 | Jan 5 |
 | 113 | The goal: style management runs in `cargo style` | 2432 | Jan 5 |
 
-Parallel sets: 1683 with 1684; 1689 with 1683 to 1687; 1688, 1690 and 1703; 1694 with 1692 and 1693; 1695 with 1693; 1696 with 1697.
+Parallel sets: 1683 with 1684; 1689 with 1683 to 1687; 1688 and 1690; 1694 with 1692 and 1693; 1695 with 1693; 1696 with 1697. 1703 runs after 1691 to 1695, because their callers use the three proof files until they move (dwight, 2026-12-20).
 
 Early build (proposed to the showrunner, 2026-12-02): R3 and R5a can be built before R1 behind a setting, the `membership=rust` way (nate, 2026-12-01: a setting moves only a part that Rust does completely, and each moved part is measured and compared). R3 uses `cargo style finding`, which already gives all four proofs. R5a follows R3, because ticket withdrawal uses the finding checks. R4 follows the removal of Python selection. The Python ledger still uses the cache. The critical path is 1691, 1692, 1693, 1696, 2432, then 113. A Python check is removed only with nate's go. The `finding` and `ticket` settings are new keys in `config/style_reader.conf`, each `python` or `rust`, default `python`. nate approved both on 2026-12-05 14:39 EST (via dwight). That is not a go to set either one to `rust`. Item 2432 removes every python or rust setting when all parts run in Rust (nate, 2026-12-05 14:39 EST). The Rust selection runs live for at least 3 days before R1 merges.
 

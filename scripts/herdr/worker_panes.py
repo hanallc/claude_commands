@@ -690,6 +690,9 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
         and not any(pane in found for owner, found in scan.found.items() if owner != parent)]
     parent_tabs = {_text(pane, "tab_id") for pane in parent_panes} - {""}
     blocking = [item for item in scan.unknown if item.tab in parent_tabs]
+    run = pane_reader.current_pane_evidence.get()
+    if isinstance(run, herdr.RestorePaneEvidenceRun):
+        client.report_unknown_panes(record, blocking, run)
     incomplete = any(not (item.starting or item.changing) for item in blocking)
     # Only a worker that launched a pane in a parent tab can recover one.
     launched_here = {launch_owners[pane_id] for pane in panes

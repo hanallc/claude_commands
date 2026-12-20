@@ -97,6 +97,8 @@ class KillActionTests(unittest.TestCase):
         before = set(runs.glob("*.json"))
         _ = write_config_fixture(self.root / "detached_runs.conf")
         _ = write_config_fixture(self.root / "send.conf")
+        _ = write_config_fixture(self.root / "user_zone.conf")
+        _ = write_config_fixture(self.root / "machines.conf")
         popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def launch(argv: list[str], **options: object) -> object:
@@ -2365,12 +2367,15 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             connection.shutdown(socket.SHUT_WR)
             self.assertEqual(connection.recv(1), b"")
             _ = events.write_text("populated 0\n")
+            owner = path.with_suffix("")
+            self.assertTrue((owner / "tmp").is_dir())
             before = {file.name: file.read_bytes() for file in path.parent.iterdir()
-                      if not file.name.lstrip(".").startswith(path.stem + ".")}
+                      if file != owner and not file.name.lstrip(".").startswith(path.stem + ".")}
             result = self.resume()
             self.assertEqual((result["stop"], result["delivery"]),
                              (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
             self.assertEqual(detached_runs.reap_orphans(str(self.root)), [])
+            self.assertFalse(os.path.lexists(owner))
             after = {file.name: file.read_bytes() for file in path.parent.iterdir()
                      if not file.name.lstrip(".").startswith(path.stem + ".")}
             self.assertIn(peer.name, after)

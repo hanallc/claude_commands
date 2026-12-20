@@ -44,6 +44,7 @@ The agent-notes job runs these parts in separate processes:
 7. Phase note pruning.
 8. Producer folder size checks.
 9. Vault commits.
+10. Vault text saves (`vault_save`).
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
 `config/agent_notes.conf` supplies its schedules and process limits.
@@ -278,6 +279,11 @@ Setup and account checks detect duplicate sign-ins across homes.
 Cutover journals preserve interrupted identity moves and support an explicit undo.
 Setup waits for Codex to answer `initialize` before it reports success.
 Shared session indexing can require up to twenty minutes.
+Before the first Claude launch, a move writes trust once for each distinct member folder in the target home.
+This lets new Claude processes read all the entries at startup.
+A process that already runs there can still save an older file and erase entries.
+The final launcher writes trust again for its current folder after account selection.
+
 The [trust guide](../accounts.md#trusted-worktrees) describes configured project roots and guarded trust-file updates.
 
 ## Role map and launch selection
@@ -418,6 +424,10 @@ Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
 Each attempt has its own move ID and cause.
+If Claude misses the registration deadline, the mover saves the restart message with the session and move IDs.
+When the session appears on the target, recovery changes the failed journal outcome to confirmed.
+The local completion pass claims the message under the progress lock and sends it once through the relay.
+Page and status reads never send the message.
 A session proved live on the target writes no request or outcome to the journal.
 The batch progress record in `~/.local/state/accounts/move-progress/` starts with the selected members in queue order.
 It records the initiator and a safe display reason once.
@@ -541,6 +551,12 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
+The completion pass checks for a live local batch with the same group and selection.
+The process ID and start time identify the owner.
+The completion pass logs the live owner once and leaves the members to that batch.
+A later pass can complete remaining members after the owner exits, even without an end mark.
+A manual move keeps priority over an automatic move.
+The row deadline does not limit the total time of the batch.
 An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
 It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
 It sends SIGKILL if the same job still holds the row after the grace period.
@@ -1039,7 +1055,9 @@ The usage report carries both counts. The store omits each unavailable count.
 Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
-At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+With credits off, natedev uses only its own fresh weekly reading to decide when to move or stop Claude.
+At zero, natedev checks prepared group moves before it stops Claude.
+The Mac still checks its own usage before each signal and refuses the signal if a newer reading shows allowance.
 The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
 It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
