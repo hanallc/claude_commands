@@ -3303,6 +3303,63 @@ class SendTests(SendFixture):
         self.assertEqual(row["next_retry"], (fired + timedelta(seconds=review_hold.batch_retry_seconds())).isoformat())
         self.assertEqual(row["detail"], "busy")
 
+    def test_unrelated_releases_start_while_the_first_transport_stalls(self) -> None:
+        folder = review_hold.release_inbox()
+        started = {name: Event() for name in ("slow", "second", "third")}
+        slow_calls: list[str] = []
+        for index, name in enumerate(("slow", "slow", "second", "third")):
+            path = folder / f"{index}.json"
+            write_text_atomic(path, json.dumps(["release-producer-batch", name, str(index)]))
+            os.utime(path, (100 + index, 100 + index))
+
+        def transport(key: review_hold.BatchRecipientKey, unit: str) -> send.Result:
+            if key.value == "slow":
+                slow_calls.append(unit)
+                if unit == "0":
+                    started["slow"].set()
+                    self.assertTrue(started["second"].wait(2))
+                    self.assertTrue(started["third"].wait(2))
+                    self.assertEqual(slow_calls, ["0"])
+            else:
+                self.assertTrue(started["slow"].wait(2))
+                started[key.value].set()
+            return send.Result("sent", "Delivered.")
+
+        with (mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
+              mock.patch.object(review_hold, "renew_release_timer"),
+              mock.patch.object(send, "release_batch_from_timer", side_effect=transport)):
+            _ = send.drain_release_requests(folder)
+        self.assertEqual(slow_calls, ["0", "1"])
+
+    def test_first_director_receipt_confirms_the_group_after_three_timeouts(self) -> None:
+        at = self.director_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+        with (mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "director_relay_transcript_received", return_value=False)):
+            for step in range(3):
+                clock.return_value = at + timedelta(seconds=step * review_hold.batch_retry_seconds())
+                _ = send.release_director_batch("recipient", force=True)
+        first, _, _ = self.relayed
+        claim = first.direct_relay_claim
+        assert isinstance(claim, send.DirectRelayClaim)
+        checked: set[str] = set()
+
+        def late(receipt: send.RelayTranscriptReceipt) -> bool:
+            checked.add(receipt["text"])
+            return receipt["text"] == send.relay_batch_receipt_text(claim)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=3 * review_hold.batch_retry_seconds())),
+              mock.patch.object(send, "director_relay_transcript_received", side_effect=late)):
+            _ = send.release_director_batch("recipient", force=True)
+        self.assertTrue(send.once_accepted(claim.key))
+        self.assertEqual(len(self.relayed), 3)
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(len(checked), 3)
+        self.assertEqual([row["entry_id"] for row in self.batch_events() if row["event"] == "relay"], [claim.entry_id])
+
     def test_inbox_wait_and_budget_cover_each_recipient(self) -> None:
         folder = review_hold.release_inbox()
         limit = review_hold.batch_retry_seconds()
