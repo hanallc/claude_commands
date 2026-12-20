@@ -10,6 +10,8 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
+Use prove <rule> <list> <list> <list> for finished-worktree, old-unit or session.
+Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
@@ -5887,11 +5889,18 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
     return cold
 
 
-def prove_main(argv: list[str]) -> int:
-    """Write the proof record of a sweep rule that names the removal lists of three clean report runs."""
+def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
     from scripts.lint import session_sweep
 
-    rules = {proof.rule: proof for proof in (session_sweep.SESSION_RULE, target_leftovers.OLD_UNIT_RULE)}
+    kinds = removal_approval.RemovalKind
+    return {kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
+            kinds.SESSION: session_sweep.SESSION_RULE,
+            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
+
+
+def prove_main(argv: list[str]) -> int:
+    """Write the proof record of a sweep rule that names the removal lists of three clean report runs."""
+    rules = {proof.rule: proof for proof in proof_rules().values()}
     if len(argv) != 1 + removal_proof.PROOF_RUNS or argv[0] not in rules:
         print(f"usage: sweep.py prove {{{','.join(sorted(rules))}}} <list> <list> <list>", file=sys.stderr)
         return 2
@@ -6026,23 +6035,26 @@ def first_run_main(argv: list[str]) -> int:
     if isinstance(listed := first_run(kind), str):
         print(f"first-run: {listed}", file=sys.stderr)
         return 1
+    _ = show_proof_state(kind)
     listed.show(kind)
     return 0
 
 
 def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
     """Return the proof record path and whether the record proves the kind."""
-    from scripts.lint import session_sweep
-
-    rules = {removal_approval.RemovalKind.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
-             removal_approval.RemovalKind.SESSION: session_sweep.SESSION_RULE}
-    if rule := rules.get(kind):
+    if rule := proof_rules().get(kind):
         return str(rule.path()), rule.proved()
     if kind is removal_approval.RemovalKind.MAC:
         return str(mac_sweep_proof_path()), mac_sweep_proved()
     if kind in TEMPORARY_KINDS:
         return "none: no removal exists for this kind yet", False
     return "none", False
+
+
+def show_proof_state(kind: removal_approval.RemovalKind) -> bool:
+    record, proved = proof_state(kind)
+    print(f"proof record: {record} ({'proved' if proved else 'missing'})")
+    return proved
 
 
 def approve_main(argv: list[str]) -> int:
@@ -6060,10 +6072,8 @@ def approve_main(argv: list[str]) -> int:
     if isinstance(listed := first_run(kind), str):
         print(f"approve: {listed}", file=sys.stderr)
         return 1
-    record, proved = proof_state(kind)
     print(f"rule: {kind.value} removes {kind.words}; it removes only rows of the reasons in this list")
-    print(f"proof record: {record} ({'proved' if proved else 'missing'})")
-    if not proved:
+    if not show_proof_state(kind):
         print(f"approve: {kind.value} has no valid proof record", file=sys.stderr)
         return 1
     listed.show(kind)
@@ -6166,6 +6176,8 @@ def rebuilds_main(argv: list[str]) -> int:
 
 
 FINISHED_WORKTREE_REASON = "finished worktree"
+FINISHED_WORKTREE_RULE = removal_proof.RemovalProof(
+    "finished-worktree", "finished-worktree-removal-proof.json", frozenset({FINISHED_WORKTREE_REASON}))
 
 
 @dataclass(frozen=True)
@@ -6306,6 +6318,9 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
 
 def remove_finished_worktree(row: FinishedWorktree) -> int:
     """Exclude staff publication through the final check and Git removal."""
+    if not FINISHED_WORKTREE_RULE.proved():
+        print(f"kept {str(row.path)!r}: finished worktrees wait for the finished-worktree proof record")
+        return 0
     try:
         names = build_folders.publication_names((row.path,))
         if not names:

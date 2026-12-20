@@ -4731,8 +4731,9 @@ class ChangePageTests(unittest.TestCase):
         urgency.move_to_end(hana_queue.name, "C1", datetime(2026, 11, 5))
         self.assertEqual(expected(doc, below=True), ["hana/C3", "hana/C2", "hana/C1"])
         settings = self.temporary / "config/review_links.conf"
-        for first, roots in (("natedev", ("natedev", "hana")), ("hana", ("hana", "natedev")),
-                             ("missing", ("hana", "natedev")), ("alpha", ("hana", "natedev"))):
+        ids = {row.name: row.id for row in staff.snapshot().rows}
+        for first, roots in ((ids["natedev"], ("natedev", "hana")), (ids["hana"], ("hana", "natedev")),
+                             ("natedev", ("hana", "natedev")), ("00000000-0000-4000-8000-000000000000", ("hana", "natedev"))):
             _ = write_config_fixture(settings, f"changes_first_root={first}\n")
             _, forms, _ = self.browser()
             with self.subTest(first_root=first):

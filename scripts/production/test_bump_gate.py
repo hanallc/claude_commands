@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts.copies import copies
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import bump_gate, checkpoint_gate, land_queue, staff
@@ -31,6 +32,24 @@ def bump_record(root: Path) -> checkpoint_gate.BumpGateRecord:
 
 
 class BumpGateTests(unittest.TestCase):
+    def test_bump_result_omits_the_test_binary_for_both_recipients(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "bump-gate.json"
+            record = bump_record(root)
+            record["result"] = "red"
+            checkpoint_gate.save_record(path, record)
+            members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner")}
+            with (mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}, clear=True),
+                  mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
+                checkpoint_gate.send_result(path, record)
+                self.assertEqual(os.environ["HERDR_BIN"], MISSING_HERDR_BIN)
+            self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], ["unit", "showrunner"])
+            self.assertEqual(send.call_count, 2)
+            for call in send.call_args_list:
+                self.assertNotIn("HERDR_BIN", cast(dict[str, str], call.kwargs["env"]))
+
     def test_only_the_first_verify_command_receives_the_copy_assignment(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -123,16 +142,20 @@ class BumpGateTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             record_path = root / "bump-gate.json"
-            for saved in (True, False):
-                with (self.subTest(saved=saved),
+            for saved, destination in ((True, "different"), (True, ""), (False, "different")):
+                with (self.subTest(saved=saved, destination=destination),
                       mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                       mock.patch.object(copies, "command_tree", return_value=nullcontext(root)),
                       mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed"),
                       mock.patch.object(bump_gate, "complete_gate", return_value=saved),
                       mock.patch.object(land_queue, "release_red_fix_holds", return_value="L7") as release):
-                    checkpoint_gate.save_record(record_path, bump_record(root))
+                    record = bump_record(root)
+                    if destination:
+                        record["destination"] = destination
+                    checkpoint_gate.save_record(record_path, record)
                     self.assertEqual(bump_gate.run_gate(record_path), 0)
-                    self.assertEqual(release.call_args_list, [mock.call("checkpoint")] if saved else [])
+                    expected = mock.call(destination or "production", "checkpoint")
+                    self.assertEqual(release.call_args_list, [expected] if saved else [])
 
     def test_bump_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
         with TemporaryDirectory() as temporary:

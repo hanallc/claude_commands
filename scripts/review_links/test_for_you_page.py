@@ -32,9 +32,11 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import (
-    answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions, send_hold,
+    answer_sources, change_page, for_you, for_you_page, item_links, list_page, page_frame, review_submissions,
+    send_hold, staff_names,
 )
-from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
+from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters
+from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
 from scripts.review_links.test_page_frame import window_probe_results
 from scripts.statusline import rebuild_row
 
@@ -381,6 +383,56 @@ class ForYouStudioTests(ListPageFixture):
             "Release the merge hold?", tool="Bash")
         return update_registration.file_refusal_question(unit, NOW, draft)
 
+    def test_sender_and_item_on_each_card(self) -> None:
+        unit = replace(OTHER, kind="unit", name="Workshop", parent=staff.ReportsTo(OWNER.id))
+        names = staff_names.StaffNames(staff.StaffSnapshot((unit, OWNER, MORTY)), read_colors=False)
+        _ = write_config_fixture(conf.path("producer_map"), f"{OWNER.id}={MORTY.id}\n")
+        requesters = Requesters(names.members)
+        item = self.add("Check the report", number=3184)
+        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(MORTY.id, item.number, only_item=True)
+        question = for_you.ForYouRow("question/fixture/L3184.md", "action", "Check the report?", "", "", "",
+                                     unit.name, "Check the totals.", "", "", "open", "automatic", "", question_href=href)
+        refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
+        action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
+        target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
+        ask = list_records.Ask("A1", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
+        go = list_page.GoCard(list_page.ListRecord(MORTY.id, item), ask, False)
+        for kind, row in (
+            ("manual", action),
+            ("GitHub", replace(action, card_kind=for_you.GITHUB_ACCESS_CARD)),
+            ("word", replace(action, tab="Release", command="Go")),
+            ("legacy", question),
+            ("pending", replace(question, question_href="", refusal=refusal)),
+            ("refusal", replace(question, refusal=refusal)),
+            ("Go", list_page.go_request_row(go, requesters)),
+        ):
+            with self.subTest(kind=kind):
+                card = for_you_page.card(row, names=names, requesters=requesters, targets={3184: target})
+                for role, member in (("Unit", unit), ("Showrunner", OWNER), ("Producer", MORTY)):
+                    self.assertIn(f"<dt>{role}</dt><dd>{member.name}</dd>", card)
+                self.assertEqual(card.count("<dt>Item</dt>"), 1)
+                self.assertEqual(card.count('class="for-you-requesters"'), 1)
+                self.assertIn(">#3184</a>", card)
+                self.assertIn(href.replace("&", "&amp;"), card)
+        with self.subTest(kind="AWS"):
+            service = replace(action, card_kind=AWS_PRICE_CARD, requested_by="price-service")
+            self.assertIn("<dt>Requester</dt><dd>price-service</dd>", for_you_page.card(service, names=names))
+        with self.subTest(kind="rebuild"):
+            request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
+            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
+            rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
+                                       "", "open", "automatic", "", requests=(request, request, other))
+            comparison = replace(rebuild, requests=())
+            self.assertIn("<dt>Requester</dt><dd>Found by the system check</dd>", for_you_page.card(comparison))
+            card = for_you_page.card(rebuild, names=names, requesters=requesters)
+            self.assertEqual(card.count("<dt>Unit</dt><dd>Workshop</dd>"), 1)
+            self.assertIn(f"<dt>Showrunner</dt><dd>{OWNER.name}</dd>", card)
+            self.assertEqual(card.count(f"<dt>Producer</dt><dd>{MORTY.name}</dd>"), 2)
+        with self.subTest(kind="Studio Go"):
+            markup = list_page.go_box([go], "fixture", names, NOW)
+            self.assertIn(f"Producer {MORTY.name}", markup)
+            self.assertIn("Item 3184", markup)
+
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()
         saved = update_registration.read_question_record(record.path, record.owner).item.get("question", "")
@@ -556,6 +608,54 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
                     self.assertIn(b'data-count="1"', page)
             finally:
                 release.set()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the answer test.")
+    def test_answer_hides_the_card_at_the_press_and_a_failure_shows_it_again(self) -> None:
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=60\n")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                probe = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const card=cards.querySelector('.for-you-refusal'), fetchPage=window.fetch.bind(window);
+let release;
+const answer=new Promise(resolve=>release=resolve);
+window.fetch=async(url,options)=>{
+ if(typeof url==='string' && url.includes('view=studio-inline')){
+  await answer;
+  return new Response('',{status:404});
+ }
+ return fetchPage(url,options);
+};
+const choice=card.querySelector('[data-refusal-answer="Keep it"]');
+choice.focus();
+choice.click();
+const press={hidden:card.hidden,hiddenCount:cards.dataset.hiddenCount};
+const timer=setTimeout(finish,5000);
+const observer=new MutationObserver(()=>{if(!card.hidden) finish();});
+observer.observe(card,{attributeFilter:['hidden']});
+release();
+function finish(){
+ clearTimeout(timer);observer.disconnect();
+ const status=card.querySelector('[data-refusal-status]');
+ done({press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
+  enabled:!choice.disabled,title:card.querySelector('h2').textContent,hiddenCount:cards.dataset.hiddenCount});
+}
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {
+                    "press": {"hidden": True, "hiddenCount": "1"}, "hidden": False,
+                    "status": "This question is no longer available.", "enabled": True,
+                    "title": "Move the file?", "hiddenCount": "0",
+                })
 
     def watch_answer_delivery(self) -> threading.Event:
         delivered = threading.Event()
@@ -759,7 +859,8 @@ return {
                 browser.wait_for_load(url)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": "", "links": [["Ask question", page_frame.STUDIO_PAGE_PATH],
-                                           ["Later", page_frame.STUDIO_PAGE_PATH]],
+                                           ["Later", page_frame.STUDIO_PAGE_PATH],
+                                           ["#1", page_frame.STUDIO_PAGE_PATH]],
                 })
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")

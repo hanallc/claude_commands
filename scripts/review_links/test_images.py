@@ -42,7 +42,7 @@ from scripts.production import delivery_state, goal, list_exchange, staff, the_l
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, review_items, review_submissions, send_hold
+from scripts.review_links import question_record, review_items, review_submissions, send_hold, settings_page
 from scripts.review_links.server_test_support import started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -2504,7 +2504,7 @@ class ImageQuestionTests(ImagesFixture):
         with redirect_stdout(StringIO()) as output:
             code = images.main(['answer', '--id', record['id'], '--question', 'Q1', '--text', '<Passed> & checked'])
         self.assertEqual(code, 0)
-        self.assertIn('answered '+record['id']+' Q1', output.getvalue())
+        self.assertEqual(output.getvalue(), 'answered Check <the> table\n')
         stored = image_store.read_record(folder)
         self.assertNotIn('feedback_at', stored)
         card = images.render(self.status).decode()
@@ -2814,7 +2814,7 @@ class ImageQuestionTests(ImagesFixture):
         self.ask(record)
         with redirect_stderr(StringIO()) as error:
             self.assertEqual(images.main(['answer', '--id', record['id'], '--question', 'Q9', '--text', 'Wrong']), 1)
-        self.assertIn('Unknown question id Q9. Open question: Q1.', error.getvalue())
+        self.assertIn('Unknown question. Use --question Q1.', error.getvalue())
         images.answer_question(self.root, record['id'], 'Q1', 'First answer')
         before = images.records(self.root)
         with self.assertRaisesRegex(question_record.AnswerRefused, 'already has an answer'):
@@ -4109,6 +4109,8 @@ class ImagesServerTests(ImagesFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approval_in_another_tab_preserves_unsent_feedback(self) -> None:
+        # Keep the Undo and replay path. The test checks the draft after delivery.
+        _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
         identity = self.register()["id"]
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
         browser = Chrome(self.temporary)
@@ -4194,6 +4196,8 @@ class ImagesServerTests(ImagesFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_feedback_from_an_old_card_keeps_the_new_answer_open(self) -> None:
+        # Keep the Undo and replay path. The test checks the draft after delivery.
+        _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
         identity = self.register()["id"]
         browser = Chrome(self.temporary)
         self.addCleanup(browser.close)

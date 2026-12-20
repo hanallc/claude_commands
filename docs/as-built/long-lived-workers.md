@@ -676,7 +676,9 @@ The run record saves the caller's staff ID. The waiter starts in a separate proc
 After the waiter starts, `start` saves its identity and prints the start line.
 When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
 The cleanup process removes old records by age. It does not read the worker transcript.
-The run log records cleanup errors (List 433).
+The command writes its standard output and errors to `<run>.log`.
+The waiter, stop monitor, finish process and start cleanup write their output and errors to `<run>.supervisor`.
+Cleanup removes both files with the run record.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
@@ -697,6 +699,10 @@ A run that the worker canceled before receipt sends no result.
 The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
 The sender restores the pane if the worker parked for this run.
 The sender does not wait for idle or a transcript receipt.
+If an open worker pane has unknown status, the queue keeps the result. This check uses no delivery copy.
+The release timer retries the worker until the existing deadline. An idle worker receives the result once.
+At the deadline, the director takes the result. The log records this handoff as `kept`.
+Ordinary messages still go directly to the holder when the worker status is unknown.
 If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
 For a stopped or closed worker, `send.py` routes the message to the holder.
 The run record saves only the outcome line from `send.py`.
@@ -940,6 +946,13 @@ Detached command records retain their own process and working directory checks.
 `codex_test_support.py` owns the shared launcher fixtures with their existing names.
 
 ## Pane closure and restore
+
+Restore scans all panes for duplicate identities.
+It reports unknown panes only in the parent’s tabs.
+
+When a detached run holds a parked worker, `worker.py answer` returns 8.
+It names each run and gives the `detached_runs.py stop` command for its record.
+Wait for the result unless you intend to cancel the run.
 
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.

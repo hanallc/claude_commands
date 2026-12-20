@@ -457,7 +457,7 @@ An automatic move cannot replace a live hand move claim or pass a live hand move
 The restart record check keeps the move out of the gap between the stop and the start of a restart.
 The restart record is the shared list of rows to restart, and it can keep rows that an earlier stop saved.
 While any restart is active, a user command waits for each row in the record, and an automatic move reports it as busy.
-Each move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
+Each move starts its `move.stuck_seconds` timer from `config/accounts.conf` when it first records a held row. The default is 60 seconds.
 A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
 If the parent finds no held row, it sets the deadline at handoff.
 A detached automatic move starts its own timer when it first records a held row.
@@ -561,7 +561,7 @@ The push shows qualified names and gives a short command to retry pending moves.
 If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
 The group and target identify the phone push for repeat suppression.
 For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
-`move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
+`move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
 The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
@@ -788,6 +788,9 @@ The creation record keeps the time for prompt recovery after a failed start.
 Resume accepts a matching Codex user turn even when the turn has no timestamp.
 A malformed Codex rollout line blocks automatic retries of the opening prompt.
 Check the reserved pane for the opening prompt.
+After a successful creation or a repeat, the command tells the List producer (`page.list.owner`) the name, staff ID and job.
+The notice key `producer-added-<staff ID>` with a 1440-minute window stops a second notice.
+A failed notice exits nonzero; repeat the command to send it.
 If the prompt is absent, run `agents resume NAME --resend-opening-prompt` on the creation machine.
 The command sends the prompt once when the pane is idle and its input is empty.
 The create or resume command removes the shared creation entry after prompt confirmation, staff admission, and pane publication.
@@ -1312,7 +1315,13 @@ Restart does not send phone pushes or use `add_unit.py`.
 `restart_support.py` retains the continuation-message API for the quota watcher.
 `restart.wait_for_confirmation` supports the existing unit attachment path.
 
-Claude launches write folder trust in the target account before the process starts.
+Before the first Claude launch, a move writes trust once for each distinct member folder in the target home.
+This lets new Claude processes read all the entries at startup.
+A process that already runs there can still save an older file and erase entries.
+The final launcher writes trust again for its current folder after account selection.
+
+The Accounts launcher writes Claude trust after the final account selection, immediately before exec.
+It uses the current folder and the final account home.
 The write uses the repository trust key, or the folder itself outside a repository.
 A failed write prints one anomaly with the folder, account file, and error.
 The launch then returns its failure result without a process start.

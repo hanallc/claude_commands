@@ -75,13 +75,14 @@ from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.mac_test.claim_state import RepositoryScope
+from scripts.build_queue.test_memory_feed_render import page_proof_fixture
 from scripts.build_queue.memory_feed_test_support import (
     AWS_COST_TIME, FIXTURE_GUEST_START_LIMIT, FIXTURE_MACHINE, FeedStopped, GatePlacementStep,
     GatePlacementWaiter, MemoryFeedFixture, UNIT_LABELS_FOR, MergeFeedRows as _MergeFeedRows, captured_reading as captured_reading,
     fixture_published_view as fixture_published_view, gate_candidates, icons_as_names as icons_as_names,
-    leftover_step, node_executable as node_executable, page_proof_fixture, queued_reading as queued_reading,
+    leftover_step, node_executable as node_executable, queued_reading as queued_reading,
     report_fixture, reservation_reading as reservation_reading, setUpModule as setUpModule,
-    shared_chrome_debugger as shared_chrome_debugger, with_queue_priority, with_wait_reason,
+    with_queue_priority, with_wait_reason,
     write_outside_queue_fixture, write_user_slices,
 )
 
@@ -181,7 +182,7 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(staff, "snapshot", return_value=members),
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             self.assertEqual(memory_feed.outside_queue_processes(memory_feed.outside_queue_inputs(reading),
                              memory_feed.FeedStaff(members), for_table=True), [])
 
@@ -326,22 +327,22 @@ class MemoryFeedTests(MemoryFeedFixture):
             row, = memory_feed.reading()["outside_queue"]
             self.assertEqual(row["pid"], 8102)
             reference = row.get("kill_ref", "")
-            (target,) = memory_feed.live_outside_kill_targets().values()
+            (target,) = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual((target.candidate.reference, target.recipient_name), (reference, "test"))
             self.assertEqual(target.route, route)
             resolve_stop.assert_called_once_with(target.candidate, target.recipient)
             resolve_stop.return_value = kill_action.NoStopRoute()
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             resolve_stop.return_value = route
             for current in (waiting, admitted):
                 snapshot.return_value = fixture_published_view(current)
                 live.return_value = current
                 self.assertEqual(memory_feed.reading()["outside_queue"], [])
-                self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+                self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             write_scope(scope, members=(*original_members, *extra))
             expected = [pid for pid, (_, is_test) in zip(extra, commands, strict=True) if is_test]
             self.assertEqual([row["pid"] for row in memory_feed.reading()["outside_queue"]], expected)
-            test_targets = memory_feed.live_outside_kill_targets().values()
+            test_targets = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual({target.candidate.row_pid: target.route for target in test_targets},
                              dict.fromkeys(expected, route))
 
@@ -467,7 +468,7 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            targets = memory_feed.live_outside_kill_targets()
+            targets = memory_feed.live_outside_kill_targets(kill_action.LiveReads())
             self.assertEqual({target.candidate.row_pid: target.recipient for target in targets.values()},
                              {8102: staff.StaffId("test-worker"), 8200: staff.StaffId("queue")})
             rows = memory_feed.outside_queue_processes(reading.explanation.decided_from,
@@ -491,12 +492,12 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            target, = memory_feed.live_outside_kill_targets().values()
+            target, = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual(target.recipient, inner.id)
             _ = inner_command.write_text("/bin/codex\0")
             set_outside_cpu(self.root, 8101, (200, 0, 0, 0), parent=1)
             (self.root / "proc/8100/stat").unlink()
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
 
     def test_outside_kill_refuses_a_codex_launch_that_disagrees_with_the_pane(self) -> None:
         members = write_outside_queue_fixture(self.root)
@@ -513,7 +514,7 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             inputs = reading.explanation.decided_from
             owners = memory_feed.FeedStaff(members)
             scan = memory_feed.OutsideQueueScan(inputs, memory_feed.outside_process_table(), owners,
@@ -524,7 +525,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(row["pid"], 8102)
             self.assertNotIn("kill_ref", row)
             pane["session_id"] = worker.current_session
-            target, = memory_feed.live_outside_kill_targets().values()
+            target, = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual(target.recipient, worker.id)
 
     def test_outside_kill_caches_an_unreadable_codex_environment(self) -> None:
@@ -3871,7 +3872,7 @@ document.getElementById("result").textContent =
         # The holder outlives SIGTERM, so a group SIGTERM shows whether Chrome is in its group.
         holder_source = textwrap.dedent("""
             import signal, sys, unittest
-            from scripts.build_queue.test_memory_feed import shared_chrome_debugger
+            from scripts.build_queue.test_memory_feed_render import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
             address = shared_chrome_debugger(Holder)

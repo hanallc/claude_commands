@@ -828,7 +828,7 @@ Press the arrow button on a selected Claude group line to choose its next accoun
 The menu marks the current target.
 Choose **No next move** to remove the first entry and show the next queued target, or `none`.
 The choice replaces the group's first entry or adds one.
-For a new entry, the dialog reads `next_move_percent` from `config/accounts.conf`.
+For a new entry, the dialog reads `move.next_percent` from `config/accounts.conf`.
 The default is 0%, with no hold.
 Selected Codex workers show their first target, or `auto` when no entry exists.
 Codex workers have no button; edit their moves from the command line.
@@ -860,7 +860,7 @@ The hold uses the rate shown on the Accounts page. The rate includes usage from 
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
 The window ends at the current time.
 The rate includes valid spans before and after a weekly reset. It excludes the refill span.
-After a role moves, the page uses readings since the move for its measured rate.
+The destination account’s rate excludes restart costs until `rate.restart_usage_report_delay_minutes` (5 minutes by default) after the last moved session restarts.
 For a role that moved recently, the rate can use the last known rate from its prior account.
 The Accounts page can combine these two rates.
 The Claude expiry push uses the same rule for valid spans in the whole lookback.

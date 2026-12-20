@@ -2189,7 +2189,7 @@ class _MergeLine:
     """What a merge group can wait for: a failed land, a bump, or the group that runs now."""
 
     stops: dict[str, land_runs.LandResult]
-    bump: str
+    bumps: dict[str, str]
     running_changes: int
 
 
@@ -2220,8 +2220,8 @@ def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, 
         return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
         return _merge_stop_words(stop)
-    if line.bump:
-        return f"waits for the bump of {line.bump} to merge first"
+    if bump := line.bumps.get(group.pinned.production):
+        return f"waits for the bump of {bump} to merge first"
     if line.running_changes:
         return f"waits for the merge group of {line.running_changes} changes to finish"
     return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
@@ -2336,8 +2336,9 @@ def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
     views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
-    bump = land_queue.pending_bump() if claimed - running else None
-    line = _MergeLine(_merge_group_stops() if claimed - running else {}, bump["label"] if bump is not None else "",
+    bumps = land_queue.pending_bumps() if claimed - running else []
+    line = _MergeLine(_merge_group_stops() if claimed - running else {},
+                      {row.get("destination", ""): row["label"] for row in bumps},
                       sum(views[key]["changes"] for key in running if key in views))
     for key in views:
         views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)
@@ -4800,14 +4801,13 @@ def outside_queue_processes(inputs: admission_records.QueueInputs, staff_members
     return sorted(rows, key=lambda row: (-row["cpu_seconds"], row["pid"]))
 
 
-def live_outside_kill_targets() -> dict[str, kill_action.OutsideKillTarget]:
+def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
     """Read the current outside rows and their registered owners."""
     limit = direct_test_time_limit_seconds()
     if limit is None or host_name() != "natedev":
         return {}
-    reading = admission_client.view()
-    members = staff.snapshot()
-    commands = outside_commands(outside_queue_inputs(reading), FeedStaff(members), limit, for_table=True)
+    members = reads.members
+    commands = outside_commands(outside_queue_inputs(reads.view), FeedStaff(members), limit, for_table=True)
     targets: dict[str, kill_action.OutsideKillTarget] = {}
     for command in commands:
         row, caller = command.row, command.caller

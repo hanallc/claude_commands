@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar, Literal, cast, override
 from unittest import mock
 from uuid import uuid4
@@ -191,15 +192,15 @@ def quota_entry_case(arguments: list[str]) -> None:
         agent_notes.main()
 
 
-def fresh_worker_launch(registry: Path, name: str, host: str) -> subprocess.CompletedProcess[str]:
+def fresh_worker_launch(registry: Path, name: str, host: str, owner_port: str = "") -> subprocess.CompletedProcess[str]:
     """Admit a worker with the saved registry through the normal pane launcher."""
     checkout = Path(__file__).resolve().parents[2]
     program = "import sys; from scripts.whoami.quota_alert_test_support import launch_saved_worker; launch_saved_worker(*sys.argv[1:])"
-    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, str(registry), name, host],
+    return subprocess.run([str(checkout / "scripts/lib/py"), "-c", program, str(registry), name, host, owner_port],
                           cwd=checkout, text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
 
-def launch_saved_worker(registry: str, name: str, host: str) -> None:
+def launch_saved_worker(registry: str, name: str, host: str, owner_port: str = "") -> None:
     from scripts.herdr import worker_panes
     from scripts.herdr.test_worker_panes import WorkerPaneTests
     from scripts.production import staff
@@ -207,6 +208,8 @@ def launch_saved_worker(registry: str, name: str, host: str) -> None:
     fixture = WorkerPaneTests()
     result_output = sys.stdout
     with ExitStack() as scope:
+        if owner_port:
+            _ = scope.enter_context(mock.patch.object(WorkerPaneTests, "shared_owner", SimpleNamespace(port=owner_port)))
         _ = scope.callback(fixture.doCleanups)
         fixture.setUp()
         assert host in ("natedev", "mac")

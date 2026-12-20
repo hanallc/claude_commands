@@ -579,7 +579,7 @@ class ReviewSnapshot:
             return None
         return review_items.read_cold_question(item, self.members, self.zone)
 
-    def saved_item_url(self, key: str, *, attachment: bool = False) -> str:
+    def saved_item_url(self, key: str) -> str:
         if url := self.saved_links.get(key):
             return url
         if record := self.stored_question(key):
@@ -587,8 +587,7 @@ class ReviewSnapshot:
             if isinstance(origin, new_item_dialog.ReviewSubmission):
                 if url := self.saved_links.get('submission/question/' + origin.request_id):
                     return url
-            if not attachment:
-                return page_frame.STUDIO_PAGE_PATH + '#' + urlencode({'stored-question': key})
+            return page_frame.STUDIO_PAGE_PATH + '#' + urlencode({'stored-question': key})
         return ''
 
     def __post_init__(self) -> None:
@@ -3212,7 +3211,7 @@ def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[i
 
 
 def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
-                  heading: str = "Question",
+                  heading: str = "Question", read_only: bool = False,
                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
     """Render the question with its List links when targets are available."""
@@ -3240,6 +3239,8 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     if 'parts' in question:
         body_question['text'] = ask
     content, choices = change_browser.question_parts(body_question, targets=targets, location=location)
+    if read_only:
+        choices = choices.replace('<input type="radio"', '<input type="radio" disabled')
     lead = change_page.review_text_html(ask, inline=True)
     if targets:
         lead = item_links.link_html(lead, targets.get, location)
@@ -3286,6 +3287,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         heading = change_page.filing_words_heading("Question", filing, names)
         body = question_body(source.record.item, filed_followups, heading=heading,
+                             read_only=inputs.view is ReviewBodyView.LIST_HISTORY,
                              targets=inputs.item_targets, location=question_location)
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
@@ -4020,6 +4022,7 @@ max-height:max(0px,calc(100dvh - var(--draft-bottom) - 8px));overflow:hidden}
 .review-drafts button,.review-drafts ul{background:var(--card);color:var(--ink);border:1px solid var(--line);
 border-radius:8px;font:inherit}
 .review-drafts button{flex:none;min-height:36px;margin:0;padding:5px 12px;font-weight:600}
+.question-choices label:has(input:disabled){opacity:.45;cursor:default}
 .review-drafts button:not(:disabled):hover,.review-drafts [aria-expanded=true]{border-color:var(--accent)}
 .review-drafts ul{box-sizing:border-box;min-height:0;width:min(26rem,calc(100vw - 2 * var(--draft-gutter)));overflow:auto;overscroll-behavior:contain;
 list-style:none;padding:0;margin:0}
@@ -5531,7 +5534,10 @@ function bindForm(row){
     reviewDraftsChanged();
     if(logPosition && pending.departing && view.currentItemRequest(request)){
      if(!row.getClientRects().length) await view.rowSettled(row);
-     if(view.currentItemRequest(request)) view.restoreLog(logPosition);
+     if(view.currentItemRequest(request)){
+      view.restoreLog(logPosition);
+      window.dispatchEvent(new CustomEvent('review-log-restored',{detail:key}));
+     }
     }
     if(isDeferredLink(key)){
      const link=deferredLink;

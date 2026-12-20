@@ -9,7 +9,7 @@ import unittest
 from scripts.build_queue.admission_records import process_start_time
 from scripts.build_queue.admission_test_support import caller_admission, only_admitted
 from scripts.build_queue import admission_protocol as wire
-from scripts.direct.verify_doc_test_support import VERIFY, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import PrivateVerifyDocFixture
 from scripts.direct.verify_mac_offload_test_support import processes_carrying, reap
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_supervisor import launch as launch_process
@@ -30,7 +30,7 @@ else:
 '''
 
 
-class VerifyAdmissionSignalsTests(VerifyDocFixture):
+class VerifyAdmissionSignalsTests(PrivateVerifyDocFixture):
     def test_nested_verify_refuses_before_a_token_or_admission_wait(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
         start = process_start_time(os.getpid())
@@ -70,7 +70,7 @@ class VerifyAdmissionSignalsTests(VerifyDocFixture):
                     _ = Path(environment["BUILDLOG_MEMINFO"]).write_text(
                         "MemTotal: 67108864 kB\nMemAvailable: 0 kB\n")
                 self.addCleanup(reap, marker)
-                process = self.enterContext(launch_process(["bash", str(VERIFY), "doc"], cwd=self.repo,
+                process = self.enterContext(launch_process(["bash", str(self.verify_script), "doc"], cwd=self.repo,
                                            env=environment, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True))
                 wait_until(ready.exists, self.root, processes=(process,))

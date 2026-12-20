@@ -12,7 +12,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import target_config
 
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture, TARGETS as TARGETS, RUNNER as RUNNER
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture, TARGETS as TARGETS, RUNNER as RUNNER
 from scripts.lib.shell_test_support import shell_functions
 
 
@@ -52,9 +52,10 @@ printf '%s\n' "$VERIFY_CALL_TEXT"
         self.assertEqual(self.run_shell(script).strip(), "verify final sample --local 'creates a Linux install'")
 
 
-class VerifyStepRoutesTests(VerifyStepRoutesFixture):
+class VerifyStepRoutesTests(StepSequenceFixture):
     def test_verb_list_runs_in_order_with_one_run_identity(self) -> None:
         self.prepare_repository()
+        self.prepare_doc_checkout()
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request
         requests: dict[str, wire.PlacementRequest] = {}

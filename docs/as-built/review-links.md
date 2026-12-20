@@ -1016,7 +1016,7 @@ Review opens old Bug filter links with All types selected.
 Only a Question filed through the dialog appears as a Response after an answer.
 The Response uses the Question's existing key, owner, exchanges and log.
 The Question stays in its native store during the complete exchange.
-Proposals show `<owner>/P<n>` and efficiencies show `<owner>/E<n>`, where the owner is the production's showrunner.
+Proposal and efficiency queues show titles. Reply commands keep the record IDs.
 Proposal filing stores the proposer's staff ID.
 Review resolves a legacy proposer name to a staff ID when exactly one live staff row has that name.
 Review keeps the stored reference when there is no match or more than one match.
@@ -1242,7 +1242,7 @@ Send confirms message delivery before it reports success.
 Screenshot capture can continue after the response.
 A retry with the same request ID resumes publication and delivery of the saved item.
 If the content matches, the retry returns the saved item.
-If the content changed or the screenshot cannot be verified, the dialog shows the saved item ID and keeps the edits.
+If the content changed or the screenshot cannot be verified, the dialog shows the List number or title and keeps the edits.
 The next Send uses a new request ID.
 When Back restores an open dialog, the dialog takes a new screenshot if the box is checked.
 Changing the type keeps the same capture.
@@ -1314,6 +1314,8 @@ In a short window, the body scrolls as one area.
 The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
+The producer and assignee notices show the List number or the title.
+The reply command keeps the native key so the answer reaches the correct record.
 The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
 This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
@@ -1409,6 +1411,7 @@ The reason stays visible if the refresh removes the card.
 After a save, the server reads and publishes the saved record if it can.
 If publication fails, the server retains the current snapshot and requests a full rebuild.
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
+Closing a List item records Works for each active linked change without a verdict. Withdrawing a question leaves change verdicts unchanged.
 A Change verdict uses the current staff assignment to select the production and the recipients.
 The server writes the cleanup intent and prepares the verdict file before feature-log closeout.
 The server cleans the Change scratch folders after the Review response and before delivery.
@@ -1997,7 +2000,7 @@ Otherwise the reset choice shows the target's next weekly reset from the status 
 A target with no future reset turns off the reset choice and shows **<target> has no known reset time.** below it.
 A typed percent, or a click on the percent or its measure, checks the percent choice.
 **No next move** turns off the When choices.
-The percent choice uses `next_move_percent` from `config/accounts.conf` if the group has no next move or has a saved reset move.
+The percent choice uses `move.next_percent` from `config/accounts.conf` if the group has no next move or has a saved reset move.
 The editor selects **Fable** if the group launches Fable. Other groups start with **all models**.
 An unreadable queue shows **The next moves cannot be read now.**
 The dialog disables **Save** and the choices in that case.
@@ -2218,7 +2221,7 @@ Each Review draft ID can file one Review item and one linked List row.
 An exact retry returns the saved item ID.
 The dialog closes after the retry unless it shows an attachment warning or the result requires acknowledgment.
 The reply includes the List number if the row exists.
-If a retry changes the saved draft, the window shows the saved item ID and preserves the new text.
+If a retry changes the saved draft, the window shows the List number or title and keeps the new text.
 A retry can use a new screenshot if the first screenshot expires before filing.
 After filing, an exact retry uses the saved screenshot identity and digest even if the preview expires.
 After Send, the List refreshes with the current filters.
@@ -2253,7 +2256,7 @@ Numeric reservations use the saved route or verified List evidence to identify t
 Only a complete absence check permits the Review-only fallback.
 A retired producer leaves a question filing pending when it still requires a List row.
 The server logs the reason it skipped the List row.
-The window keeps the dialog open and names the saved Review item if it could not file a List row.
+If the server cannot file a List row, the dialog stays open and shows the title.
 The command reports the same result.
 The command saves its draft ID, recipient ID, and assignee ID before the POST.
 The server replies before it prepares notices for List reports, proposals, and command filings.
@@ -3062,12 +3065,15 @@ It shows “No active parking time to clear” when the time is absent.
 Both results preserve the parking draft.
 A replay of a successful Unpark reports the original result and any newer active parking time.
 With Undo on, a cleared Unpark shows only the fading Undo message.
-With Undo off, a row that stays open shows “Unparked”.
-With Undo off, a row that leaves Parked shows “Item #N unparked.”
-The page shows confirmations for hidden rows next to the Show filter.
-It keeps one confirmation per hidden row after overlapping Unpark requests.
-Focus moves from **Unpark** to the Parked filter and brings the filter and confirmation into view.
-If All is active when Unpark saves, the item row stays open.
+With Undo off, an open row shows “Unparked”.
+The row shows its new state as soon as the user presses **Unpark**.
+The current filter keeps the row visible until the next refresh.
+The filter counts change immediately.
+If the row no longer matches the filter after the save, the page closes the details.
+Focus moves from **Unpark** to the selected filter and brings it into view.
+With Undo off, each closed detail adds its confirmation beside the filter.
+Undo and a failed save restore the parking details.
+The item shows the reason for a failed save.
 After Unpark, the item's saved state sets its status chip.
 After Park or Unpark saves, the List refreshes the server order even while the item waits for an answer.
 
@@ -3221,6 +3227,26 @@ The rebuilds count links to the Rebuilds page.
 With no waiting rebuild, the strip is absent.
 Closed items show no check text in the page or CLI.
 
+#### Immediate List actions (List 3134)
+
+The page changes the item on the press. The request continues in the background.
+A failed request restores the item with the failure message and the draft.
+
+- Tell hides the submitted words in the table. The priority button stays available until Undo starts.
+- Ask, follow-up, Not fixed, Works, Unpause and conversion to a work item hide the item.
+- Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
+- A verdict, a check request, a question or feedback hides the linked change.
+- An answer, a question or Later hides the Studio question.
+- Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
+- Retry hides the failure message while Studio reads the List or the linked Review records.
+- Title and description edits show the new text. A failure opens the editor with the draft.
+- Sequence edits show the new number or wait. A failure restores the controls.
+
+After a linked change or Studio question saves, the old controls stay inactive until the new content arrives.
+If a title save fails after you close the row, the editor shows your draft and the error when you reopen it.
+
+The server still controls the Undo period. A second press during the same save sends no duplicate request.
+
 #### Asks for nate's Go
 
 ##### The Studio Go box
@@ -3246,6 +3272,7 @@ A Go or No press removes the request and updates the count before the server ans
 For you opens Studio for a `list-go` row. For you takes the matching request and closes the dialog.
 Both pages use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the request and shows “Not sent: <reason>”.
+For you keeps each save failure on its own request card.
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
@@ -3381,6 +3408,8 @@ The server reads the seen record for each Studio response and sends its keys in 
 A navigation also gets the keys in the `data-delivered-seen` attribute, so the server compresses that page again.
 The first read with no saved Delivered record saves the current deliveries as seen.
 Clicking Delivered saves only the unseen deliveries that match the active filters.
+The press removes New immediately. A failed save restores New and the retry message.
+A second press saves only deliveries that have no pending save.
 Each save keeps only the keys of current deliveries.
 The Studio sends the server request token with the save.
 The Studio treats an invalid seen record as empty, and the first read does not replace it.
@@ -3506,6 +3535,7 @@ Each tab shows a picture with the name and the item count on it. A click filters
 The counts change with the Owner, Show and words filters.
 
 `studio_avatar_root` in `config/review_links.conf` names the picture folder.
+A relative path is in the document folder of the List producer (`page.list.owner`); an absolute or `~` path is used as it is.
 The All tab reads the folder `all`. A producer tab reads the folder named by its staff ID.
 A picture has three files: `NN-64.webp`, `NN-128.webp` and `NN-256.webp`.
 Each render lists each folder and picks one picture number at random for each tab. The page does not read `index.json`.
@@ -4469,7 +4499,9 @@ A withdrawal keeps the `Item` cell in Reviewed.
 A failed verdict uses a Closed item only while that item holds the review key.
 A list join moves the review key on its holder and records the current key for each report.
 Each report keeps its original evidence key in storage.
-`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+`change_review.py backfill-items` reports the list owner, change title, verdict and proposed List item from both tables.
+The report writes no files.
+The `--dry-run` table keeps the row keys for `--plan`.
 `backfill-items --write` saves each row's List item in its Item cell, in one list write per list.
 A matched row, or a row that `--matches` names, gets its item. An unmatched row with a closed verdict gets `before the List`.
 An unmatched open row gets a new open item. `--owner` sets the owner of a list with no routed owner.
@@ -4631,7 +4663,7 @@ Malformed proposals, incompatible states, and SSH failures raise `FeatureLogErro
 The server makes no separate proposal lookup.
 A Hana list uses a bare review ID, such as `C27`.
 Other feature-log review IDs retain their filename's showrunner name, such as `natedev/C27`.
-These stored IDs stay valid when the displayed ID names another responsible showrunner.
+These stored IDs stay valid when the `--row` argument names another responsible showrunner.
 A landing answer calls `land_review`, which lands the proposal with the verb that the proposal records (`add` or `supersede`).
 A returning answer calls `drop_review` with the saved verdict.
 An operation failure keeps the row open and sends the showrunner the row ID and the `FeatureLogError.diagnostic` text.
@@ -5092,7 +5124,7 @@ A successful List refresh clears the error.
 A change browser answer goes back in the list with an **Open it** button.
 **Undo** restores the Review or List row in the current sort order.
 Undo after Unpark restores the row to Parked.
-Held Unpark hides a linked parked row during the hold. Undo restores the row and its link.
+Unpark keeps a linked row visible during Undo and preserves its link.
 Undo returns to a skipped question if the user stays at the next question.
 The page tracks the request from the first POST until the server confirms the result or Undo.
 The action POST uses `keepalive` for bodies of 64 KiB or less. Larger bodies use a regular POST.

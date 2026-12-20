@@ -41,9 +41,12 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
-from scripts.production.checkpoint_merge_test_support import (
-    CheckpointMergeFixture, setUpModule as setUpModule,
-)
+from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
+from scripts.production.checkpoint_run_test_support import MergeCheckpointBatchFixture, set_up_checkpoint_merge
+
+
+def setUpModule() -> None:
+    set_up_checkpoint_merge()
 
 
 MAC_RECOVERY = ("{ [ ! -f scripts/lib/waiting_rows.py ] || "
@@ -312,6 +315,64 @@ class CheckpointTestFolderTests(unittest.TestCase):
 
 
 @final
+class OriginFetchTests(MergeCheckpointBatchFixture):
+    def rename_topic(self) -> str:
+        tip = self.git("rev-parse", "HEAD", cwd=self.other)
+        _ = self.git("push", "origin", "HEAD:refs/heads/topic", cwd=self.other)
+        _ = self.git("branch", "-m", "topic", "topic/rework", cwd=self.origin)
+        return tip
+
+    def test_fetch_after_rename_keeps_unrelated_tracking_refs(self) -> None:
+        tip = self.rename_topic()
+        _ = self.git("update-ref", "refs/remotes/origin/retained", tip, cwd=self.other)
+        _ = self.git("config", "fetch.prune", "true")
+        fetched = merge_checkpoint.fetch_origin_heads(self.checkout, "--verbose")
+        self.assertIn("refs/remotes/origin/topic/rework", fetched)
+        for tree in (self.checkout, self.other):
+            self.assertEqual(self.git("rev-parse", "origin/topic/rework", cwd=tree), tip)
+            self.assertEqual(self.git("rev-parse", "origin/retained", cwd=tree), tip)
+
+    def resolve(self, revision: str) -> str:
+        batch = self.root / "batch.txt"
+        _ = batch.write_text(self.batch_line("alpha", "2", revision))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            requests = merge_checkpoint.batch_requests(batch, "example", "")
+            with mock.patch.object(merge_checkpoint, "git", wraps=merge_checkpoint.git) as commands:
+                resolved = merge_checkpoint.resolve_batch_checkpoints(requests)
+        network = [call.args[1] for call in commands.call_args_list if call.args[1] in ("fetch", "ls-remote")]
+        self.assertEqual(network, ["fetch"])
+        return resolved[0].commit
+
+    def test_narrow_fetch_updates_the_named_unit_ref(self) -> None:
+        old = self.git("rev-parse", "origin/alpha-branch")
+        _ = self.git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        tip = self.checkpoint()
+        self.assertEqual(self.git("rev-parse", "origin/alpha-branch"), old)
+        self.assertEqual(self.resolve("origin/alpha-branch"), tip)
+        self.assertEqual(self.git("rev-parse", "origin/alpha-branch", cwd=self.other), tip)
+
+    def test_cached_phase_ref_ignores_an_unrelated_rename(self) -> None:
+        old = self.rename_topic()
+        _ = self.git("update-ref", "refs/remotes/origin/alpha-phase", old)
+        tip = self.checkpoint(push=False)
+        _ = self.git("push", str(self.origin), "HEAD:refs/heads/alpha-phase", cwd=self.unit)
+        self.assertEqual(self.resolve("refs/remotes/origin/alpha-phase"), tip)
+        self.assertEqual(self.git("rev-parse", "origin/topic", cwd=self.other), old)
+
+    def test_stopped_batch_recognizes_its_merge_after_branch_rename(self) -> None:
+        commit = self.checkpoint()
+        line = self.batch_line("alpha", "2", commit)
+        stopped = self.interrupt_batch(line)
+        _ = self.git("branch", "-m", "production", "renamed", cwd=self.origin)
+        _ = self.git("branch", "-m", "production", "renamed")
+        _ = self.doc.write_text(self.doc.read_text().replace("`production`", "`renamed`"))
+        result = self.land_batch([line])
+        self.assertIn(f"batch: restart — no test run ended green on {stopped}", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "renamed^2", cwd=self.origin), commit)
+        self.assertEqual(self.events("checkpoint-test"), [[], []])
+
+
 class MergeCheckpointTests(CheckpointMergeFixture):
     def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
         self.prepare_bump_gate(blocked=False)

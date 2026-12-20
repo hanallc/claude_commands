@@ -56,7 +56,7 @@ from scripts.whoami.account_test_support import create_claude_account, stored_ro
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "next_move_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
+ACCOUNT_SETTINGS = "move.next_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -380,7 +380,7 @@ class MovesBoardTests(unittest.TestCase):
         late = AT + timedelta(seconds=12)
         now = AT + timedelta(seconds=45)
         active = replace(move, members=(replace(row, state=moves.MemberMoving(late, "claude1")),))
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf", "move.start_default_seconds=73\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.start_default_seconds=73\n")
         self.assertIn("about 40 s left", accounts_page.moves_board((active,), now, timezone.utc))
         success = replace(row, state=moves.MemberMoved(AT, timedelta(minutes=1), target="claude1"))
         past = replace(move, batch_id="b" * 32, started=AT - timedelta(minutes=1), members=(success,))
@@ -4595,6 +4595,33 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         read_moves.assert_called_once_with()
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
 
+    def test_rate_excludes_the_restart_cost_of_a_role_move(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\nrate.restart_usage_report_delay_minutes=5\n")
+        start = AT - timedelta(minutes=38)
+        move_id = "a" * 32
+        path = accounts.roles_history_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"group": "units", "label": "claude4", "at": start.isoformat(),
+                                        "move_id": move_id}), encoding="utf-8")
+        duration = timedelta(minutes=4)
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoved(start + duration, duration, target="claude4"))
+        move = moves.MoveProgress(move_id, "units", "claude4", "", moves.MoveInitiator.HAND, start, (progress,))
+        stored = [run_out.Reading(start + timedelta(minutes=minute), 100 - left) for minute, left in
+                  ((0, 42), (2, 41), (5, 40), (7, 40), (9, 39), (19, 39), (29, 39), (31, 38))]
+        history = run_out.AccountReadingHistory({"claude4": stored}, {})
+        row = replace(status_row("claude4"), weekly_left_percent=38, read_at=AT, selected_roles=("units",),
+                      resets_at=AT + timedelta(days=1), running_since=start)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(run_out, "read_page_history", return_value=history):
+            arrivals = accounts.read_role_arrivals((move,), AT, account_config=conf.read("accounts"))
+            markup = accounts_page.board(reading, role_arrivals=arrivals)
+        self.assertIn(">2.1%</td>", markup.split('data-account-row="claude4"', 1)[1].split("</tr>", 1)[0])
+
+        _ = write_config_fixture(conf.path("accounts"), "rate.restart_usage_report_delay_minutes=12\n")
+        arrivals = accounts.read_role_arrivals((move,), AT, account_config=conf.read("accounts"))
+        self.assertEqual(arrivals[0].restart_until, start + duration + timedelta(minutes=12))
+
     def test_rate_excludes_the_december_16_pair_across_a_departure(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         now = datetime.fromisoformat("2026-12-16T06:15:05.942237+00:00")
@@ -4610,7 +4637,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             self._write_rate_role_selections(("units", "claude1", before - timedelta(minutes=1)),
                                              ("units", "claude2", departure),
                                              ("units", "claude3", departure + timedelta(minutes=1)))
-            arrivals = accounts.read_role_arrivals((), now)
+            arrivals = accounts.read_role_arrivals((), now, account_config=conf.read("accounts"))
             markup = accounts_page.board(reading, role_arrivals=arrivals)
         self.assertNotIn(">37.7%</td>", markup)
         self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
@@ -5921,7 +5948,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         self.assertIn('data-workers-targets="[]"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
-        _ = settings.write_text(settings.read_text().replace("next_move_percent=0", "next_move_percent=2.5"),
+        _ = settings.write_text(settings.read_text().replace("move.next_percent=0", "move.next_percent=2.5"),
                                 encoding="utf-8")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))
 
@@ -6305,7 +6332,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                                          at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
         for configured_percent in ("0", "3"):
-            _ = write_config_fixture(conf.path("accounts"), f"next_move_percent={configured_percent}\n")
+            _ = write_config_fixture(conf.path("accounts"), f"move.next_percent={configured_percent}\n")
             for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
                                       (AT + timedelta(hours=3), ["", ""])):
                 with self.subTest(percent=configured_percent, checked_at=checked_at), patch.object(
@@ -6410,7 +6437,7 @@ window.fetch=(path,options)=>options?.method==='POST'
             "[claude.families]\nfable=fable\nopus=opus\n"
             + "[roles]\nproducer=claude:fable:high\nunit=claude:fable:high\n"
             + "showrunner=claude:opus:high\n", encoding="utf-8")
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=2.5\n")
+        _ = write_config_fixture(conf.path("accounts"), "move.next_percent=2.5\n")
         rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",),
                         fable_left_percent=18),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",),
@@ -6448,7 +6475,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         _ = registry.write_text("[claude.families]\nfable=fable\n[roles]\nunit=claude:fable:high\n",
                                 encoding="utf-8")
-        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=2.5\n")
+        _ = write_config_fixture(conf.path("accounts"), "move.next_percent=2.5\n")
         rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"))
         entry = replace(claude_move("units", "claude2"), at_percent=0,
                         at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))

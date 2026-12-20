@@ -2211,8 +2211,8 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
                  and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
     if durations:
         return max(durations)
-    settings = conf.read_or_repository("shutdown", missing_keys_from_repository=True)
-    return settings.whole("move.start_default_seconds")
+    account_config = conf.read_or_repository("accounts", missing_keys_from_repository=True)
+    return account_config.whole("move.start_default_seconds")
 
 
 def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
@@ -2636,7 +2636,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
     with snapshot.share():
-        board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
+        arrivals = accounts.read_role_arrivals(history, reading.checked_at, account_config=account_settings)
+        board = _board(reading, alerts, arrivals, context,
                        pilot_groups=pilot_groups, pilot_enabled=pilot_enabled, account_settings=account_settings,
                        page_settings=settings, colors=colors)
     shown_after = timedelta(minutes=settings.whole(MOVES_SHOWN_AFTER_END_KEY))

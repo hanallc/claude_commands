@@ -815,18 +815,28 @@ class TestSource:
         for group in self.classes.values():
             self.method_names.update(functions(group.body))
         self.calls: dict[ast.AST, tuple[ast.Call, ...]] = {}
+        self.targets: dict[ast.AST, str] = {}
 
     def target(self, node: ast.AST) -> str:
+        if node in self.targets:
+            return self.targets[node]
         first, _, rest = dotted(node).partition(".")
         qualified = self.imports.get(first, first)
-        return f"{qualified}.{rest}" if rest else qualified
+        result = f"{qualified}.{rest}" if rest else qualified
+        self.targets[node] = result
+        return result
 
     def calls_in(self, node: ast.AST) -> tuple[ast.Call, ...]:
+        if isinstance(node, (ast.Name, ast.Constant)) or not node._fields:
+            return ()
         if node in self.calls:
             return self.calls[node]
         if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             return ()
-        calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
+        if isinstance(node, ast.Attribute):
+            calls = self.calls_in(node.value)
+        else:
+            calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
         if isinstance(node, ast.Call):
             target = self.target(node.func)
             last = target.rpartition(".")[2]
@@ -1017,6 +1027,7 @@ class TestCaseScan:
                     return owner
                 if node.attr in {"name", "directory"}:
                     return owner
+            return frozenset()
         if isinstance(node, ast.Constant):
             return literal_origin(string(node))
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
@@ -1175,7 +1186,7 @@ class TestCaseScan:
         if target in {"int", "str", "Path", "pathlib.Path", "os.fspath",
                       "os.path.abspath", "os.path.realpath", "os.path.join"}:
             return frozenset[Origin]().union(*(self.value(arg, frame) for arg in node.args))
-        if self.context_entry(node.func, frame) or last in {"cast", "ExplicitBuildParent", "LinkedEditableRepository",
+        if self.context_entry(dotted(node.func), frame) or last in {"cast", "ExplicitBuildParent", "LinkedEditableRepository",
                     "RemoteEditableRepository", "UniqueBuildFolder", "StableOwnerFolder", "BuildFolderSpec"}:
             return frozenset[Origin]().union(*(self.value(arg, frame) for arg in (*node.args, *(item.value for item in node.keywords))))
         if isinstance(node.func, ast.Attribute) and last == "joinpath":
@@ -1427,10 +1438,10 @@ class TestCaseScan:
                 for variable in TARGET_STATE_VARIABLES:
                     frame.isolation.patched[f"environment.{variable}"] = frozenset({Origin.PRIVATE})
 
-    def context_entry(self, target: ast.expr, frame: Frame) -> bool:
-        if dotted(target).rpartition(".")[2] in BINDING_CONTEXTS:
+    def context_entry(self, target: str, frame: Frame) -> bool:
+        if target.rpartition(".")[2] in BINDING_CONTEXTS:
             return True
-        bound = frame.bindings.get(dotted(target))
+        bound = frame.bindings.get(target)
         if isinstance(bound, ast.IfExp):
             return all(dotted(arm).rpartition(".")[2] in BINDING_CONTEXTS for arm in (bound.body, bound.orelse))
         return bound is not None and dotted(bound).rpartition(".")[2] in BINDING_CONTEXTS
@@ -1440,7 +1451,7 @@ class TestCaseScan:
             return
         target = self.source.target(node.func)
         last = target.rpartition(".")[2]
-        if self.context_entry(node.func, frame):
+        if self.context_entry(dotted(node.func), frame):
             for argument in node.args:
                 self.activate(argument, frame)
         if target == "typing.cast" and len(node.args) == 2:
@@ -1747,7 +1758,7 @@ class TestCaseScan:
             if isinstance(call.func, ast.Attribute) and call.func.attr == "setUp" and (
                     isinstance(call.func.value, ast.Call) and dotted(call.func.value.func) == "super"):
                 self.set_up(frame)
-            if self.context_entry(call.func, frame) or name.rpartition(".")[2] in {
+            if self.context_entry(name, frame) or name.rpartition(".")[2] in {
                 "set_up_fixture", "setUp", "moment_fixture", "set_up_review",
             }:
                 self.activate(call, frame)
@@ -1899,16 +1910,21 @@ class TestCaseScan:
                     continuing = (yes,)
                 else:
                     continuing = (yes, no)
+                    empty: Origins = frozenset()
                     for name in yes.paths.keys() | no.paths.keys():
-                        choices = (yes.paths.get(name, frozenset()), no.paths.get(name, frozenset()))
-                        if any(choice & PROCESS_ORIGINS for choice in choices):
+                        left = yes.paths.get(name, empty)
+                        right = no.paths.get(name, empty)
+                        # Both copies share the original immutable origins until a branch assigns a new value.
+                        if left is right and left is frame.paths.get(name):
+                            continue
+                        if not left.isdisjoint(PROCESS_ORIGINS) or not right.isdisjoint(PROCESS_ORIGINS):
+                            choices: tuple[Origins, ...] = (left, right)
                             binding = frame.bindings.get(name)
                             if isinstance(binding, ast.List) and not binding.elts:
                                 choices = tuple(choice for choice in choices if choice)
                             frame.paths[name] = alternatives(choices)
-                        elif any(Origin.PRIVATE in choice for choice in choices):
-                            origins = choices[0] | choices[1]
-                            frame.paths[name] = origins if choices[0] == choices[1] else origins - {Origin.PRIVATE}
+                        elif Origin.PRIVATE in left or Origin.PRIVATE in right:
+                            frame.paths[name] = left if left == right else (left | right) - {Origin.PRIVATE}
                 if all(Access.CONFIG in branch.isolation.covered for branch in continuing):
                     frame.isolation.covered.add(Access.CONFIG)
                 else:

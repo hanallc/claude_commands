@@ -25,7 +25,7 @@ from scripts.herdr.herdr import HerdrPlace
 from scripts.agents.test_support import ShutdownTestCase
 
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch, SCRIPT
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_exec, fixture_claude_pane_launch, SCRIPT
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
@@ -128,8 +128,9 @@ class AddUnitResumeTests(AddUnitTestCase):
     def test_resume_writes_trust_for_session_cwd_instead_of_worktree(self) -> None:
         prior = self.root / "untrusted-session"
         prior.mkdir()
-        result = self.cli("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
-                          "--cwd", str(prior), "--account", "claude2")
+        with fixture_claude_exec(self.root, self.opened):
+            result = self.cli("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+                              "--cwd", str(prior), "--account", "claude2")
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         with patch.dict(os.environ, self.env):
             self.assertIsInstance(herdr.claude_trust(prior, Path(self.env["HOME"]) / ".claude2/.claude.json"), herdr.Trusted)

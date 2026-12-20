@@ -28,14 +28,15 @@ import os
 import shlex
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import chdir, contextmanager, redirect_stderr
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import ClassVar, cast, override
 from types import ModuleType
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from unittest.mock import patch
 
 from scripts.production import add_unit
@@ -102,6 +103,36 @@ def fixture_process_probe(pid: int, number: int, *, allow_host: bool = True) -> 
         raise AssertionError(f"unexpected signal to private process: {number}")
     if fixture_process_start(pid) is None:
         raise ProcessLookupError(pid)
+
+
+@contextmanager
+def fixture_claude_exec(root: Path, opened: Callable[[], list[str]]) -> Generator[None]:
+    """Run the final Accounts launcher before the fake pane reports a Claude start."""
+    from scripts.agents import member_launch
+
+    run = herdr.Herdr.run_in_pane
+
+    def submit(client: herdr.Herdr, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+        if command[1:3] == ["exec-claude", "--prepared"]:
+            row = opened()
+            folder = Path(row[row.index("--cwd") + 1])
+            env = dict(row[i + 1].split("=", 1) for i, flag in enumerate(row) if flag == "--env")
+            assert Path(env["CLAUDE_CONFIG_DIR"]).resolve().is_relative_to(root.resolve())
+            program = command.index("--") + 1
+            with (chdir(folder), patch.object(os, "execvpe") as execute,
+                  patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+                  patch.object(session_folder, "configured_root", return_value=root / "no-session-folders")):
+                try:
+                    _ = accounts.exec_prepared_agent("claude", command[program], command[program + 1:], env, prepared_pane=True)
+                except accounts.AccountsError as error:
+                    execute.assert_not_called()
+                    print(error, file=sys.stderr)
+                    raise herdr.AgentExited(client.session, pane) from error
+                execute.assert_called_once()
+        run(client, pane, command, terminal=terminal, exit_marker=exit_marker)
+
+    with patch.object(herdr.Herdr, "run_in_pane", submit):
+        yield
 
 
 def fixture_claude_pane_launch(command: list[str]) -> bool:

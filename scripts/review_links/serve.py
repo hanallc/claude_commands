@@ -56,7 +56,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart, pause_actions, refusal_answer_index, settings_zone
+from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1842,6 +1842,18 @@ def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, obj
     return {"words_receipt": True, "words_delivery": state, **held_delivery_result(outcome)}
 
 
+def with_saved_link(content: bytes, target: str) -> bytes:
+    """Only the top window follows a saved link. A frame keeps the original content."""
+    if not target:
+        return content
+    script = (f'<script data-saved-link="{html.escape(target, quote=True)}">'
+              + 'if(window.top === window) location.replace(document.currentScript.dataset.savedLink);'
+              + '</script>').encode()
+    if b'<head>' in content:
+        return content.replace(b'<head>', b'<head>' + script, 1)
+    return script + content
+
+
 class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
@@ -1869,6 +1881,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.send_error(405)
             return None
+        if route.path == AWS_IMAGE_READ_PATH and route.query == "status=1":
+            self.json_response(200, asdict(server.image_read_status()))
+            return None
         if route.path == pause_actions.PATH:
             self.pause_action_status(route.query)
             return None
@@ -1877,7 +1892,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             fields = parse_qs(route.query)
-            if (self.is_document_navigation() and fields.get("page") == ["studio"]
+            saved_link = ""
+            if (self.may_open_document() and fields.get("page") == ["studio"]
                     and len(fields.get("at.studio", [])) == 1):
                 place = fields["at.studio"][0]
                 if place.startswith(list_page.STUDIO_CARD_PATH + "?"):
@@ -1887,8 +1903,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         if url:
                             saved = [(key, url if key == "at.studio" else value)
                                      for key, value in parse_qsl(route.query, keep_blank_values=True)]
-                            self.redirect(f"{route.path}?{urlencode(saved)}")
-                            return None
+                            saved_link = f"{route.path}?{urlencode(saved)}"
+                            if self.is_document_navigation():
+                                self.redirect(saved_link)
+                                return None
             if fields.get("page") == ["delivered"]:
                 saved = [(key, value) for key, value in parse_qsl(route.query, keep_blank_values=True)
                          if key not in ("page", "at.delivered", "at.studio")]
@@ -1899,7 +1917,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 with server.list_store_access(), server.staff_read_scope():
                     rebuilds = (console.UnavailablePage() if server.mode is ServerMode.LIST_FIXTURE
                                 else console.read_rebuilds())
-                    content = console.render(server.console_pages(), rebuilds)
+                    content = with_saved_link(console.render(server.console_pages(), rebuilds), saved_link)
             except (OSError, ValueError, ImportError) as error:
                 print(f"review-links console: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The console is not available.</p>"))
@@ -2070,7 +2088,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             started = time.monotonic()
             key = fields.get('body', [route.path])[0]
             status = 200
-            version = location = ""
+            version = location = saved_link = ""
             content = prepared = b""
             cache_gzip = False
             media = "text/html; charset=utf-8"
@@ -2091,13 +2109,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     include_done_link = 'body' not in fields or fields.get('view') == ['card']
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
                     if item and fields.get('from') != ['studio-question']:
-                        if self.is_document_navigation():
-                            location = snapshot.saved_item_url(item)
-                        if not location:
+                        if self.may_open_document():
+                            saved_link = snapshot.saved_item_url(item)
+                            if self.is_document_navigation():
+                                location = saved_link
+                        if not saved_link:
                             location = snapshot.filed_item_url(
                                 root, item, include_done=include_done_link, allow_shown_id=allow_shown_id)
-                        if not location and 'body' not in fields and change_page.change_review.split_row_key(item) is not None:
-                            location = review_page.card_url(item)
+                            if (not location and 'body' not in fields
+                                    and change_page.change_review.split_row_key(item) is not None):
+                                location = review_page.card_url(item)
                 if filed is None and not location:
                     if 'body' in fields:
                         view = (review_page.ReviewBodyView.CARD if fields.get('view') == ['card']
@@ -2152,7 +2173,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             elif location:
                 self.redirect(location)
             else:
-                self.send_detail(key, content, started, status=status, version=version, content_type=media,
+                self.send_detail(key, with_saved_link(content, saved_link), started, status=status,
+                                 version=version, content_type=media,
                                  prepared=prepared, cache_gzip=cache_gzip)
             return None
         if route.path in LIST_ACTION_PATHS:
@@ -2436,6 +2458,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def is_document_navigation(self) -> bool:
         return (self.headers.get("Sec-Fetch-Dest") == "document"
                 and self.headers.get("Sec-Fetch-Mode") == "navigate")
+
+    def accepts_html_without_metadata(self) -> bool:
+        # Plain HTTP can omit both fetch headers. A frame also accepts HTML.
+        return ("Sec-Fetch-Dest" not in self.headers and "Sec-Fetch-Mode" not in self.headers
+                and any(part.partition(";")[0].strip().lower() == "text/html"
+                        for part in self.headers.get("Accept", "").split(",")))
+
+    def is_page_load(self) -> bool:
+        return self.headers.get("Sec-Fetch-Mode") == "navigate" or self.accepts_html_without_metadata()
+
+    def may_open_document(self) -> bool:
+        return self.is_document_navigation() or self.accepts_html_without_metadata()
 
     def redirect(self, location: str) -> None:
         self.send_response(303)
@@ -3672,9 +3706,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
-                    and self.is_document_navigation()
-                    and (url := server.review_cache.get().saved_item_url(fields["key"][0], attachment=True))):
-                self.redirect(url)
+                    and self.may_open_document()
+                    and (url := server.review_cache.get().saved_item_url(fields["key"][0]))):
+                if self.is_document_navigation():
+                    self.redirect(url)
+                else:
+                    # A frame displays the image. Its image request does not accept HTML.
+                    image = f'<img src="{html.escape(self.path, quote=True)}" alt="Review attachment">'
+                    self.html_response(200, with_saved_link(change_page.document(image, "Review attachment"), url))
                 return None
             if (set(fields) - {"list-copy"} != {"key", "id"}
                     or any(len(values) != 1 for values in fields.values())):
@@ -3754,12 +3793,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         version = ""
         status = 200
         media = "text/html; charset=utf-8"
+        saved_link = ""
         try:
             snapshot = server.review_cache.get()
-            if (item is None and list_copy is None and list_item is None
-                    and self.is_document_navigation() and (url := snapshot.saved_item_url(key))):
-                self.redirect(url)
-                return
+            if item is None and list_copy is None and list_item is None and self.may_open_document():
+                saved_link = snapshot.saved_item_url(key)
+                if saved_link and self.is_document_navigation():
+                    self.redirect(saved_link)
+                    return
             version = snapshot.version
             with server.list_store_access() if item is not None or (list_copy is not None and list_item) else nullcontext():
                 if item is not None:
@@ -3794,13 +3835,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 body = json.dumps({"reason": "The card is not available."}).encode()
                 media = "application/json; charset=utf-8"
+        if media.startswith("text/html"):
+            body = with_saved_link(body, saved_link)
         self.send_detail(key, body, started, version=version, status=status, content_type=media)
 
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
-        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
-            self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
+        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
+            self.list_counts(include_counts=query != list_page.LINKS_QUERY, include_linked_reviews=query != list_page.COUNTS_QUERY)
             return
         if query == list_page.CLOSED_ROWS_QUERY:
             self.list_closed_rows()
@@ -3872,8 +3915,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.html_response(200, owned_document(report, "studio")
                                            if view is review_page.StudioReportView.PAGE else report)
                     return
-                page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
-                        else server.studio_document(query))
+                if server.mode is not ServerMode.LIVE:
+                    page = server.studio_document(query)
+                elif fields.keys() <= {"item", "reveal"} and len(fields.get("item", ())) == 1:
+                    # The browser opens a visible item. Hidden rows and deferred imports need their own render.
+                    page = server.studio_cache.read(studio_cache.START_QUERY)
+                    if not page.shows_item(fields["item"][0]):
+                        page = server.studio_cache.read(query)
+                else:
+                    page = server.studio_cache.read(query)
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
@@ -3899,6 +3949,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
         if seen:
             headers[list_page.DELIVERED_SEEN_HEADER] = seen
+        if (requested := self.headers.get("X-Studio-Rows")) is not None:
+            if not requested.strip() or requested.count(",") >= record_table.MAX_WINDOW_ROWS:
+                self.send_error(400)
+                return
+            if self.headers.get("If-Match") != page.etag or not isinstance(page.screen, studio_cache.StudioScreen):
+                self.send_error(412)
+                return
+            spans = page.screen.deferred
+            try:
+                indices = [int(value) for value in requested.split(",")]
+                if len(set(indices)) != len(indices) or min(indices) < 0 or max(indices) >= len(spans):
+                    raise ValueError
+            except ValueError:
+                self.send_error(400)
+                return
+            rows = b"".join(page.body[start:end] for start, end in (spans[i] for i in indices))
+            self.send_encoded_response(200, rows, "text/html; charset=utf-8", headers, b"")
+            return
         if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
             self.send_response(304)
             self.send_header("Cache-Control", "no-store")
@@ -3908,15 +3976,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
         if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
-                and isinstance(page.previous, studio_cache.PreviousStudioRender)
-                and self.headers.get("If-None-Match") == page.previous.etag
-                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page),
+                and (base := self.headers.get("If-None-Match"))
+                and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page, base),
                                studio_cache.StudioDelta)):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
-        content = self.studio_picture_deletes(page.body)
+        body = page.body
+        if self.is_page_load() and isinstance(page.screen, studio_cache.StudioScreen):
+            body = page.screen.document(body)
+        content = self.studio_picture_deletes(body)
         # A page refresh reads the keys from the header, so only a navigation compresses the page again.
-        if self.headers.get("Sec-Fetch-Mode") == "navigate":
+        if self.is_page_load():
             content = self.with_delivered_seen(content, seen)
         prepared = page.gzip_body if content is page.body else b""
         self.encoded_response(200, content, "text/html; charset=utf-8", headers, prepared, apply_theme=False)
@@ -4788,7 +4858,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(200, {"amounts": saved})
 
     def aws_image_read_post(self, query: str) -> None:
-        """Read the images and publish the AWS page."""
+        """Start or join the image read without waiting for publication."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open Read now on this console."})
             return
@@ -4804,12 +4874,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
             return
-        try:
-            _ = aws_page.publish_configured(force_image_read=True, notice_sender=aws_reads.send_notice)
-        except (OSError, ValueError) as error:
-            self.browser_failure(503, "Image storage could not be read. Try again.", error)
-            return
-        self.json_response(200, {"state": "read"})
+        server = cast(ReviewLinksServer, self.server)
+        result = server.start_image_read()
+        self.json_response(202 if result.state is ImageReadState.READING else 503, asdict(result))
 
     def settings_post(self, query: str) -> None:
         """Save a choice from the Settings form."""
@@ -5121,7 +5188,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.accounts_cache = AccountsPageCache()
             self.json_response(200, {"state": "saved"})
 
-    def list_counts(self, *, include_linked_reviews: bool) -> None:
+    def list_counts(self, *, include_counts: bool, include_linked_reviews: bool) -> None:
         """Serve the counts and any pending links after the List rows."""
         server = cast(ReviewLinksServer, self.server)
         live = server.mode is ServerMode.LIVE
@@ -5132,7 +5199,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         with server.staff_read_scope():
             try:
                 members = staff.snapshot()
-                content = list_page.counts_strip() if live else ""
+                content = list_page.counts_strip() if live and include_counts else ""
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
                 self.send_detail(self.path, b"", started, status=503)
@@ -6266,6 +6333,20 @@ class DeliveredDraftKeys:
     ready: bool = False
 
 
+class ImageReadState(StrEnum):
+    IDLE = "idle"
+    READING = "reading"
+    DONE = "done"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ImageReadResult:
+    state: ImageReadState
+    last_read_at: str = ""
+    failed_regions: tuple[str, ...] = ()
+
+
 class ReviewLinksServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
                  initialize_review: bool = False) -> None:
@@ -6274,6 +6355,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.store_folder: Path = root.resolve()
         # Use relative paths in the fixture process so a request cannot recreate the store after removal.
         self.root: Path = Path(".") if mode is ServerMode.LIST_FIXTURE else self.store_folder
+        self._image_read_lock: threading.Lock = threading.Lock()
+        self.image_read: Future[ImageReadResult] = Future()
+        self.image_read.set_result(ImageReadResult(ImageReadState.IDLE))
         self._list_store_lock: threading.RLock = threading.RLock()
         self._list_projection_lock: threading.Lock = threading.Lock()
         self._list_projection_thread: threading.Thread | None = None
@@ -6656,7 +6740,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Render the Studio page with its owner control."""
         live = self.mode is ServerMode.LIVE
         reviews = self.list_review_records()
-        content = list_page.render(self.root, include_counts=live, defer_counts=True,
+        content = list_page.render(self.root, include_counts=live, defer_links=True,
                                    status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    rows_from=list_page.StudioRows.PUBLISHED,
                                    source_stamps=studio_cache.source_stamps(),
@@ -6774,6 +6858,35 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 _ = self.launch_page_capture(key, firefox, capture.capture, queued=True)
             else:
                 _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
+
+    def image_read_status(self) -> ImageReadResult:
+        with self._image_read_lock:
+            return self.image_read.result() if self.image_read.done() else ImageReadResult(ImageReadState.READING)
+
+    def start_image_read(self) -> ImageReadResult:
+        pending = ImageReadResult(ImageReadState.READING)
+        with self._image_read_lock:
+            if not self.image_read.done():
+                return pending
+            self.image_read = Future()
+            try:
+                if self.start_capture_worker("AWS image read", self._read_images):
+                    return pending
+            except (OSError, RuntimeError) as error:
+                print(f"AWS image read: {error}", file=sys.stderr)
+            self.image_read.set_result(ImageReadResult(ImageReadState.FAILED))
+            return self.image_read.result()
+
+    def _read_images(self) -> None:
+        try:
+            storage = aws_page.read_images_now()
+            regions = tuple(error["region"] for error in storage["errors"])
+            state = ImageReadState.FAILED if regions else ImageReadState.DONE
+            result = ImageReadResult(state, storage["last_read_at"], regions)
+        except Exception as error:
+            print(f"AWS image read: {error}", file=sys.stderr)
+            result = ImageReadResult(ImageReadState.FAILED)
+        self.image_read.set_result(result)
 
     def start_capture_worker(self, name: str, operation: Callable[[], None]) -> bool:
         def run() -> None:

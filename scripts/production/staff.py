@@ -44,12 +44,13 @@ from scripts.agents.staff_record import (
     OWNER_MACHINE as OWNER_MACHINE,
     STAFF_KINDS as _KINDS,
     StaffCompleteness as StaffCompleteness,
+    StaffId as StaffId,
     UNIT_TYPES as UNIT_TYPES,
     UnitType as UnitType,
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
-from scripts.lib import conf, git_files, ssh_text
+from scripts.lib import conf
 from scripts.production.development_roles import (
     BaseKind, base_kind, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
 )
@@ -59,7 +60,6 @@ if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
 
-StaffId = NewType("StaffId", str)
 PAUSE_MESSAGE_KINDS: tuple[BaseKind, ...] = ("unit", "showrunner", "producer")
 
 
@@ -1324,6 +1324,8 @@ class UnreadableGitCheckout:
 
 def _document_checkout(path: Path) -> CheckoutDocument | OutsideGitCheckout | UnreadableGitCheckout:
     """Read document identity from Git metadata without starting a process."""
+    from scripts.lib import git_files  # Loaded here: a plain staff read needs no Git reader (L643).
+
     try:
         document = path.resolve()
         checkout = git_files.locate(next(folder for folder in document.parents if folder.is_dir()))
@@ -2305,21 +2307,14 @@ def _joined_operation(path: Path, variable: str = "STAFF_OPERATION_FD") -> bool:
 
 
 def _operation_lock_holder(path: Path) -> str:
-    """Read the kernel's current flock owner; inherited locks can outlive that pid."""
-    try:
-        target = path.stat()
-        for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines():
-            fields = line.split()
-            if len(fields) < 6 or fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
-                continue
-            major, minor, inode = fields[5].split(":")
-            if (int(major, 16), int(minor, 16), int(inode)) == (
-                os.major(target.st_dev), os.minor(target.st_dev), target.st_ino
-            ) and int(fields[4]) > 0:
-                return f"pid {fields[4]}"
-    except (OSError, ValueError):
-        pass
-    return "holder pid unavailable"
+    """Read the kernel's current flock owner; inherited locks can outlive that pid.
+
+    One table read can omit a held lock while other locks change, so the shared reader reads it again (L2887).
+    """
+    from scripts.lib import file_lock
+
+    pid = file_lock.lock_holder(str(path))
+    return f"pid {pid}" if pid else "holder pid unavailable"
 
 
 def _wait_for_operation_lock(descriptor: int, path: Path) -> None:
@@ -2774,6 +2769,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
     import shlex
     import subprocess
     from scripts.agents import worker_lifecycle
+    from scripts.lib import ssh_text
 
     if arguments[:2] == ["ensure", "worker"] or arguments[0] in ("update-current-session", "ensure-worker"):
         arguments = [*arguments, "--row-write"]
@@ -6386,7 +6382,7 @@ def exit(reference: str, why: str) -> StaffRow:
     return _hold(reference, why, Exited)
 
 
-def _session_started_at(start: str) -> datetime:
+def session_started_at(start: str) -> datetime:
     """Convert the OS start identity to the time used by exit records."""
     if sys.platform == "darwin":
         return datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
@@ -6426,7 +6422,7 @@ def record_start(proof: ProvedSessionStart) -> None:
     with slot_operation(proof.staff_id, str(proof.staff_id)):
         process = proof.process_generation
         if process.start and sessions.process_start(process.pid) == process.start:
-            started_at = _session_started_at(process.start)
+            started_at = session_started_at(process.start)
             if proof.producer_family == "unproved":
                 _record_session_start(proof.staff_id, proof.native_id, started_at)
                 return
@@ -8145,6 +8141,8 @@ def _profile_owner_command(action: str, request: object) -> object:
 
 
 def _main(arguments: _Arguments) -> int:
+    from scripts.lib import ssh_text
+
     if arguments.verb == "unit-process-proof":
         from scripts.agents import remote
 

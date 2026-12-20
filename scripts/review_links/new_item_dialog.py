@@ -2122,6 +2122,13 @@ function bindDraft(dialog, fresh = false) {
   });
  }
 
+ function filingLabel(data, text) {
+  if (Number.isInteger(data.list_number) && data.list_number > 0) return 'List item ' + data.list_number;
+  if (/^L[1-9][0-9]*$/.test(data.id)) return 'List item ' + data.id.slice(1);
+  const title = data.title || text.trim().split(/[\r\n]/, 1)[0];
+  return '“' + clip(title, 120) + '”';
+ }
+
  function listFilingSkipped(data) {
   // A receipt with a version and no List number confirms only the record save.
   return typeof data.version === 'string' && (!Number.isInteger(data.list_number) || data.list_number < 1);
@@ -2136,7 +2143,7 @@ function bindDraft(dialog, fresh = false) {
    failure.screenshotExpired = response.status === 409 && data?.code === 'screenshot_expired';
    if (response.status === 409 && data?.code === 'already_filed' &&
        typeof data.id === 'string' && /^[QPIL][1-9][0-9]*$/.test(data.id)) {
-    failure.filedId = data.id;
+    failure.filedLabel = filingLabel(data, submittedDraft?.payload.words ?? words.value);
     failure.listFilingSkipped = listFilingSkipped(data);
    }
    throw failure;
@@ -2910,7 +2917,7 @@ function bindDraft(dialog, fresh = false) {
  renewButton.addEventListener('click', () => void chooseScreenshot(true));
  omitButton.addEventListener('click', () => void chooseScreenshot(false));
 
- function showConfirmation(item, {missingListRow = false} = {}) {
+ function showConfirmation(item, label, {missingListRow = false} = {}) {
   savedItem = item;
   const saved = Boolean(item);
   const scheduled = saved && item.id.startsWith('L');
@@ -2922,7 +2929,7 @@ function bindDraft(dialog, fresh = false) {
   confirmation.textContent = scheduled
    ? ['Saved List item ' + item.id.slice(1) + '.', item.receipt?.replace(/ List item [1-9][0-9]*\.$/, ''),
       ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
-   : saved ? ['Saved ' + item.id + locationText + '.' +
+   : saved ? ['Saved ' + label + locationText + '.' +
       (missingListRow && locationText ? ' No List row was filed.' : ''), item.attachment_warning]
       .filter(Boolean).join('\n') : '';
   const receiptUrl = studioReceiptUrl(item);
@@ -2934,7 +2941,7 @@ function bindDraft(dialog, fresh = false) {
    link.target = '_top';
    confirmation.replaceChildren(link, text.slice(end + 1));
   } else if (studio) {
-   const link = node('a', 'Open ' + item.id + ' on Studio');
+   const link = node('a', 'Open ' + label + ' on Studio');
    link.href = __STUDIO_PLACE__ + encodeURIComponent(place.pathname + place.search + place.hash);
    link.target = '_top';
    confirmation.append('\n', link);
@@ -3234,7 +3241,7 @@ function bindDraft(dialog, fresh = false) {
   if (send.disabled) return;
   const onList = isListPage();
   const hadEarlierSend = awaitingEarlierSend;
-  let saved, usedPreview = false, posted = false;
+  let saved, savedLabel, usedPreview = false, posted = false;
   setError('');
   setSending(true);
   hideDialog();
@@ -3280,6 +3287,7 @@ function bindDraft(dialog, fresh = false) {
    if (typeof result.id !== 'string' || !expectedId.test(result.id)) {
     throw new Error('The server did not return a saved item ID.');
    }
+   savedLabel = filingLabel(result, item.words);
    saved = result;
   } catch (failure) {
    if (!dialog.open) showDialog();
@@ -3306,7 +3314,7 @@ function bindDraft(dialog, fresh = false) {
     discardCapture(!onList);
     showSentDetails();
    } else if (failure?.definiteRefusal) {
-    if (!hadEarlierSend && !failure.filedId && captureSession) captureSession.sent = false;
+    if (!hadEarlierSend && !failure.filedLabel && captureSession) captureSession.sent = false;
     if (!failure.staleToken || !hadEarlierSend) {
      const recovering = isRecovering();
      clearSubmittedDraft();
@@ -3317,18 +3325,18 @@ function bindDraft(dialog, fresh = false) {
      }
     }
     awaitingEarlierSend = awaitingNativeRecovery || (failure.staleToken && hadEarlierSend);
-    if (!failure.filedId) {
+    if (!failure.filedLabel) {
      if (images.length) saveImages();
      saveEdit();
     }
     storeListDraft();
    }
-   if (failure?.filedId) {
+   if (failure?.filedLabel) {
     releasePageCapture();
     finishDraft();
     void openDraftForm({focus: send});
     const warning = onList && failure.listFilingSkipped ? ' No List row was filed.' : '';
-    setError('This item was already filed as ' + failure.filedId + '. Any change after that Send was not sent.' + warning);
+    setError('This item was already filed as ' + failure.filedLabel + '. Any change after that Send was not sent.' + warning);
    } else {
     setError(chooseCapture ? '' : failure?.message || 'Could not send this item.');
     if (failure?.screenshotExpired && !chooseCapture && includePage.checked) {
@@ -3350,7 +3358,7 @@ function bindDraft(dialog, fresh = false) {
   }
   if (saved?.attachment_warning) {
    if (!dialog.open) showDialog();
-   showConfirmation(saved, {missingListRow: onList && listFilingSkipped(saved)});
+   showConfirmation(saved, savedLabel, {missingListRow: onList && listFilingSkipped(saved)});
    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
   } else if (saved) {
    releasePageCapture(usedPreview);
@@ -3360,7 +3368,7 @@ function bindDraft(dialog, fresh = false) {
     words.value = '';
     replaceImages([]);
     if (!dialog.open) showDialog();
-    showConfirmation(saved, {missingListRow: true});
+    showConfirmation(saved, savedLabel, {missingListRow: true});
     dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
    } else if (!saved.id.startsWith('L')) {
     close({sent: true});

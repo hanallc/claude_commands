@@ -1883,6 +1883,18 @@ Unreadable state prints a note and allows the command.
 An empty hold directory starts no hold check.
 The wrapper then runs `scripts/build_queue/queue_place.py -- <cargo> <arguments>`.
 The queue place waits for admission, starts cargo in its own `builds.slice` scope and releases the place when cargo exits.
+A scoped cargo step waits for its admission in Bash (`wait_for_grant_in_shell`, List 2710 phase 5).
+It sends a check-once admit: a placement request whose local part has `admit_only` set.
+An admit is a request of a process on its own machine.
+The queue gives an admit only the local machine and the route that an `AdmitRequest` shows (`DIRECT_CARGO`); no caller names a machine (L5641).
+After admission, a scoped place replaces its Python holder with Bash (`QueuePlace.wait_in_shell`, List 2710).
+The holder keeps its pid, its start time and its `queue_place.py` command line: it runs `bash -s -- queue_place.py -- <cargo> <arguments>` with `BASH_ENV` naming `queue_place_wait.sh`.
+Bash starts cargo, waits for its ownership record and waits for its end.
+A second Bash process samples anon plus shmem of the scope into the peak `.max` and near-peak `.wave` files.
+Each keeps to `config/waits.conf` `wait_memory_limit_kb`.
+At the end Bash runs `queue_place.py --shell-wait-end`, which stops the scope, releases the place with cargo's status and removes the place folder.
+A stop signal gives status 128 plus the signal number. A cargo killed by a signal gives the Bash status, 128 plus the signal number.
+With `BUILDLOG_SCOPE=0`, with no scope, or when Bash does not start, the wait stays in Python.
 A complete cargo command sizes from its step history, as a `verify.sh` step does; `program_first_peak_gib.cargo` is the first peak.
 Without a user bus or `systemd-run`, cargo runs directly.
 

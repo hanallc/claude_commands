@@ -18,6 +18,7 @@ from scripts.production.staff_test_support import isolated_staff_file
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 
 
@@ -26,6 +27,7 @@ DELIVERY_TIMEOUT = "27"
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 @final

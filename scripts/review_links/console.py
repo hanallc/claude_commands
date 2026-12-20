@@ -426,9 +426,11 @@ def accounts_move_data() -> dict[str, object]:
     record = staff.initial_snapshot()
     snapshot = models_registry.preview_snapshot()
     revision = snapshot.revision
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_upcoming_move_lines=False)
-    account_rows = [dict(label=account.label, family=account.tool) for row in reading.rows
-                    if isinstance(account := parse_account_label(row.label), NumberedAccountLabel)]
+    # The labels alone: a status read also scans the live sessions of every role (List 2801).
+    numbered = (account for label in accounts.claude_status_labels() | accounts.codex_status_labels()
+                if isinstance(account := parse_account_label(label), NumberedAccountLabel))
+    account_rows = [dict(label=account.label, family=account.tool)
+                    for account in sorted(numbered, key=lambda account: (account.tool, account.number))]
     members: list[dict[str, object]] = []
     role_defaults: list[dict[str, object]] = []
     pilot_registry = moves.is_profile_pilot_registry(snapshot.path)

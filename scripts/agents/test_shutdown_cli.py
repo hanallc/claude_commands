@@ -892,6 +892,44 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(delegated.call_count, 1)
 
 
+class RepositoryCleanupTests(unittest.TestCase):
+    def test_exhausted_pool_reports_the_private_directory_cleanup_error(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "nested"
+            root.with_suffix(".snapshot").mkdir()
+            with mock.patch.object(RetireUnitFixture, "available_roots", [root]), ExitStack() as cleanup:
+                pooled = RetireUnitFixture()
+                pooled.restore_repository()
+                _ = cleanup.callback(pooled.doCleanups)
+                case = RetireUnitFixture()
+                directory = tempfile.TemporaryDirectory()
+                _ = cleanup.callback(directory.cleanup)
+                with (mock.patch.object(tempfile, "TemporaryDirectory", return_value=directory),
+                      mock.patch.object(case, "build_repository")):
+                    case.restore_repository()
+                self.assertEqual(case.root, Path(directory.name).resolve())
+                error = PermissionError("Permission denied")
+                with mock.patch.object(directory, "cleanup", side_effect=error), self.assertRaises(PermissionError) as caught:
+                    case.doCleanups()
+                self.assertIs(caught.exception, error)
+                self.assertIn(str(case.root), " ".join(error.__notes__))
+                self.assertEqual(case.available_roots, [])
+
+    def test_nested_cleanup_reports_the_failed_path_and_withholds_the_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "nested"
+            root.with_suffix(".snapshot").mkdir()
+            with mock.patch.object(RetireUnitFixture, "available_roots", [root]):
+                case = RetireUnitFixture()
+                case.restore_repository()
+                error = PermissionError(13, "Permission denied", str(root))
+                with mock.patch("shutil.rmtree", side_effect=error), self.assertRaises(PermissionError) as caught:
+                    case.doCleanups()
+                self.assertIs(caught.exception, error)
+                self.assertIn(str(root), str(caught.exception))
+                self.assertEqual(case.available_roots, [])
+
+
 @final
 class RetireUnitTests(RetireUnitFixture):
     def test_unit_retirement_hands_over_its_duty_before_cleanup_and_retries(self) -> None:

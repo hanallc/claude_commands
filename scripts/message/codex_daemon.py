@@ -127,12 +127,15 @@ def daemons(environment: Mapping[str, str]) -> list[CodexDaemon]:
             for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home())]
 
 
-def read_daemons(environment: Mapping[str, str]) -> list[DaemonRead]:
+def read_daemons(environment: Mapping[str, str], *, timeout: float | None = None) -> list[DaemonRead]:
     """Read every account concurrently within one discovery budget, in registry order."""
+    limit = _OperationDeadline.starting_now(timeout) if timeout is not None else None
     owners = daemons(environment)
     if not owners:
         return []
     deadline = _OperationDeadline.starting_now(timeout_seconds())
+    if limit is not None and limit.expires_at < deadline.expires_at:
+        deadline = limit
     with ThreadPoolExecutor(max_workers=len(owners)) as readers:
         pending = [readers.submit(loaded_sessions, owner.socket, deadline=deadline) for owner in owners]
         return [DaemonRead(owner, result.result()) for owner, result in zip(owners, pending)]

@@ -92,7 +92,7 @@ class StatusBoardTests(unittest.TestCase):
     def setUp(self) -> None:
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(configuration / "accounts.conf",
-                                 "next_move_percent=1\nusage_stale_minutes=10\n")
+                                 "move.next_percent=1\nusage_stale_minutes=10\n")
         _ = write_config_fixture(configuration / "statusline.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 

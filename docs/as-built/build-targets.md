@@ -86,7 +86,8 @@ When the queue cannot read a step's configuration and refuses it, the refusal al
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
-The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker uses the permission of its unit.
+The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker's permission is held by its unit.
+A permission that names a worker covers only that worker. A permission that names a unit or showrunner also covers its workers (L3152).
 A holder keeps one permission for each machine, so a unit can hold a Mac permission and a natedev permission at one time.
 A second permission for the same holder and machine is refused while a live run holds the first.
 A second permission keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
@@ -101,7 +102,7 @@ A machine reservation of the pinned run that fails after the `--until` time ends
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
 The record must be in the detached runs folder of that row's open run. A worker's record can also be in the open run folder of the unit it reports to (List 2762).
-`verify.sh` asks the queue for the caller's waiting permission. No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
+`verify.sh` asks the queue for the caller's waiting permission at each verify call, and sends its run (`BUILDLOG_RUN`). A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."

@@ -1235,7 +1235,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                           if group != "ungrouped"}
     except registry_rows.ObsoleteRoleSection as error:
         return [*lines, str(error)]
-    weekly_limits: dict[accounts.ClaudeGroup, WeeklyLimitMove] = {}
+    weekly_groups: set[accounts.ClaudeGroup] = set()
     weekly_limit_owners: set[str] = set()
     for session in owners:
         session_id = session["session_id"]
@@ -1263,27 +1263,27 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         _ = _observe_refusal(state, session_id, event, login, now, stale_after, dry_run=dry_run)
         refusing_logins.add(login.casefold())
         weekly_limit_owners.add(session_id)
-        weekly_limits[head.group] = WeeklyLimitMove(
-            head, selection_checks[head.group], moves.MovePreparation(trigger_started, dict(step_times)))
-    moved_groups: set[accounts.ClaudeGroup] = set()
-    if weekly_limits:
-        lines.extend(run_auto_moves(now, dry_run=dry_run, account_config=account_config,
-                                    weekly_limits=tuple(weekly_limits.values())))
+        if head.group in weekly_groups:
+            continue
+        weekly_groups.add(head.group)
+        limit = WeeklyLimitMove(head, selection_checks[head.group],
+                                moves.MovePreparation(trigger_started, dict(step_times)))
+        lines.extend(run_auto_moves(now, dry_run=dry_run, account_config=account_config, weekly_limits=(limit,)))
         if not dry_run:
-            after_weekly = accounts.group_accounts()
-            moved_groups.update(group for group in weekly_limits
-                                if after_weekly.get(group) != selected_groups.get(group))
-            selected_groups = after_weekly
             state = _load_state()
             original_state = deepcopy(state)
-    # Start the weekly move before refreshing usage for other work.
+    moved_groups: set[accounts.ClaudeGroup] = set()
+    if weekly_groups and not dry_run:
+        after_weekly = accounts.group_accounts()
+        moved_groups.update(group for group in weekly_groups if after_weekly.get(group) != selected_groups.get(group))
+        selected_groups = after_weekly
     other_owners = [session for session in owners if session["session_id"] not in weekly_limit_owners]
     other_completion = any(
         isinstance(target := accounts.group_label(selected_groups, group), str)
         and not accounts.group_completion_paused(group)
         and any(not accounts.session_on_account(member, target) for member in members)
-        for group, members in all_members.items() if group not in weekly_limits)
-    if owners and not dry_run and (other_owners or heads.keys() - weekly_limits.keys() or other_completion):
+        for group, members in all_members.items() if group not in weekly_groups)
+    if owners and not dry_run and (other_owners or heads.keys() - weekly_groups or other_completion):
         refresh_usage()
         now = max(now, datetime.now(timezone.utc))
     waiting_groups: set[accounts.ClaudeGroup] = set()
@@ -1579,7 +1579,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     if not proof_group:
         before_rules = dict(selected_groups)
         lines.extend(run_auto_moves(now, dry_run=dry_run, moved_groups=frozenset(moved_groups | busy_groups),
-                                    account_config=account_config, skip_groups=frozenset(weekly_limits)))
+                                    account_config=account_config, skip_groups=frozenset(weekly_groups)))
         if not dry_run:
             selected_groups = accounts.group_accounts()
             moved_groups.update(group for group in accounts.CLAUDE_GROUPS
@@ -1647,6 +1647,14 @@ def _completion_why(group_name: accounts.ClaudeGroup, target: str, transition: a
     return f"complete {group_name} move to {target}"
 
 
+def _completion_owned(group: accounts.ClaudeGroup, selection: str, lines: list[str]) -> bool:
+    batch = moves.running_group_batch(group, selection)
+    if batch is None:
+        return False
+    lines.append(f"{group}: move {batch.progress.batch_id} (pid {batch.owner.pid}) is completing this selection")
+    return True
+
+
 def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.GroupAccounts,
                      skipped: frozenset[accounts.ClaudeGroup], state: WatchState,
                      refusals_of: Callable[[list[str]], SessionRefusals], stale_after: timedelta) -> list[str]:
@@ -1697,18 +1705,21 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 preparation = moves.MovePreparation(trigger_started, {
                     moves.MoveStep.MEMBER_DISCOVERY: discovery_seconds})
                 with ExitStack() as startup_scope:
-                    initial_batch = ""
                     try:
                         with _write_for_selection(group_name, GroupSelection(target, transition), completion=True) as claim:
+                            if isinstance(transition, accounts.GroupTransition) and _completion_owned(
+                                    group_name, transition.move_id, lines):
+                                continue
                             if target_refused:
                                 lines.append(f"{group_name}: move refused: {target} holds an unresolved refusal")
                                 continue
+                            startup = moves.HandMoveWait(group_name, target, moves.MoveInitiator.AUTOMATIC)
                             if isinstance(transition, accounts.NoGroupTransition):
-                                startup = moves.HandMoveWait(group_name, target, moves.MoveInitiator.AUTOMATIC)
                                 transition = accounts.set_group_account(group_name, target,
                                     why=f"complete {group_name} move to {target}", now=now, held_claim=claim,
                                     move_id=startup.batch_id, hand_wait=startup, keep_claim=startup_scope)
-                                initial_batch = startup.batch_id
+                            else:
+                                accounts.stage_group_completion(startup, transition, startup_scope)
                             preparation = preparation.admitted()
                     except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged, moves.GroupAdmissionClosed):
                         continue
@@ -1716,7 +1727,7 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                         outcomes = accounts.move_sessions(tuple(session.session_id for session in members), target,
                             why=_completion_why(group_name, target, transition),
                             cause=accounts.move_origin_fields(transition.origin)["cause"],
-                            intent=moves.SelectedGroupMove(group_name, transition.move_id, initial_batch))
+                            intent=moves.SelectedGroupMove(group_name, transition.move_id, startup.batch_id))
                     lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
     return lines
 
@@ -1860,6 +1871,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
                 members = [session for session in members if not _newer_by_hand_move(
                     latest_requests.get(session.session_id), planned.target, planned.selected_at)]
                 if not members:
+                    continue
+                if _completion_owned(group_name, planned.selection_id, lines):
                     continue
                 with moves.use_move_preparation(preparation):
                     outcomes = accounts.move_sessions(tuple(session.session_id for session in members), planned.target,

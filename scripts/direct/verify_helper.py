@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import ExitStack, suppress
-import contextvars
 from dataclasses import dataclass
-import hashlib
 import importlib.util
 import inspect
 import os
@@ -18,7 +16,6 @@ import site
 import stat
 import sys
 import sysconfig
-import tempfile
 import time
 import traceback
 from types import FrameType, ModuleType
@@ -188,6 +185,8 @@ def load_program(path: str) -> LoadedProgram | SeparateProcess:
     # A text search costs far less than a parse of each program at each run.
     if TOP_LEVEL_MAIN.search(Path(path).read_bytes()) is None:
         return SeparateProcess()
+    import hashlib
+
     name = "verify_helper_" + hashlib.sha256(os.fsencode(path)).hexdigest()
     specification = importlib.util.spec_from_file_location(name, path)
     if specification is None or specification.loader is None:
@@ -211,6 +210,9 @@ def replace_environment(values: dict[str, str]) -> None:
 
 
 def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProcess]) -> tuple[str, str, str]:
+    import contextvars
+    import tempfile
+
     environment = os.environ.copy()
     arguments, search = sys.argv, sys.path[:]
     streams = sys.stdin, sys.stdout, sys.stderr
@@ -340,7 +342,7 @@ def main() -> int:
     os.chdir(HELPER_DIRECTORY)
     keep_for_cleanup()
     programs: dict[str, LoadedProgram | SeparateProcess] = {}
-    sources = LoadedSources()
+    sources: LoadedSources | None = None
     with os.fdopen(os.dup(0), "rb", buffering=0) as source, os.fdopen(os.dup(1), "wb") as reply:
         reader = FieldReader(source.fileno())
         while True:
@@ -353,6 +355,8 @@ def main() -> int:
                 call = read_call(reader)
             except EOFError:
                 break
+            if sources is None:
+                sources = LoadedSources()
             sources.refresh(programs)
             started = time.time_ns()
             try:

@@ -28,7 +28,7 @@ from scripts.production import (behavior_check, change_review, checkpoint_gate, 
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import MergeGateFixture, wait_for_file
-from scripts.lib import file_lock, land_main, main_push_lock, waiting_rows
+from scripts.lib import file_lock, land_main, main_push_lock
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
@@ -602,9 +602,9 @@ class MergeGatePromotionTests(MergeGateFixture):
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
         self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
 
-    def publish_settings(self, live_deny: str, key: str = "deny") -> None:
+    def publish_settings(self, live_deny: str) -> None:
         def settings(tui: str, deny: str, command: str) -> str:
-            return json.dumps({"permissions": {key: [deny]}, "tui": tui,
+            return json.dumps({"permissions": {"deny": [deny]}, "tui": tui,
                                "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}},
                               indent=2) + "\n"
 
@@ -622,53 +622,16 @@ class MergeGatePromotionTests(MergeGateFixture):
         result = self.run_promote_only()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
-        self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("kept local settings edits:")],
-                         ["kept local settings edits: tui"])
         diff = self.git(self.main, "diff", "HEAD", "--", "settings.json")
         self.assertEqual([line for line in diff.splitlines() if line.startswith(("+ ", "- "))],
                          ['-  "tui": "fullscreen",', '+  "tui": "default",'])
 
-    def test_promotion_names_the_conflicting_settings_array(self) -> None:
+    def test_promotion_keeps_both_changes_to_the_permissions_list(self) -> None:
         self.publish_settings("local")
         result = self.run_promote_only()
-        self.assertNotEqual(result.returncode, 0)
-        move = waiting_rows.CheckoutMove(self.base, self.checkpoint)
-        pending = waiting_rows.LockedJournal(self.root / "journal", 0, {}, [])
-        with (mock.patch.dict(os.environ, self.environment, clear=True),
-              self.assertRaises(waiting_rows.SettingsConflict) as caught):
-            _ = waiting_rows.check_move(self.main, move, pending)
-        self.assertEqual(caught.exception.path, "permissions.deny")
-        refusal = (
-            "promotion refused: the live settings.json and the merge both change permissions.deny. "
-            + "Make the live value equal to the merged value, or put the live edit on main. "
-            + "Then run the promotion again. The choice of the value is of nate. Run this only on his word. "
-            + "To take the merged value, run:\n" + caught.exception.command
-        )
-        self.assertEqual(str(caught.exception), refusal)
-        self.assertIn(f"REFUSED: {refusal}\n", result.stderr)
-        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.base)
-        self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
-        self.accept_incoming_setting(result.stderr)
-
-    def test_the_command_handles_a_setting_key_with_a_quote_and_a_dot(self) -> None:
-        self.publish_settings("local", "owner's.deny")
-        result = self.run_promote_only()
-        self.assertNotEqual(result.returncode, 0)
-        self.accept_incoming_setting(result.stderr)
-
-    def accept_incoming_setting(self, refusal: str) -> None:
-        command, = [line for line in refusal.splitlines() if line.startswith("(cd ")]
-        self.assertIn(f"git show {self.checkpoint}:settings.json", command)
-        repair = subprocess.run(["sh", "-c", command], cwd=self.root, env=self.environment,
-                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(repair.returncode, 0, repair.stderr)
-        live = (self.main / "settings.json").read_text()
-        self.assertIn('"tui": "default"', live)
-        self.assertIn('"command": "before"', live)
-        retry = self.run_promote_only()
-        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
-        self.assertIn("kept local settings edits: tui", retry.stdout.splitlines())
+        self.assertEqual(json.loads((self.main / "settings.json").read_text())["permissions"]["deny"], ["new", "local"])
 
     def test_promote_allows_unrelated_local_edits_and_keeps_untracked_files(self) -> None:
         _ = self.publish_for_promotion()

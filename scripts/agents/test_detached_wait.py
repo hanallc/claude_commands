@@ -21,10 +21,11 @@ from unittest.mock import patch
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_run_roots, private_waiter
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import conf, module_budget, process_group, process_start, process_supervisor
+from scripts.lib import conf, module_budget, process_group, process_start, process_stop, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.message import darwin_test_processes
+from scripts.message import darwin_test_processes, send
 from scripts.message.process_test_support import OWNERS, direct_children, fixture_descendant_programs
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -34,8 +35,8 @@ CONFIG = SCRIPT.parents[2] / "config/detached_runs.conf"
 
 
 
-FAKE_SEND = """from scripts.message import send
-send.send = lambda options: send.Result("failed", "private fixture")
+FAKE_SEND = """from scripts.message import review_hold
+review_hold.request_kept_delivery = lambda identity: None
 """
 
 
@@ -116,6 +117,20 @@ def waiter_directory(*, prefix: str) -> Generator[str]:
 
 
 class DetachedWaitTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
+    def test_the_stop_watch_keeps_to_the_wait_memory_limit(self) -> None:
+        """The stop watch only waits for the signal file, so it uses 2 MB at most (List 2710)."""
+        with tempfile.TemporaryDirectory() as folder:
+            signaled = Path(folder) / "signaled"
+            # The watch reads its standard input as a pause, so keep a pipe open with no data.
+            with subprocess.Popen(["/bin/sh", "-c", detached_runs.STOP_WATCH, "stop-watch", str(signaled), "true"],
+                                  stdin=subprocess.PIPE) as watch:
+                with sampled(watch.pid) as peak:
+                    time.sleep(0.5)
+                    _ = signaled.write_text("")
+                    self.assertEqual(watch.wait(timeout=10), 0)
+            assert_waiter_memory(self, peak, "detached_runs stop watch")
+
     def test_launcher_leaves_the_loop_silently_when_the_stat_read_fails(self) -> None:
         script = SCRIPT.with_name("detached_wait.sh").read_text()
         loop = script[script.index("    while kill -0"):script.index("    case $locale in")]
@@ -229,9 +244,14 @@ sleep() { exit 2; }
                     self.assertFalse([name for name in programs if "python" in name.lower()], programs)
                     print(f"waiter peak Pss + swap: {peak} KiB")
 
-                self.wait_for_finishes([path], lambda: bool(detached_run_record.read_detached_record(path).get("delivery")))
+                self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"] == "finished")
                 record = detached_run_record.read_detached_record(path)
                 self.assertEqual((record["status"], record.get("exit_code")), ("finished", 23))
+                with patch.object(send, "STATE", root / "state/message"):
+                    queued, = send.read_queue(send.queue_path(send.staff_queue_key(staff.StaffId("fixture"))))
+                self.assertTrue(send.active_kept(queued))
+                self.assertEqual(queued["key"], "detached-run:" + record["run_id"])
+                self.assertIn("FAIL (exit 23)", queued["text"])
                 self.assertNotIn("delivered_at", record)
                 self.assertIn("private output", path.with_suffix(".log").read_text())
 
@@ -268,6 +288,84 @@ sleep() { exit 2; }
                 peak_sample = sample
             time.sleep(0.001)
         return peak, programs, peak_sample
+
+    def test_private_temp_after_stop(self) -> None:
+        self.check_private_temp_after_signal(signal.SIGTERM)
+
+    def test_private_temp_after_child_kill(self) -> None:
+        self.check_private_temp_after_signal(signal.SIGKILL)
+
+    def check_private_temp_after_signal(self, number: signal.Signals) -> None:
+        # The default SIGTERM action skips both the context exit and the finally block.
+        script = """
+import os, signal, sys, tempfile
+from pathlib import Path
+root = Path(sys.argv[1])
+try:
+    with tempfile.TemporaryDirectory() as folder:
+        Path(folder, "data").touch()
+        (root / "folder").write_text(folder)
+        if sys.argv[2] == "kill":
+            os.kill(os.getpid(), signal.SIGKILL)
+        (root / "ready").write_bytes(b"1")
+        with (root / "control").open("rb") as control:
+            control.read(1)
+finally:
+    (root / "cleanup").touch()
+"""
+        with waiter_directory(prefix="waiter-temp-") as directory:
+            root = Path(directory)
+            shared = root / "shared"
+            shared.mkdir()
+            environment = {**private_run_roots(root), "BUILDLOG_SCOPE": "0", "TMPDIR": str(shared),
+                           "TEMP": str(shared), "TMP": str(shared)}
+            _ = private_waiter(root / "scripts", FAKE_SEND + "from scripts.agents import detached_runs\n"
+                               + "raise SystemExit(detached_runs.main(sys.argv[1:]))")
+            ready, control = root / "ready", root / "control"
+            os.mkfifo(ready)
+            os.mkfifo(control)
+            with (isolated_staff_file(root / "staff.json", environment), patch.dict(os.environ, environment),
+                  patch.object(detached_runs, "_main_checkout", return_value=root),
+                  patch.object(detached_runs, "caller_from_environment",
+                               return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
+                  ready.open("r+b", buffering=0) as notice, control.open("r+b", buffering=0) as release):
+                write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
+                for name in ("detached_runs.conf", "shutdown.conf", "send.conf"):
+                    _ = copy_config_file_fixture(CONFIG.with_name(name), root / "conf" / name)
+                processes: list[subprocess.Popen[bytes]] = []
+                start = detached_runs._launch_supervisor  # pyright: ignore[reportPrivateUsage]
+
+                def capture(*args: object, **options: object) -> subprocess.Popen[bytes]:
+                    process = cast(Callable[..., subprocess.Popen[bytes]], start)(*args, **options)
+                    processes.append(process)
+                    return process
+
+                action = "kill" if number == signal.SIGKILL else "stop"
+                with patch.object(detached_runs, "_launch_supervisor", side_effect=capture):
+                    self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--label", action,
+                                                        "--", sys.executable, "-c", script, directory, action]), 0)
+                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+                process, = processes
+                with process:
+                    try:
+                        if number == signal.SIGTERM:
+                            self.assertTrue(select.select([notice], [], [], 20)[0])
+                            self.assertEqual(notice.read(1), b"1")
+                            self.assertTrue((Path((root / "folder").read_text()) / "data").exists())
+                            with patch.object(process_stop, "supported", return_value=False):
+                                self.assertEqual(detached_runs.main(["stop", str(path), "--reason", "fixture"]), 0)
+                        self.assertEqual(process.wait(timeout=30), 0)
+                    finally:
+                        _ = release.write(b"1")
+                self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"] == "finished")
+                self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 128 + number)
+                self.assertFalse((root / "cleanup").exists())
+                child = Path((root / "folder").read_text())
+                self.assertFalse(child.exists(), child)
+                self.assertEqual(child.parent, path.with_suffix("") / "tmp")
+                self.assertFalse(child.parent.exists())
+                self.assertFalse(path.with_suffix("").exists())
+                self.assertEqual(list(shared.iterdir()), [])
 
     def test_verify_waiter_removes_its_pin_after_stop(self) -> None:
         cases = ((signal.SIGTERM, "leader"), (signal.SIGINT, "leader"), (signal.SIGHUP, "leader"),
@@ -460,6 +558,7 @@ wait
                     "delivery": "failed: fixture failure", "finished_at": "2001-01-01T00:00:00Z",
                 }
                 write_text_atomic(old_path, json.dumps(old))
+                old_path.with_suffix(".supervisor").touch()
                 done = root / "success-only"
                 with socket.socket(socket.AF_UNIX) as ready:
                     address = root / "module-finish"
@@ -471,12 +570,22 @@ wait
                                + "with socket.socket(socket.AF_UNIX) as peer:\n"
                                + "    peer.connect(sys.argv[1])\n"
                                + "    peer.recv(1)\n"
+                               + "print('command output', flush=True)\n"
+                               + "print('command error', file=sys.stderr)\n"
                                + "raise SystemExit(23)", str(address)]
                     # Measure the real start. Only the finish process uses the sender fixture.
                     entry = private_waiter(root / "scripts", f"""
+if sys.argv[1] in ("finish", "reap"):
+    from scripts.herdr import herdr
+    from scripts.production import staff
+    from unittest.mock import patch
+    client = herdr.Herdr("agents")
+    print(sys.argv[1] + " diagnostic", flush=True)
+    with patch.object(client, "result", side_effect=OSError("fixture read failed")):
+        client.scan_row_panes(staff.initial_snapshot(), [{{"pane_id": "p1", "tab_id": "t1"}}], launches={{}})
 if sys.argv[1] == 'finish':
-    from scripts.message import send
-    send.send = lambda options: send.Result("failed", "private fixture")
+    from scripts.message import review_hold
+    review_hold.request_kept_delivery = lambda identity: None
 with open({str(SCRIPT)!r}) as source:
     exec(compile(source.read(), __file__, "exec"))
 """).with_name("detached_runs.py")
@@ -492,3 +601,9 @@ with open({str(SCRIPT)!r}) as source:
                 self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"]
                                        == "finished" and not path.with_suffix(".exit").exists())
                 self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 23)
+                self.assertEqual(path.with_suffix(".log").read_text(), "command output\ncommand error\n")
+                diagnostics = path.with_suffix(".supervisor").read_text()
+                self.assertIn("finish diagnostic", diagnostics)
+                self.assertIn("reap diagnostic", diagnostics)
+                self.assertIn("pane evidence is unknown", diagnostics)
+                self.assertFalse(old_path.with_suffix(".supervisor").exists())

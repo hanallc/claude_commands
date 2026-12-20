@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 
 from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
-from scripts.lib import models_registry
+from scripts.lib import conf, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
 from scripts.agents import member_launch
@@ -240,15 +240,15 @@ def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, h
     fields = add_unit.read_opening(path)
     if not fields:
         return pane_reader.NotInHerdr()
-    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
-            caller, resume, str(home), settings.triple.value()):
-        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
     place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
     client = herdr.Herdr(place.session)
     row = client.pane_row(place.pane)
     if isinstance(row, pane_reader.NoPane):
         path.unlink()
         return pane_reader.NotInHerdr()
+    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
+            caller, resume, str(home), settings.triple.value()):
+        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
     previous_terminal = fields.get("terminal")
     if previous_terminal and row.get("terminal_id") != previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex terminal changed")
@@ -257,7 +257,8 @@ def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, h
         return pane_reader.NotInHerdr()
     if not previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex launch has no saved terminal ID")
-    pane = add_unit.verify_codex_director(place, home, where, settings.settings)
+    pane, _ = add_unit.complete_codex_first_turn(client, fields, home, where, settings.settings,
+                                                 conf.read("direct").number("worker_first_turn_seconds"), child.name)
     if resume and pane.transcript.session_id != resume:
         raise Refusal(f"{child.name}: the Codex pane resumed another session")
     return pane, datetime.fromisoformat(fields["started_at"]), previous_terminal
@@ -296,7 +297,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
                 return before_prompt(observed)
             return ensure_staff_showrunner(child, runtime_id=observed.session_id)
 
-        def remember_pending(place: herdr.HerdrPlace, at: datetime) -> None:
+        def remember_pending(place: herdr.HerdrPlace, at: datetime, launch_fields: dict[str, str]) -> None:
             path = pending_codex_claim(child)
             path.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -304,7 +305,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
             except herdr_types.HerdrFailure:
                 terminal = ""
             write_text_atomic(path, json.dumps({
-                "caller": receipt_caller or showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
+                **launch_fields, "caller": receipt_caller or showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
                 "profile": profile.triple.value(), "started_at": at.isoformat(),
                 "herdr_session": place.session, "pane": place.pane,
                 "terminal": terminal,

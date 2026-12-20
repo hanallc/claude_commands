@@ -26,6 +26,7 @@ import math
 import os
 import re
 import selectors
+import shlex
 import stat
 import threading
 import time
@@ -52,6 +53,7 @@ from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_STA
 from scripts.production import development_roles, display_cells, hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
+from scripts.production.worker_codes import DispatchSubmission as DispatchSubmission, ExitCode as ExitCode
 from scripts.whoami import quota_state
 
 from scripts.herdr import pane_reader, herdr
@@ -63,7 +65,6 @@ class WorkerIdAtUse(Enum):
     BY_NAME = "use the worker name"
 WorkerName = staff.WorkerName
 WorkerRole = staff.WorkerRole
-ExitCode = worker_panes.ExitCode
 CompletionRecovery = worker_panes.CompletionRecovery
 
 
@@ -1242,12 +1243,6 @@ class StartAtDispatch:
 
 
 START_AT_DISPATCH = StartAtDispatch()
-
-
-class DispatchSubmission(IntEnum):
-    """Submission leaves the pass active for its completion hook."""
-
-    SUBMITTED = 0
 
 
 class LaunchRow(IntEnum):
@@ -2937,13 +2932,21 @@ def _box_answer_proved(row: staff.StaffRow, backend: staff.CodexBackend, request
 
 def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staff.StaffSnapshot,
                    hold: worker_panes.WorkerLockHold, passed: dict[str, object], instance: str,
-                   completion_id: str, text: str, *, ask_for_done: bool = True) -> ExitCode:
+                   completion_id: str, text: str, *, waiting_runs: tuple[str, ...], ask_for_done: bool = True) -> ExitCode:
     name = WorkerName.parse(row.name)
     backend = record.backends.get(row.id, staff.BACKEND_UNAVAILABLE)
     if isinstance(backend, staff.BackendUnavailable):
         return _refuse_answer(name, "the worker transcript is unavailable", ExitCode.UNCERTAIN)
     state = worker_panes.observe_worker(parent, row, record)
     if not isinstance(state, worker_panes.OpenWorker) or not hold.owns(row):
+        if waiting_runs and progress_history.parked_worker_pass(passed) and hold.owns(row):
+            for run_id in waiting_runs:
+                path = run / detached_runs.DETACHED_RUNS_DIR / f"{run_id}.json"
+                print(f"{name.value}: parked for detached run {run_id}. Wait for the result. "
+                      + "To cancel this run, use the following command.\n"
+                      + "~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop "
+                      + f"--reason 'Cancel the parked work' {shlex.quote(str(path))}", file=sys.stderr)
+            return ExitCode.UNCERTAIN
         return _refuse_answer(name, "the worker pane is unavailable", ExitCode.UNCERTAIN)
     if state.status is herdr.AgentStatus.WORKING:
         return _refuse_answer(name, "the worker is working", ExitCode.BUSY)
@@ -3051,7 +3054,9 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
         if isinstance(receipt, DispatchNotSubmitted):
             return _refuse_answer(name, "the transcript does not show acceptance of the active pass")
 
-        return _submit_answer(parent, row, run, record, hold, passed, active.instance_id, delivery.completion_id, text)
+        waiting_runs = receipt.runs if isinstance(receipt, DispatchWaitingForRuns) else ()
+        return _submit_answer(parent, row, run, record, hold, passed, active.instance_id, delivery.completion_id, text,
+                              waiting_runs=waiting_runs)
 
 
 END_WITHOUT_DONE = "The director ended the pass after the worker pane became unavailable."

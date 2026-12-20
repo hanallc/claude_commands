@@ -833,7 +833,7 @@ class ListPageTests(ListPageFixture):
                         target = ['--row', 'C1', '--list', str(page.review_list)]
                         with redirect_stdout(output):
                             self.assertEqual(change_review.main(['show', *target]), 0)
-                        self.assertIn(f'Item: {item.id}', output.getvalue())
+                        self.assertEqual(output.getvalue().splitlines()[0], f'List {item.number} — Keep the List filters and scroll position')
                         output = io.StringIO()
                         with (redirect_stdout(output),
                               patch.object(change_review, 'production_doc', return_value=page.production)):
@@ -957,8 +957,7 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(reply['reply_pill'], '')
             self.assertEqual(reply.get('change_answer_time'), float(stamp[1]))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_closed_item_with_an_open_agent_question_counts_only_in_answered(self) -> None:
+    def item_with_open_agent_question(self) -> list_records.ListItem:
         item = self.add('Check the window')
         prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/window.md',
             'initial', list_exchange.Direction.QUESTION_TO_NATE, 'Which width?', NOW, OWNER.id, list_exchange.Nate.USER,
@@ -966,6 +965,33 @@ class ListPageTests(ListPageFixture):
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt,), prompt.question,
                 linked=list_destination.ListDestination(MORTY.id, item.number), owner=OWNER.id, members=staff.snapshot())
+        return list_records.load(MORTY.id, item.id)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_agent_question_with_an_unread_reply_counts_only_in_questions(self) -> None:
+        # List 2425. Item 2900 had an unread reply and still needed an answer from nate.
+        item = self.item_with_open_agent_question()
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'), self.studio_review_server() as origin:
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            markup = without_scripts(list_page.render(status.root, include_counts=False, status=status,
+                                                      query='show=question').decode())
+            self.open_studio_review_fixture(origin, '?show=question')
+            self.studio_review_check(r"""
+ const item=row(1),data=item.dataset;
+ check(data.agentQuestion==='true' && data.replyChip==='answered' && !data.conversationChip,'Item 2900 has both replies pending.');
+ check(!item.hidden && document.querySelector('#filter-show-question').dataset.filterCount==='1','Questions shows the item once.');
+ const answered=document.querySelector('#filter-show-answered');
+ answered.click();await paint();
+ check(item.hidden && answered.dataset.filterCount==='0','Answered excludes the item.');
+""")
+            self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="1"')
+            self.assertRegex(markup, r'data-filter-value="answered"[^>]*data-filter-count="0"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_closed_item_with_an_open_agent_question_counts_only_in_answered(self) -> None:
+        item = self.item_with_open_agent_question()
         _, page, status = self.linked_change_records(item)
         with (patch.object(change_review, '_commit'),
               patch.object(settings_page, 'studio_shows_closed', return_value=False),
@@ -1855,9 +1881,10 @@ class ListPageTests(ListPageFixture):
         self.file_answered_studio_question()
         _ = staff.move_duty(staff.Duty.SAVE_FAULTS, MORTY.id)
         _ = write_config_fixture(conf.path('accounts'))
-        with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent"),
-              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert):
+        # Keep both mocks until the server joins the request threads that finish delivery after the reply.
+        with (patch.object(change_page, "send_to_staff", return_value="sent"),
+              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert,
+              self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);

@@ -39,6 +39,7 @@ from scripts.production.production_doc import Production, ProductionDocument
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment, save_promotion_verdict,
 )
@@ -49,6 +50,7 @@ MERGED_AT = datetime(2026, 10, 6, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
     state = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(state.cleanup)
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"ZONE_STATE": state.name}))
@@ -63,11 +65,12 @@ class MergeCheckpointTests(MergeCheckpointFixture):
               mock.patch.object(checkpoint_gate, "tool", return_value="send.py"),
               mock.patch.object(merge_checkpoint, "child_runner", return_value="session:test"),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            environment = gate.notice_environment()
             self.assertTrue(merge_checkpoint.send_showrunner_message("example", "unit", "published", "notice", urgent=True))
         run.assert_called_once_with(
             [str(merge_checkpoint.PYTHON), "send.py", "--to", "session:test", "--from", "unit",
              "--text", "published", "--timeout", "27", "--urgent"],
-            capture_output=True, text=True, check=False, timeout=33,
+            capture_output=True, text=True, check=False, timeout=33, env=environment,
         )
 
     def test_checkpoint_promotes_from_the_enrolled_integration_checkout(self) -> None:

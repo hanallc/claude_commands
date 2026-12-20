@@ -64,6 +64,7 @@ Use `agents add-producer NAME [--job TEXT]` to create a producer.
 Each producer starts with its profile from `[roles]` in `config/models.conf`. `agents set-model producers` writes the default.
 
 The creation command creates the README if needed and prints the staff ID, account and tab.
+It tells the List producer the name, staff ID and job. A repeat in 24 hours sends no second notice.
 Repeat the command with the same options after an interruption.
 
 First admission adopts one proved live Claude session or Codex thread with the producer name.
@@ -164,19 +165,20 @@ The short form `resume NAME [--why TEXT] [--to ACCOUNT]` stays available from an
 
 Use a staff id, a staff path, or a unique name for rename.
 A bare name first selects the calling showrunner or unit and its direct children.
-A unit rename changes matching folder and branch suffixes.
+A unit rename changes the matching folder suffix and sets the home branch to the new unit name. The staff row's folder is the home.
 A unit or showrunner rename updates its worker agent names and pane labels to `<new>-<worker>`.
 Rename moves a test member's named profile to the new encoded key.
 A test showrunner rename also moves qualified unit profiles in the same registry publication.
 The profile move requires test kinds for all affected members.
 A worker profile uses its staff ID, so rename keeps its key.
-Use `--to-branch NAME` for an explicit unit branch.
-Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
+Use `--to-branch NAME` for an explicit unit branch. It wins over the rule branch.
+Keep OLD and NEW equal to keep the branch and migrate old qualified worker names.
+Use `rename U U --to-branch U` to repair a home branch off the rule.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
 On exit 3, show the suggested document, branch, and command. Ask the user to reply `yes` to confirm.
 Run the printed command after `yes`. On `no`, stop without changes.
 A worker rename changes proved pane titles and keeps shared tab and workspace names.
-Use `agents rename OWNER OWNER` once per owner at deploy to migrate old qualified worker names.
+Use `agents rename OWNER OWNER` once per owner at deploy to migrate old qualified worker names. It keeps each branch.
 A qualified prefix must equal the owner name or end with `-<owner name>`.
 A dashed role from staff.WORKER_ROLES keeps its full name and optional trailing digits.
 Other names use the last name component as the bare worker name.

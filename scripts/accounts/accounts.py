@@ -2022,10 +2022,10 @@ def _launch_member(tool: member_launch.Family, arguments: Sequence[str],
 
 def exec_prepared_agent(tool: member_launch.Family, program: str, arguments: list[str],
                         environment: dict[str, str], *,
-                        member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
-                        ) -> int:
+                        member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
+                        prepared_pane: bool = False) -> int:
     """Exec an agent with a prepared environment from a pane or supervisor."""
-    return _exec_program(tool, program, arguments, environment, member=member)
+    return _exec_program(tool, program, arguments, environment, member=member, prepared_pane=prepared_pane)
 
 
 @dataclass(frozen=True)
@@ -2074,6 +2074,7 @@ def configured_launch_account(launch: member_launch.ConfiguredLaunch) -> Account
 def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
                   environment: dict[str, str], *,
                   member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
+                  prepared_pane: bool = False,
                   source: AgentLaunchIdentity | BackgroundClaudeWorker = AgentLaunchIdentity.RESOLVE_FROM_REQUEST,
                   ) -> int:
     from scripts.production import development_roles, staff
@@ -2173,6 +2174,16 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
                 arguments = launch.arguments
+                if (prepared_pane or member != session_folder.FolderOwner.LOOK_UP_SESSION
+                        or isinstance(configured, member_launch.ConfiguredLaunch)
+                        or environment.get("RELAUNCH_PROMPT_DELIVERY") == "pane"):
+                    from scripts.herdr import herdr
+
+                    home = Path(environment.get("CLAUDE_CONFIG_DIR") or environment.get("HOME") or Path.home())
+                    try:
+                        herdr.trust_claude_launch(Path.cwd(), herdr.ClaudeTrustFile(home / ".claude.json"))
+                    except herdr_types.HerdrFailure as error:
+                        raise AccountsError(str(error)) from error
             if tool == "codex":
                 command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
                     environment=environment)
@@ -3237,22 +3248,6 @@ def trust_command(folder: Path, selected: ClaudeLaunchAccount) -> str:
     return f"cd {shlex.quote(str(folder))} && {prefix} claude"
 
 
-def trust_sources(target_dir: Path, source_dir: Path | None) -> list[tuple[str, Path]]:
-    """Every other account's trust file on this machine, the session's own source account first.
-
-    `herdr.heal_claude_trust` copies a folder's trust from the first of them that has it.
-    """
-    home = (accounts_home() / ".claude").resolve()
-    candidates = [NamedAccount(claude_config_label(source_dir), source_dir)] if source_dir is not None else []
-    candidates.extend(_existing_named_accounts())
-    sources: dict[Path, tuple[str, Path]] = {}
-    for named in candidates:
-        directory = named.dir.resolve()
-        if directory != target_dir.resolve() and directory not in sources:
-            sources[directory] = (named.label, accounts_home() / ".claude.json" if directory == home else named.dir / ".claude.json")
-    return list(sources.values())
-
-
 def launch_prefix(role: str) -> str:
     """Return the shell assignment needed before launching this role."""
     return account_prefix(role_account(role))
@@ -4281,6 +4276,12 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
         if keep_claim is not None:
             _ = keep_claim.enter_context(selection.pop_all())
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
+
+
+def stage_group_completion(startup: moves.HandMoveWait, transition: GroupTransition, scope: ExitStack) -> None:
+    """Publish the owner before the watcher releases the selection lock."""
+    _stage_group_startup(startup, transition.move_id, move_origin_fields(transition.origin)["cause"])
+    _ = scope.push(partial(_finish_group_startup, startup))
 
 
 def _stage_group_startup(startup: moves.HandMoveWait, selection_id: str, cause: moves.MoveCause) -> None:
@@ -7503,7 +7504,7 @@ def _inherited_move_source(
 
 
 def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[RecordedRoleSelection],
-                   now: datetime) -> tuple[run_out.RoleArrival, ...]:
+                   now: datetime, report_delay: timedelta) -> tuple[run_out.RoleArrival, ...]:
     """Use account changes in the role history as arrivals."""
     by_role: dict[str, list[RecordedRoleSelection]] = {}
     for selection in selections:
@@ -7512,6 +7513,16 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[R
 
     batches = sorted((move for move in history if move.started <= now), key=lambda move: move.started)
     starts = [move.started for move in batches]
+    restart_until: dict[tuple[str, str, str], datetime] = {}
+    for move in batches:
+        if not isinstance(move.target, str):
+            continue
+        key = (move.selection_id or move.batch_id, move.group, move.target)
+        ended = now if move.active else max(
+            (member.state.ended for member in move.members if isinstance(member.state, moves.MemberMoved)), default=None)
+        if ended is not None:
+            until = ended + report_delay
+            restart_until[key] = max(restart_until.get(key, until), until)
     arrivals: list[run_out.RoleArrival] = []
     for role, role_selections in by_role.items():
         for index, arrival in enumerate(role_selections):
@@ -7527,7 +7538,8 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[R
             if isinstance(source, run_out.UnknownMoveSource):
                 source = role_selections[index - 1].account if index else _inherited_move_source(arrival, selections)
             if source != destination:
-                arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
+                until = restart_until.get((arrival.move_id, role, destination.label))
+                arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at, until))
     return tuple(arrivals)
 
 
@@ -7547,13 +7559,15 @@ def read_role_selections() -> tuple[RecordedRoleSelection, ...]:
     return _role_selections(lines)
 
 
-def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
+def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime, *,
+                       account_config: conf.ConfigRead) -> tuple[run_out.RoleArrival, ...]:
     """Read all role changes so later moves do not hide earlier departures."""
     try:
         selections = read_role_selections()
     except (OSError, UnicodeError):
         return ()
-    return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now)
+    report_delay = timedelta(minutes=account_config.whole("rate.restart_usage_report_delay_minutes"))
+    return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now, report_delay)
 
 
 def weekly_rate_reading(row: StatusRow) -> tuple[run_out.Reading | run_out.WeeklyReadingUnavailable, datetime | note_file.NoResetKnown]:
@@ -7596,9 +7610,13 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                                    history_source: RateHistorySource = RateHistorySource.FULL) -> AccountUsageRateInputs:
     latest: dict[str, run_out.RoleArrival] = {}
     departures: dict[str, datetime] = {}
+    restarts: dict[str, datetime] = {}
     for arrival in role_arrivals:
         if arrival.at > now:
             continue
+        if arrival.restart_until is not None:
+            label = arrival.destination.label
+            restarts[label] = max(restarts.get(label, arrival.restart_until), arrival.restart_until)
         if isinstance(arrival.source, note_file.NumberedAccountLabel) and arrival.source != arrival.destination:
             label = arrival.source.label
             if label not in departures or departures[label] < arrival.at:
@@ -7616,6 +7634,12 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
         history = run_out.read_page_history(run_out.READINGS_LOG, run_out.page_history_start(now, lookback, reach))
     else:
         history = run_out.read_account_history(run_out.READINGS_LOG)
+    # Exclude restart costs from source rates and the search for the last rise too.
+    weekly = history.weekly.copy()
+    for label, until in restarts.items():
+        if label in weekly and until >= run_out.page_history_start(now, lookback, reach):
+            weekly[label] = [reading for reading in weekly[label] if reading.at >= until]
+    history = replace(history, weekly=weekly)
     return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals, departures)
 
 
@@ -7643,7 +7667,7 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
                        ) -> run_out.PageUsageRate:
     """Calculate the rate for an account from its weekly reading and role history."""
     if isinstance(inputs, ReadStoredAccountUsageRates):
-        arrivals = read_role_arrivals(moves.read_move_progress(), now)
+        arrivals = read_role_arrivals(moves.read_move_progress(), now, account_config=account_config)
         rows = _stored_claude_rate_rows(now, account_config, arrivals)
         inputs = read_account_usage_rate_inputs(rows, now, account_config=account_config, role_arrivals=arrivals)
     row = inputs.rows.get(label)
@@ -9226,7 +9250,7 @@ class DiagnosticStream(io.StringIO):
 
 
 _QUERY_LIMIT_SECONDS = r"[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?"
-_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info): no answer after ({_QUERY_LIMIT_SECONDS}) s")
+_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info)(?: --pane \S+)?: no answer after ({_QUERY_LIMIT_SECONDS}) s")
 _PANE_SCAN_TIMEOUT_REASON = re.compile(
     r"(?:The Herdr pane scan|The Herdr pane list query|A Herdr pane process query) reached its time limit of"
     + r" [0-9]+\.[0-9]{3} s\. Elapsed scan time was [0-9]+\.[0-9]{3} s\."
@@ -11067,7 +11091,7 @@ def _workers_status_lines(now: datetime, selected: CodexWorkersAccount, continua
 def _move_status_lines(entries: list[moves.MoveEntry], zone: tzinfo, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     account_config = read_account_settings(account_config)
     lines: list[str] = []
-    for entry in entries[-account_config.whole("move_status_count"):]:
+    for entry in entries[-account_config.whole("move.status_count"):]:
         at = datetime.fromisoformat(entry["at"]).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
         detail: str = entry["kind"]
         if entry["kind"] == "requested":

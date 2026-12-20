@@ -116,7 +116,10 @@ shows each unit's phase" --check "In a showrunner session on natedev, type
 /showrunner:units" --see "Each row has a Phase column"`. The row's How to
 check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
-user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
+user's zone, then the commit: `2026-11-13 16:20 · 31770c75`.
+The `add` receipt gives the agent a row ID for commands such as `edit --row C12`.
+Show the user the List number and title, or only the title if the change has no List item.
+Keep row IDs out of user messages (List 2304).
 
 Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
 Publication then tries `Change-Review-Item`, the digits in the subject scope, and the nearest recorded checkpoint on the first-parent line.
@@ -135,8 +138,9 @@ The retry can finish a saved row after the checkpoint's phase item changes.
 … backfill-items [--list <path>] [--repo <directory>] [--dry-run]
 ```
 
-The command reports the row ID, title, verdict, and proposed item on one line.
-It writes no files.
+Without options, the report gives the list owner, title, verdict and proposed List item on one line per change.
+The report writes no files.
+The `--dry-run` table keeps the row keys for `--plan`.
 The join record lets backfill recover a saved link after a row number changes.
 The command trusts a direct reverse link unless join records show that a different change took its key.
 The command can use one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
@@ -306,7 +310,7 @@ what the person sees:
 … edit [--production <name>] --row <id> --output <text file>
 ```
 
-Pass the displayed ID, such as `<list>/C9`.
+Copy the separate `--row` argument from `show` or `/next`, such as `--row <list>/C9`.
 The prefix names the responsible showrunner, even when another showrunner's list stores the row.
 Commands also accept the list-based ID and a bare row number with the selected list.
 Pass `--list <path>` when the displayed ID matches several lists.
@@ -421,9 +425,8 @@ Menu options with waiting changes precede empty options in alphabetical order.
 Each showrunner view follows `/next change` for that production, with its pin and moved rows.
 All lists each root's `/next change --all-below` order in turn, with each root's pin and moved rows.
 The page reads `changes_first_root` from `config/review_links.conf` at each render.
-The named root goes first, and other roots follow by name.
-The default is `natedev`.
-A name outside the live roots leaves the root order unchanged.
+The value is the staff ID of a top-level showrunner. That root goes first, and other roots follow by name.
+A value that is not the staff ID of a live root leaves the root order unchanged.
 Rows outside these queues go last.
 The first card and Skip for now follow the selected view's order.
 Keyboard focus keeps its visible outline.
@@ -480,14 +483,15 @@ A nonblocking lock prevents two renders from sending one alert at once.
 The router records acceptance only after the sender accepts or queues the alert.
 Do not ask for a batch size or take page answers in chat.
 
-The diagnostic command `show [--production <name>]` prints the current row and count.
+The diagnostic command `show [--production <name>]` prints the current change and count.
+Only the agent uses the separate `--row` line to record a reply.
 Use `show --row <id>` to print a selected row, with the same ID rules as `edit --row`.
 A row absent from the list gives an error.
 
 The list keeps the order of `/next` (`commands/next.md`): the row `show`
-printed stays first until its verdict. When the user calls a row important,
-run `mark-important [--production <name>] --row <id>`, with the ID as `/next` shows it,
-such as `<list>/C434` or `<list>/C9`.
+printed stays first until its verdict.
+When the user calls a change important, run `mark-important [--production <name>] --row <id>`.
+Use the reply argument from `/next`, such as `--row <list>/C434`.
 
 ## A folder for the user to try
 
@@ -532,7 +536,7 @@ Then:
 … verdict [--production <name>] --row <id> --verdict "<the user's words>" [--validation <id>]
 ```
 
-Pass the displayed ID, such as `<list>/C9`, or its existing list-based ID.
+Use the reply argument, such as `--row <list>/C9`, or the existing list-based ID.
 For a showrunner check, include `--validation <id>` from the validation message.
 An ordinary verdict moves the row to `## Reviewed` with the verdict, today's date and its Merged cell.
 For `not works: <words>`, the command files on the item that holds the review key.
@@ -544,7 +548,9 @@ It ends the row's scratch task: each scratch folder of the row stays for a manua
 It sends the row's try folder to removal (see "A folder for the user to try").
 The Producer cell stays with the row in Reviewed.
 Send a returning row and the user's words to its Producer staff id.
-Read its current session from the staff record at send time.
+The Producer cell can name a unit, a showrunner, or a producer.
+Read the current session from the staff record at send time.
+If a producer has no current session, keep the row unrouted.
 An empty Producer cell belongs to the list's showrunner.
 The fix returns as a new row.
 
@@ -560,7 +566,7 @@ Use this action when the user withdraws an open or reviewed change.
 … withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
-Pass the displayed ID, such as `<list>/C386`.
+Use the reply argument, such as `--row <list>/C386`.
 The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.

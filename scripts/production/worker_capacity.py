@@ -32,6 +32,7 @@ from subprocess import run as run_message_command
 from threading import Event, Lock
 from typing import Literal, cast
 
+from scripts.accounts import moves
 from scripts.agents import detached_runs, restart
 from scripts.alerts import switch
 from scripts.direct import progress_history, recorder_state
@@ -185,11 +186,6 @@ def _observe_account_worker(parent: staff.StaffRow, row: staff.StaffRow, record:
     return next(iter(evidence.states), worker_panes.UncertainWorker(row, "the worker has no observation"))
 
 
-def _stop_seconds() -> int:
-    settings = conf.read("shutdown")
-    return sum(settings.whole(key) for key in ("stop_grace_seconds", "kill_grace_seconds", "move_stop_margin_seconds"))
-
-
 def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr, *,
                 sweep: StopSweep | StopSweepAtUse = StopSweepAtUse.UNCONDITIONAL,
                 ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
@@ -265,7 +261,7 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             if isinstance(sweep, StopSweep) and not sweep.active():
                 return StopSkipped.MODE_ENDED
             process = "stopped"
-            _ = restart.stop_row(state.row, client, deadline=time.monotonic() + _stop_seconds())
+            _ = restart.stop_row(state.row, client, deadline=time.monotonic() + moves.worker_stop_seconds())
             state = _observe(parent, row, staff.local_snapshot())
         if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return WorkerNotStopped(row.name, state.reason)

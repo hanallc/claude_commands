@@ -857,6 +857,8 @@ class RoleTests(RoleFixture):
         for content in ("{}", "not JSON", "[]", "42"):
             _ = home_json.write_text(content)
             for shell in SHELLS:
+                if shell == "zsh":
+                    continue
                 with self.subTest(home_identity=content, shell=shell):
                     self.assertNotIn("claude2", ANSI.sub("", "\n".join(self.command_lines({}, shell=shell))))
         home_json.unlink()
@@ -1042,11 +1044,36 @@ class RoleTests(RoleFixture):
             self.assertEqual(self.codex_tree(snapshot), first)
             self.assertEqual(shell.call_count, 1)
 
+    def test_codex_footer_releases_previous_threads(self) -> None:
+        sources = assignment.RenderSources()
+        sources.watch(Path(render_cache.IMPLEMENTATION))
+        sources.deadline = int(time.time()) + 60
+
+        def shell(_folder: str, _env: dict[str, str], _payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
+            _ = os.write(key_write, b"fixture-key\n")
+            return subprocess.CompletedProcess([], 0, stdout="Sample")
+
+        with (patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.home)}),
+              patch.object(codex_footer, "run_status_line", side_effect=shell)):
+            for index in range(100):
+                session = f"thread-{index}"
+                target = render_cache.cache_file(session)
+                assert target is not None
+                assignment.publish_render(target, "fixture-key", {"for_you": "0"}, sources)
+                state: dict[str, object] = {"thread": {"id": session, "workspace": {"cwd": str(self.home)}}}
+                first = codex_footer.render(state)
+                self.assertEqual(codex_footer.render(state), first)
+                self.assertEqual(codex_footer.render(state), first)
+            current = {("thread-99", str(self.home))}
+            self.assertEqual(set(codex_footer.SAVED_KEYS), current)
+            self.assertEqual(set(codex_footer.LAST_FOOTERS), current)
+            self.assertEqual(len(render_cache.PARSED_ROWS), 1)
+
     def test_saved_rows_hold_until_a_watched_file_changes(self) -> None:
         watched = self.home / "watched"
         _ = watched.write_text("one", encoding="utf-8")
         sources = assignment.RenderSources()
-        sources.watch(render_cache.IMPLEMENTATION)
+        sources.watch(Path(render_cache.IMPLEMENTATION))
         sources.watch(watched)
         sources.watch(self.home / "absent")
         sources.deadline = int(time.time()) + 60

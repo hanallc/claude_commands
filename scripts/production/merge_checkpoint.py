@@ -605,13 +605,18 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         except OSError as error:
             raise checkpoint_gate.Stop("gate checkout", "failed", str(error),
                                        "the showrunner will inspect the failed checkout") from error
-    git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "gate checkout"))
-    top = Path(good(git(checkout, "rev-parse", "--show-toplevel"), "gate checkout"))
+    metadata = good(git(checkout, "rev-parse", "--absolute-git-dir", "--show-toplevel"), "gate checkout")
+    directory, separator, toplevel = metadata.partition("\n")
+    if not separator or "\n" in toplevel:
+        raise Refusal(refusal)
+    git_dir, top = Path(directory), Path(toplevel)
     owner = git_dir / worktrees.CHECKPOINT_GATE_OWNER
     registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
     if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
             or owner.is_symlink()):
         raise Refusal(refusal)
+    if (directories := _CHECKOUT_DIRS.get()) is not None:
+        directories[checkout] = git_dir
     locked = git_dir / "locked"
     created_by_gate = bool(reason and locked.is_file() and not locked.is_symlink()
                            and locked.read_text(encoding="utf-8").rstrip("\n") == reason)
@@ -664,7 +669,7 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
         require_merge_branch(production.showrunner)
         branch = f"refs/heads/{production.merge_branch}"
         before = good(git(checkout, "rev-parse", branch), "showrunner checkout")
-        git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "showrunner checkout"))
+        git_dir = _checkout_git_dir(checkout, "showrunner checkout")
         if any((git_dir / name).exists() for name in (*IN_PROGRESS, "REVERT_HEAD", "sequencer")):
             reason = "a Git operation is in progress"
         elif good(git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
@@ -835,7 +840,7 @@ def fetch_queued_commit(destination: str, line: str) -> str:
         return ""
     try:
         fetched = change_review.git_step("-C", str(checkout), "fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                                         request.unit.branch)
+                                         origin_refspec(request.unit.branch))
     except (change_review.ChangeReviewError, OSError) as error:
         return str(error)
     if fetched.returncode:
@@ -914,19 +919,49 @@ def merged_checkpoints(production: Production, *, record: staff.StaffSnapshot | 
     return tuple(found[commit] for commit in commits if commit in found)
 
 
-def fetch_origin_unit_branch(checkout: Path, branch: str, *flags: str) -> bool:
-    """Fetch the unit branch if it exists on origin."""
-    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", branch)
-    if fetched.returncode and git(checkout, "ls-remote", "--exit-code", "origin",
-                                  f"refs/heads/{branch}").returncode == 2:
+def origin_refspec(branch: str) -> str:
+    return f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+
+
+def remove_origin_blockers(checkout: Path, output: str, heads: set[str]) -> bool:
+    """Remove only stale tracking refs that conflict with a rejected destination."""
+    prefix = "refs/remotes/origin/"
+    rejected = {fields[3].removeprefix(prefix) for line in output.splitlines()
+                if line.startswith("! ") and len(fields := line.split()) == 4 and fields[3].startswith(prefix)}
+    rejected.intersection_update(heads)
+    if not rejected:
         return False
-    _ = good(fetched, "ancestry")
-    return True
+    refs = good(git(checkout, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", prefix), "ancestry")
+    removed = False
+    for line in refs.splitlines():
+        fields = line.split()
+        if len(fields) != 2:  # Keep symbolic refs such as origin/HEAD.
+            continue
+        ref, old = fields
+        branch = ref.removeprefix(prefix)
+        if branch not in heads and any(name.startswith(branch + "/") or branch.startswith(name + "/")
+                                       for name in rejected):
+            _ = good(git(checkout, "update-ref", "--no-deref", "-d", ref, old), "ancestry")
+            removed = True
+    return removed
 
 
-def fetch_origin_heads(checkout: Path, *flags: str) -> str:
-    """Fetch the origin heads and keep tracking refs that other worktrees use."""
-    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", "+refs/heads/*:refs/remotes/origin/*")
+def fetch_origin_heads(checkout: Path, *flags: str, branches: Sequence[str] = ("*",),
+                       required: Sequence[str] = ()) -> str:
+    """Fetch explicit destinations together. A missing unit branch can have a phase branch instead."""
+    command = ("fetch", "--no-prune", "--porcelain", *flags, "origin")
+    fetched = git(checkout, *command, *map(origin_refspec, branches))
+    if fetched.returncode:
+        listing = good(git(checkout, "ls-remote", "--heads", "origin"), "ancestry")
+        heads = {line.split("\trefs/heads/", 1)[1] for line in listing.splitlines() if "\trefs/heads/" in line}
+        if heads.issuperset(required):
+            present = [branch for branch in branches if branch == "*" or branch in heads]
+            if not present:
+                return ""
+            if len(present) != len(branches):
+                fetched = git(checkout, *command, *map(origin_refspec, present))
+            if fetched.returncode and remove_origin_blockers(checkout, fetched.stdout, heads):
+                fetched = git(checkout, *command, *map(origin_refspec, present))
     _ = good(fetched, "ancestry")
     return fetched.stdout
 
@@ -944,7 +979,7 @@ def on_origin(request: MergeRequest) -> str | None:
     else:
         if git(checkout, "merge-base", "--is-ancestor", request.commit, unit_tip).returncode == 0:
             return f"origin/{request.unit.branch}"
-    fetched = fetch_origin_heads(checkout, "--porcelain", "--verbose")
+    fetched = fetch_origin_heads(checkout, "--verbose")
     advertised = {fields[2]: fields[1] for line in fetched.splitlines()
                   if line[:1] in (" ", "+", "*", "=") and len(fields := line[1:].split()) == 3
                   and fields[2].startswith("refs/remotes/origin/")}
@@ -1171,8 +1206,32 @@ def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     return commits
 
 
+# The checkpoint records and MERGE_HEAD belong to the worktree. Read their contents on each use.
+_CHECKOUT_DIRS = ContextVar[dict[Path, Path] | None]("checkpoint_git_dirs", default=None)
+
+
+@contextmanager
+def _checkout_directories() -> Generator[None]:
+    token = _CHECKOUT_DIRS.set({})
+    try:
+        yield
+    finally:
+        _CHECKOUT_DIRS.reset(token)
+
+
+def _checkout_git_dir(checkout: Path, step: str) -> Path:
+    directories = _CHECKOUT_DIRS.get()
+    key = checkout.absolute()
+    if directories is not None and key in directories:
+        return directories[key]
+    directory = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), step))
+    if directories is not None:
+        directories[key] = directory
+    return directory
+
+
 def git_record_path(checkout: Path, relative: str, step: str) -> Path:
-    return checkout / good(git(checkout, "rev-parse", "--git-path", relative), step)
+    return _checkout_git_dir(checkout, step) / relative
 
 
 def checkpoint_step_record(checkout: Path, merge_head: str, step: str) -> Path:
@@ -1923,7 +1982,7 @@ OPEN_MERGE_ERROR = "You have not concluded your merge (MERGE_HEAD exists)."
 
 
 def merge_head_path(checkout: Path) -> Path:
-    return Path(good(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"), "merge"))
+    return _checkout_git_dir(checkout, "merge") / "MERGE_HEAD"
 
 
 def read_open_merge(path: Path) -> OpenMerge | NoOpenMerge:
@@ -2589,7 +2648,7 @@ def notify_style(checkout: Path, branch: str, tip: str) -> bool:
         _ = sys.stdout.flush()
         result = subprocess.run(
             [PYTHON, script, "notify", "--repo-dir", str(checkout), "--branch", branch, "--tip", tip],
-            capture_output=True, text=True, check=False, timeout=30,
+            capture_output=True, text=True, check=False, timeout=30, env=session_send.notice_environment(),
         )
         if result.returncode or result.stdout.strip() or result.stderr.strip():
             detail = failure_detail(result)
@@ -2740,7 +2799,7 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
     log = path.with_name("bump-gate.log")
     parent = request.parent_production
     record: checkpoint_gate.BumpGateRecord = {
-        "tip": tip, "checkpoint": request.commit,
+        "tip": tip, "checkpoint": request.commit, "destination": request.production.name,
         "production_doc": str(parent.doc), "name": parent.name,
         "owner_id": str(parent.owner.id), "unit_id": str(request.unit.staff_id),
         "merge_branch": request.production.merge_branch, "checkout": str(request.production.checkout),
@@ -3649,11 +3708,17 @@ def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
         dirty = good(git(checkout, "status", "--porcelain", "--untracked-files=no"), "prepare group")
         if dirty:
             return _group_no_verdict(f"{checkout} has local changes\n{dirty}")
-        base = good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{run.base_commit}^{{commit}}"),
-                    "prepare group")
-        commits = tuple(good(git(checkout, "rev-parse", "--verify", "--end-of-options",
-                                 f"{row if row_commits is None else row_commits[row]}^{{commit}}"), "prepare group")
-                        for row in run.rows)
+        ids = (run.base_commit, *(row if row_commits is None else row_commits[row] for row in run.rows))
+        if all(MERGE_TARGET_ID.fullmatch(value) for value in ids):
+            revisions = [f"{value}^{{commit}}" for value in ids]
+            resolved = good(git(checkout, "rev-parse", "--revs-only", "--end-of-options", *revisions, "--"),
+                            "prepare group").splitlines()
+            if len(resolved) != len(ids) or not all(MERGE_TARGET_ID.fullmatch(value) for value in resolved):
+                return _group_no_verdict("Git did not resolve each group commit")
+        else:
+            resolved = [good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"),
+                             "prepare group") for value in ids]
+        base, commits = resolved[0], tuple(resolved[1:])
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a", encoding="utf-8") as output:
             _ = output.write(f"Prepare {run.purpose} on {base}\n")
@@ -4146,31 +4211,34 @@ def unpushed_checkpoint_sources(production: ProductionDocument, published: str) 
     for line in merges.splitlines():
         parents, _, subject = line.partition("\t")
         source = parents.split()[1]
-        target = checkpoint_merge_target(source, production.merge_branch)
-        if subject.endswith(target) and re.fullmatch(rf"Merge {unit_names.NAME.pattern} phase .+",
-                                                      subject.removesuffix(target)):
+        if re.fullmatch(rf"Merge {unit_names.NAME.pattern} phase .+ \({source[:7]}\) into \S+", subject):
             sources.add(source)
     return sources
 
 
-def needs_tracking_ref_refresh(checkout: Path, revision: str, refreshed: set[str]) -> bool:
-    """Check whether the revision uses a tracking ref that the batch has not fetched."""
-    if not revision.startswith(("origin/", "remotes/origin/", "refs/remotes/origin/")):
-        return False
-    base = re.split(r"[~^:]|@\{", revision, maxsplit=1)[0]
-    symbolic = git(checkout, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", base)
-    ref = symbolic.stdout.rstrip("\n")
-    return symbolic.returncode == 0 and ref.startswith("refs/remotes/origin/") and ref not in refreshed
+def tracking_branch(checkout: Path, revision: str) -> str:
+    """Keep revision suffixes for resolution after the branch refresh."""
+    match = re.match(r"^(?:(?:refs/)?remotes/)?origin/(.+)", revision)
+    if not match:
+        return ""
+    branch = re.split(r"[~^:]|@\{", match[1], maxsplit=1)[0]
+    if git(checkout, "check-ref-format", f"refs/heads/{branch}").returncode:
+        raise Refusal(f"Invalid origin branch in {revision}")
+    if branch == "HEAD":
+        target = git(checkout, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        if target.stdout.startswith("refs/remotes/origin/"):
+            return target.stdout.strip().removeprefix("refs/remotes/origin/")
+    return branch
 
 
 def resolve_batch_checkpoints(requests: tuple[MergeRequest, ...]) -> tuple[MergeRequest, ...]:
     checkout = requests[0].production.checkout
-    refreshed = {f"refs/remotes/origin/{branch}" for branch in dict.fromkeys(request.unit.branch for request in requests)
-                 if fetch_origin_unit_branch(checkout, branch, "--no-write-fetch-head")}
+    named = tuple(tracking_branch(checkout, request.commit) for request in requests)
+    branches = dict.fromkeys(branch or request.unit.branch for branch, request in zip(named, requests, strict=True))
+    _ = fetch_origin_heads(checkout, "--no-write-fetch-head", branches=tuple(branches),
+                           required=tuple(filter(None, named)))
     resolved: dict[int, MergeRequest] = {}
     for index, request in enumerate(requests):
-        if needs_tracking_ref_refresh(checkout, request.commit, refreshed):
-            continue
         try:
             resolved[index] = resolved_checkpoint(request)
         except checkpoint_gate.Stop:
@@ -4238,13 +4306,23 @@ class SavedBatchRows(NamedTuple):
                 or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop))
 
     def has_published_checkpoint(self, checkout: Path, published: str) -> bool:
-        for commit in self.commits:
-            probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
-            object_type = good(probe, "batch")
-            if object_type == f"{commit} missing" and not probe.stderr:
+        probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)",
+                          input_text="".join(f"{commit}\n" for commit in self.commits))
+        types = probe.stdout.splitlines()
+        # A batch diagnostic has no commit ID. Retry in order to keep the first decisive result.
+        retry = probe.returncode or probe.stderr or len(types) != len(self.commits)
+        for index, commit in enumerate(self.commits):
+            if retry:
+                single = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
+                object_type = good(single, "batch")
+                if single.stderr:
+                    raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {single.stderr.strip()}")
+            else:
+                object_type = types[index]
+            if object_type == f"{commit} missing":
                 continue
-            if object_type != "commit" or probe.stderr:
-                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {probe.stderr.strip() or object_type}")
+            if object_type != "commit":
+                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {object_type}")
             if batch_ancestor(checkout, commit, published, local_only=True):
                 return True
         return False
@@ -4621,9 +4699,11 @@ def finish_stopped_batch(requests: tuple[MergeRequest, ...], *, group_id: str = 
     return finish_batch_stop(stop, batch_stop_notices(requests, stop), group_id=group_id)
 
 
-def _group_scope(batch: _GroupBatch, group: merge_group_record.GroupRecord, main: str, base: str) -> frozenset[str]:
+def _group_scope(batch: _GroupBatch, group: merge_group_record.GroupRecord, main: str, base: str,
+                 gate_rows: tuple[MergeRequest, ...] | None = None) -> frozenset[str]:
     checkout = batch.production.checkout
-    _, gate_rows = batch.test_selection(group, main)
+    if gate_rows is None:
+        _, gate_rows = batch.test_selection(group, main)
     paths = {path for request in gate_rows for path in changed_paths(request, main)}
     paths.update(good(git(checkout, "diff", "--name-only", main, base), "scope").splitlines())
     return frozenset(paths)
@@ -4673,7 +4753,7 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
                 for commit in commits}
     members = _resolve_member_items(batch, members, base)
     pinned = batch.inputs(main, base)
-    scope = _group_scope(batch, claimed, main, base)
+    scope = _group_scope(batch, claimed, main, base, gate_rows)
     return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
         current, members=members, pinned=pinned, base_commit=base, contains=contains, scope=scope,
         upstream_commit=published))
@@ -5804,6 +5884,7 @@ def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupReco
     return restored
 
 
+@_checkout_directories()
 def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None) -> int:
     """Run a batch under the merge lock. Use the saved group when the queue claims it."""
     try:
@@ -6019,7 +6100,7 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
 def _notify_bump_owner(request: MergeRequest, head: str, tip: str) -> None:
     label = f"{request.unit.name} {request.phase}"
     try:
-        if row := land_queue.pending_bump():
+        if row := land_queue.pending_bump(request.production.name):
             label = row["label"]
     except (OSError, ValueError, KeyError) as error:
         print(f"bump notice: cannot read the row label for {label}: {error}", flush=True)
@@ -6072,7 +6153,7 @@ def send_showrunner_message(recipient: str, sender: str, message: str, failure_l
             "--text", message,
             "--timeout", f"{delivery_seconds:g}", send_script=Path(script), python_interpreter=PYTHON,
             urgent=urgent,
-        ), capture_output=True, text=True, check=False, timeout=process_timeout)
+        ), capture_output=True, text=True, check=False, timeout=process_timeout, env=session_send.notice_environment())
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
         return True
@@ -6395,6 +6476,7 @@ def _resume_reloaded_group(reload: str) -> int:
         os.close(merge_fd)
 
 
+@_checkout_directories()
 def main() -> int:
     if reload := os.environ.pop(GROUP_RELOAD_ENV, ""):
         try:
@@ -6420,7 +6502,7 @@ def main() -> int:
                 production = requests[0].production
                 owners = [f"{item.unit.name} {item.phase}" for item in requests]
                 with (merge_lock(production.checkout, production.name),
-                      land_runs.landing([item.commit for item in requests], owners)):
+                      land_runs.landing([item.commit for item in requests], owners, destination=production.name)):
                     return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
             checkpoint_gate.report("input", "failed", str(error))
@@ -6469,7 +6551,7 @@ def main() -> int:
                 if bump is not None:
                     bump.check_target(request.production.name, request.production.merge_branch)
                 with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
-                      land_runs.landing([request.commit], owners)):
+                      land_runs.landing([request.commit], owners, destination=request.production.name)):
                     if bump is None:
                         return run_single(request)
                     status = run_single(request, bump=bump)
