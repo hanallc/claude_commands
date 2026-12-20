@@ -660,6 +660,8 @@ If the GitHub keys are cold, run `github-warmup`, then run the wizard again.
 4. **Rebuild** — Approve the Linux aliases and the rebuild on natedev.
 5. **Check** — The wizard checks the Codex home.
 
+The wizard never shows a token or a secret. A step that the user refuses stays open; the wizard does not do it another way.
+
 A new Codex account stays spare until you run `accounts.py swap workers codexN`.
 
 ### Manual setup on a Mac
