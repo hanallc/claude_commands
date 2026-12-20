@@ -759,7 +759,7 @@ def print_finding_waits(issue: Path, waits: Mapping[tuple[str, str], int]) -> No
 
 def _rank_family(value: object) -> rules.Family:
     if isinstance(value, str) and value in (*rules.FAMILY_RANKS, "modules"):
-        return cast(rules.Family, value)
+        return value
     raise style_ledger.LedgerError(f"unknown family in the ranking plan: {value!r}")
 
 
@@ -772,8 +772,10 @@ def _rust_ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.
                                    else {"kind": "all_crates"}) for family, scope in scopes.items()}}
     reply = _ledger_plan(ledger, request, "ticket-work")
     try:
-        families = {path: frozenset(map(_rank_family, json_list(values)))
-                    for path, values in json_object(reply["families"]).items()}
+        families: dict[str, frozenset[rules.Family]] = {
+            path: frozenset(_rank_family(value) for value in json_list(values))
+            for path, values in json_object(reply["families"]).items()
+        }
         waits = json_object(reply["waits"])
         return RankedWork(families, {family: {path: RankWait(family, path, _rank_family(higher))
                                             for path, higher in json_object(waits[family]).items()}
@@ -1026,8 +1028,10 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, t
     batches: dict[DecisionKey, list[style_ledger.HeldFinding]] = defaultdict(list)
     unfiled = ledger.held_findings(style_ledger.HeldFindingsInState("unfiled"))
     keys = _filing_keys(unfiled, waiting_ids, writer.definitions, directories)
-    candidates = [(finding, writer.definitions[key.rule].family) for finding in unfiled
-                  if (key := keys.get(finding.finding_id)) is not None]
+    candidates: list[tuple[style_ledger.HeldFinding, rules.Family | None]] = [
+        (finding, writer.definitions[key.rule].family) for finding in unfiled
+        if (key := keys.get(finding.finding_id)) is not None
+    ]
     # The units and cells are read only when a finding of a family ranked below another can wait.
     scopes: Mapping[rules.Family, PilotScope] = {}
     work = RankedWork({})

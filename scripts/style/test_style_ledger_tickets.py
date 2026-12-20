@@ -824,11 +824,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = self.commit("Change the first file")
         self.write(kept, original)
         end = self.commit("Revert the first file")
+        _ = self.git("branch", "style-base", self.initial_tip)
+        seed.set_tip(self.initial_tip, "style-base")
         with closing(sqlite3.connect(seed.database)) as db, db:
             _ = db.execute("UPDATE tickets SET checkpoint=? WHERE id='8001'", (outside,))
             _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','8001')")
-        _ = self.git("branch", "style-base", self.initial_tip)
-        seed.set_tip(self.initial_tip, "style-base")
 
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)
@@ -2079,6 +2079,11 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 copy.status()
                 copy.status(as_json=True)
             outputs.append(output.getvalue())
+            locked = io.StringIO()
+            with copy.selection_write(), copy.selection_effect(), redirect_stdout(locked):
+                copy.status()
+                copy.status(as_json=True)
+            self.assertEqual(locked.getvalue(), output.getvalue())
 
         self.compare_ticket_writers(ledger, ("restore-checkpoint",) * 2 + ("handoff",) * 2, exercise)
         self.assertEqual(replies[:2], replies[2:])

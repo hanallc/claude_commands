@@ -239,7 +239,10 @@ def _publish_change(name: str, change: str | dict[str, str]) -> None:
         for pair in reversed(json_list(changes["units"])):
             run, unit = map(json_integer, json_list(pair))
             affected.add(run)
-            reviewed = rows[run]["reviewed_units"]
+            row = rows[run]
+            if "reviewed_units" not in row:
+                raise KeyError("reviewed_units")
+            reviewed = row["reviewed_units"]
             if "delete" in action:
                 del reviewed[unit]
             else:

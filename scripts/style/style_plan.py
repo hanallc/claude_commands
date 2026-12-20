@@ -53,7 +53,7 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               inline_modules, module_name)
 from scripts.style import _rule_request, rules, style_config, style_finding
 from scripts.style import style_ledger
-from scripts.style import style_finding, style_reader
+from scripts.style import style_reader
 from scripts.style import style_next_adapter, style_stage_times
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
 from scripts.style.style_ledger import (PendingPublication, SplitDeadline as SplitDeadline,
@@ -1928,6 +1928,8 @@ def _rust_gate_plan(origin: Literal["coverage", "proposal"], repo: Path,
                 def paths(key: str) -> frozenset[str]:
                     return frozenset(map(style_reader.json_text, style_reader.json_list(reply.get(key))))
                 return _CheckRenames(paths("changed"), paths("extracted"), paths("mechanical"))
+            case _:
+                pass
         raise style_reader.ReaderError(f"invalid gate action for {origin}")
     except style_reader.ReaderError as error:
         raise style_ledger.CheckCouldNotRun(f"ticket-work gate_plan: {error}") from error
@@ -2071,7 +2073,7 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         split_bindings = {path: values for path, values in bindings.items()
                           if path in split_paths and not os.path.lexists(repo / path)}
         binding_checks = (binding_worktree_checks(repo, split_bindings, origin.base, split_paths=split_paths)
-                          if split_bindings else {})
+                          if split_bindings else dict[str, Mapping[BindingRename, AppliedCheck]]())
     else:
         binding_checks = binding_worktree_checks(repo, bindings, origin.base, split_paths=split_paths)
     for finding in findings:

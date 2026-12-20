@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -135,7 +135,7 @@ def measure_stored_filing(root: Path) -> int:
 @final
 class StyleProposalsTests(unittest.TestCase):
     @contextmanager
-    def _ticket_path(self, source: style_config.ReaderSource) -> Iterator[None]:
+    def _ticket_path(self, source: style_config.ReaderSource) -> Generator[None]:
         with (mock.patch.object(style_config, "ticket_source", return_value=source),
               mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
             yield
@@ -288,7 +288,7 @@ class StyleProposalsTests(unittest.TestCase):
                                    after="Rename quotas.rs to github.rs. Update the module declaration and re-exports in rate_limit/mod.rs.")
             issue = self.approved_decision(ledger, finding)
             tip = self.commit_tip(ledger, {path: None, parent: PARENT})
-        with mock.patch.object(style_proposals, "_withdrawal_plan", wraps=style_proposals._withdrawal_plan) as plan:
+        with mock.patch.object(style_proposals, "_withdrawal_plan", wraps=cast(object, getattr(style_proposals, "_withdrawal_plan"))) as plan:
             output = self._compare_follow(ledger.database, (issue,))
             pending = {finding.finding_id: {"issue": str(issue), "reason": {"kind": "declaration_gone", "value": tip}}}
             self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending, mock.ANY)] * 2)

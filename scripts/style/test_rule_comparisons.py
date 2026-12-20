@@ -55,8 +55,8 @@ class RuleComparisons(unittest.TestCase):
             folder.mkdir(parents=True)
             _ = (folder / "names.md").write_text(
                 "---\ntier: 'B'\nfamily: names\napproval: always\nmode: propose\npre_filter: hello\n"
-                "candidates:\n  kind: regex\n  surface: partial\n  uncovered: other\n  globs: [a, b]\n"
-                "  pattern: 'one''s'\n---\n# Body\n")
+                + "candidates:\n  kind: regex\n  surface: partial\n  uncovered: other\n  globs: [a, b]\n"
+                + "  pattern: 'one''s'\n---\n# Body\n")
         self.assertEqual(len(self.catalog(self.root)), 3)
         ignored = self.root / "docs/ignored/style"
         ignored.mkdir(parents=True)
@@ -91,7 +91,7 @@ class RuleComparisons(unittest.TestCase):
         for tags in ("tags: [non-negotiable, 'a, b']", "tags:\n  - non-negotiable\n  - 'a, b'", "tags: plain"):
             _ = first.write_text(
                 f"---\n{tags}\nsee_also: ['[[second]]', \"[[second]]\", '[[missing]]']\n"
-                "pre_filter: 'one''s'\ncandidates:\n  kind: regex\n  paths: [one, two]\n---\n## First\n")
+                + "pre_filter: 'one''s'\ncandidates:\n  kind: regex\n  paths: [one, two]\n---\n## First\n")
             results: list[tuple[style_rules.RuleFrontmatter, str, str, list[style_rules.Unit]]] = []
             for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
                 with mock.patch.object(style_config, "ticket_source", return_value=source):
@@ -127,7 +127,7 @@ class RuleComparisons(unittest.TestCase):
             reader.stdin.close()
             self.assertEqual(reader.wait(), 0)
             self.assertEqual(rules.historical_judgment_identity(pins[1], current), identity)
-            self.assertIsNot(getattr(_rule_request, "_history_reader"), reader)
+            self.assertIsNot(cast(object, getattr(_rule_request, "_history_reader")), reader)
 
     def test_known_pins_share_one_request(self) -> None:
         current, pins = self.history_fixture()
@@ -240,7 +240,7 @@ class RuleAdminComparisons(LedgerTestCase):
                 _ = (directory / "new.md").write_text("original")
             _ = (history / "run.jsonl").write_text(
                 '{"reviewed_units":[{"guideline_id":"rust/old.md"}]}\n'
-                '{"reviewed_units":[{"guideline_id":"rust/other.md"},{"guideline_id":"rust/old.md"}]}\n')
+                + '{"reviewed_units":[{"guideline_id":"rust/other.md"},{"guideline_id":"rust/old.md"}]}\n')
             out = io.StringIO()
             with (mock.patch.object(style_config, "ticket_source", return_value=source),
                   mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),

@@ -6686,8 +6686,7 @@ class Ledger:
                            if isinstance(f.state, Unfiled | Filed) and base_rule(f.rule) in definitions)
         verdicts: list[CarriedVerdict] = []
         moves: list[CarriedTypesFinding] = []
-        type BindingRow = tuple[int, str, str, str, str, Verdict, str, str, str, str]
-        by_path: dict[str, list[BindingRow]] = {}
+        by_path: dict[str, list[tuple[int, str, str, str, str, Verdict, str, str, str, str]]] = {}
         if self._ticket_writer is not None:
             selected = cast(list[tuple[str, int, str, str, str, str, Verdict, str, str, str, str]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
             for selected_row in selected:
