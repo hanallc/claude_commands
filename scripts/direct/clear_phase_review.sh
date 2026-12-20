@@ -16,6 +16,10 @@ if [[ ! "${PHASE_ID}" =~ ^[[:alnum:]._-]+$ ]]; then
   exit 2
 fi
 
+# A file program keeps the working directory off the import path; a failed read stops the script.
+SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
+PHASE_DIR="$("${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/phase_paths.py" "${SESSION_DIR}" "${PHASE_ID}")"
+
 shopt -s nullglob
 FILES=(
   "${SESSION_DIR}/phase_review_retrospective_${PHASE_ID}.md"
@@ -35,23 +39,20 @@ FILES=(
   "${SESSION_DIR}"/review_status_*
   # A launch that names its phase keeps its review files in that phase's directory,
   # so only this phase's are cleared and a phase running beside it keeps its own.
-  "${SESSION_DIR}/phases/${PHASE_ID}"/review_*
-  "${SESSION_DIR}/phases/${PHASE_ID}"/ux_shots_*
+  "${PHASE_DIR}"/review_*
+  "${PHASE_DIR}"/ux_shots_*
 )
 
-
 # Select reviewers from staff before removing their phase files.
-# A file program keeps the working directory off the import path; a failed read stops the script.
-SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
 REVIEWERS="$("${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/phase_reviewers.py" "${SESSION_DIR}")"
 while IFS= read -r worker; do
   [[ -n "${worker}" ]] || continue
   FILES+=(
-    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_status"*
-    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_pid"*
-    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_summary"*
-    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_reply"*
-    "${SESSION_DIR}/phases/${PHASE_ID}/${worker}_agent"*.log
+    "${PHASE_DIR}/${worker}_status"*
+    "${PHASE_DIR}/${worker}_pid"*
+    "${PHASE_DIR}/${worker}_summary"*
+    "${PHASE_DIR}/${worker}_reply"*
+    "${PHASE_DIR}/${worker}_agent"*.log
   )
 done <<< "${REVIEWERS}"
 

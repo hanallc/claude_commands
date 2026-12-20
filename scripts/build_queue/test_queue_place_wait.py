@@ -1,10 +1,12 @@
 """The scoped cargo route holds its queue place in Bash, not Python (List 2710)."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from collections.abc import Generator
+from contextlib import contextmanager, redirect_stderr
 import io
 import os
 from pathlib import Path
+import pty
 import shlex
 import signal
 import subprocess
@@ -23,6 +25,20 @@ from scripts.lib.waiter_memory_test_support import assert_waiter_memory, child_n
 from scripts.lint.memory_test_support import admission_configuration_fixture
 
 GRANT = wire.Admitted("reservation-1", 1 << 30, "fallback", "/nonexistent/max", "/nonexistent/wave", {})
+
+
+@contextmanager
+def terminal_stdin() -> Generator[None]:
+    """A pty on fd 0 for the test, and the old fd 0 back at the end."""
+    main, terminal = pty.openpty()
+    saved = os.dup(0)
+    _ = os.dup2(terminal, 0)
+    try:
+        yield
+    finally:
+        _ = os.dup2(saved, 0)
+        for descriptor in (saved, main, terminal):
+            os.close(descriptor)
 
 
 @final
@@ -133,6 +149,31 @@ class WaitInShellTests(unittest.TestCase):
             self.assertEqual(command[3:6], prefix)
             self.assertEqual(command[-2:], ["cargo", "build"])
             self.assertEqual(wire.parse_reply((root / queue.SHELL_WAIT_GRANT).read_text()), GRANT)
+
+    def test_bash_gets_no_terminal_stdin_so_it_reads_the_wait_file(self) -> None:
+        # bash -s with a terminal on stdin and stderr is interactive and skips BASH_ENV (List 5800).
+        stdin: list[bool] = []
+
+        def exec_bash(*_: object) -> None:
+            stdin.append(os.isatty(0))
+            raise SystemExit(0)
+
+        with TemporaryDirectory() as folder, terminal_stdin():
+            root = Path(folder)
+            with (mock.patch.dict(os.environ, {"BUILDLOG_SCOPE": "1"}),
+                  mock.patch.object(queue, "probe_scope_prefix", return_value=["systemd-run", "--scope", "--"]),
+                  mock.patch.object(queue, "program_starts", return_value=root / "starts"),
+                  mock.patch("signal.signal", return_value=signal.SIG_DFL),
+                  mock.patch.object(os, "execvpe", side_effect=exec_bash),
+                  self.assertRaises(SystemExit)):
+                self.place(root).wait_in_shell(["cargo", "build"], ())
+        self.assertEqual(stdin, [False])
+
+    def test_a_failed_bash_start_gives_back_the_terminal_stdin(self) -> None:
+        with terminal_stdin(), mock.patch.object(os, "execvpe", side_effect=OSError("no bash")):
+            with self.assertRaises(OSError):
+                queue.exec_bash_wait(["cargo", "build"], {})
+            self.assertTrue(os.isatty(0))
 
     def test_an_unscoped_place_stays_in_python(self) -> None:
         with TemporaryDirectory() as folder, \

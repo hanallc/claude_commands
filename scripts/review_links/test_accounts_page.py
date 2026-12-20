@@ -2074,7 +2074,7 @@ window.fetch=(url,options)=>{{
         state.mkdir(parents=True)
         local = github_unlock.UnlockObservation(
             github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.COLD,
-            AT - timedelta(minutes=12))
+            AT - timedelta(minutes=15))
         peer = replace(local, checked_at=AT - timedelta(minutes=817))
         _ = (state / "natedev.json").write_text(local.json_line())
         _ = (state / "mac.json").write_text(peer.json_line())
@@ -2087,7 +2087,7 @@ window.fetch=(url,options)=>{{
 
         later = replace(sort_reading(), checked_at=AT + timedelta(microseconds=1))
         card = accounts_page.github_unlock_board(later, notice_days=7)
-        self.assertIn('<p class="muted">natedev: not known. The last check was 12 min ago.</p>', card)
+        self.assertIn('<p class="muted">natedev: not known. The last check was 15 min ago.</p>', card)
         self.assertNotIn('github-warmup', card)
 
     def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:

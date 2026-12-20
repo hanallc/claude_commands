@@ -1521,18 +1521,22 @@ It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
-The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
-The default is five minutes.
+The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
+The setting accepts 1 to 1440 whole minutes. The default is five minutes.
+For a locked, unknown or late check, the timer uses the shorter of five minutes and the configured interval.
+An unlock that reaches its end counts as locked.
+A new or updated GitHub access step requests a check on the next timer pass.
 If a peer read fails, the timer keeps the last saved observation and reports one line.
 The page reads the local workstation first and the peer second.
 
 The page ignores files for other names.
 The page accepts a check time up to 60 seconds after its own time.
 Each saved check supplies the age for its machine.
-The reader marks a check late when its age exceeds three peer read intervals. The default limit is 15 minutes.
+The timer checks this machine on each pass. Its check is late after 15 minutes.
+The other machine's check is late after three configured intervals.
 The server renders the card on each refresh.
 For a late check, the card shows its age and marks access as unknown.
-The **GitHub unlock** card in Settings uses the same limit.
+The **GitHub unlock** card in Settings uses the same limit for each machine.
 The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
 The setting accepts 1 to 90 whole days. The default is 30 days.
 Go saves the setting and updates the dates.

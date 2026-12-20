@@ -439,7 +439,9 @@ def unlock_card() -> str:
     """Render the GitHub unlock time with the shared Slider and Go button."""
     setting = console_tune.SETTINGS[(console_tune.SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY)]
     try:
-        live = Decimal(conf.read(setting.document).whole(github_unlock.UNLOCK_DAYS_KEY))
+        config = conf.read(setting.document)
+        live = Decimal(config.whole(github_unlock.UNLOCK_DAYS_KEY))
+        notice_days = config.whole("github_unlock_notice_days")
     except (OSError, ValueError) as error:
         return ('<section class="settings-group settings-row" id="github-unlock">'
                 + '<strong class="setting-title">GitHub unlock</strong>'
@@ -461,7 +463,8 @@ def unlock_card() -> str:
             + f'</div></div><ul class="unlock-machines">{machines}</ul>'
             + '<div class="unlock-notes">'
             + '<p class="unlock-note">Go applies within minutes without github-warmup, '
-            + 'and locked machines need it to unlock. The Accounts page warns one day before a lock, '
+            + 'and locked machines need it to unlock. '
+            + f'The Accounts page warns {notice_days} {"day" if notice_days == 1 else "days"} before a lock, '
             + 'and your phone gets a message when the machine locks.</p></div></section>')
 
 

@@ -715,6 +715,16 @@ class UnitRunStart(NamedTuple):
     start: dict[str, object]
 
 
+def _open_history(member: staff.StaffRow) -> Path | None:
+    """Return the open run's history file. None means no open run or an unreadable run state."""
+    if not isinstance(member.run, staff.OpenRun):
+        return None
+    try:
+        return recorder_state.run_events_path(member.run.path)
+    except (OSError, ValueError, recorder_state.OldRecorderState):
+        return None  # The reader of the open phases reports the bad state.
+
+
 def unit_run_history(snapshot: staff.StaffSnapshot) -> dict[staff.StaffId, list[UnitRunStart]]:
     """Order each unit's runs with its current staff run first."""
     snapshot = staff.StaffSnapshot(staff.active(snapshot, "unit"))
@@ -731,8 +741,8 @@ def unit_run_history(snapshot: staff.StaffSnapshot) -> dict[staff.StaffId, list[
         runs.setdefault(owner.id, []).append(UnitRunStart(started, path, started_event))
     for owner in snapshot.rows:
         if owner.id in runs:
-            current_run = owner.run.path.name if isinstance(owner.run, staff.OpenRun) else ""
-            runs[owner.id].sort(key=lambda run: (run.path.stem == current_run, run.started, run.path.name), reverse=True)
+            current = _open_history(owner)
+            runs[owner.id].sort(key=lambda run: (run.path == current, run.started, run.path.name), reverse=True)
     return runs
 
 
@@ -1579,7 +1589,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         if not starts:
             return DependencyHistoryUnavailable() if isinstance(member.run, staff.OpenRun) else waits_on.PhaseNotStarted()
         current = starts[0]
-        if isinstance(member.run, staff.OpenRun) and current.path != plan_history.run_events_path(member.run.path):
+        if isinstance(member.run, staff.OpenRun) and _open_history(member) not in (None, current.path):
             return DependencyHistoryUnavailable()
         for run in starts:
             if run.started > current.started:
@@ -1675,7 +1685,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                 if isinstance(history_read, plan_history.IncompleteRunHistory):
                     unavailable.append(f"run history for {unit.unit}")
                 open_phases: list[dict[str, object]] = []
-                if (isinstance(member.run, staff.OpenRun) and member.run.path.name == run.path.stem
+                if (isinstance(member.run, staff.OpenRun) and _open_history(member) in (None, run.path)
                         and not run_is_finished(run_events)):
                     active_run = True
                     try:
