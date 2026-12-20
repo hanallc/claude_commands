@@ -345,7 +345,7 @@ def _record_branch_point(style: StyleProduction) -> None:
             _ = _git(style.repository, "config", "--local", _branch_description_key(style), style.branch_point)
 
 
-def _check_existing(style: StyleProduction) -> bool:
+def _check_existing(style: StyleProduction) -> None:
     def checkout(state: str | dict[str, str]) -> None:
         _ = _validate("checkout", path=str(style.checkout), branch=style.merge_branch, state=state)
 
@@ -387,7 +387,6 @@ def _check_existing(style: StyleProduction) -> bool:
             checkout("occupied")
         else:
             raise Refusal(f"{style.checkout}: is not an empty directory or a style worktree")
-    return style.doc.exists() and style.name in showrunners.timer_names()
 
 
 def _require_bootstrap_destination(path: Path, repository: Path) -> None:
@@ -704,7 +703,10 @@ def _run_setup(args: argparse.Namespace) -> int:
     path = cast(Path | None, args.log)
     log = staff.ShowrunnerLog(path) if path is not None else staff.SHOWRUNNER_LOG_UNFILLED
     style = _request(cast(str, args.production), log)
-    existing = _check_existing(style)
+    _check_existing(style)
+    document = style.doc.exists()
+    timer = style.name in showrunners.timer_names() if document or _rule_request.in_setup() else False
+    existing = document and timer
     standing = standing_style_production(style.repository)
     if isinstance(standing, NoStyleProduction) and style.doc != standing.doc:
         style = _enroll_legacy_bootstrap(style, standing)
@@ -714,8 +716,8 @@ def _run_setup(args: argparse.Namespace) -> int:
         style.checkout, style.repository, style.merge_branch)
     if _rule_request.in_setup():
         route = _validate("route", name=style.name, registered=registered, prepared=prepared,
-                          checkout=str(style.checkout), branch=style.merge_branch, timer=existing,
-                          document=style.doc.exists(), pilot=bool(pilot_arguments))
+                          checkout=str(style.checkout), branch=style.merge_branch, timer=timer,
+                          document=document, pilot=bool(pilot_arguments))
         existing = route["attach"] is True
     elif not prepared:
         raise Refusal(f"the serving merge unit must prepare {style.checkout} on {style.merge_branch}")

@@ -1106,6 +1106,32 @@ class AddStyleTests(unittest.TestCase):
         ]))
         return doc, log, plan
 
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_legacy_setup_routes_match(self) -> None:
+        legacy, log, plan = self.legacy_bootstrap()
+        live_log = self.repo / log.relative_to(legacy.parent.parent)
+        for state in ("timer", "new", "conflict", "missing", "no log"):
+            if state == "conflict":
+                _ = live_log.write_text("different")
+            if state == "missing":
+                log.unlink()
+            if state == "no log":
+                live_log.unlink()
+            results: list[tuple[int, str, str]] = []
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY),
+                      mock.patch.object(add_style.showrunners, "timer_names",
+                                        return_value={"sample-style"} if state == "timer" else set())):
+                    result = self.run_bootstrap("--check", success=False)
+                    results.append((result.returncode, result.stdout, result.stderr))
+            self.assertEqual(results[0][0], 2 if state in ("conflict", "missing") else 0, results)
+            if state == "timer":
+                self.assertIn("attach standing", results[0][1])
+            self.assertEqual(results[0], results[1], state)
+            self.assertTrue(plan.exists())
+            self.assertFalse(self.doc.exists())
+
     def test_legacy_bootstrap_enrolls_and_retries_without_losing_saved_files(self) -> None:
         legacy, log, plan = self.legacy_bootstrap()
         checkout = legacy.parent.parent
