@@ -717,10 +717,11 @@ producer=claude:fable:medium
 
 The model name is an alias that the shared model registry resolves.
 `member_account.producer_account(kind, *, to="")` selects the account before admission.
-An admitted producer's same-family resume uses `member_account.resume_account`.
+An admitted producer's same-family resume uses `member_launch.configured_launch`.
+It reads the member's saved account before the group account.
 Both functions select the workers account for Codex.
 Claude uses the producers account, or the showrunners account while the producers group has no selection.
-An explicit `--to` overrides that selection.
+An explicit `--to` overrides that selection before admission, and for an admitted Claude producer.
 
 `accounts.eligible_producers(membership, family)` selects active, unpaused, local producers of the configured family.
 `accounts.producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.

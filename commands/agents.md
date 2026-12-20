@@ -151,7 +151,9 @@ Stop does not save or restore composer drafts.
 Resume restores the saved folder and environment.
 Codex uses the `workers` account. For a Codex showrunner or unit, `--to ACCOUNT` does not change this.
 Claude units, showrunners, and producers use their group accounts.
-Other Claude sessions use the units account; `--to ACCOUNT` overrides the account.
+For a Claude unit, showrunner or producer, `--to ACCOUNT` selects a different account. The member keeps it until its group moves.
+A registered session without a role uses the account of its saved folder. Other Claude sessions use the units account.
+For these sessions, `--to ACCOUNT` overrides the account.
 The default reason is `resumed by name`.
 Retired units do not appear in active status or the board.
 Resume refuses a retired unit and gives the command to remove its record.
