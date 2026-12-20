@@ -14,6 +14,7 @@ from scripts.production import staff_sources, staff, staff_test_support
 from scripts.message import session_records
 from scripts.message import sessions as status_sessions
 import io
+import fcntl
 import itertools
 import json
 import math
@@ -34,7 +35,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Self, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
-from scripts.lib import conf, transcripts
+from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -160,6 +161,7 @@ class QueuedProfileWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(refusal_watch, "state_root", return_value=home))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=home / "moves.jsonl"))
         _ = self.enterContext(patch.object(next_moves, "next_moves_file", return_value=queue))
+        _ = self.enterContext(patch.object(refusal_watch, "renew_expired_logins", return_value=[]))
         _ = self.enterContext(patch.object(refusal_watch, "_run", return_value=["Account pass."]))
         with next_moves.next_moves_lock():
             next_moves.write_next_moves((account,), profiles=(profile,))
@@ -506,16 +508,77 @@ class RefusalWatchTests(unittest.TestCase):
     def write_refresh_expiry(self, label: str, at: datetime = FIXTURE_REFRESH_EXPIRY) -> None:
         write_claude_move_credentials(accounts.account_dir(label), expires_at=at)
 
-    def test_watcher_skips_login_probes_in_live_and_dry_runs(self) -> None:
-        _ = self.groups()
+    def test_expired_target_renews_before_the_queue_lock_and_moves_in_the_same_pass(self) -> None:
+        path = self.groups()
         self.next_entries(self.low_rule())
         self.expired_login()
-        with patch.object(accounts, "renew_login") as probe:
-            for dry_run in (True, False):
-                lines = refusal_watch.run(NOW, dry_run=dry_run)
-                self.assertNotIn("would renew", "\n".join(lines))
-        probe.assert_not_called()
-        self.assertFalse(accounts.login_renewals_file().exists())
+        report = agent_accounts.Report("Claude", email="main@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.OK,
+            quotas=[agent_accounts.Quota("Weekly", 10, NOW + timedelta(days=6))])
+
+        def probe(_command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            # A second descriptor must take the queue lock without blocking.
+            with next_moves.next_moves_file().with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            WatchTime.at = NOW + timedelta(seconds=2)
+            return subprocess.CompletedProcess([], 0, "private", "private")
+
+        with (patch.object(subprocess, "run", side_effect=probe) as started,
+              patch.object(agent_accounts, "claude_live", return_value=report) as read):
+            lines = refusal_watch.run(NOW)
+        self.assertIn("claude2 login renewed", lines)
+        renewed_usage = usage_store.load()[usage_store.key("Claude", "main@example.invalid")]
+        assert "weekly" in renewed_usage
+        self.assertEqual(renewed_usage["weekly"]["at"], (NOW + timedelta(seconds=2)).isoformat())
+        self.assertTrue(any("move from claude1 to claude2" in line for line in lines))
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+        started.assert_called_once()
+        read.assert_called_once_with(accounts.account_dir("claude2"))
+        self.assertEqual(self.head_deliveries, [])
+        attempt = accounts.login_renewal_attempts()["claude2"]
+        self.assertEqual(attempt, accounts.LoginRenewalAttempt(NOW, accounts.LoginRenewed()))
+
+    def test_watcher_uses_the_reading_from_a_concurrent_renewal(self) -> None:
+        path = self.groups()
+        self.next_entries(self.low_rule())
+        self.expired_login()
+        started = Event()
+        waiting = Event()
+        exclusive = file_lock.exclusive
+
+        def renew(label: str, **_options: object) -> accounts.LoginRenewed:
+            self.assertEqual(label, "claude2")
+            started.set()
+            self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+            WatchTime.at = NOW + timedelta(seconds=2)
+            self.reading("main@example.invalid", 90, at=WatchTime.at)
+            return accounts.LoginRenewed()
+
+        @contextmanager
+        def observe_lock(lock: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if lock == accounts.login_renewals_file().with_suffix(".probe.lock") and started.is_set():
+                self.assertTrue(wait)
+                with exclusive(lock, wait=False) as result:
+                    self.assertIs(result, file_lock.LockResult.BUSY)
+                waiting.set()
+            with exclusive(lock, wait=wait) as result:
+                yield result
+
+        with (patch.object(accounts, "renew_login", side_effect=renew) as probe,
+              patch.object(file_lock, "exclusive", observe_lock),
+              patch.object(agent_notes, "datetime", WatchTime),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            first = pool.submit(agent_notes.renew_logins)
+            self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+            lines = refusal_watch.run(NOW)
+            first.result()
+        probe.assert_called_once()
+        self.assertTrue(waiting.is_set())
+        self.assertTrue(any("move from claude1 to claude2" in line for line in lines), lines)
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(self.head_deliveries, [])
 
     def test_damaged_login_renewal_state_does_not_stop_the_pass(self) -> None:
         self.expired_login()
@@ -524,7 +587,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = path.write_text('{"claude2":')
         with (patch.object(accounts, "renew_login", return_value=accounts.LoginRenewed()) as probe,
               patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage"))):
-            self.assertIn("claude2 login renewed", refusal_watch.renew_expired_logins(NOW, False))
+            self.assertIn("claude2 login renewed", refusal_watch.run(NOW))
         probe.assert_called_once_with("claude2", account_config=ANY)
         self.assertEqual(accounts.login_renewal_attempts(),
                          {"claude2": accounts.LoginRenewalAttempt(NOW, accounts.LoginRenewed())})
@@ -553,7 +616,7 @@ class RefusalWatchTests(unittest.TestCase):
         self.expired_login()
         with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 7, "private", "private")) as probe,
               patch.object(agent_accounts, "claude_live", side_effect=AssertionError("failed probe read usage"))):
-            first = refusal_watch.renew_expired_logins(NOW, False) + refusal_watch.run(NOW)
+            first = refusal_watch.run(NOW)
             later = refusal_watch.run(NOW + timedelta(minutes=59))
         probe.assert_called_once()
         self.assertIn("claude2 login renewal failed: probe exited with status 7", first)
@@ -577,7 +640,7 @@ class RefusalWatchTests(unittest.TestCase):
             login_ends_at=agent_accounts.LoginEndKnown(old_end),
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], NOW)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"Login expired", b"")):
-            lines = refusal_watch.renew_expired_logins(NOW, False) + refusal_watch.run(NOW)
+            lines = refusal_watch.run(NOW)
         self.assertIn("units 1 → claude2 due, claude2's login expired. Run claude2 login in a terminal.", lines)
         renewal_file = accounts.login_renewals_file()
         saved_attempt = renewal_file.read_bytes()
@@ -606,7 +669,7 @@ class RefusalWatchTests(unittest.TestCase):
         detail = ("accounts: claude2 has credit use off and no weekly usage left. "
                   "Weekly usage resets at 2026-10-24 12:54 -0400.")
         with patch.object(accounts, "renew_login", return_value=accounts.LoginProbeRefused(detail)) as probe:
-            lines = refusal_watch.renew_expired_logins(NOW, False) + refusal_watch.run(NOW)
+            lines = refusal_watch.run(NOW)
         probe.assert_called_once_with("claude2", account_config=ANY)
         self.assertIn(f"claude2 login probe refused: {detail}", lines)
         self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 04:05", lines)
@@ -1791,7 +1854,8 @@ class RefusalWatchTests(unittest.TestCase):
               patch("scripts.whoami.github_unlock.publish"),
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
-              patch.object(agent_notes, "refresh_usage", return_value=agent_notes.RefreshedUsage([], NOW, ()))):
+              patch.object(agent_notes, "refresh_usage", return_value=agent_notes.RefreshedUsage([], NOW, ())),
+              patch.object(refusal_watch, "renew_expired_logins", return_value=[])):
             yield
 
     def test_mac_usage_job_completes_only_its_own_off_target_member_once_per_refusal_interval(self) -> None:
@@ -4135,7 +4199,8 @@ class RefusalWatchTests(unittest.TestCase):
                     "entry_id": "refusal-one", "state": terminal, "move_id": "fixture"}},
                     "notices": {}, "auto_move_holds": {}}))
                 with patch.object(accounts, "placement") as placement, \
-                     patch.object(accounts, "pick") as pick:
+                     patch.object(accounts, "pick") as pick, \
+                     patch.object(refusal_watch, "renew_expired_logins", return_value=[]):
                     events: list[str] = []
                     _ = refusal_watch.run(NOW, refresh_usage=lambda: events.append("fresh usage"))
                 self.assertEqual(events, [])

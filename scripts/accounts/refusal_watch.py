@@ -32,7 +32,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
-from scripts.lib import conf, registry_rows
+from scripts.lib import conf, file_lock, registry_rows
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
@@ -2340,6 +2340,15 @@ def run_auto_moves(now: datetime, *, dry_run: bool = False,
 def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     """Probe local accounts with missing or expired login tokens."""
     account_config = accounts.read_account_settings(account_config)
+    if dry_run:
+        return _login_probes(now, True, account_config)
+    lock = accounts.login_renewals_file().with_suffix(".probe.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(lock):
+        return _login_probes(now, False, account_config)
+
+
+def _login_probes(now: datetime, dry_run: bool, account_config: conf.ConfigRead) -> list[str]:
     stored = usage_store.load()
     attempts = accounts.login_renewal_attempts()
     lines: list[str] = []
@@ -2374,12 +2383,15 @@ def run(now: datetime | None = None, *, dry_run: bool = False, proof_group: froz
     from scripts.accounts import unit_watchdog
 
     at = now or datetime.now(timezone.utc)
+    renewed = renew_expired_logins(at, dry_run, account_config=account_config)
     if dry_run:
-        lines = [*_run(at, True, proof_group, account_config=account_config),
+        lines = [*renewed, *_run(at, True, proof_group, account_config=account_config),
                  *(unit_watchdog.run(at, dry_run=True) if not proof_group and recover_units else [])]
     else:
         with _watch_lock():
-            lines = [*_run(at, False, proof_group, refresh_usage=refresh_usage, account_config=account_config),
+            # Another caller can save a reading while this pass waits for the probe lock.
+            at = max(at, datetime.now(timezone.utc))
+            lines = [*renewed, *_run(at, False, proof_group, refresh_usage=refresh_usage, account_config=account_config),
                      *(unit_watchdog.run(at, dry_run=False) if not proof_group and recover_units else [])]
     if not proof_group and socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST:
         try:

@@ -860,9 +860,13 @@ The [quota guide](../quota_alerts.md) owns phone episodes, forecasts, routing no
 Login renewal uses named success and failure results.
 On natedev, the quota pass calls `agent_notes.renew_logins` before it checks Claude reminders.
 It reads the clock again to include usage that the probe saves during the pass.
-The refusal watcher starts no probes.
+The refusal watcher renews logins before it takes the watch lock.
+It reads the clock again before it checks due moves.
 On the Mac, `usage-only` starts `renew-logins` when an account needs renewal.
-Both paths use the `login-renewal` lock and limit attempts to one per account per hour.
+All three callers use `login_renewals.probe.lock` in the accounts state directory.
+The lock permits one probe at a time on each machine.
+Each caller reads usage and attempts after it takes the lock.
+The hourly limit permits one attempt per account.
 A failed or skipped renewal leaves the stale reading in place for the reminder check.
 
 ### Worker move results
@@ -937,8 +941,8 @@ Its delivered state means a successful push, not an unfinished send claim.
 
 Config publication uses a blocking `fcntl.flock` with no time limit or retry settings.
 The kernel releases the lock when its holder exits.
-Usage and renewal schedules keep separate claims.
-A second schedule caller prints `already claimed by <id>` and exits with code 0.
+The usage schedule has a separate lock.
+A second usage caller prints `already claimed by <id>` and exits with code 0.
 
 ## Status, counts, and notes
 

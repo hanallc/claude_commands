@@ -3520,9 +3520,8 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
     log = _codex_zero_alert(config, codex_readings, clock)
     log += enforce_claude_credit_use(notes, selection, clock=clock)
     if _claude_quota_sender() and not quota_test_role():
-        from scripts.whoami import agent_notes
-
-        agent_notes.renew_logins()
+        renew_logins = cast(Callable[[], None], import_module("scripts.whoami.agent_notes").renew_logins)
+        renew_logins()
         # The probe can save a reading after the pass starts.
         now = max(now, clock())
     stamp = now.isoformat(timespec="seconds")
