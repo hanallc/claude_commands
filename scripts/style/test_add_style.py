@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Protocol, TypedDict, cast, final, override
 from unittest import mock
 
-from scripts.style import add_style, style_config
+from scripts.style import add_style, style_config, style_reader
 from scripts.style.ledger_test_support import write_style_units
 from scripts.production import add_unit
 from scripts.style import rules
@@ -46,6 +46,7 @@ from scripts.worktree import worktree_records, worktrees
 def setUpModule() -> None:
     _ = unittest.enterModuleContext(python_reader())
 
+_COMPARISON_BINARY = Path(os.environ.get("STYLE_TEST_FINDING_BINARY", ""))
 SCRIPT = Path(add_style.__file__)
 STUB = '''import json
 import os
@@ -661,6 +662,38 @@ class AddStyleTests(unittest.TestCase):
         _ = self.run_bootstrap()
 
         self.assertEqual(self.sync(), before)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_setup_and_second_setup_match(self) -> None:
+        observations: list[list[str]] = []
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            case = AddStyleTests()
+            try:
+                case.setUp()
+                case.add_workspace_packages()
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY) as starts):
+                    invalid = case.run_bootstrap("--pilot", "types=unknown", success=False)
+                    self.assertEqual(invalid.returncode, 2)
+                    pilot = ("--pilot", "names=cargo-handler", "--pilot", "types")
+                    preview = case.run_bootstrap("--check", *pilot)
+                    first = case.run_bootstrap(*pilot)
+                    original = case.sync()
+                    second_preview = case.run_bootstrap("--check")
+                    second = case.run_bootstrap()
+                    self.assertEqual(original, case.sync())
+                    self.assertEqual(case.calls()[-1], case.resume_call())
+                    self.assertEqual(starts.call_count, 5 if source is style_config.ReaderSource.RUST else 0)
+                    plans = sorted((case.checkout / add_style.PLAN_DIRECTORY).glob("*.md"))
+                    self.assertEqual(len(plans), len(add_style.FAMILIES))
+                    evidence = [invalid.stderr, preview.stdout, first.stdout, second_preview.stdout, second.stdout,
+                                case.doc.read_text(), *(path.read_text() for path in plans), json.dumps(case.calls())]
+                    tip = case.git("rev-parse", "main")
+                    observations.append([text.replace(str(case.root), "ROOT").replace(tip, "TIP")
+                                         for text in evidence])
+            finally:
+                _ = case.doCleanups()
+        self.assertEqual(observations[0], observations[1])
 
     def test_rerun_keeps_plans_ledger_and_excludes_and_does_not_launch_twice(self) -> None:
         _ = self.run_bootstrap()
