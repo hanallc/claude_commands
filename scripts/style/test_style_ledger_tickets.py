@@ -270,6 +270,31 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertEqual(db.execute("SELECT version FROM schema_version").fetchone(), (1,))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_legacy_rows(self) -> None:
+        snapshots: list[tuple[str, ...]] = []
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            path = self.root / f"legacy-{source.value}.sqlite"
+            with closing(sqlite3.connect(path)) as db, db:
+                _ = db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+                for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+                    if number <= 24:
+                        _ = db.executescript(migration)
+                _ = db.execute("INSERT INTO schema_version VALUES (24)")
+                _ = db.execute(
+                    "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,proposal,created_at,updated_at) "
+                    + "VALUES ('saved','rule','file',1,'text','rename','old','new','blob','1','built','issue','created','built-time')")
+                _ = db.execute(
+                    'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at) '
+                    + "VALUES ('rule','blob','file','fingerprint','file','tip','held','detail','1','judge','then')")
+            for _attempt in range(2):
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      style_ledger.Ledger(self.repo, path), closing(sqlite3.connect(path)) as db):
+                    self.assertEqual(db.execute("SELECT finding_id,built_at FROM held_findings").fetchall(), [("saved", "built-time")])
+                    self.assertEqual(db.execute("SELECT verdict,verdict_detail FROM judgments").fetchall(), [("held", "detail")])
+                    snapshots.append(tuple(line for line in db.iterdump() if line.startswith("INSERT INTO") and '"ledger_revision"' not in line))
+        self.assertEqual(snapshots, [snapshots[0]] * 4)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema(self) -> None:
         for version in (0, 51, 53):
             snapshots: list[tuple[tuple[object, ...], ...]] = []
