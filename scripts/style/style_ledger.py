@@ -8245,7 +8245,7 @@ class Ledger:
 
     def _open_cell_finding_ids(self, rule: str, path: str, commit: str) -> tuple[str, ...]:
         """Use the held-verdict rule to select live findings for a cell."""
-        return tuple(finding_id for finding_id, state in self._cell_finding_states(rule, path, commit, live=True))
+        return tuple(finding_id for finding_id, _ in self._cell_finding_states(rule, path, commit, live=True))
 
     def _holding_inputs(self, writer: style_reader.TicketWriter, definition: Rule, path: str,
                         tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
@@ -8255,7 +8255,7 @@ class Ledger:
             return ()
         pins = cast(list[tuple[str]], self._connection.execute(
             "WITH live AS (SELECT ticket,rule_blob FROM held_findings WHERE finding_id IN (SELECT value FROM json_each(?))) "
-            "SELECT rule_blob FROM live UNION SELECT rule_blob FROM active_judgments WHERE rule=? AND ticket IN (SELECT ticket FROM live)",
+            + "SELECT rule_blob FROM live UNION SELECT rule_blob FROM active_judgments WHERE rule=? AND ticket IN (SELECT ticket FROM live)",
             (json.dumps(ids), rule)).fetchall())
         identities = rule_catalog.historical_identities({rule_blob, *(pin for pin, in pins)}, definition)
         rows = cast(list[tuple[str, tuple[str, str, str, str, str] | None]],
