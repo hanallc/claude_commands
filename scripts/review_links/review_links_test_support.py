@@ -3876,9 +3876,13 @@ STEPS
   check(log.scrollTop>0,'The log scrolls before the save.');
   form.elements.feedback.value='Check the log.';
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  let restored=false;
+  window.addEventListener('review-log-restored',event=>{
+   if(event.detail===originalRow.dataset.key) restored=true;
+  });
   form.requestSubmit(form.querySelector('[value="feedback"]'));
-  await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
-  await nextFrame(2);
+  await until(()=>restored && openLog()?.querySelectorAll('[data-log-index]').length>entries,
+   'Review to restore the log position with the saved entry');
   const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
   check(savedLog!==log,'The saved detail replaces the log.');
