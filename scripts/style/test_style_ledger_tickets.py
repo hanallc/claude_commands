@@ -71,6 +71,29 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_waive(self) -> None:
+        rule = self.rule("waive")
+        self.set_tip(self.initial_tip)
+        identity = self.hold_finding(rule, 1)
+        self.record(rule, self.sources[0], self.initial_tip, "held")
+        ledger = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            actor = style_ledger.WaiveByUnit("36001")
+            copy.waive_held(identity, actor)
+            copy.waive_held(identity, actor)
+            result = copy.decline_findings((identity,), "Keep the name", style_ledger.WaiveByPerson("ana"))
+            self.assertIsInstance(result[identity], style_ledger.CellWaived)
+            self.assertEqual(copy.latest_held_judgments(), {})
+            person = style_ledger.WaiveUndoneBy("sam")
+            self.assertEqual(copy.unwaive_held((identity,), person), (identity,))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot unwaive"):
+                _ = copy.unwaive_held((identity,), person)
+            self.assertEqual(copy.latest_held_judgments(), {(rule, self.sources[0]): self.initial_tip})
+
+        self.compare_ticket_writers(ledger, ("waive-held", "waive-held", "unwaive-held"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_replace(self) -> None:
         rule = self.rule("replace")
         self.set_tip(self.initial_tip)

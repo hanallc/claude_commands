@@ -7722,14 +7722,22 @@ class Ledger:
                         or any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())):
                     raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
                 now = _now()
-                _ = self._connection.executemany("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
-                                                 [(provenance, by, now, finding.finding_id) for finding in findings])
-                for cell, read in reads.items():
-                    if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived):
-                        _ = self._connection.execute(
-                            "UPDATE judgments SET verdict='waived',verdict_detail=?,recorded_at=? WHERE id=?",
-                            (words, _now(), read.judgment_id),
-                        )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("waive-held", {
+                        "revision": self.revision(), "identities": ids, "recorded_at": now,
+                        "provenance": provenance, "actor": by, "detail": words,
+                        "judgments": [(read.judgment_id, _now()) for cell, read in reads.items()
+                                      if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived)],
+                    })
+                else:
+                    _ = self._connection.executemany("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
+                                                     [(provenance, by, now, finding.finding_id) for finding in findings])
+                    for cell, read in reads.items():
+                        if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived):
+                            _ = self._connection.execute(
+                                "UPDATE judgments SET verdict='waived',verdict_detail=?,recorded_at=? WHERE id=?",
+                                (words, _now(), read.judgment_id),
+                            )
             for cell, (_, members) in cells.items():
                 for finding in members:
                     outcomes[finding.finding_id] = decisions[cell]
@@ -10924,12 +10932,21 @@ class Ledger:
                 ).fetchall())
                 if judging:
                     raise LedgerError(f"{finding.finding_id}: {judging[0][0]} ticket {finding.ticket} still holds the finding")
-            self._restore_held_findings(findings, f"unwaived by {person.by}")
-            _ = self._connection.executemany(
-                "UPDATE held_findings SET unwaived_by=? WHERE finding_id=?",
-                [(person.by, finding.finding_id) for finding in findings],
-            )
-        return tuple(finding.finding_id for finding in findings)
+            identities = tuple(finding.finding_id for finding in findings)
+            detail = f"unwaived by {person.by}"
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("unwaive-held", {
+                    "identities": identities, "person": person.by,
+                    "restore": {"cells": self._restore_cells(findings), "revision": self.revision(),
+                                "recorded_at": _now(), "detail": detail},
+                })
+            else:
+                self._restore_held_findings(findings, detail)
+                _ = self._connection.executemany(
+                    "UPDATE held_findings SET unwaived_by=? WHERE finding_id=?",
+                    [(person.by, identity) for identity in identities],
+                )
+        return identities
 
     def return_to_filed(self, refilings: Mapping[str, PersonReading]) -> None:
         """Set built findings whose change is not in the code back to filed, with no build ticket.
@@ -10974,6 +10991,12 @@ class Ledger:
                 raise LedgerError(f"{finding_id}: ticket {actor.ticket} did not judge this finding; expected {finding.ticket}")
             # A unit cannot relabel an existing waive. A person's explicit waive protects it from replacement.
             if isinstance(finding.state, Withdrawn) or isinstance(finding.state, Waived) and isinstance(actor, WaiveByUnit):
+                return
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("waive-held", {
+                    "revision": self.revision(), "identities": (finding_id,), "recorded_at": _now(),
+                    "provenance": provenance, "actor": by, "detail": "", "judgments": [],
+                })
                 return
             _ = self._connection.execute("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
                                          (provenance, by, _now(), finding_id))
