@@ -89,9 +89,16 @@ class HandGatePlacementTests(unittest.TestCase):
             if __name__ == "__main__":
                 from scripts.aws_target import cloud_gate_run as fixture_cloud
                 from scripts.copies.test_copies_run import fixture_box
+                from scripts.production import nightly_run
+                from scripts.production.nightly_test_support import nightly_cgroup
+                from unittest import mock
 
                 fixture_cloud.route = fixture_box
-                raise SystemExit(main())
+                controller = sys.modules[__name__]
+                with (nightly_cgroup(), mock.patch.object(controller, "is_gate_guest", return_value=False),
+                      mock.patch.object(controller, "nightly_owner", return_value="fixture"),
+                      mock.patch.object(nightly_run, "tell_not_run")):
+                    raise SystemExit(main())
             ''')
         _ = script.write_text(source.replace(ending, entry))
         shim = repo / "scripts/lib/py"
@@ -107,7 +114,7 @@ class HandGatePlacementTests(unittest.TestCase):
         return repo
 
     def check_aws_placement(self, arguments: Sequence[str], *, modules: Sequence[str] = ("scripts/lib/test_fixture.py",),
-                            types: Sequence[str] = (), external: bool = False) -> None:
+                            types: Sequence[str] = (), external: bool = False, nightly: bool = False) -> None:
         with PlacementFixture() as fixture:
             _ = register_scaler(fixture)
             install_aws_fixture_settings(fixture.root)
@@ -124,7 +131,31 @@ class HandGatePlacementTests(unittest.TestCase):
             repo = self.fixture_source(fixture.root, environment)
             commit = commit_repository(repo, "Fixture gate", env=environment)
             launcher = str(REPOSITORY / copies.GATE_SCRIPT)
-            if external:
+            if types and not nightly:
+                environment["COPIES_RUN_PID"] = str(os.getpid())
+                launcher = str(repo / copies.GATE_SCRIPT)
+            if nightly:
+                _ = environment.pop("COPIES_RUN_PID", None)
+                origin = str(fixture.root / "claude_commands.git")
+                for words in (["init", "--bare", origin],
+                              ["-C", origin, "fetch", str(repo), "HEAD:refs/heads/main"]):
+                    _ = subprocess.run(["git", *words], cwd=repo, env=environment, check=True,
+                                       capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+                # The gate reads the owner command from /proc to verify the placement.
+                supervisor = fixture.root / "copies.py"
+                _ = supervisor.write_text(dedent(f"""\
+                    import sys
+                    sys.path.insert(0, {str(REPOSITORY)!r})
+                    from scripts.copies import copies
+                    from scripts.production import nightly_run
+                    from unittest import mock
+                    from scripts.production.nightly_test_support import nightly_cgroup
+                    with nightly_cgroup(), mock.patch.object(nightly_run, "tell_not_run"):
+                        raise SystemExit(copies.main())
+                    """))
+                command = [str(supervisor), "basedpyright", "--repo", str(repo), "--production", "fixture",
+                           "--owner", "fixture", "--item", "L3148"]
+            elif external:
                 command = [str(REPOSITORY / "scripts/copies/copies.py"), "run", "--repo", str(repo),
                            "--commit", commit, "--item", "L2676", "--owner", "fixture", "--", "./scripts/lib/py", launcher, *arguments]
             else:
@@ -160,6 +191,9 @@ class HandGatePlacementTests(unittest.TestCase):
 
     def test_hand_types_only_runs_the_prepared_copy(self) -> None:
         self.check_aws_placement(("--types-only", "--merge-branch", "main"), modules=(), types=("scripts",))
+
+    def test_nightly_basedpyright_routes_the_fetched_commit_to_the_cloud(self) -> None:
+        self.check_aws_placement((), modules=(), types=("scripts",), nightly=True)
 
     def test_hand_affected_runs_the_prepared_copy(self) -> None:
         self.check_aws_placement(("--affected", "--full"))

@@ -70,6 +70,10 @@ class GateControllerStopFailed(SliceStopFailed):
     """The stop could not confirm the end of a gate controller."""
 
 
+class GateControllerOutsideRunSlice(GateControllerStopFailed):
+    """The caller cannot start a controller for a different run slice."""
+
+
 class GateControllerBusy(GateControllerStopFailed):
     """Another caller holds the controller submission lock."""
 
@@ -311,7 +315,7 @@ class GateController:
         if slice_name:
             if not any(parent.name == slice_name and _is_run_slice_path(parent)
                        for parent in cgroup_path(os.getpid()).parents):
-                raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
+                raise GateControllerOutsideRunSlice(f"{unit}: the caller is outside its run slice")
         controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name)
         atomic_file.write_text_atomic(controller.record, json.dumps({
             "unit": unit, "timeout": timeout, "folder": str(folder), "slice": slice_name,

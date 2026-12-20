@@ -15,7 +15,6 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple, NotRequired, TypedDict, cast
 
@@ -83,7 +82,7 @@ def _saved_efficiency_rows(path: Path, revision: record_store.FileStamp
     return tuple(rows)
 
 
-@lru_cache(maxsize=128)
+@record_store.newest_revision
 def efficiency_ledger_index(path: Path, revision: record_store.FileStamp) -> tuple[EfficiencyLedgerRow, ...]:
     """Index candidate rows and retain their original line numbers."""
     saved = _saved_efficiency_rows(path, revision)

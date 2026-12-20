@@ -8,19 +8,20 @@ import os
 import time
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import call, patch
 
 
 from scripts.herdr import pane_reader, herdr
-from scripts.herdr import herdr_types
+from scripts.herdr import herdr_types, pane_launch
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import codex_daemon, sessions
-from scripts.production import fake_unit_host
-from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
+from scripts.production import fake_unit_host, staff
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
 
 
 class ConversationReaderTests(StaffTestCase):
@@ -128,6 +129,40 @@ class ConversationReaderTests(StaffTestCase):
             f"{self.launched} is not proved live or stopped: 1 processes unknown, first: test-tab (Codex thread unknown)",
             shared_codex=True))
         self.assertEqual(pane_reader.native_process(998071, "codex").identity, pane_reader.LaunchArgument(self.launched))
+
+    def test_parallel_sibling_launch_does_not_block_the_stop_proof_of_another_row(self) -> None:
+        unit = fixture_member("unit", name="unit", parent=fixture_member("showrunner", name="showrunner").id)
+        backend = staff.CodexBackend(self.root / "codex")
+        stopping = fixture_worker("stopping", unit.id, backend=backend)
+        sibling = fixture_worker("sibling", unit.id, backend=backend)
+        # The pane shell is still the foreground owner, so only the resume argument names the launch.
+        self.codex(pane=False, arguments=["codex", "resume", str(sibling.current_session)],
+                   environment={"CODEX_THREAD_ID": str(sibling.current_session)})
+        fake_unit_host.process(os.environ, 998072, 998061, ["zsh"], {}, session=998061)
+        self.places[998071] = herdr.HerdrPlace("fixture", "pane-998072")
+
+        def record(owner: staff.StaffRow) -> None:
+            entry: pane_launch.CurrentLaunch = {"staff_id": owner.id, "session_id": owner.current_session,
+                "pane_id": "pane-998072", "kind": "codex", "cwd": str(self.root), "name": owner.name,
+                "model": "", "remote_control": False, "environment": {}, "flags_read": True,
+                "written_at": datetime.now(timezone.utc).isoformat()}
+            pane_launch.write(pane_launch.record_directory() / "fixture.json", entry)
+
+        target = str(stopping.current_session)
+        with patch.object(herdr, "_process_display_name", return_value="test-tab"):
+            unrecorded = herdr.read_conversation(target, "codex")
+            record(sibling)
+            recorded = herdr.read_conversation(target, "codex")
+            sibling_read = herdr.read_conversation(str(sibling.current_session), "codex")
+            record(stopping)
+            own_pane = herdr.read_conversation(target, "codex")
+        unknown = herdr.UnknownConversation(
+            f"{target} is not proved live or stopped: 1 processes unknown, first: test-tab (Codex thread unknown)",
+            shared_codex=True)
+        self.assertEqual(unrecorded, unknown)
+        self.assertEqual(recorded, herdr.StoppedConversation())
+        self.assertIsInstance(sibling_read, herdr.UnknownConversation)
+        self.assertEqual(own_pane, unknown)
 
     def test_live_identity_does_not_name_an_unknown_process_elsewhere(self) -> None:
         self.codex()

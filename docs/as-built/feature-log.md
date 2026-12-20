@@ -231,7 +231,7 @@ The qualifier separates equal row numbers in different lists.
 The proposal path is `proposals/<list>/<ROW>.json`.
 `propose` refuses a bare row for projects other than hana.
 `add`, `supersede`, and `drop` use the ID that `propose` saved.
-These stored IDs remain valid when the review page or `/next` displays the responsible showrunner, such as `<list>/C3`.
+These stored IDs remain valid when the reply argument names another showrunner, such as `--row <showrunner>/C3`.
 
 A verb that differs from the proposal's fails and names the right verb. `propose` also requires every `--old` note to exist and be live.
 

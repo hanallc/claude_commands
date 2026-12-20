@@ -86,12 +86,6 @@ class CloudCompleted:
     run: gate.GateRun
 
 
-@dataclass(frozen=True)
-class CloudPartCompleted(CloudCompleted):
-    folder: Path
-    record: dict[str, object]
-
-
 @dataclass
 class AssignedCloudGate:
     """The queue has granted this gate a cloud slot."""
@@ -1015,63 +1009,6 @@ def release_aws_gate_request(dispatch: AssignedCloudGate) -> None:
         print(f'The AWS gate request file stays. {error}', file=sys.stderr, flush=True)
 
 
-def read_split(folder: Path, outcome: dict[str, object]) -> cloud_gate.CloudSplitRequired:
-    # Older controllers saved the lists separately from the worker outcome.
-    plan = outcome if 'parts' in outcome else gate_availability.read(folder / 'split-plan.json')
-    first, second = ledger.rows(plan, 'parts')
-    return cloud_gate.CloudSplitRequired(parts=(tuple(cast(list[str], first['modules'])),
-                                     tuple(cast(list[str], second['modules']))))
-
-
-def split_gate_finished(root: Path, folder: Path) -> bool:
-    if _outcome_imported(folder):
-        return True
-    # Older controllers marked the failed part instead of the plan.
-    for number in (1, 2):
-        with suppress(FileNotFoundError):
-            part = gate_availability.read(folder / f'part-{number}.json')
-            if _outcome_imported(root / ledger.text(part, 'attempt')):
-                cloud_gate.save(folder / 'imported.json', {'id': 'gate-' + folder.name})
-                return True
-    return False
-
-
-def complete_split_gate(folder: Path, first: CloudPartCompleted, second: CloudPartCompleted, mode: gate.SuiteMode,
-                        dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate) -> CloudCompleted:
-    parts = (first, second)
-    starts = [datetime.fromisoformat(ledger.text(part.record, 'started_at')).timestamp() for part in parts]
-    ends = [datetime.fromisoformat(ledger.text(part.record, 'ended_at')).timestamp() for part in parts]
-    start, end = min(starts), max(ends)
-    run = gate.combine_gate_runs(first.run, second.run, seconds=end - start)
-    boxes: list[dict[str, object]] = []
-    for number, part in enumerate(parts, 1):
-        launch = gate_availability.read(part.folder / 'launch.json')
-        instance = ledger.text(launch, 'instance')
-        size = ledger.text(ledger.mapping(launch['arguments']), 'InstanceType')
-        zone = ledger.text(launch, 'zone')
-        verdict = 'green' if part.run.passed else 'red'
-        box = f'{instance} ({size}, {zone})'
-        print(f'AWS gate part {number} ran on {box} in {part.run.seconds:.2f} s. The result is {verdict}.', flush=True)
-        boxes.append({'attempt': part.folder.name, 'instance': instance, 'instance_type': size,
-                      'zone': zone, 'seconds': part.run.seconds, 'verdict': verdict})
-    commit, tree = (ledger.text(first.record, key) for key in ('sha', 'tree'))
-    host = store.host_name()
-    record = gate_box.completion_record(run, folder.name, commit, tree, host, start, end, mode.value)
-    # This record represents two boxes. Do not use it as timing for one vCPU count.
-    del record['vcpus']
-    record.update({key: first.record[key] for key in ('head', 'dirty', 'dirty_paths', 'dirty_path_count') if key in first.record})
-    record.update(max_jobs=0, modules=[module for part in parts for module in ledger.rows(part.record, 'modules')],
-                  tests_run=sum(ledger.instant(part.record, 'tests_run') for part in parts))
-    result: dict[str, object] = {'attempt': folder.name, 'commit': commit, 'tree': tree, 'host': host,
-                                'verdict': 'pass' if run.passed else 'fail', 'gate_s': run.seconds,
-                                'gate': gate_box.encode_run(run), 'record': record, 'boxes': boxes}
-    completed = CloudCompleted(run)
-    if isinstance(dispatch, AssignedCloudGate):
-        dispatch.outcome = completed
-    import_record(folder, result)
-    return completed
-
-
 def attempt_launch_switch(dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate) -> CloudGateSwitch:
     """Read the switch of the registry that placed the gate.
 
@@ -1129,17 +1066,9 @@ def gate_to_finish(root: Path, previous: dict[str, object], head: str, tree: str
                     or request.get('attempt') != folder.name or request.get('placement_claim') != claim
                     or request.get('mode') != attempt.mode.value or request.get('full') != full):
                 continue
+            # An old controller could leave a partial result. It cannot complete a whole gate.
             if request.get('deadline_part'):
-                # The split plan owns both parts. Resume it through its original selection.
-                if folder != resume:
-                    continue
-                plan = root / ledger.text(previous, 'attempt')
-                if not any((plan / part).exists() and gate_availability.read(plan / part).get('attempt') == folder.name
-                           for part in ('part-1.json', 'part-2.json')):
-                    continue
-                request = gate_availability.read(plan / 'request.json')
-                if request.get('head') != head or request.get('tree') != tree:
-                    continue
+                continue
             if folder != resume and (request.get('named_modules') or
                     isinstance(attempt.gate_job, StepJob) and attempt.gate_job.step == 'test-modules'):
                 continue
@@ -1154,11 +1083,13 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
               selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
               type_dirs: Sequence[str] = ()) -> cloud_gate.CloudDeclined | CloudCompleted:
     switch = attempt_launch_switch(attempt.dispatch)
+    refused = isinstance(key_refusal.read(attempt.directory), key_refusal.KeyRefused)
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
-        end_open_gates(attempt.directory, service)
+        if not refused:
+            end_open_gates(attempt.directory, service)
         return cloud_gate.CloudDeclined(reason, 'aws_closed')
-    if isinstance(key_refusal.read(attempt.directory), key_refusal.KeyRefused):
+    if refused:
         return cloud_gate.CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed')
     dispatch = attempt.dispatch
     root = Path(gate.checked_git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates'))
@@ -1193,45 +1124,16 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                 return shared
             _ = locks.enter_context(control_lock(root))
             _ = locks.callback(save_aws_gate_result, current, dispatch)
-        submit = partial(run_cloud_request, repo, root, mode=mode, full=full,
-                         module_time_limit_s=module_time_limit_s, service=service, attempt=attempt)
-        outcome = submit(current, identity, selected=selected, type_dirs=type_dirs, recovery=recovery)
-        if not isinstance(outcome, cloud_gate.CloudSplitRequired):
-            return outcome
-
-        folder = root / attempt.identifier
-        modules = request_test_modules(repo, tree, selected)
-        parts = outcome.parts
-        if not all(parts) or sorted(module for part in parts for module in part) != sorted(modules):
-            raise ValueError('The saved AWS split has a different module list')
-        completed: list[CloudPartCompleted] = []
-        print('The slow-box estimate exceeds the launch budget. Run the gate on two boxes.', flush=True)
-        for number, part in enumerate(parts, 1):
-            part_current = folder / f'part-{number}.json'
-            part_selection = gate.TreeSelection(part, tree)
-            part_identity = {**identity, 'modules': list(part), 'selection_tree': tree}
-            outcome = submit(part_current, part_identity, selected=part_selection,
-                             type_dirs=type_dirs if number == 1 else (), deadline_part=True,
-                             previous_part=folder / 'part-1.json' if number == 2 else None)
-            if isinstance(outcome, cloud_gate.CloudDeclined):
-                reason = f'AWS gate part {number} did not complete. {outcome.reason}'
-                if completed or isinstance(outcome, CloudMachineFailure):
-                    return CloudMachineFailure(reason, outcome.decline_kind)
-                return replace(outcome, reason=reason)
-            if not isinstance(outcome, CloudPartCompleted):
-                cloud_gate.save(folder / 'imported.json', {'id': 'gate-' + folder.name})
-                return outcome
-            completed.append(outcome)
-        first, second = completed
-        return complete_split_gate(folder, first, second, mode, dispatch)
+        return run_cloud_request(repo, root, current, identity, mode=mode, full=full,
+                                 module_time_limit_s=module_time_limit_s, service=service, attempt=attempt,
+                                 selected=selected, type_dirs=type_dirs, recovery=recovery)
 
 
 def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str, object], *,
                       mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                       service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
                       selected: gate.AllModules | gate.TreeSelection, type_dirs: Sequence[str],
-                      recovery: dict[str, object] | None = None,
-                      deadline_part: bool = False, previous_part: Path | None = None) -> cloud_gate.CloudDeclined | CloudCompleted:
+                      recovery: dict[str, object] | None = None) -> cloud_gate.CloudDeclined | CloudCompleted:
     directory = attempt.directory
     command_job = attempt.gate_job
     dispatch = attempt.dispatch
@@ -1247,7 +1149,6 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
         if assigned and not current.exists():
             cloud_gate.save(current, previous)
     same_request = all(previous.get(key) == value for key, value in identity.items())
-    resumed_part = previous if deadline_part and same_request else {}
     book = ledger.CostLedger(directory)
     folder = root / ledger.text(previous, 'attempt') if same_request else root / uuid4().hex
     if same_request:
@@ -1259,16 +1160,15 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
         if not same_request or not isinstance(retry_missing_verdict(folder, book, str(error)), CloudMachineFailure):
             raise
         saved_result = gate_availability.read(result_path)
-    if (same_request and saved_result.get('status') == cloud_gate.SPLIT_REQUIRED
-            and ('parts' in saved_result or (folder / 'split-plan.json').exists())
-            and not split_gate_finished(root, folder)):
+    if recovery and saved_result.get('status') == gate_dispatch.RUN_WORD_REFUSED:
         attempt.identifier = folder.name
-        return read_split(folder, saved_result)
+        attempt.outcome_path = result_path
+        return cloud_gate.CloudDeclined(ledger.text(saved_result, 'reason'), 'run_ends')
     booking = saved_booking(book, folder.name) if same_request and saved_result.get('status') != 'complete' else None
     ended = booking is not None and not ledger.gate_is_open(booking)
     launch_path = folder / 'launch.json'
     track_send = (same_request and saved_result.get('status') != 'complete'
-                  and (deadline_part or bool(previous.get('retry_launch'))))
+                  and bool(previous.get('retry_launch')))
     launch = gate_availability.read(launch_path) if track_send and launch_path.is_file() else {}
     sent = 'arguments' in launch or 'instance' in launch
     no_verdict = saved_result.get('status') in (None, 'pending', 'fallback', gate_dispatch.AWS_CLOSED)
@@ -1325,9 +1225,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
         bool(previous.get('retry_launch')) or retryable_cloud_failure(saved_result) is not cloud_gate.RetryableCloudFailure.NONE))
     if not retrying and (ended or result_path.exists() and saved_result.get('status') != 'pending'):
         if same_request and sent and not ended:
-            reason = ('The earlier AWS gate part box has not ended' if deadline_part
-                      else 'The earlier AWS gate box has not ended')
-            return CloudMachineFailure(reason)
+            return CloudMachineFailure('The earlier AWS gate box has not ended')
         folder = root / uuid4().hex
         saved_request = {}
     elif same_request:
@@ -1335,23 +1233,20 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     attempt.identifier = folder.name
     folder.mkdir(parents=True, exist_ok=True)
     retry_launch = ledger.mapping(previous.get('retry_launch', {})) if retrying else {}
-    first_part = gate_availability.read(previous_part) if previous_part is not None else {}
-    retry_state = previous if retrying else resumed_part
-    retry_counts = retry_state or first_part
-    attempt.interruptions = int(str(retry_counts.get('spot_interruptions', 0)))
+    retry_state = previous if retrying else {}
+    attempt.interruptions = int(str(retry_state.get('spot_interruptions', 0)))
     counted_interruption = str(retry_state.get('counted_interruption', ''))
-    box_failures = int(str(retry_counts.get('box_failures', 0)))
+    box_failures = int(str(retry_state.get('box_failures', 0)))
     counted_box_failure = str(retry_state.get('counted_box_failure', ''))
     last_box_failure = str(retry_state.get('last_box_failure', ''))
     lost_boxes = (verified_lost_boxes(repo, root, ledger.rows(retry_state, cloud_gate.LOST_BOXES), head, tree)
                   if cloud_gate.LOST_BOXES in retry_state else [])
-    first_part_losses = ledger.rows(first_part, cloud_gate.LOST_BOXES) if cloud_gate.LOST_BOXES in first_part else ()
-    attempt.lost_verdict = any(box.get('missing_verdict') is True for box in (*first_part_losses, *lost_boxes))
+    attempt.lost_verdict = any(box.get('missing_verdict') is True for box in lost_boxes)
     values = gate_availability.settings()
     retry_limit = values.whole('spot_interruption_retries')
     box_retry_limit = values.whole('box_failure_retries')
-    retry_limit = min(retry_limit, int(str(retry_counts.get('spot_retry_limit', retry_limit))))
-    box_retry_limit = min(box_retry_limit, int(str(retry_counts.get('box_retry_limit', box_retry_limit))))
+    retry_limit = min(retry_limit, int(str(retry_state.get('spot_retry_limit', retry_limit))))
+    box_retry_limit = min(box_retry_limit, int(str(retry_state.get('box_retry_limit', box_retry_limit))))
     with cloud_attempt_slot(repo, folder / 'reservation.cgroup', attempt, command_job) as reservation:
         while True:
             state: dict[str, object] = {'attempt': folder.name, **identity,
@@ -1410,8 +1305,6 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                     request['named_modules'] = True
                     request['split'] = True
                     request['module_time_limit_s'] = values.whole('lifetime_minutes') * 60
-                if deadline_part:
-                    request.update(split=True, deadline_part=True)
                 if retry_launch:
                     request['retry_launch'] = retry_launch
                 if lost_boxes:
@@ -1613,6 +1506,8 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
         if private_source and not launch.exists() and not archive.is_file():
             gate_source.archive(repo, folder, gate_source.request_commits(request))
         _ = service(command)
+    except process_stop.GateControllerOutsideRunSlice as error:
+        raise GateRequestRefused(str(error)) from error
     except (process_stop.GateControllerRegistrationFailed, process_stop.GateControllerStopFailed) as error:
         print(str(error), file=sys.stderr, flush=True)
         if not isinstance(error, process_stop.GateControllerCleanupUnconfirmed):
@@ -1632,8 +1527,6 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
         outcome = gate_availability.read(result)
     except (ValueError, KeyError, TypeError) as error:
         return retry_missing_verdict(folder, book, str(error))
-    if outcome.get('status') == cloud_gate.SPLIT_REQUIRED:
-        return read_split(folder, outcome)
     if outcome.get('status') == gate_dispatch.RUN_WORD_REFUSED:
         return cloud_gate.CloudDeclined(ledger.text(outcome, 'reason'), 'run_ends')
     if outcome.get('status') == gate_dispatch.AWS_CLOSED:
@@ -1652,21 +1545,36 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
     return _complete_outcome(repo, folder, request, row, book, dispatch=dispatch)
 
 
+def _validated_completion(request: dict[str, object], row: dict[str, object]) -> tuple[
+    gate.GateRun, dict[str, object] | None, str
+]:
+    cloud_gate.validate_result(row, request)
+    guest_error = ledger.text(row, 'error') if row.get('verdict') == 'error' else ''
+    record = None
+    if guest_error:
+        job = gate.GateJobResult('runner', 'aws-guest', 1, 0, guest_error, kind=gate.GateJobKind.RUNNER_FAILURE)
+        run = gate.GateRun((*kept_jobs(request), job), 0, 0)
+    else:
+        selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
+        run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
+        record = {**box_record, 'selection': selection}
+    return run, record, guest_error
+
+
+def _import_completion(folder: Path, row: dict[str, object],
+                       run: gate.GateRun, record: dict[str, object] | None) -> None:
+    if record is None:
+        cloud_gate.save(folder / 'imported.json', {'id': 'gate-' + folder.name})
+    else:
+        import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(run)})
+
+
 def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
                       row: dict[str, object], book: ledger.CostLedger, *,
                       dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate = cloud_gate.UNASSIGNED_CLOUD_GATE) -> cloud_gate.CloudDeclined | CloudCompleted:
     try:
-        cloud_gate.validate_result(row, request)
+        run, record, guest_error = _validated_completion(request, row)
         head = ledger.text(request, 'head')
-        guest_error = ledger.text(row, 'error') if row.get('verdict') == 'error' else ''
-        record = None
-        if guest_error:
-            job = gate.GateJobResult('runner', 'aws-guest', 1, 0, guest_error, kind=gate.GateJobKind.RUNNER_FAILURE)
-            run = gate.GateRun((*kept_jobs(request), job), 0, 0)
-        else:
-            selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
-            run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
-            record = {**box_record, 'selection': selection}
         completed = CloudCompleted(run)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return retry_missing_verdict(folder, book, str(error))
@@ -1675,18 +1583,11 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     if isinstance(dispatch, AssignedCloudGate):
         if request.get('placement_claim') != dispatch.binding.claim.claim_id:
             return cloud_gate.CloudDeclined('The verdict names a different AWS claim')
-    if record is not None and request.get('deadline_part') is True:
-        print((folder / 'gate.log').read_text(), end='', flush=True)
-        return CloudPartCompleted(run, folder, record)
-    if isinstance(dispatch, AssignedCloudGate):
         dispatch.outcome = completed
+    _import_completion(folder, row, run, record)
     if record is None:
-        # The caller marks the whole split plan after a part ends the gate.
-        if request.get('deadline_part') is not True:
-            cloud_gate.save(folder / 'imported.json', {'id': 'gate-' + folder.name})
         print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
     else:
-        import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
         print((folder / 'gate.log').read_text(), end='', flush=True)
     return completed
 
@@ -1828,17 +1729,66 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
     return settled
 
 
+def import_saved(folder: Path, *, dry_run: bool) -> None:
+    if _outcome_imported(folder):
+        print(f'skipped {folder.name} already imported')
+        return
+    outcome = gate_availability.read(folder / 'outcome.json')
+    if outcome.get('status') != 'complete':
+        raise ValueError(f"outcome is not complete ({outcome.get('status')})")
+    request = gate_availability.read(folder / 'request.json')
+    if ledger.text(request, 'attempt') != folder.name:
+        raise ValueError('The request names a different attempt')
+    if request.get('deadline_part'):
+        raise ValueError('The request is a deadline part')
+    # Named modules and import checks also use split=True for a subset.
+    if ('parts' in outcome or 'parts' in request or request.get('split_plan') or (folder / 'split-plan.json').exists()
+            or request.get('split') and not (request.get('named_modules') or request.get('imports'))):
+        raise ValueError('The request is a split plan')
+    _ = ledger.text(request, 'head')
+    row = outcome_result(folder, outcome)
+    run, record, _ = _validated_completion(request, row)
+    if dry_run:
+        mode = ledger.text(request, 'mode')
+        verdict = ledger.text(row, 'verdict')
+        commit = ledger.text(request, 'commit')[:12]
+        print(f'would import {folder.name} {mode} {verdict} {commit}')
+        return
+    _import_completion(folder, row, run, record)
+    print(f'imported {folder.name}')
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
-    """Print the state of a saved AWS gate request holder: still live, result ready or ended with no result."""
+    """Check a saved AWS gate request or import completed attempts."""
     parser = argparse.ArgumentParser(description=main.__doc__)
-    _ = parser.add_argument('--check-request', nargs=2, required=True, metavar=('JOURNAL', 'CLAIM_ID'))
+    modes = parser.add_mutually_exclusive_group(required=True)
+    _ = modes.add_argument('--check-request', nargs=2, metavar=('JOURNAL', 'CLAIM_ID'))
+    _ = modes.add_argument('--import-saved', action='store_true')
+    _ = parser.add_argument('--dry-run', action='store_true')
+    _ = parser.add_argument('folders', type=Path, nargs='*', metavar='FOLDER')
     _ = parser.add_argument('--result-file', type=Path,
                             help='the saved result to read when the journal is gone')
     args = parser.parse_args(arguments)
+    result_file = cast(Path | None, args.result_file)
+    folders = cast(list[Path], args.folders)
+    dry_run = cast(bool, args.dry_run)
+    if cast(bool, args.import_saved):
+        if not folders or result_file is not None:
+            parser.error('--import-saved requires folders and does not accept --result-file')
+        status = 0
+        for folder in folders:
+            try:
+                import_saved(folder, dry_run=dry_run)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+                print(f"skipped {folder.name} {' '.join(str(error).splitlines())}", file=sys.stderr)
+                status = 1
+        return status
+    if folders or dry_run:
+        parser.error('Folders and --dry-run require --import-saved')
     journal, claim_id = cast(list[str], args.check_request)
     try:
         _, _, outcome = check_aws_gate_request(
-            AwsGateRequestWait(claim_id, Path(journal), cast(Path | None, args.result_file)))
+            AwsGateRequestWait(claim_id, Path(journal), result_file))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     print('result ready' if isinstance(outcome, SavedAwsGateResult) else outcome)

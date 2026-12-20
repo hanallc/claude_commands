@@ -118,8 +118,10 @@ SHARED_SHELL_CHECKS = (
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
     HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
 )
+TRANSCRIPT_GUARD = HookSpec("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10)
 PRE_TOOL_USE = (
     *SHARED_SHELL_CHECKS,
+    TRANSCRIPT_GUARD,
     CopyPolicyHook(),
 )
 POST_TOOL_USE = (
@@ -142,6 +144,7 @@ CODEX_START = (
     HookSpec("showrunner-compaction.py", None, 10),
 )
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
+# Codex runs the transcript guard as its own handler for every account (codex_hooks.py), not through this event.
 CODEX_EVENTS = {"codex_pre_tool_use": ("pre_tool_use", SHARED_SHELL_CHECKS)}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
@@ -563,22 +566,16 @@ def deny_tool(reason: str) -> NoReturn:
 
 
 def codex_shell_payload(fields: dict[str, object]) -> str:
-    import shlex
+    from scripts.hooks.transcript_guard import shell_command, working_folder
 
     inputs = _mapping(fields.get("tool_input"))
-    command = inputs.get("command")
-    if isinstance(command, list):
-        arguments = cast(list[object], command)
-        if all(isinstance(word, str) for word in arguments):
-            command = shlex.join(cast(list[str], arguments))
-    if not isinstance(command, str) or not command.strip():
+    command = shell_command(inputs.get("command"))
+    if not command.strip():
         deny_tool("The shell tool check requires a command.")
     if runs_git_stash(command):
         deny_tool("The Git policy denies git stash.")
-    workdir = inputs.get("workdir")
-    if isinstance(workdir, str) and workdir:
-        cwd = fields.get("cwd")
-        fields["cwd"] = os.path.join(cwd if isinstance(cwd, str) else os.getcwd(), workdir)
+    cwd = fields.get("cwd")
+    fields["cwd"] = str(working_folder(Path(cwd if isinstance(cwd, str) else os.getcwd()), inputs.get("workdir")))
     return json.dumps({**fields, "tool_input": {**inputs, "command": command}})
 
 
@@ -611,7 +608,13 @@ def codex_start(fields: dict[str, object]) -> DispatchResult:
     if (fields.get("hook_event_name") != "SessionStart" or not isinstance(session, str) or not session
             or fields.get("source") not in ("startup", "resume", "clear", "compact")):
         return DispatchResult(0, "", "")
-    return _run_hooks("session_start", CODEX_START, json.dumps({**fields, "native_family": "codex"}))
+    modules = ["scripts.production.staff", "scripts.agents.worker_lifecycle"]
+    if fields["source"] in ("compact", "resume"):
+        modules.extend(("scripts.message.sessions", "scripts.lib.unit_runs"))
+    payload = json.dumps({**fields, "native_family": "codex"})
+    # Keep the dispatcher as the parent for the pane hook's ancestry check.
+    _preload_shared_dependencies(modules)
+    return _run_hooks("session_start", CODEX_START, payload)
 
 
 def codex_role_prompt(fields: dict[str, object]) -> None:

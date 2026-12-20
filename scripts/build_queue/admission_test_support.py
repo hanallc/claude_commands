@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from scripts.build_queue import admission_state
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
@@ -184,10 +185,11 @@ class ObservedAdmissionServer(service.AdmissionServer):
         return None
 
     @override
-    def _machine_pin(self, connection: service.Connection | service.NoConnection) -> wire.MachinePin:
+    def _machine_pin(self, request: wire.MachinePinRequest, connection: service.Connection | service.NoConnection
+                     ) -> wire.MachinePin:
         """A test's verify call gets the pin of its FIXTURE_MACHINE_PIN; verify.sh reads no pin variable (List 2602)."""
         pin = self._fixture_pin(connection)
-        return pin if pin is not None else super()._machine_pin(connection)
+        return pin if pin is not None else super()._machine_pin(request, connection)
 
     @override
     def _machine_rule(self, request: wire.Request, connection: service.Connection | service.NoConnection
@@ -540,6 +542,8 @@ class AdmissionFixture(ExitStack):
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
         try:
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
+            # The fixture state is temporary, so a sync to disk only costs time; a test that checks a sync patches over it.
+            _ = self.enter_context(fsync_skipped())
             _ = self.enter_context(mock.patch.object(duty_alert, "recipient", side_effect=_fixture_alert_recipient))
             # The server sends alerts from a background thread, so an alert can come after a test's own sender
             # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.

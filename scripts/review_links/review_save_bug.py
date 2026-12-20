@@ -177,7 +177,7 @@ def _safe_reason(reason: str) -> str:
     return "Check the failed operation on the page."
 
 
-def _send(message: str) -> str:
+def _send(message: str, key: str) -> str:
     try:
         if not switch.allowed(SAVE_FAULT_ALERT):
             return DISABLED
@@ -188,8 +188,13 @@ def _send(message: str) -> str:
         if recipient.missing_duty is not None:
             LOG.warning("No staff row holds save-faults. Run agents duty move save-faults --to STAFF.")
         timeout = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("page_request_timeout_seconds")
-        unrouted_alert.send_message(recipient.address, Path(__file__).stem, recipient.message(message), timeout=timeout)
+        unrouted_alert.send_message(recipient.address, Path(__file__).stem, recipient.message(message), timeout=timeout,
+                                    key=key)
         return f"sent to {holder.name}" if recipient.missing_duty is None else MISSING_SENT
+    except subprocess.TimeoutExpired:
+        # The message can arrive after the time limit. The retry uses the same key, so it sends no second copy.
+        LOG.warning("The save fault alert send has no result yet. It is sent again with the same key.")
+        return PENDING
     except duty_alert.FallbackUnavailable:
         LOG.warning("No staff row holds save-faults. Run agents duty move save-faults --to STAFF.")
         return MISSING
@@ -211,7 +216,22 @@ def _retention() -> float:
     return conf.read_or_repository("review_links", missing_keys_from_repository=True).number("snapshot_retention_seconds")
 
 
+def _cleared_first(fault: Fault) -> bool:
+    """A fault that works again before its first alert gets one line with both times."""
+    return fault["closed"] and fault["cleared"] is not None and fault["pending"] and fault["messages"] == 0
+
+
+def _alert_key(key: str, fault: Fault) -> str:
+    step = "cleared" if _cleared_first(fault) else str(fault["messages"])
+    return f"review-save-fault:{key}:{fault['generation']}:{step}"
+
+
 def _message(key: str, fault: Fault) -> str:
+    if _cleared_first(fault) and fault["cleared"] is not None:
+        title, _, rest = fault["context"].partition("\n")
+        failed = next((line.removeprefix("Time: ") for line in rest.splitlines() if line.startswith("Time: ")), "")
+        when = f" at {failed}" if failed else ""
+        return f"{title}{when}. It works again since {_time(fault['cleared'])}."
     if fault["closed"] and fault["cleared"] is not None and (
             (fault["messages"] == 1 and not fault["pending"]) or (fault["messages"] == 3 and fault["pending"])):
         subject = "Review loads" if key == "load" else f"{key} saves"
@@ -250,7 +270,7 @@ def _deliver(key: str, now: datetime | None) -> None:
                     return
                 status = DISABLED
             else:
-                status = _send(message)
+                status = _send(message, _alert_key(key, fault))
             delivered = status.startswith("sent to ") or status == MISSING_SENT
             at = (now or datetime.now(UTC)).timestamp()
             with file_lock.exclusive(path.with_suffix(".lock")):
@@ -272,6 +292,9 @@ def _deliver(key: str, now: datetime | None) -> None:
                     if delivered:
                         if fault["messages"] == 2:
                             current["messages"] = 3
+                        elif _cleared_first(fault):
+                            # The next failure is a new first failure.
+                            current.update(messages=0, sent=None)
                         else:
                             current.update(messages=1, sent=at)
                         current["more"] = max(0, current["more"] - fault["more"])
@@ -311,14 +334,15 @@ def recover_pending_alerts(*, now: datetime | None = None) -> None:
 
 def _record(key: str, title: str, location: str, reason: str, attempt: str = "", source: str = "",
             *, now: datetime | None, source_path: Path | None = None,
-            snapshot: bool = False) -> tuple[float, str] | None:
+            snapshot: bool = False, shown_reason: str | None = None) -> tuple[float, str] | None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     at = (now or datetime.now(UTC)).timestamp()
     repeat = _repeat()
     cutoff = at - _retention() if attempt else 0
     enabled = switch.allowed(SAVE_FAULT_ALERT)
-    context = f"{title}\n{location}\nTime: {_time(at)}\n{_safe_reason(reason)}" if enabled else ""
+    shown = _safe_reason(reason) if shown_reason is None else shown_reason
+    context = f"{title}\n{location}\nTime: {_time(at)}\n{shown}" if enabled else ""
     with file_lock.exclusive(path.with_suffix(".lock")):
         state = _read(path)
         faults, attempts = state["faults"], state["attempts"]
@@ -451,7 +475,10 @@ def file_source_failure(label: str, reason: str, error: Exception | None = None,
         name = "Review source"
     cause = type(error).__name__ if error is not None else "Read error"
     location = f"Page: Review. Source: {name}. Stage: {stage}. Error: {cause}."
-    _ = _record("load", LOAD_TITLE, location, reason, source=label, source_path=path, now=now, snapshot=snapshot)
+    shown = (f"{error.machine} not reached."
+             if isinstance(error, staff.StaffUnreachable) and re.fullmatch(r"[\w.-]+", error.machine) else None)
+    _ = _record("load", LOAD_TITLE, location, reason, source=label, source_path=path, now=now, snapshot=snapshot,
+                shown_reason=shown)
 
 
 def failed_sources() -> set[str]:

@@ -31,7 +31,7 @@ from scripts.production import investigation, producer_map, record_store, staff,
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, investigations_page, item_links, list_page, page_frame, record_table, review_link,
+    change_browser, change_page, console, for_you, item_links, list_page, page_frame, record_table, review_link,
     review_items, review_page, review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -158,6 +158,48 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
    check(!entry.hasAttribute('data-stale') && entry.getAttribute('aria-label')==='For you: 1',
          'The comparison-only count omits the stale state.');
   }
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = source.replace(b"</head>", setup + b"</head>").replace(b"</body>", probe + b"</body>")
+        self.assertEqual(firefox_probe_results(markup, window_size=(1440, 900)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the New mark.")
+    def test_a_failed_seen_save_puts_the_new_mark_back(self) -> None:
+        # List 3134: each console page action is async (docs/console_pages.md).
+        output = self.root / "snapshots/aws"
+        output.mkdir(parents=True)
+        with (patch.object(memory_feed, "page_url", return_value="/builds/memory_live.html", create=True),
+              patch.object(aws_page, "page_url", return_value="/aws/aws_prices.html"),
+              patch.object(machines_page, "output_folder", return_value=output),
+              patch.object(disks_page, "page_url", return_value="/disks/disks.html")):
+            source = console.render(console.read_pages(), console.read_rebuilds())
+        setup = br"""<script>
+document.hasFocus=()=>true;
+const nativeFetch=window.fetch.bind(window);
+window.fetch=(url,options)=>{
+ if(String(url)!=='/console/news') return nativeFetch(url,options);
+ const open=new URLSearchParams(String(options.body)).get('open');
+ return Promise.resolve(open==='images' ? new Response('',{status:503}) : Response.json({new:['images']}));
+};
+</script>"""
+        probe = br"""<script>
+(async()=>{
+ if(window.parent!==window.top) return;
+ const failures=[];
+ const check=(ok,label)=>{if(!ok) failures.push(label);};
+ const wait=async test=>{for(let step=0;step<80 && !test();step++) await new Promise(resolve=>setTimeout(resolve,25));};
+ try{
+  const entry=document.querySelector('nav [data-page=images]');
+  const mark=entry.querySelector('.new-mark');
+  await wait(()=>!mark.hidden);
+  check(!mark.hidden,'Mockups shows its New mark.');
+  entry.click();
+  check(mark.hidden,'The mark leaves at the press.');
+  await wait(()=>!mark.hidden);
+  check(!mark.hidden,'A failed seen-save puts the mark back.');
+  check(entry.getAttribute('aria-label').endsWith('New items'),'The label names the new items again.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -379,7 +421,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
-        self.assertIn("const value = fresh.has(entry.dataset.page) && !entry.hasAttribute('aria-current');", source)
+        self.assertIn("const value = fresh.has(entry.dataset.page) && (!entry.hasAttribute('aria-current') || entry.dataset.page === unsaved);", source)
         self.assertIn("function refresh() { loadRebuilds(); loadNews(); badges.refresh(); }", source)
         base = f"/{change_page.CONSOLE_FOLDER}"
         changes = f"{base}/review.html"
@@ -1101,23 +1143,6 @@ addEventListener('load',async()=>{
                     lambda _request: frozenset(changes)),
                 console.ConsolePage("questions", "Questions", "list-checks", "Questions", console.AvailablePage("/console/review.html"),
                     lambda _request: frozenset(questions)))
-
-    def test_ready_investigation_answers_mark_the_page_until_a_visit(self) -> None:
-        pages = (console.ConsolePage("investigations", "Investigations", "search", "Investigations",
-                    console.AvailablePage("/console/review.html"), investigations_page.waiting_investigations),)
-        root = self.root / "snapshots"
-        owner = staff.StaffId("orphan-owner")
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        item = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        ready = investigation.answer(owner, item.id, "Found it.")
-        self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)),
-                         frozenset({f"{owner}/{item.id}/{ready.answered}"}))
-        self.assertEqual(console.news(root, pages, "changes"), ("investigations",))
-        self.assertEqual(console.news(root, pages, "investigations"), ())
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        _ = investigation.mark_read(owner, item.id)
-        self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)), frozenset())
 
     def test_a_page_is_new_when_an_item_arrives_after_its_last_open(self) -> None:
         root = self.root / "snapshots"

@@ -12,12 +12,15 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.build_targets import target_config
+from scripts.build_targets.exempt_test_support import EXEMPT_ROW
 from scripts.production import list_records
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
@@ -29,7 +32,7 @@ from scripts.production import (
 from scripts.production.land_queue import BlockingCause
 from scripts.production.list_destination import ListDestination
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
-from scripts.production.staff_rows_test_support import OTHER, RUNNER
+from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.production.staff_test_support import isolated_staff_file
 from zoneinfo import ZoneInfo
 
@@ -62,6 +65,7 @@ class LandQueueTests(unittest.TestCase):
         _ = self.enterContext(patch.object(land_queue, "send_merge_wake", side_effect=self._record_wake))
         self.merge_units = {}
         self.wake_keys = []
+        _ = self.enterContext(patch.object(target_config, "lane_exempt_staff", return_value=""))
         _ = self.enterContext(patch.object(land_queue, "merge_unit_of", side_effect=self._merge_unit_of))
         _ = self.enterContext(patch.object(staff, "caller_identity", return_value=""))
 
@@ -179,8 +183,9 @@ class LandQueueTests(unittest.TestCase):
         self._add_approved("builds ordinary", "a" * 40, item="L3")
         self._add_approved("builds first", "b" * 40, item=first.id)
         self._add_approved("builds second", "c" * 40, item=second.id)
-        self.assertEqual(self._claimed_labels(land_queue.take_next()),
-                         ["builds first", "builds second", "builds ordinary"])
+        self.assertEqual(list(self._rows()), ["builds first", "builds second", "builds ordinary"])
+        self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds ordinary"])
+        self.assertIn("b" * 40, shlex.split(land_queue.take_bump()))
 
     def test_fix_for_a_former_keepers_item_goes_to_the_front(self) -> None:
         self._private_list()
@@ -195,7 +200,8 @@ class LandQueueTests(unittest.TestCase):
         rows = land_queue.read_items()
         assert not isinstance(rows, land_queue.NoLine)
         self.assertEqual(rows[0].get("item"), f"{former}/{item.id}")
-        self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds fix", "builds ordinary"])
+        self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds ordinary"])
+        self.assertIn("b" * 40, shlex.split(land_queue.take_bump()))
 
     def test_take_bump_takes_a_red_main_fix_first_with_no_bump_flag(self) -> None:
         self._private_list()
@@ -260,20 +266,41 @@ class LandQueueTests(unittest.TestCase):
         """linus, Dec 13 (List 2467): a held row waited for the producer to close the item after the fix merged."""
         red, other = self._held_behind_a_red_fix()
 
-        self.assertEqual(land_queue.release_red_fix_holds("c" * 40), f"{OTHER.id}/{red.id}")
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), f"{OTHER.id}/{red.id}")
 
         rows = self._rows()
         self.assertEqual(rows["builds held"].get("held_on"), [])
         self.assertEqual(rows["builds other"].get("held_on"), [f"{OTHER.id}/{other.id}"])
         self.assertIsNot(list_records.load(OTHER.id, red.id).state, list_records.ItemState.CLOSED)
-        self.assertEqual(land_queue.release_red_fix_holds("c" * 40), "")
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), "")
 
     def test_a_gate_of_another_commit_keeps_the_holds(self) -> None:
         red, _other = self._held_behind_a_red_fix()
 
-        self.assertEqual(land_queue.release_red_fix_holds("d" * 40), "")
+        self.assertEqual(land_queue.release_red_fix_holds("example", "d" * 40), "")
 
         self.assertEqual(self._rows()["builds held"].get("held_on"), [f"{OTHER.id}/{red.id}"])
+
+    def test_same_red_fix_commit_in_two_productions_releases_separate_items(self) -> None:
+        red, other = self._held_behind_a_red_fix()
+        first = shlex.split(land_queue.take_bump())
+        with land_queue.run_bump_claim(first[3], first) as run:
+            run.finish()
+        self._add_approved("other fix", "c" * 40, item=other.id, destination="different")
+        self.assertIn("different", shlex.split(land_queue.take_bump()))
+        saved = cast(dict[str, str], json.loads((self.root / "red-fix-gates.json").read_text()))
+        self.assertCountEqual(saved.values(), [f"{OTHER.id}/{red.id}", f"{OTHER.id}/{other.id}"])
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), f"{OTHER.id}/{red.id}")
+        self.assertEqual(self._rows()["builds other"].get("held_on"), [f"{OTHER.id}/{other.id}"])
+        self.assertEqual(land_queue.release_red_fix_holds("different", "c" * 40), f"{OTHER.id}/{other.id}")
+        self.assertEqual(self._rows()["builds other"].get("held_on"), [])
+
+    def test_green_gate_reads_a_legacy_red_fix_key(self) -> None:
+        red, _other = self._held_behind_a_red_fix()
+        item = f"{OTHER.id}/{red.id}"
+        _ = (self.root / "red-fix-gates.json").write_text(json.dumps({"c" * 40: item}))
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), item)
+        self.assertEqual(self._rows()["builds held"].get("held_on"), [])
 
     def test_next_releases_a_row_only_when_both_items_close(self) -> None:
         self._private_list()
@@ -318,7 +345,7 @@ class LandQueueTests(unittest.TestCase):
         _ = (list_records.folder(OTHER.id) / f"{unrelated.id}.md").write_bytes(b"\xff")
 
         self._add_approved("builds held", "a" * 40)
-        self._add_approved("builds ready", "b" * 40)
+        self._add_approved("builds ready", "b" * 40, item="L3")
         land_queue.hold_rows(["builds held"], [ListDestination(OTHER.id, item.number)])
         self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds ready"])
         self.assertEqual(self.run_line("next"), (0, "", ""))
@@ -358,7 +385,7 @@ class LandQueueTests(unittest.TestCase):
         module = "lib/test_gate.py"
         group_id, log = "group", self.root / "gate.log"
         for label, commit in zip((first, ready, last), "abc", strict=True):
-            self._add_approved(label, commit * 40)
+            self._add_approved(label, commit * 40, item="L3")
         with contextlib.redirect_stdout(io.StringIO()):
             land_queue.hold_filing_failure([first, last], module, "merge", cause=BlockingCause.MAIN_RED,
                                           group_id=group_id, log=log)
@@ -388,7 +415,7 @@ class LandQueueTests(unittest.TestCase):
         module = "select:lib/test_gate.py"
         first_log, second_log = self.root / "first.log", self.root / "second.log"
         for label, commit in zip((intermittent, ready, main_red), "abc", strict=True):
-            self._add_approved(label, commit * 40)
+            self._add_approved(label, commit * 40, item="L3")
         with contextlib.redirect_stdout(io.StringIO()):
             land_queue.hold_filing_failure([intermittent], module, "merge", cause=BlockingCause.INTERMITTENT,
                                           group_id="first", log=first_log)
@@ -702,25 +729,54 @@ class LandQueueTests(unittest.TestCase):
         return (f"merge line: {reason}. Rows wait for {destination}. "
                 + "If no group of yours runs, run take-bump, then claim-group.")
 
-    def test_an_added_row_wakes_the_merge_unit_of_its_destination(self) -> None:
-        """sdlc Dec 13: a row added while another group runs waited 90 minutes for a message."""
+    def _line_unit(self) -> staff.StaffRow:
         self._private_list()
-        self.merge_units.update({"example": RUNNER})
-        self.assertEqual(self.run_line("add", *self._row_args("unit-1 l1", "1" * 40)), (0, "", ""))
-        self.assertEqual(self.wakes, [(RUNNER.id, self._wake("row unit-1 l1 added", "example"))])
+        owner = replace(RUNNER, name="linus")
+        unit = replace(EXEMPT_ROW, name="natemerge", parent=staff.ReportsTo(owner.id), unit_type=staff.UnitDetails("merge"))
+        other = replace(OWNER, name="cargo-liner-merges", unit_type=staff.UnitDetails("merge"))
+        self.merge_units.update({"linus": unit, "cargo-liner": other})
+        _ = (self.root / "staff.json").write_text(
+            json.dumps({"schema": 1, "rows": [row.to_json() for row in (OTHER, owner, unit)]}), encoding="utf-8")
+        _ = self.enterContext(patch.object(target_config, "lane_exempt_staff", return_value=unit.name))
+        return unit
 
-    def test_a_group_end_wakes_the_merge_unit_of_another_destination(self) -> None:
-        """sdlc Dec 13: the end of one unit's group woke only that unit; rows of another unit waited."""
-        self._private_list()
-        self.merge_units.update({"example": RUNNER, "different": OTHER})
-        self._add_approved("unit-1 l1", "1" * 40, destination="example")
-        self._add_approved("other-production l1", "a" * 40, destination="different")
-        claim = land_queue.claim_group(destination=("different", "production"),
-                                       requested=(land_queue.BatchCommit("other-production", "l1", "a" * 40),))
-        assert claim is not None
+    def test_each_destination_wakes_the_line_unit_once_on_add(self) -> None:
+        unit = self._line_unit()
+        for index, destination in enumerate(("cargo-liner", "linus"), 1):
+            label = f"unit-{index} l1"
+            self.wakes.clear()
+            args = self._row_args(label, str(index) * 40, destination=destination)
+            self.assertEqual(self.run_line("add", *args), (0, "", ""))
+            recipients = {unit.id, self.merge_units[destination].id}
+            self.assertCountEqual(self.wakes, [(member, self._wake(f"row {label} added", destination))
+                                               for member in recipients])
+
+    def test_a_group_end_wakes_the_line_unit_once_for_all_other_destinations(self) -> None:
+        unit = self._line_unit()
+        self._add_approved("unit-1 l1", "1" * 40, destination="cargo-liner")
+        claim = self._claim()
+        self._add_approved("unit-2 l1", "2" * 40, destination="linus")
+        self._add_approved("unit-3 l1", "3" * 40, destination="different")
         self.wakes.clear()
         self._finish_claim(claim.group_id)
-        self.assertEqual(self.wakes, [(RUNNER.id, self._wake(f"group {claim.group_id} ended", "example"))])
+        self.assertEqual(self.wakes, [(unit.id, self._wake(f"group {claim.group_id} ended", "different, linus"))])
+
+    def test_a_waiting_cargo_row_wakes_the_line_unit_when_another_group_ends(self) -> None:
+        unit = self._line_unit()
+        self._add_approved("unit-1 l1", "1" * 40, destination="different")
+        claim = self._claim()
+        self._add_approved("unit-2 l1", "2" * 40, destination="cargo-liner")
+        self.wakes.clear()
+        self._finish_claim(claim.group_id)
+        message = self._wake(f"group {claim.group_id} ended", "cargo-liner")
+        self.assertCountEqual(self.wakes, [(unit.id, message), (self.merge_units["cargo-liner"].id, message)])
+
+    def test_the_line_unit_does_not_wake_itself(self) -> None:
+        unit = self._line_unit()
+        with patch.object(staff, "caller_identity", return_value=str(unit.current_session)):
+            self._add_approved("unit-1 l1", "1" * 40, destination="cargo-liner")
+        self.assertEqual(self.wakes, [(self.merge_units["cargo-liner"].id,
+                                      self._wake("row unit-1 l1 added", "cargo-liner"))])
 
     def test_a_publish_wakes_the_merge_unit_of_the_destination_with_its_own_key(self) -> None:
         """List 2467, Dec 14: a group published to cargo-liner-merges-integration; its merge unit heard nothing."""
@@ -736,8 +792,8 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.wakes, [])
 
     def test_a_group_end_does_not_wake_the_merge_unit_of_the_group(self) -> None:
-        self._private_list()
-        self.merge_units.update({"example": RUNNER, "different": RUNNER})
+        unit = self._line_unit()
+        self.merge_units.update({"example": unit, "different": unit})
         self._add_approved("unit-1 l1", "1" * 40, destination="example")
         self._add_approved("other-production l1", "a" * 40, destination="different")
         claim = land_queue.claim_group(destination=("different", "production"),
@@ -792,14 +848,126 @@ class LandQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(land_queue.Refusal, f"Run group {first.group_id} before claiming another group"):
             _ = land_queue.claim_group()
 
-    def test_list_and_recovery_name_only_a_group_of_the_row_or_caller_destination(self) -> None:
-        """linus Dec 14: list and recover-group named group 52 of another destination for every row and unit."""
+    def _merge_caller(self) -> staff.StaffRow:
         self._private_list()
         merger = staff.StaffRow(staff.StaffId("5c1d6a8e-3f4b-4e8a-9a51-0d2f4b7c9e13"), "unit", "merger",
                                 staff.ReportsTo(RUNNER.id), unit_type=staff.UnitDetails("merge"),
                                 current_session=staff.StaffId("9b0e2d71-6c3a-4f58-8e14-7a5d3c2b1f60"))
         _ = (self.root / "staff.json").write_text(
             json.dumps({"schema": 1, "rows": [row.to_json() for row in (OTHER, RUNNER, merger)]}), encoding="utf-8")
+        return merger
+
+    def test_claim_group_skips_another_merge_units_row(self) -> None:
+        merger = self._merge_caller()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("other-production l1", "a" * 40, destination="different")
+        self._add_approved("unit-1 l1", "1" * 40)
+        before = self._rows()["other-production l1"]
+        self.merge_units.update({"example": merger, "different": RUNNER})
+        with patch.object(staff, "caller_identity", return_value=str(merger.current_session)):
+            group = self._claim()
+        self.assertEqual(group.pinned.production, "example")
+        self.assertEqual([member.row.unit for member in group.members], ["unit-1"])
+        self.assertEqual(self._rows()["other-production l1"], before)
+        self.assertFalse(before.get("claimed_by"))
+
+    def _use_legacy_claim(self, claim_id: str) -> None:
+        path = self.root / "bump-claim.json"
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        if "row" not in saved:
+            _ = path.write_text(json.dumps(saved[claim_id]))
+
+    def test_bump_recovery_checks_the_running_commits_of_its_destination_only(self) -> None:
+        self._private_list()
+        commit = "a" * 40
+        self._add_approved("urgent l1", commit, bump=True)
+        command = land_queue.take_bump()
+        self.assertTrue(command)
+        for destination in ("different", "example"):
+            with self.subTest(destination=destination), land_runs.landing([commit], destination=destination):
+                self.assertEqual(land_queue.take_bump(), command if destination == "different" else "")
+
+    def test_old_worker_blocks_bump_recovery_and_execution(self) -> None:
+        self._private_list()
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        command = land_queue.take_bump()
+        words = shlex.split(command)
+        self._use_legacy_claim(words[3])
+        with file_lock.exclusive(self.root / "bump-execution.lock"):
+            with self.subTest(action="recover"):
+                self.assertEqual(land_queue.take_bump(), "")
+            with self.subTest(action="run"), self.assertRaisesRegex(land_queue.Refusal, "already runs"):
+                with land_queue.run_bump_claim(words[3], words):
+                    pass
+        self.assertEqual(land_queue.take_bump(), command)
+        with land_queue.run_bump_claim(words[3], words):
+            self.assertIs(file_lock.probe_existing_exclusive(self.root / "bump-execution.lock"),
+                          file_lock.LockAvailability.HELD)
+
+    def test_failed_staff_read_refuses_claims_once(self) -> None:
+        self._private_list()
+        self._add_approved("unit-1 l1", "1" * 40)
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        with patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("staff read failed")):
+            for action in ("claim-group", "take-bump", "recover-group"):
+                with self.subTest(action=action):
+                    status, output, error = self.run_line(action)
+                    self.assertEqual((status, output), (1, ""))
+                    self.assertEqual(error.count("staff read failed"), 1)
+        with patch.object(staff, "snapshot", side_effect=staff.StaffAbsent("no staff record")):
+            self.assertIn("a" * 40, land_queue.take_bump())
+
+    def test_two_merge_units_can_run_their_own_bumps_and_keep_red_fixes_out_of_groups(self) -> None:
+        merger = self._merge_caller()
+        other = replace(OWNER, unit_type=staff.UnitDetails("merge"))
+        _ = (self.root / "staff.json").write_text(
+            json.dumps({"schema": 1, "rows": [row.to_json() for row in (OTHER, RUNNER, merger, other)]}))
+        self.merge_units.update({"example": merger, "different": other})
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("other-production l1", "a" * 40, destination="different", bump=True)
+        self._add_approved("unit-1 l1", "1" * 40, bump=True)
+        with patch.object(staff, "caller_identity", return_value=str(merger.current_session)):
+            first = shlex.split(land_queue.take_bump())
+            self.assertEqual(first[:2], ["--production", "example"])
+        # Start the second claim with the first claim in the older file format.
+        self._use_legacy_claim(first[3])
+        with patch.object(staff, "caller_identity", return_value=str(other.current_session)):
+            second = shlex.split(land_queue.take_bump())
+            self.assertEqual(second[:2], ["--production", "different"])
+            self.assertEqual(len(land_queue.pending_bumps()), 2)
+            red = self._blocker("Main fails a test")
+            self._add_approved("fix l1", "c" * 40, destination="different", item=red.id)
+            self.assertIsNone(land_queue.claim_group())
+            self.assertEqual(shlex.split(land_queue.take_bump()), second)
+            with (land_queue.run_bump_claim(first[3], first) as one,
+                  land_queue.run_bump_claim(second[3], second) as two):
+                two.finish()
+                one.finish()
+            self.assertIn("c" * 40, shlex.split(land_queue.take_bump()))
+
+    def test_claim_group_leaves_a_red_fix_for_take_bump(self) -> None:
+        self._private_list()
+        red = self._blocker("Main fails a test")
+        self._add_approved("fix l1", "c" * 40, item=red.id)
+        self.assertIsNone(land_queue.claim_group())
+        self.assertIn("c" * 40, shlex.split(land_queue.take_bump()))
+
+    def test_merge_unit_skips_an_unreadable_production_and_reports_it_once(self) -> None:
+        merger = self._merge_caller()
+        self._add_approved("unit-1 l1", "1" * 40)
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        with (patch.object(staff, "caller_identity", return_value=str(merger.current_session)),
+              patch.object(land_queue, "merge_unit_of", side_effect=OSError("missing production"))):
+            for action in ("claim-group", "take-bump"):
+                with self.subTest(action=action):
+                    status, output, error = self.run_line(action)
+                    self.assertEqual((status, output), (0, ""))
+                    self.assertEqual(error.count("missing production"), 1)
+        self.assertEqual(len(self._rows()), 2)
+
+    def test_list_and_recovery_name_only_a_group_of_the_row_or_caller_destination(self) -> None:
+        """linus Dec 14: list and recover-group named group 52 of another destination for every row and unit."""
+        merger = self._merge_caller()
         _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
         self._add_approved("unit-1 l1", "1" * 40, destination="example")
         first = land_queue.claim_group(destination=("example", "production"),
@@ -1036,7 +1204,7 @@ class LandQueueTests(unittest.TestCase):
         command = shlex.split(land_queue.take_bump())
 
         def stop_before_release(path: Path, words: str) -> None:
-            if path.name == "bump-claim.json" and cast(dict[str, object], json.loads(words)).get("released"):
+            if path.name == "bump-claim.json" and words.strip() == "{}":
                 raise _ClaimInterrupted()
             write_text_atomic(path, words)
 
@@ -1344,9 +1512,8 @@ class LandQueueTests(unittest.TestCase):
         log = self.root / "groups" / "logs" / group.group_id / "s1.log"
         file.assert_called_once_with(initial_key.name, log, group.group_id, BlockingCause.INTERMITTENT,
                                      tested_tip=group.evidence[0].commit)
-        fix = self._claim()
-
-        self.assertEqual([member.row.unit for member in fix.members], ["fix"])
+        self.assertIsNone(land_queue.claim_group())
+        self.assertIn("b" * 40, shlex.split(land_queue.take_bump()))
         self.assertEqual(self._rows()["held l1"].get("held_on"), [reference])
         saved = merge_group_record.load(group.group_id)
         self.assertIs(saved.step, merge_group_record.Step.DONE)

@@ -44,7 +44,9 @@ def configure_pane_account(home: Path, notes: Path) -> None:
 
 
 
-GROUP_STOP_READY = """import json, os, socket
+GROUP_STOP_READY = """import json, os, signal, socket
+# Let the kernel stop this peer. Python can defer KeyboardInterrupt until recv returns.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 with socket.socket(socket.AF_UNIX) as connection:
     connection.connect(os.environ['TEST_STOP_SOCKET'])
     connection.sendall((json.dumps([os.getpid(), os.getpgrp(), 'stop']) + '\\n').encode())

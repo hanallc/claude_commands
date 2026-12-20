@@ -43,6 +43,15 @@ It releases build holds, berth reservations, and Mac claims.
 It reports cleanup failures and preserved work after staff removal.
 Conversation files stay on disk for search.
 
+When workers remain after `wrap`, staff records the unit ID in `pending_retire`.
+After staff removes the last worker row, it retries retirement for that unit alone.
+The retry checks the checkout, branch evidence and session state under the usual retirement locks.
+If a check fails, staff keeps the unit and its pending ID.
+`worker.py list` shows one line for each pending unit under the showrunner or for the director's own unit.
+`worker.py list --all-parents` shows all pending units, including units with no workers.
+The JSON list still contains only workers.
+A removed worktree alone does not start a retry.
+
 Status, the board, status reports, waits, and the stall watch omit old retired units.
 `unit_lookup.doc_units(doc, record)` includes their rows for merge and production checks.
 Resume refuses an old retired unit.
@@ -186,7 +195,8 @@ Main synchronization, local promotion, the Mac pull and the registry fast-forwar
 The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
 It keeps the journal lock first and checks the move before it takes the write lock.
 Recovery also takes the write lock.
-After publication, the Mac pulls or receives a queued pull.
+Outside a merge, publication requests a Mac pull or queues it.
+A merge publishes waiting settings without contacting the Mac or queuing a pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
 Each queue writer and each quota pass call `mac_wake.start()`.
 It starts one detached watcher on natedev while a pull waits; a lock keeps it to one.
@@ -327,11 +337,11 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Detached gate children receive the plain environment and take their own locks.
   The checkpoint releases the gate-record lock before local promotion.
   It retains `main-push.lock` through the last local push to main.
-  Mac pulls and result delivery occur after that lock is released.
+  The checkpoint delivers the result after it releases the lock.
   Publication records survive promotion failure.
   A style notice becomes complete only after successful delivery.
   A completed child handoff retry changes nothing and sends no second notice.
-  Local and Mac promotion use the [shared edited-path check](merge-gate-and-test-speed.md#the-gate-script).
+  Local promotion uses the [shared edited-path check](merge-gate-and-test-speed.md#the-gate-script).
 - **Review numbers.** The unit obtains `--review-trial` from `progress_history.py review-trial`.
   The checkpoint command passes `--phase-id <phase id>` for the phase it checkpoints.
   [Review regime records](review-regime-trial.md) define the counts, times, types, and checkpoint parser.
@@ -471,7 +481,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   `Change-Review-Covers: <hash>` names each covered commit.
   The integrate job retains its staff reads before publication.
 
-  Merge callers use `list_ready` after promotion succeeds or the Mac pull enters the shared pending queue.
+  Merge callers use `list_ready` after promotion succeeds.
   A failed required step adds no rows.
   Git publication receipts and style notices retain their existing behavior, including on failed promotions.
   There is no `change-review` receipt.
@@ -607,7 +617,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   It prints unresolved rows and writes only with `--write`.
 - **Interrupted checkpoint recovery.** A successful retry scans the same Git history after promotion completes.
   It adds each missing ready line once, including when an earlier call stopped after the list write.
-  A failed main push or Mac pull adds no rows.
+  A failed main push adds no rows.
   The next successful call adds the rows from earlier promoted merges.
 - **Overrides for tests:** `MERGE_CHECKPOINT_VERIFY`, `MERGE_CHECKPOINT_VALIDATE_AND_PUSH`, `MERGE_CHECKPOINT_REVIEW_REGIME`, `MERGE_CHECKPOINT_SCRATCH`.
 - **Unit targeted tests.** In a Claude session, start the `claude_commands` affected gate with `detached_runs.py start`.
@@ -622,7 +632,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Runner-killed jobs do not run again.
   The final results decide rollback or push.
   A signal also causes rollback.
-  `--promote` sends the green merge to `~/.claude` main and the Mac.
+  `--promote` sends the green merge to `~/.claude` main.
   See [merge-gate-and-test-speed.md](merge-gate-and-test-speed.md).
 
 Before the call, the showrunner checks the overlap notice, new public items without a consumer, and the design check.
@@ -658,7 +668,11 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
 
 - `open --session <name>` (status `planned` only): creates the merge branch, sets the doc to `running`, commits `production(<name>): plans for <N> units` with the unit plans, pushes with upstream, adds `LOG` to `.git/info/exclude` and creates it with `# Production log — <name>`. A re-run resumes at the first step not done.
 
-- `promote-main --ci-green <sha> --smoke-passed <sha>`: each verdict must resolve to the merge tip, else held; `origin/main` must be an ancestor of the tip; each Promote destination prints `already at <tip>`, `pushed <tip>` or `advanced to <tip>`; with no destinations it pushes `<tip>:refs/heads/main`; the declared Mac is pulled even under `--no-ci`.
+- `promote-main --ci-green <sha> --smoke-passed <sha>` requires both verdicts to resolve to the merge tip.
+  The tip must descend from `origin/main`.
+  Each local Promote destination prints `already at <tip>`, `pushed <tip>` or `advanced to <tip>`.
+  Without local destinations, the command pushes `<tip>:refs/heads/main`.
+  It ignores the Mac destination.
 
 - `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` prints `retire: skipped — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
 
@@ -1096,7 +1110,11 @@ New answers mark the navigation entry until the user visits the page.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
-  A filing with a stable key can receive one model refusal. Fixed rules apply on every retry.
+  A filing with a stable key can receive one model refusal.
+  For List fields and `/new_item`, a fixed-rule refusal is that one refusal and also gives the model findings.
+  The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
+  Fixed rules apply on every retry.
+  A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
   List fields and efficiency candidates show the original refusal.
   For other drafts, the check can ask for one rewrite after a code or model rule fails.
   The rewrite keeps the `ask` title and the proposal file stem exact.
@@ -1255,7 +1273,8 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  The provider holds only the standard library and `render_cache.py`, about 14 MB (List 2924).
+  The provider holds only the standard library and `render_cache.py`, about 14.7 MB (List 2924).
+  It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
   `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
   The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
   When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
@@ -1263,6 +1282,12 @@ Pane labels do not identify a consultation.
   `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read with no saved rows can take over five seconds under load.
+  One background thread runs the renders, so a slow render never holds a reply (L5670).
+  A read waits `codex.reply_wait_ms` for a new footer, then gives the last good footer of its thread and folder.
+  The first read of a thread and folder waits `codex.first_wait_ms`, then shows "Status line unavailable".
+  A failed render keeps the last good footer. The next render starts after `codex.retry_delay` seconds.
+  A footer older than one minute ends its first row with a gray age, such as "| 3 min old" (L5670).
+  The next read after a render shows its footer.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
@@ -1804,10 +1829,13 @@ The rules match the start of a command after Claude separates shell commands and
 The watcher uses the same prefix check as Top priority.
 It reads the target from `--to` before `--words`.
 A grep pattern, quoted example, message text or record body does not start a Delegate command.
-The newest human prompt in the caller's transcript must match the ledger entry with the newest prompt time across both sources.
-The command compares ledger entries of type `typed` and `queued`.
-This check includes queued prompts and refuses if the newest prompt has unreadable words.
-It requires the words to appear exactly in that prompt and fit on one line.
+The words must appear in a human prompt of the newest turn in the caller's transcript.
+The newest turn starts at the newest typed prompt. A typed prompt with unreadable words refuses the words.
+Queued prompts after the turn start also count, for example a prompt that Nate types while Delegate runs.
+An enqueue without a human attachment has no source proof. It does not count and does not refuse.
+The matching prompt must have a ledger entry of type `typed` or `queued` with the same digest, within the match time.
+The comparison joins each run of spaces, tabs and line breaks into one space, in the words and in the prompt.
+Delegate refuses empty words and other control characters. It types the words as one line.
 It refuses a Codex caller and any caller whose staff row is outside the producer role.
 The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 
@@ -1926,12 +1954,6 @@ Copied pane marks do not select rows.
   Tests use private `MODELS_CONFIG_FILE`, `CODEX_CONFIG_FILE`, `CODEX_MODELS_CACHE_FILE`, and `CODEX_CATALOG_SYNC_STATE_FILE` paths.
 
 - A re-run of `add_unit.py` must name its original mode; the mode comes from the commit subject, then the configured plan, then the stub.
-
-- The remote `rc=` line identifies a Mac pull result.
-  SSH exit 255 without that line identifies an unreachable Mac after the configured retries.
-  Promotion queues that target and source, reports the pending pull, and continues.
-  Other pull failures still fail promotion.
-  The Mac pulls from `natedev:<first Promote checkout>`.
 
 - `merge_checkpoint.py` accepts a Merge tests command only with status zero.
 

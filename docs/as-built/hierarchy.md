@@ -11,7 +11,7 @@ The hierarchy connects the user's product choices to work in separate repository
 | Role | Responsibility | Contract |
 | --- | --- | --- |
 | User, the executive producer | Decides product direction, scope changes, and irreversible actions. | [Decision criteria](../decision_criteria.md) |
-| Producer | Runs its own named job through shared producer management. | `commands/producer/produce.md`; morty also loads `commands/producer/morty.md` |
+| Producer | Runs its own named job through shared producer management. | `commands/producer/produce.md`; morty also loads `docs/producer/list-producer.md` |
 | Showrunner | Coordinates units, resolves dependencies, integrates checkpoints, and presents user decisions. | `commands/showrunner/produce.md` |
 | Unit director | Defines assignments, dispatches workers, checks results, and prepares checkpoints. | `commands/unit/direct.md` |
 | Worker | Changes or inspects its assigned files through a native Claude or Codex conversation. | [Worker lifecycle](long-lived-workers.md) |
@@ -151,11 +151,13 @@ The [messaging contract](session-roster.md) defines peer lookup and delivery out
 `change_review.change_queue(path, scope, below=False) -> ChangeQueue` supplies both `/next change` and `change_review.py show`.
 `ChangeQueue` carries the pin name and ordered entries.
 Scoped lookup includes earlier production lists and routes their rows through current staff ownership.
-Displayed IDs use the responsible showrunner, such as `sdlc/C9`, through the page's shared staff resolver.
+Both commands show the List number and title, or only the title for a change without a List item.
+The separate reply argument names the responsible showrunner and row, such as `--row sdlc/C9`.
+The commands use the same staff resolver as the page.
 The queue retains plain keys for current-list rows and list-qualified keys for other rows.
 Prerequisites retain that list qualification.
-Row commands accept both displayed IDs and existing list-based IDs.
-An ambiguous displayed ID requires `--list <path>`.
+Row commands accept both reply IDs and existing list-based IDs.
+An ambiguous reply ID requires `--list <path>`.
 Saved pins therefore survive attachment changes without copying or renumbering rows.
 
 `change_review.py withdraw --row <id> --reason <text>` records the caller's staff name and preserves any prior verdict.

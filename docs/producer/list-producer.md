@@ -1,10 +1,6 @@
----
-description: Manage nate's tracking list as the List producer.
----
-
 # The List
 
-Load `/producer:produce` before this command.
+Load `/producer:produce` before this document.
 
 ## List tracking
 
@@ -59,7 +55,7 @@ Distinguish reported results from verified evidence. A checkpoint, merge, instal
 Ask about unfinished prerequisites: the blocker, next action owner, current action, and support for the estimate.
 Do not repeat answered questions. Read existing evidence without starting builds or tests for status.
 nate's verdicts and question answers go to the owner, not to the List producer.
-Read them from the records before an item says `Needs me`, as `morty-operations.md` shows.
+Read them from the records before an item says `Needs me`, as `list-producer-operations.md` shows.
 Then correct the item state and ask the owner for nate's answer.
 nate's words on a List page item of another producer go to that producer. Read them from the item log.
 Review the code of your own top items under `/producer:produce` → Code review of top items.
@@ -78,7 +74,7 @@ An event checkpoint needs a fallback time. Check once if the promised result has
 Use one consolidated wake schedule; preserve distinct item checkpoints in The List records.
 At each wake, check only due items, then schedule the earliest remaining checkpoint or status round.
 On return after an interruption, combine overdue checks into one round. Do not replay every missed wake.
-Read `~/.claude/docs/producer/morty-operations.md` when scheduling, messaging, or querying production records.
+Read `~/.claude/docs/producer/list-producer-operations.md` when scheduling, messaging, or querying production records.
 
 ## Efficiency checks
 
@@ -115,7 +111,7 @@ Read the status, next step, and done-when of every producer's items in each roun
 Correct text that nate cannot read in ten seconds, or ask the producer to correct it.
 
 `list` prints `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list`.
-After adding an item, give its number, owner and producer, and the link to the List page.
+After adding an item, give its number, title, owner and producer. Do not print the List page link.
 For managed follow-ups, State includes the next check time. Label overdue checks accurately and restore their schedule.
 Use `●` for an unread substantive update and `—` otherwise.
 A clear summary shown to nate marks that update read. A table badge alone does not.

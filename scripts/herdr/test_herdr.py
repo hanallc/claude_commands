@@ -131,6 +131,7 @@ class ClaudeForegroundSocket(NamedTuple):
     session: str
     pane: str
     pid: int
+    cwd: str | None = None
 
     @contextmanager
     def installed(self, root: Path) -> Generator[None]:
@@ -144,7 +145,10 @@ class ClaudeForegroundSocket(NamedTuple):
     def request(self, session: str, method: str, *, pane_id: str) -> dict[str, object]:
         if (session, method, pane_id) != (self.session, "pane.process_info", self.pane):
             raise AssertionError(f"unexpected session socket request: {(session, method, pane_id)}")
-        return {"process_info": {"foreground_processes": [{"pid": self.pid, "argv": ["claude"]}]}}
+        process: dict[str, object] = {"pid": self.pid, "argv": ["claude"]}
+        if self.cwd is not None:
+            process["cwd"] = self.cwd
+        return {"process_info": {"foreground_processes": [process]}}
 
 
 class CodexForegroundCase(NamedTuple):
@@ -4100,6 +4104,7 @@ class LaunchDestinationTests(StaffTestCase):
                   patch.object(client, "result", return_value={"agent": agent}),
                   patch.object(client, "pane_row", return_value=row),
                   patch.object(client, "run", side_effect=run),
+                  patch.object(client, "read", return_value="fixture% "),
                   patch.object(herdr, "check_target", return_value=True),
                   patch.object(client, "run_in_pane", wraps=client.run_in_pane) as shell,
                   patch.object(client, "start_command") as ordinary,
@@ -4165,6 +4170,8 @@ class LaunchDestinationTests(StaffTestCase):
                 applied: list[str] = []
 
                 def run(*args: str) -> str:
+                    if args == ("pane", "send-keys", "target", "ctrl+g"):
+                        return ""
                     self.assertEqual(args[:3], ("pane", "run", "target"))
                     run_scope_preamble(args[3])
                     applied.append("target")
@@ -4180,6 +4187,7 @@ class LaunchDestinationTests(StaffTestCase):
 
                 prepared = herdr.PreparedAgentEnvironment(self.root, {"UNIT_TEAM_ROLE": "worker"} if worker else {})
                 with (patch.object(client, "run", side_effect=run),
+                      patch.object(client, "read", return_value="fixture% "),
                       patch.object(client, "panes", return_value=[{"pane_id": "target", "terminal_id": "terminal"}]),
                       patch.object(client, "pane_row", return_value={"pane_id": "target", "terminal_id": "terminal"}),
                       patch.object(client, "command_terminal", return_value="terminal"),
@@ -4428,6 +4436,8 @@ class LaunchDestinationTests(StaffTestCase):
                     herdr.PreparedAgentEnvironment(self.root, {"HOME": str(home), **account}),
                     "claude", ["--fork-session"], herdr.NoOpeningPrompt(), 1_000, agent="clone", client=client)
                 self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
+                self.assertFalse(target.exists())
+                self.exec_pane(self.root, {"HOME": str(home), **account})
                 self.assertIsInstance(herdr.claude_trust(self.root, target), herdr.Trusted)
                 self.assertFalse(alternate.exists())
                 target.unlink()
@@ -4569,6 +4579,13 @@ class LaunchDestinationTests(StaffTestCase):
                     script_prompt("/quit")))
                 self.assertEqual(staff.snapshot().by_id(opened.row.id), opened.row)
 
+    def exec_pane(self, folder: Path, environment: dict[str, str]) -> None:
+        with (patch.object(Path, "cwd", return_value=folder), patch.object(os, "execvpe") as start,
+              patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+              patch.object(session_folder, "configured_root", return_value=folder / "missing")):
+            _ = accounts.exec_prepared_agent("claude", "claude", [], environment, prepared_pane=True)
+        start.assert_called_once()
+
     def test_claude_launch_trusts_a_folder_without_a_trusting_account(self) -> None:
         account = self.root / "new-account"
         account.mkdir()
@@ -4578,6 +4595,8 @@ class LaunchDestinationTests(StaffTestCase):
         target = account / ".claude.json"
 
         def start(*_args: object, **_kwargs: object) -> herdr.PromptSubmissionNotRequired:
+            self.assertFalse(target.exists())
+            self.exec_pane(folder, {"CLAUDE_CONFIG_DIR": str(account)})
             self.assertIsInstance(herdr.claude_trust(folder, target), herdr.Trusted)
             return herdr.PromptSubmissionNotRequired()
 
@@ -4633,7 +4652,8 @@ with open({str(published)!r}, 'w') as output:
                 arguments = [] if case == "unowned" else ["--resume", str(member.current_session)]
                 inherited = {key: value for key, value in os.environ.items() if key != session_folder.FOLDER_ENV}
                 environment = {**inherited, "CLAUDE_CONFIG_DIR": str(account),
-                               "PATH": f"{self.root}{os.pathsep}{os.defpath}", "TMPDIR": str(self.root)}
+                               "PATH": os.pathsep.join((str(self.root), str(Path(GIT_BINARY).parent), os.defpath)),
+                               "TMPDIR": str(self.root)}
                 prepared = herdr.PreparedAgentEnvironment(cwd, environment)
 
                 def run_in_shell(_pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
@@ -4662,6 +4682,9 @@ with open({str(published)!r}, 'w') as output:
                 shell_cwd, claude_env, seen_args, binary = cast(tuple[str, dict[str, str], list[str], str],
                                                                json.loads(published.read_text()))
                 self.assertEqual(shell_cwd, str(cwd))
+                target = Path(claude_env["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+                self.assertTrue(target.is_relative_to(self.root) or target.is_relative_to(Path.home()))
+                self.assertIsInstance(herdr.claude_trust(cwd, target), herdr.Trusted)
                 self.assertEqual(Path(binary), override if caller_override else program)
                 if case == "missing root":
                     self.assertNotIn(session_folder.FOLDER_ENV, claude_env)
@@ -4679,32 +4702,73 @@ with open({str(published)!r}, 'w') as output:
                           else session_folder.FolderRecord(owner=str(member.id), session_id=identity, staff_owner=True))
                 self.assertEqual(session_folder.read_record(folder), record)
 
-    def test_failed_claude_trust_write_prints_one_anomaly_and_does_not_start(self) -> None:
+    def test_failed_claude_trust_write_refuses_the_final_exec(self) -> None:
         account = self.root / "broken-account"
         account.mkdir()
         target = account / ".claude.json"
         write_text_atomic(target, "invalid JSON")
-        prepared = herdr.PreparedAgentEnvironment(self.root, {"CLAUDE_CONFIG_DIR": str(account)})
-        with (patch.object(herdr, "open_tab", return_value="worker-pane") as opened,
-              patch.object(herdr, "start_agent") as started,
-              redirect_stderr(io.StringIO()) as errors):
-            result = herdr.launch_prepared_agent("agents", herdr.NewTab("workers", "worker"),
-                prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        self.assertIsInstance(result.outcome, herdr.ClaudeTrustNotWritten)
-        started.assert_not_called()
-        opened.assert_not_called()
-        lines = errors.getvalue().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("trust anomaly", lines[0])
-        self.assertIn(str(self.root), lines[0])
-        self.assertIn(str(target), lines[0])
-        self.assertIn("JSON", lines[0])
+        with (patch.object(os, "execvpe") as start, patch.object(Path, "cwd", return_value=self.root),
+              patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+              patch.object(session_folder, "configured_root", return_value=self.root / "missing"),
+              self.assertRaisesRegex(accounts.AccountsError, "trust anomaly") as failure):
+            _ = accounts.exec_prepared_agent("claude", "claude", [], {"CLAUDE_CONFIG_DIR": str(account)}, prepared_pane=True)
+        start.assert_not_called()
+        self.assertIn(str(target), str(failure.exception))
+        self.assertIn("JSON", str(failure.exception))
+
+    def test_launch_clears_cut_text_at_the_main_prompt(self) -> None:
+        client = herdr.Herdr("agents")
+        screen = 'fixture% cmd "open text'
+
+        def run(*args: str, **_options: object) -> str:
+            nonlocal screen
+            if args == ("pane", "send-keys", "worker", "ctrl+g"):
+                screen = "fixture% "
+            elif args[:2] == ("pane", "read"):
+                return screen
+            elif args[:2] == ("pane", "run"):
+                screen += args[3]
+            return ""
+
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run", side_effect=run) as transport):
+            client.run_in_pane("worker", ["claude", "--resume", "thread"])
+        self.assertEqual(screen, "fixture% claude --resume thread")
+        self.assertEqual([entry.args[1] for entry in transport.call_args_list], ["send-keys", "read", "run"])
+
+    def test_launch_waits_for_zsh_to_redraw_after_ctrl_g(self) -> None:
+        client = herdr.Herdr("agents")
+        clock = StartupClock()
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(time, "monotonic", lambda: clock.elapsed),
+              patch.object(time, "sleep", side_effect=clock.advance),
+              patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run", side_effect=["", "quote> ", "cmdsubst dquote> ", "nate@natedev ~ ", ""]) as run):
+            client.run_in_pane("worker", ["claude", "--resume", "thread"])
+        self.assertEqual(clock.elapsed, 2 * herdr.PANE_POLL_SECONDS)
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["send-keys", "read", "read", "read", "run"])
+
+    def test_launch_requires_a_clean_prompt_after_ctrl_g(self) -> None:
+        client = herdr.Herdr("agents")
+        clock = StartupClock()
+        limit = 1.5 * herdr.PANE_POLL_SECONDS
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(time, "monotonic", lambda: clock.elapsed),
+              patch.object(time, "sleep", side_effect=clock.advance),
+              patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", limit),
+              patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run", side_effect=["", "> ", "for> "]) as run):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "agents:worker.*clean shell prompt"):
+                client.run_in_pane("worker", herdr.AgentLaunchCommand([".", "/fixture/launch"]))
+        self.assertEqual(clock.elapsed, limit)
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["send-keys", "read", "read"])
 
     def test_an_agent_start_closes_its_worker_pane_in_the_background_after_the_agent_ends(self) -> None:
         client = herdr.Herdr("agents")
         with (patch.object(herdr, "check_target", return_value=True),
               patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("worker")),
-              patch.object(client, "run") as run):
+              patch.object(client, "run", return_value="fixture% ") as run):
             client.run_in_pane("worker", ["codex", "resume", "thread"], terminal="terminal-one",
                                exit_marker="herdr-exit-0123456789")
         line = cast(str, run.call_args.args[3])
@@ -4716,6 +4780,25 @@ with open({str(published)!r}, 'w') as output:
         words = shlex.split(hook)
         self.assertEqual(Path(words[1]).name, "pane_end.py")
         self.assertEqual(words[2:], ["--session", "agents", "--pane", "worker", "--terminal", "terminal-one"])
+
+    def test_resume_sends_only_a_script_path_and_preserves_the_configuration(self) -> None:
+        client = herdr.Herdr("agents")
+        snapshot = "model's value\n" * 1000
+        command = herdr.AgentLaunchCommand(["env", f"MODELS_LAUNCH_CONFIGURATION={snapshot}",
+                                            "printenv", "MODELS_LAUNCH_CONFIGURATION"])
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run", return_value="fixture% ") as run):
+            client.run_in_pane("worker", command)
+        line = cast(str, run.call_args.args[3])
+        self.assertNotIn("MODELS_LAUNCH_CONFIGURATION", line)
+        source, name = shlex.split(line)
+        self.assertEqual(source, ".")
+        script = Path(name)
+        self.addCleanup(script.unlink, missing_ok=True)
+        self.assertEqual(script.stat().st_mode & 0o077, 0)
+        _, body = split_scope_preamble(script.read_text().split("\n", 1)[1])
+        self.assertEqual(shlex.split(body), command)
 
     def test_pane_launch_waits_for_shell_cleanup_before_sending_the_command(self) -> None:
         client = herdr.Herdr("agents")
@@ -4734,11 +4817,12 @@ with open({str(published)!r}, 'w') as output:
               patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("worker")),
               patch.object(time, "monotonic", lambda: clock.elapsed),
               patch.object(time, "sleep", side_effect=advance),
-              patch.object(client, "run") as run):
+              patch.object(client, "run", return_value="fixture% ") as run):
             client.run_in_pane("worker", ["claude", "--resume", "thread"])
         self.assertGreaterEqual(check.call_count, 5)
         self.assertGreaterEqual(clock.elapsed, 0.4)
-        run.assert_called_once_with("pane", "run", "worker", "claude --resume thread")
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["send-keys", "read", "run"])
+        run.assert_called_with("pane", "run", "worker", "claude --resume thread")
 
     def test_all_destinations_start_and_label_before_start(self) -> None:
         run_in_pane = herdr.Herdr.run_in_pane
@@ -4750,6 +4834,7 @@ with open({str(published)!r}, 'w') as output:
                             herdr.ExistingPane("worker-pane", "terminal-one")):
             with self.subTest(destination=destination):
                 client = Mock(spec=herdr.Herdr)
+                cast(Mock, client.read).return_value = "fixture% "
                 client.session = "agents"
                 cast(Mock, client.result).return_value = {"pane": {"pane_id": "worker-pane"}}
                 cast(Mock, client.panes).return_value = [{"pane_id": "worker-pane", "terminal_id": "terminal-one", "session_id": None}]
@@ -5791,14 +5876,6 @@ class HerdrTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         # Load account readers before a test selects a different platform.
         _ = import_module("scripts.whoami.agent_accounts")
-        trust_launch = herdr.trust_claude_launch
-
-        def trust_fixture_launch(folder: Path, config_dir: Path) -> None:
-            # This fixture has no Git command and uses its folder as the trust key.
-            with patch.object(herdr, "repository_trust_key", return_value=folder):
-                trust_launch(folder, config_dir)
-
-        _ = self.enterContext(patch.object(herdr, "trust_claude_launch", trust_fixture_launch))
         self.fake = self.root / "fake-herdr"
         source = Path(__file__).with_name("fake_herdr.py").read_text()
         _ = self.fake.write_text("#!" + sys.executable + "\n" + source.split("\n", 1)[1])
@@ -6282,8 +6359,13 @@ class HerdrTests(unittest.TestCase):
         self.configure_herdr(["pane", "read", pane, "--source", "visible", "--format", "ansi"], "───────\n❯ \n───────")
 
     def claude_start_invocations(self, pane: str) -> list[list[str]]:
-        return [shlex.split(command[5].split("; then", 1)[0])[1:] for command in self.commands()
-                if command[2:5] == ["pane", "run", pane] and command[5].startswith("if ")]
+        invocations = [shlex.split(command[5].split("; then", 1)[0])[1:] for command in self.commands()
+                       if command[2:5] == ["pane", "run", pane] and command[5].startswith("if ")]
+        for invocation in invocations:
+            self.assertEqual(invocation[3], "--trust-error")
+            self.assertFalse(Path(invocation[4]).parent.exists())
+            del invocation[3:5]
+        return invocations
 
     def configure_tab_start(self, pane: str, label: str, session_id: str) -> list[str]:
         self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": [
@@ -7692,7 +7774,7 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual([command for command in self.commands() if command[2:4] == ["workspace", "close"]],
                                  [["--session", "fixture", "workspace", "close", "w1"]])
 
-    def test_promptless_start_never_sends_input(self) -> None:
+    def test_promptless_start_only_clears_the_shell_before_launch(self) -> None:
         pane = "pane-1"
         for terminal in ({"terminal_id": "terminal-one"}, {}):
             with self.subTest(agent_terminal=terminal):
@@ -7706,8 +7788,13 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(invocation, [str(Path(herdr.nix_env.__file__).resolve()), "exec-claude",
                                             "--prepared", "--", "claude", "-n", "solo"])
                 self.assertIn(["--session", "fixture", "agent", "rename", pane, "worker"], self.commands())
-                self.assertFalse(any(command[2:4] in (["agent", "prompt"], ["pane", "send-keys"])
-                                     for command in self.commands()))
+                commands = self.commands()
+                inputs = [command[2:] for command in commands
+                          if command[2:4] in (["agent", "prompt"], ["pane", "send-keys"], ["pane", "send-text"])]
+                self.assertEqual(inputs, [["pane", "send-keys", pane, "ctrl+g"]])
+                clear = commands.index(["--session", "fixture", *inputs[0]])
+                launch = next(i for i, command in enumerate(commands) if command[2:5] == ["pane", "run", pane])
+                self.assertLess(clear, launch)
 
     def test_valid_name_starts_and_stops_its_exact_unit(self) -> None:
         self.configure(["--session", "a-b", "status", "server"], "status: stopped")
@@ -8088,6 +8175,37 @@ class HerdrTests(unittest.TestCase):
         _ = self.enterContext(patch.object(herdr, "time", SimpleNamespace(monotonic=lambda: clock.elapsed)))
         return process, calls
 
+    def test_claude_start_reports_the_final_trust_error_after_the_pane_exits(self) -> None:
+        pane = "pane-1"
+        self.configure_claude_start(pane, "worker")
+        account = self.root / "private-account"
+        account.mkdir()
+        target = account / ".claude.json"
+        write_text_atomic(target, '{"secret": "private",')
+        reason = f"{self.root}: trust anomaly: {target}: JSONDecodeError"
+
+        def launch(_pane: str, command: list[str], **_kwargs: object) -> None:
+            with (patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(account)}),
+                  patch.object(Path, "cwd", return_value=self.root),
+                  patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+                  patch.object(session_folder, "configured_root", return_value=self.root / "missing"),
+                  patch.object(os, "execvpe") as start, redirect_stderr(io.StringIO()) as output):
+                self.assertEqual(nix_env.main(command[1:]), 1)
+            start.assert_not_called()
+            self.assertEqual(output.getvalue().strip(), f"nix_env: {reason}")
+            raise herdr.AgentExited("fixture", pane)
+
+        client = self.herdr
+        with (patch.object(client, "run_in_pane", side_effect=launch),
+              patch.object(herdr, "repository_trust_key", return_value=self.root),
+              patch.object(nix_env, "caller_claude_program", return_value="/private/claude"),
+              redirect_stderr(io.StringIO()) as errors):
+            outcome = client.start_agent("worker", pane, "claude", ["--resume", "saved"],
+                herdr.NoOpeningPrompt(), 5_000, claude_pane=herdr.ClaudePaneLaunch(
+                    session_folder.FolderOwner.UNSTAFFED, "terminal-one"))
+        self.assertEqual(outcome, herdr.ClaudeTrustNotWritten(reason))
+        self.assertEqual(errors.getvalue().splitlines(), [reason])
+
     def test_claude_start_reports_exit_before_the_first_agent_observation(self) -> None:
         pane = "pane-1"
         self.configure_startup_shell(pane)
@@ -8101,7 +8219,8 @@ class HerdrTests(unittest.TestCase):
                 # The background pane close check follows the marker; the shell here must not start it.
                 line, separator, _ = argv[6].rpartition("; (")
                 self.assertTrue(separator)
-                self.assertIn("exec-claude --prepared --member member-id 'worker name' -- claude --resume saved", line)
+                self.assertIn("exec-claude --prepared --trust-error ", line)
+                self.assertIn("--member member-id 'worker name' -- claude --resume saved", line)
                 self.assertNotIn("\n", line)
                 prefix, suffix = shlex.split(line)[-2:]
                 marker = prefix + suffix
@@ -8112,7 +8231,7 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(shell.stdout.strip(), marker)
                 self.configure_herdr(["pane", "read", pane, "--source", "recent", "--lines", "100"],
                                      line + "\n" + shell.stdout)
-            if argv[3:5] == ["pane", "read"] or argv[3:5] == ["agent", "get"]:
+            if (argv[3:5] == ["pane", "read"] and "recent" in argv) or argv[3:5] == ["agent", "get"]:
                 observations.append(timeout)
             self.assertEqual(argv[1:3], ["--session", "fixture"])
             return self.run_fake(argv, timeout)
@@ -9040,43 +9159,27 @@ class HerdrTests(unittest.TestCase):
                 _ = config.write_text(json.dumps({"projects": {str(key): {"hasTrustDialogAccepted": True}}}))
                 self.assertEqual(herdr.claude_trust(folder, config), herdr.Trusted(folder, config, key))
 
-    def test_trust_copy_adds_only_the_source_grant_and_keeps_the_rest_of_the_target(self) -> None:
+    def test_launch_trust_keeps_the_rest_of_the_target(self) -> None:
         folder = self.root / "worktree" / "nested"
         main = self.root / "main"
         self.trust_git(folder, folder.parent, main)
-        source, target = self.root / "source.json", self.root / "target.json"
-        _ = source.write_text(json.dumps({"projects": {str(main): {"hasTrustDialogAccepted": True},
-                                                       str(self.root / "other"): {"hasTrustDialogAccepted": True}}}))
+        target = self.root / "target.json"
         _ = target.write_text(json.dumps({"theme": "dark", "projects": {str(main): {"history": ["kept"]}}}))
-        self.assertEqual(herdr.copy_claude_trust(folder, source, target), herdr.Trusted(folder, target, main))
+        herdr.trust_claude_launch(folder, herdr.ClaudeTrustFile(target))
         self.assertEqual(json.loads(target.read_text()),
                          {"theme": "dark", "projects": {str(main): {"history": ["kept"], "hasTrustDialogAccepted": True}}})
-        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
-
-    def test_trust_copy_creates_a_missing_target_with_private_mode(self) -> None:
-        folder = self.root / "worktree"
-        main = self.root / "main"
-        self.trust_git(folder, folder, main)
-        source, target = self.root / "source.json", self.root / "missing-target.json"
-        _ = source.write_text(json.dumps({"projects": {
-            str(main): {"hasTrustDialogAccepted": True},
-            str(self.root / "other"): {"hasTrustDialogAccepted": True},
-        }}))
-        self.assertEqual(herdr.copy_claude_trust(folder, source, target), herdr.Trusted(folder, target, main))
-        self.assertEqual(json.loads(target.read_text()),
-                         {"projects": {str(main): {"hasTrustDialogAccepted": True}}})
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
     def test_failed_first_trust_publication_leaves_no_target_and_a_rerun_recovers(self) -> None:
         folder = self.root / "worktree"
         main = self.root / "main"
         self.trust_git(folder, folder, main)
-        source, target = self.root / "source.json", self.root / "missing-target.json"
-        _ = source.write_text(json.dumps({"projects": {str(main): {"hasTrustDialogAccepted": True}}}))
-        with patch("scripts.lib.atomic_file.os.replace", side_effect=OSError("disk full")):
-            self.assertIsInstance(herdr.copy_claude_trust(folder, source, target), herdr.UnreadableTrustFile)
+        target = self.root / "missing-target.json"
+        with (patch("scripts.lib.atomic_file.os.replace", side_effect=OSError("disk full")),
+              self.assertRaisesRegex(herdr_types.HerdrFailure, "trust anomaly")):
+            herdr.trust_claude_launch(folder, herdr.ClaudeTrustFile(target))
         self.assertFalse(target.exists())
-        self.assertEqual(herdr.copy_claude_trust(folder, source, target), herdr.Trusted(folder, target, main))
+        herdr.trust_claude_launch(folder, herdr.ClaudeTrustFile(target))
         self.assertEqual(json.loads(target.read_text()), {"projects": {str(main): {"hasTrustDialogAccepted": True}}})
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
@@ -9492,17 +9595,6 @@ class HerdrTests(unittest.TestCase):
                 _ = herdr.live_sessions()
 
 
-    def test_trust_copy_never_adds_trust_the_source_lacks(self) -> None:
-        folder = self.root / "worktree"
-        main = self.root / "main"
-        self.trust_git(folder, folder, main)
-        source, target = self.root / "source.json", self.root / "target.json"
-        _ = source.write_text(json.dumps({"projects": {}}))
-        _ = target.write_text(json.dumps({"projects": {}}))
-        self.assertIsInstance(herdr.copy_claude_trust(folder, source, target), herdr.Untrusted)
-        self.assertEqual(json.loads(target.read_text()), {"projects": {}})
-
-
     def test_ancestor_trust_does_not_authorize_child_repository(self) -> None:
         folder = self.root / "worktree" / "nested"
         main = self.root / "main"
@@ -9869,6 +9961,20 @@ class RowTabTests(StaffTestCase):
         self.client.commands.clear()
         self.assertFalse(self.client.move_row_tabs(self.rows["unit"].id))
         self.assertEqual(self.client.commands, [])
+
+    def test_workspace_skips_a_closed_pane_but_the_claimed_pane_fails(self) -> None:
+        reference = pane_launch.StaffLaunchReference(self.rows["unit"].id)
+        missing = herdr_types.HerdrFailure("pane closed", "pane_not_found")
+        with (patch.object(pane_launch, "read", return_value={"p0": {}}),
+              patch.object(pane_launch, "launch_reference", return_value=reference),
+              patch.object(pane_launch, "reference_panes", return_value=self.client.tabs[:2]),
+              patch.object(self.client, "pane_activity", side_effect=[missing, herdr.PaneAtShell()]) as activity):
+            _ = self.client.open_tab("new-production", "child", "/repo", {})
+            self.assertEqual(activity.call_args_list, [call("p0"), call("p1")])
+        failure = json.dumps({"error": {"code": "pane_not_found", "message": "pane not found"}})
+        with (patch.object(pane_reader, "run_program", return_value=subprocess.CompletedProcess([], 1, failure, "")),
+              self.assertRaisesRegex(herdr_types.HerdrFailure, "herdr pane process-info --pane own: pane_not_found")):
+            _ = herdr.Herdr("fixture").pane_activity("own")
 
     def test_a_staff_root_has_no_parent_workspace(self) -> None:
         before = self.staff_file.read_bytes()

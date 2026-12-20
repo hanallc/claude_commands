@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.accounts import account_colors
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.groups_file_test_support import checked_groups_file
-from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.conf_fixture import config_lines, write_session_retries_fixture
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
@@ -181,6 +181,8 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
             continue
         receiver = node.func.value
         configured = isinstance(receiver, ast.Name) and receiver.id in configured_names
+        if isinstance(receiver, ast.Attribute) and receiver.attr == "account_config":
+            configured = True
         if isinstance(receiver, ast.Call):
             configured = (isinstance(receiver.func, ast.Name) and receiver.func.id == "read_account_settings"
                 or isinstance(receiver.func, ast.Attribute) and receiver.func.attr == "read_account_settings"
@@ -237,10 +239,14 @@ class AccountsConfigurationTests(unittest.TestCase):
                 typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts}
                 readers: dict[str, set[str]] = {key: {"value"} for key in typed_parsers}
                 sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py")]
+                sources.extend(root / "scripts" / name for name in (
+                    "agents/stop_resume.py", "production/codex_hard_stop.py", "review_links/accounts_page.py"))
                 for source in sources:
                     if source.name.startswith("test_"):
                         continue
                     for key, kinds in accounts_reader_calls(source.read_text()).items():
+                        if source.parent.name not in ("accounts", "whoami") and not key.startswith("move."):
+                            continue
                         readers.setdefault(key, set()).update(kinds)
                 self.assertEqual(KEPT_UNREAD_KEYS & set(readers), set())
                 self.assertLessEqual(KEPT_UNREAD_KEYS, set(configured))
@@ -1066,59 +1072,6 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(row.fable_observation_time, accounts.FableObservationTime(now, note_file.NoResetKnown()))
         self.live_reads.assert_not_called()
         self.codex_reads.assert_not_called()
-
-    def test_mac_weekly_status_returns_saved_readings_for_exact_logins(self) -> None:
-        login = "fixture@example.invalid"
-        other = "other@example.invalid"
-        now = datetime.now(timezone.utc)
-        weekly = usage_store.StoredWindow(left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat())
-        fable: usage_store.StoredWindow = {**weekly, "left": 24}
-        usage_store.write({login: {"weekly": weekly, "weekly_fable": fable},
-                           other: {"weekly": {**weekly, "left": 85}}})
-
-        def transport(arguments: tuple[str, ...], *, machine: str) -> str:
-            self.assertEqual(machine, "mac")
-            with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(accounts.main(list(arguments)), 0)
-            return output.getvalue()
-
-        with (patch.object(role_map, "ssh_role_map", side_effect=transport) as fetch,
-              patch.object(accounts, "read_status", side_effect=AssertionError("unexpected full status read"))):
-            self.assertEqual(accounts.read_mac_claude_weekly((login.upper(), "missing@example.invalid")),
-                             {login: {"weekly": weekly, "weekly_fable": fable}})
-        fetch.assert_called_once_with(
-            ("status", "--stored", "--json", f"--claude-weekly-login={login}",
-             "--claude-weekly-login=missing@example.invalid"), machine="mac")
-
-    def test_mac_weekly_status_keeps_valid_windows_after_invalid_rows_or_timestamps(self) -> None:
-        now = datetime.now(timezone.utc)
-        stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-        weekly = usage_store.StoredWindow(left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat())
-        fable = usage_store.StoredWindow(left=25, at=weekly["at"], resets=weekly["resets"])
-        logins = ("bad-fable", "both-valid", "bad-weekly", "bad-row", "stale", "future")
-        stored: dict[str, usage_store.StoredUsage] = {
-            "bad-fable": {"weekly": weekly, "weekly_fable": {**fable, "at": "invalid"}},
-            "both-valid": {"weekly": weekly, "weekly_fable": fable},
-            "bad-weekly": {"weekly": {**weekly, "resets": "2026-11-30T20:00:00"}, "weekly_fable": fable},
-            "stale": {"weekly": {**weekly, "at": (now - stale_after - timedelta(seconds=1)).isoformat()},
-                      "weekly_fable": fable},
-            "future": {"weekly": {**weekly, "at": (now + timedelta(minutes=1)).isoformat()}},
-            "unrequested": {"weekly": weekly},
-        }
-        expected: dict[str, usage_store.StoredUsage] = {
-            "bad-fable": {"weekly": weekly},
-            "both-valid": {"weekly": weekly, "weekly_fable": fable},
-            "bad-weekly": {"weekly_fable": fable},
-            "stale": {"weekly_fable": fable},
-        }
-        usage_store.write(stored)
-        arguments = ["status", "--stored", "--json", *(f"--claude-weekly-login={login}" for login in logins)]
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(accounts.main(arguments), 0)
-        self.assertEqual(cast(object, json.loads(output.getvalue())), expected)
-
-        with patch.object(role_map, "ssh_role_map", return_value=json.dumps({**stored, "bad-row": []})):
-            self.assertEqual(accounts.read_mac_claude_weekly(logins), expected)
 
     def test_mac_claude_stop_command_checks_one_home_and_returns_the_report(self) -> None:
         login = "signed-in@example.invalid"
@@ -10597,9 +10550,17 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.world.add(self.owner, "w1:p0")
         config = self.root / "conf"
         self.configuration.copy_to(config)
+        account_file = config / "accounts.conf"
+        lines = config_lines(account_file.name, account_file.read_text(),
+                             overrides="# whole: 1..300\nmove.stop_margin_seconds=10\n",
+                             settings=conf.settings, decimal=conf.decimal, explicit=True)
+        _ = account_file.write_text("\n".join(lines) + "\n")
         system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
         _ = write_pane_move_staff_settings(config, system_root=system_root)
-        _ = (config / "detached_runs.conf").write_text("# whole: 1..\nprocess_check_seconds=5\n", encoding="utf-8")
+        _ = (config / "detached_runs.conf").write_text(
+            "# whole: 1..\nprocess_check_seconds=5\n"
+            + "# whole: 1..\nresult_line_chars=300\n"
+            + "# whole: 1..\nresult_text_chars=2000\n", encoding="utf-8")
         _ = (config / "postmaster.conf").write_text(
             "# range: 0..\nwait_seconds=3\n"
             + "# range: 0..\nclaim_grace_seconds=15\n"
@@ -10614,7 +10575,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
         _ = (config / "shutdown.conf").write_text(
             "# whole: 1..300\nstop_grace_seconds=2\n"
             + "# whole: 1..300\nkill_grace_seconds=5\n"
-            + "# whole: 1..300\nmove_stop_margin_seconds=10\n"
             + "# range: 0..300\nstart_seconds=20\n"
             + "# range: 0..300\nstay_seconds=10\n", encoding="utf-8")
         _ = write_registry(config / "models.conf")
@@ -10770,6 +10730,28 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual(self.world.closed, [])
         self.assertIn("w1:p0", self.world.foreground)
         self.assertEqual([item["kind"] for item in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_a_move_sends_no_continue_to_a_worker_whose_turn_ended_with_a_reply(self) -> None:
+        # lfofix, Dec 19: the last turn ended with a reply that waited on a run, and the move told it to continue.
+        from scripts.production import worker_admission
+
+        row = self.worker()
+        row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude1"))
+        self.dispatch(row)
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.ClaudeBackend)
+        source = worker_admission.transcript_source(row, backend)
+        ended = [{"type": "assistant", "message": {"role": "assistant", "content": [
+                     {"type": "text", "text": "I submitted the chain. I wait for its result."}]}},
+                 {"type": "system", "subtype": "turn_duration", "durationMs": 1000}]
+        atomic_file.write_text_atomic(source, source.read_text() + "".join(json.dumps(entry) + "\n" for entry in ended))
+        result = self.move("claude2", why="quota")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.world.launches, [herdr.ExistingPane("w1:p1", "terminal-w1:p1")])
+        self.assertEqual([command for command in self.world.commands if command[:2] == ("agent", "prompt")], [])
+        moved = staff.by_id(row.id)
+        assert moved is not None
+        self.assertEqual(moved.home, staff.SessionHome(self.root / ".claude2"))
         self.assertEqual(moves.read_moves()[0].get("terminal"), "terminal-w1:p1")
 
     def test_idle_move_sends_no_prompt_and_does_not_touch_sibling_or_director(self) -> None:
@@ -11062,8 +11044,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.agents import detached_runs
         from scripts.direct import progress_history
         from scripts.lib.test_models_registry import write_registry
-        from scripts.message import send, send_budget
         from scripts.production import worker
+        from scripts.message import review_hold, send
+
+        _ = write_config_fixture(self.root / "conf/send.conf")
+        _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
 
         cases: tuple[tuple[str, Literal["claude", "codex"]], ...] = (
             ("live-claude", "claude"), ("live-codex", "codex"), ("parked", "claude"),
@@ -11139,29 +11124,22 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 record.update(session_dir=str(self.run_dir), label="fixture gate", done_message_file="")
                 atomic_file.write_text_atomic(Path(record["log"]), "The detached check passed.\n")
 
-                def deliver(member: staff.StaffRow, membership: staff.StaffSnapshot, text: str,
-                            **options: object) -> send.Result:
-                    del options
-                    self.assertEqual(member.id, row.id)
-                    self.assertEqual(membership.by_id(row.id), member)
+                def deliver(identity: staff.StaffId) -> None:
+                    self.assertEqual(identity, row.id)
+                    member = staff.by_id(row.id)
+                    assert member is not None
+                    entry, = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
                     pane = next(pane for pane, process in self.world.foreground.items()
                                 if self.world.processes[process[0]].current_identity == member.current_session)
                     self.assertEqual(self.process_home(self.world.foreground[pane][0],
                         "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR", "." + family + "1"),
                         self.account_home(family + "2"))
-                    self.world.prompt(pane, text, target=str(member.current_session))
-                    return send.Result("sent", "moved worker received the result")
+                    self.world.prompt(pane, entry["text"], target=str(member.current_session))
 
-                record.update(status="finished", exit_code=0)
                 atomic_file.write_text_atomic(run_record, json.dumps(record))
-                with (patch.object(send, "deliver_worker_text", side_effect=deliver) as delivery,
-                      patch.object(send_budget, "seconds", return_value=1),
-                      patch.object(detached_runs, "result_text", return_value="The detached check passed.")):
-                    result = detached_runs.CompletedCommand(0)
-                    self.assertEqual(detached_runs.deliver(record, result), "sent: moved worker received the result")
-                    self.assertEqual(detached_runs.deliver(record, result), f"already delivered: {row.name}")
-                saved_result = cast(detached_runs.RunRecord, json.loads(run_record.read_text()))
-                self.assertEqual(saved_result.get("delivery"), "sent: moved worker received the result")
+                atomic_file.write_text_atomic(run_record.with_suffix(".exit"), "0\n")
+                with patch.object(review_hold, "request_kept_delivery", side_effect=deliver) as delivery:
+                    self.assertEqual(detached_runs.main(["finish", str(run_record)]), 0)
                 delivery.assert_called_once()
                 result_prompt = next(command[-1] for command in reversed(self.world.commands)
                                      if command[:2] == ("agent", "prompt"))

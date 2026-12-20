@@ -77,10 +77,10 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(error.splitlines(), [
             f"investigation: {reports[0].id}: only the owner or a parent can remove this investigation"])
         self.assertEqual(investigation.records(OWNER.id), list(reports))
-        self.assertEqual(self.command("remove", "--id", reports[0].id), (0, f"removed {reports[0].id}\n", ""))
+        self.assertEqual(self.command("remove", "--id", reports[0].id), (0, f"removed from Review: {reports[0].title}\n", ""))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
             self.assertEqual(self.command("remove", "--id", reports[1].id, *owner_args),
-                             (0, f"removed {reports[1].id}\n", ""))
+                             (0, f"removed from Review: {reports[1].title}\n", ""))
         self.assertEqual(investigation.records(OWNER.id, include_read=True), [])
         self.assertEqual(self.command("remove", "--id", reports[0].id),
                          (1, "", f"investigation: {reports[0].id}: no investigation for owner {OWNER.id}\n"))
@@ -167,7 +167,7 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(item.state, investigation.InvestigationState.OPEN)
         self.assertTrue(item.filed)
         self.assertEqual((item.answered, item.read), ("", ""))
-        self.assertIn(f"I1 | open | {title}", self.command("list")[1])
+        self.assertIn(f"open | List {row.number} · {title}", self.command("list")[1])
         answer = "The cause is known.\n\n## Answer\n\nKeep this heading too.\n"
         self.assertEqual(self.command("answer", "--id", "I1", "--text", answer), (0, "", ""))
         ready = investigation.load(OWNER.id, "I1")
@@ -256,7 +256,7 @@ class InvestigationTests(unittest.TestCase):
         read = investigation.load(OWNER.id, item.id)
         self.assertTrue(read.read)
         self.assertEqual(read.answered, ready.answered)
-        self.assertIn(f"{item.id} | read | {item.title}", self.command("list", "--all")[1])
+        self.assertIn(f"read | {item.title}", self.command("list", "--all")[1])
         self.assertEqual(investigation.records(OWNER.id, include_read=True), [read])
         before, timestamp = path.read_bytes(), path.stat().st_mtime_ns
         _ = investigation.mark_read(OWNER.id, item.id)
@@ -451,7 +451,7 @@ class InvestigationTests(unittest.TestCase):
         self.assertIn(path, sources)
         expected = f"investigation: {path}: I2: invalid investigation: missing frontmatter\n"
         self.assertEqual(errors.getvalue(), expected)
-        self.assertEqual(self.command("list"), (0, "I1 | open | Cause\n", expected))
+        self.assertEqual(self.command("list"), (0, "open | Cause\n", expected))
         for args in (("answer", "--id", "I2", "--text", "Found it."), ("read", "--id", "I2")):
             with self.subTest(args=args):
                 self.assertEqual(self.command(*args)[0], 1)
@@ -504,7 +504,7 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertTrue(errors.getvalue().startswith(f"investigation: {path}: I2: invalid investigation:"))
                 result, output, error = self.command("list")
-                self.assertEqual((result, output), (0, "I1 | open | Cause\n"))
+                self.assertEqual((result, output), (0, "open | Cause\n"))
                 self.assertEqual(error, errors.getvalue())
                 with self.assertRaises(list_destination.InvestigationError):
                     _ = investigation.load(OWNER.id, "I2")

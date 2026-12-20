@@ -78,8 +78,9 @@ class StopMoveTests(unittest.TestCase):
             "STAFF_FILE": str(self.staff_file),
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
         }))
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf",
-                                 "move_stop_margin_seconds=3\nmove.stuck_seconds=75\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf",
+                                 "move.stop_margin_seconds=3\nmove.stuck_seconds=75\n")
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "notify.conf")
         write_machine_config(Path(os.environ["CONF_DIR"]))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))

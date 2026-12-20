@@ -7,18 +7,43 @@ from unittest.mock import call, patch
 import os
 import shlex
 import subprocess
+import tempfile
 import unittest
+import zoneinfo
 
 from scripts.build_queue.admission_records import ItemRecord
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.production import (
-    change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint,
-    merge_group_record,
+    change_review, checkpoint_gate, checkpoint_run_test_support, delivery_store, land_queue, land_runs,
+    merge_bisect, merge_checkpoint, merge_group_record,
 )
 from scripts.production.checkpoint_run_test_support import (
     GROUP_X, GROUP_Y, GroupGateCall, MergeGroupBatchFixture, is_checkpoint_merge, seed_legacy_batch,
     setUpModule as setUpModule,
 )
 from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, TRIAL, invoke_checkpoint
+
+
+@final
+class PublisherEnvironmentTests(unittest.TestCase):
+    def test_publisher_reads_the_child_zone_file_even_when_the_parent_cached_the_zone(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "UTC").write_bytes(b"invalid zone file")
+
+            cached = zoneinfo.ZoneInfo("UTC")
+
+            def check_zone() -> int:
+                self.assertIs(zoneinfo.ZoneInfo("UTC"), cached)
+                os.environ["PYTHONTZPATH"] = folder
+                checkpoint_run_test_support._reset_publisher()  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(zoneinfo.TZPATH, (folder,))
+                with self.assertRaises(ValueError):
+                    _ = zoneinfo.ZoneInfo("UTC")
+                return 0
+
+            with ForkChildren() as children:
+                result = children.start(check_zone).result()
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @final

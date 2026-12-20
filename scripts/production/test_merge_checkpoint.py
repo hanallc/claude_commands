@@ -30,9 +30,10 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, caller_
 from scripts.production import delivery_store, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
-from scripts.worktree import worktrees
+from scripts.worktree import finished_worktrees, worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
+from scripts.lib import build_folders_test_support, finished_output, removal_guard
 from scripts.lib import (
     build_folders, conf_fixture, main_publish, output_sweep_request, process_start, process_stop, step_report,
 )
@@ -40,9 +41,12 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
-from scripts.production.checkpoint_merge_test_support import (
-    CheckpointMergeFixture, setUpModule as setUpModule,
-)
+from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
+from scripts.production.checkpoint_run_test_support import MergeCheckpointBatchFixture, set_up_checkpoint_merge
+
+
+def setUpModule() -> None:
+    set_up_checkpoint_merge()
 
 
 MAC_RECOVERY = ("{ [ ! -f scripts/lib/waiting_rows.py ] || "
@@ -327,6 +331,64 @@ class CheckpointTestFolderTests(unittest.TestCase):
 
 
 @final
+class OriginFetchTests(MergeCheckpointBatchFixture):
+    def rename_topic(self) -> str:
+        tip = self.git("rev-parse", "HEAD", cwd=self.other)
+        _ = self.git("push", "origin", "HEAD:refs/heads/topic", cwd=self.other)
+        _ = self.git("branch", "-m", "topic", "topic/rework", cwd=self.origin)
+        return tip
+
+    def test_fetch_after_rename_keeps_unrelated_tracking_refs(self) -> None:
+        tip = self.rename_topic()
+        _ = self.git("update-ref", "refs/remotes/origin/retained", tip, cwd=self.other)
+        _ = self.git("config", "fetch.prune", "true")
+        fetched = merge_checkpoint.fetch_origin_heads(self.checkout, "--verbose")
+        self.assertIn("refs/remotes/origin/topic/rework", fetched)
+        for tree in (self.checkout, self.other):
+            self.assertEqual(self.git("rev-parse", "origin/topic/rework", cwd=tree), tip)
+            self.assertEqual(self.git("rev-parse", "origin/retained", cwd=tree), tip)
+
+    def resolve(self, revision: str) -> str:
+        batch = self.root / "batch.txt"
+        _ = batch.write_text(self.batch_line("alpha", "2", revision))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            requests = merge_checkpoint.batch_requests(batch, "example", "")
+            with mock.patch.object(merge_checkpoint, "git", wraps=merge_checkpoint.git) as commands:
+                resolved = merge_checkpoint.resolve_batch_checkpoints(requests)
+        network = [call.args[1] for call in commands.call_args_list if call.args[1] in ("fetch", "ls-remote")]
+        self.assertEqual(network, ["fetch"])
+        return resolved[0].commit
+
+    def test_narrow_fetch_updates_the_named_unit_ref(self) -> None:
+        old = self.git("rev-parse", "origin/alpha-branch")
+        _ = self.git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        tip = self.checkpoint()
+        self.assertEqual(self.git("rev-parse", "origin/alpha-branch"), old)
+        self.assertEqual(self.resolve("origin/alpha-branch"), tip)
+        self.assertEqual(self.git("rev-parse", "origin/alpha-branch", cwd=self.other), tip)
+
+    def test_cached_phase_ref_ignores_an_unrelated_rename(self) -> None:
+        old = self.rename_topic()
+        _ = self.git("update-ref", "refs/remotes/origin/alpha-phase", old)
+        tip = self.checkpoint(push=False)
+        _ = self.git("push", str(self.origin), "HEAD:refs/heads/alpha-phase", cwd=self.unit)
+        self.assertEqual(self.resolve("refs/remotes/origin/alpha-phase"), tip)
+        self.assertEqual(self.git("rev-parse", "origin/topic", cwd=self.other), old)
+
+    def test_stopped_batch_recognizes_its_merge_after_branch_rename(self) -> None:
+        commit = self.checkpoint()
+        line = self.batch_line("alpha", "2", commit)
+        stopped = self.interrupt_batch(line)
+        _ = self.git("branch", "-m", "production", "renamed", cwd=self.origin)
+        _ = self.git("branch", "-m", "production", "renamed")
+        _ = self.doc.write_text(self.doc.read_text().replace("`production`", "`renamed`"))
+        result = self.land_batch([line])
+        self.assertIn(f"batch: restart — no test run ended green on {stopped}", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "renamed^2", cwd=self.origin), commit)
+        self.assertEqual(self.events("checkpoint-test"), [[], []])
+
+
 class MergeCheckpointTests(CheckpointMergeFixture):
     def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
         self.prepare_bump_gate(blocked=False)
@@ -540,6 +602,34 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 _ = merge_checkpoint.merge(request, save_delivery=False)
             merge.assert_called_once()
             self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), earlier_key)
+
+    def test_failed_release_keeps_the_checkout_and_phase_state(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, merged = self._saved_item_merge()
+            run = self.root / "run"
+            directory = phase_reservation.phase_directory(run, request.phase)
+            _ = phase_reservation.enroll(directory, request.phase, "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+            _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+            held = phase_reservation.Acquisition("r1", "c1", request.commit)
+            self.assertTrue(phase_reservation.record_active(directory, held))
+            phase_reservation.committed(directory, request.commit)
+            state = (directory / phase_reservation.STATE_FILE).read_bytes()
+            with (mock.patch.object(merge_checkpoint, "_checkpoint_work",
+                                    return_value=phase_reservation.CheckpointWork(run, request.phase)),
+                  mock.patch.object(phase_reservation, "_lifecycle", return_value={"status": "active"}),
+                  mock.patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+                  mock.patch.object(phase_reservation, "_berth", return_value={"message": "ledger busy"}),
+                  mock.patch.object(merge_checkpoint, "record") as record,
+                  mock.patch.object(merge_checkpoint, "end_phase_scratch") as end,
+                  self.assertRaises(checkpoint_gate.Stop) as stopped):
+                merge_checkpoint.finish_checkpoint(request, merged, "green")
+            self.assertIn("ledger busy", stopped.exception.detail)
+            record.assert_not_called()
+            end.assert_not_called()
+            self.assertTrue(self.unit.is_dir())
+            self.assertEqual((directory / phase_reservation.STATE_FILE).read_bytes(), state)
+            self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
 
     def test_bound_release_uses_the_same_earlier_run_as_the_merge(self) -> None:
         fixture_list_items(self.env, 2467)
@@ -974,7 +1064,8 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 workspace = self.root / "workspace"
                 build = self.root / "build"
                 _ = write_config_fixture(self.root / "build_folders.conf",
-                                         f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         f"roots.workspace={workspace}\nroots.build={build}\n"
+                                         + build_folders_test_support.worktree_build_root_settings(build)
                                          + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
@@ -1027,12 +1118,23 @@ done
                     self.assertLess(result.stdout.index(absent_review), result.stdout.index(promotion))
                     self.assertFalse(absent.exists())
                 self.assertIn(str(trees["dirty-work"]), result.stdout)
-                ended = f"worktrees: ended — {absent}; branch absent-work"
-                self.assertEqual(ended in result.stdout, not promotion_fails)
+                self.assertNotIn(f"worktrees: ended — {absent}", result.stdout)
                 if promotion_fails:
                     self.assertIn("is on promotion-blocked, expected main", result.stdout)
                 else:
-                    self.assertLess(result.stdout.index(promotion), result.stdout.index(ended))
+                    output = build / "origin/absent/work"
+                    kept = f"worktrees: kept — {absent}: {output} stays: run worktrees.py finish {shlex.quote(str(absent))}"
+                    self.assertIn(kept, result.stdout.splitlines())
+                    self.assertLess(result.stdout.index(promotion), result.stdout.index(kept))
+                    self.assertTrue(output.is_dir())
+                    with mock.patch.dict(os.environ, self.env):
+                        names = removal_guard.KnownNames(frozenset({"origin"}), frozenset({"absent"}))
+                        guard = removal_guard.read(build_top=build, names=names, mount_reader=lambda: (Path("/"), build))
+                        with (mock.patch.object(removal_guard, "read", return_value=guard),
+                              mock.patch.object(finished_output, "form_folder_use", return_value="")):
+                            finished = finished_worktrees.finish(absent)
+                    self.assertEqual(finished, worktrees.Ended(absent, "absent-work"), finished)
+                    self.assertFalse(output.exists())
                 on_main = checkpoint in self.git("rev-list", "main", cwd=self.origin).splitlines()
                 self.assertEqual(on_main, not promotion_fails)
                 self.assertEqual(self.git("rev-parse", "HEAD"),

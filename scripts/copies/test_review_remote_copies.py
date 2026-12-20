@@ -1322,15 +1322,40 @@ if program == "copies.py" and arguments[1:] and arguments[1] == "mirror-remove":
     os.environ["REMOVAL_RECEIVER"] = "1"
     del os.environ["STAFF_FILE"]
     os.chdir(Path(__file__).resolve().parents[2])
-    command = ("import runpy, socket, sys; socket.gethostname = lambda: 'mirror-host'; "
-               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    command = """
+import os, runpy, socket, sys, time
+from pathlib import Path
+socket.gethostname = lambda: 'mirror-host'
+from scripts.mac_test import floor_claims
+
+case = Path(os.environ["REMOVAL_CASE"]).name
+advance = int(os.environ["REMOVAL_ADVANCE_SECONDS"])
+clock = time.monotonic
+read = floor_claims.claim_reader_reply
+
+def timed_read(command, deadline):
+    # Advance only the receiver clock. The caller and all children keep real time.
+    remote = command[0] == "ssh"
+    if case in ("partial", "exit") and not remote:
+        time.monotonic = lambda: clock() + advance
+    result = read(command, deadline)
+    if case == "combined" and not remote:
+        time.monotonic = lambda: clock() + advance
+    if remote and case in ("record", "receipt"):
+        time.monotonic = lambda: clock() + advance
+    return result
+
+floor_claims.claim_reader_reply = timed_read
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
     os.execv(sys.executable, [sys.executable, "-S", "-c", command, *arguments])
 if os.environ.get("REMOVAL_RECEIVER"):
     if program == "floor_claims.py" or (program == "-c" and "def read_claims(" in arguments[1]):
         reader = "local" if program == "floor_claims.py" else "remote"
         record(reader + ".pid")
-        if case.name == "combined":
-            time.sleep(6 if reader == "local" else 9)
+        if case.name == "combined" and reader == "remote":
+            time.sleep(9)
         elif case.name == "partial" and reader == "local":
             os.write(1, b'{"repositories":')
             hold()
@@ -1353,17 +1378,15 @@ os.execv(original, [original, *arguments])
         receipt = staff.RetiredUnitCopyCleanup("a" * 32, "natedev", (owner,), (owner,), parent)
         request = staff.RetiredCopyCleanupRequest(owner, receipt.token, receipt.machine)
         staff_file = Path(os.environ["STAFF_FILE"])
-        # Allow eight times the measured work before the block or the end of a successful removal.
-        # The combined case took 0.963 s of work before the remote reader started, after the local fixture wait.
-        # Its 6 s and 9 s waits together pass 14 s. Each wait alone leaves room for a slow reader.
-        # The record estimate adds 0.342 s from the receipt case to the 1.023 s remote reader start.
-        for name, receiver_seconds, started, refusal in (
-            ("combined", 14, "remote", "claim evidence unavailable"),
-            ("partial", 6, "local", "claim evidence unavailable"),
-            ("exit", 6, "local", "claim evidence unavailable"),
-            ("record", 11, "remote", "timed out acquiring lock"),
-            ("receipt", 17, "receipt", "staff remote deadline expired"),
-            ("fits", 15, "receipt", ""),
+        # The combined case charges six seconds to the local read and nine to the remote read.
+        # Each read fits alone. Together they exceed the shared 14 s deadline.
+        for name, receiver_seconds, advance, started, refusal in (
+            ("combined", 14, 6, "remote", "claim evidence unavailable"),
+            ("partial", 6, 4, "local", "claim evidence unavailable"),
+            ("exit", 6, 4, "local", "claim evidence unavailable"),
+            ("record", 11, 7, "remote", "timed out acquiring lock"),
+            ("receipt", 17, 12, "receipt", "staff remote deadline expired"),
+            ("fits", 15, 0, "receipt", ""),
         ):
             with self.subTest(wait=name):
                 _ = write_config_fixture(config, f"git_timeout_seconds={receiver_seconds + reply_reserve:g}\n")
@@ -1382,6 +1405,7 @@ os.execv(original, [original, *arguments])
                 lock_path = floor_claims.record_lock_path(tree)
                 hold = file_lock.exclusive(lock_path) if name == "record" else nullcontext()
                 with (mock.patch.dict(os.environ, {"REMOVAL_CASE": str(case),
+                                                  "REMOVAL_ADVANCE_SECONDS": str(advance),
                                                   "REMOVAL_STAFF_FILE": str(staff_file)}), hold):
                     before = time.monotonic()
                     error = None
@@ -1390,7 +1414,7 @@ os.execv(original, [original, *arguments])
                             copies.remove_remote_mirror(mirror, retirement=request)
                     except copies.CopyError as caught:
                         error = caught
-                    elapsed = time.monotonic() - before
+                    elapsed = time.monotonic() - before + advance
                 children = ", ".join(sorted(path.stem for path in case.glob("*.pid")))
                 diagnostic = f"{elapsed:.3f}s of {allowance}s; receiver result: {error}; children: {children}"
                 self.assertLess(elapsed, allowance, diagnostic)

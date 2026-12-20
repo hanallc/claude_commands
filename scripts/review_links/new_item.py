@@ -356,8 +356,8 @@ def assignment_receipt(item_type: ItemType | Literal["scheduled"], member: staff
     return f"{item_type.capitalize()} → {to}.{producer_line(member, mapped)}"
 
 
-def filing_number_label(number: int, *, label: Literal["List item", "Bug"] = "List item") -> str:
-    return f"{label} {number}"
+def filing_number_label(number: int) -> str:
+    return f"List item {number}"
 
 
 def filing_receipt(assignment: str, identity: str) -> str:
@@ -750,15 +750,24 @@ DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT})
 """nate's words for these kinds are the description, not a title (List 2493)."""
 
 
-def _review_draft(key: review.QuestionKey, kind: str, words: str) -> None:
-    """Give the model the title once and keep the original words for filing."""
+def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refusal: str = "") -> None:
+    """Give the model the title once and keep the original words for filing.
+
+    A title limit or fixed-rule refusal is the one refusal of the draft, and it also gives the model findings (List 2474).
+    """
     if kind in DESCRIPTION_KINDS:
         return  # nate's own words: no check refuses them or asks him to revise them.
     title, _, body = words.lstrip().partition("\n")
     original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
-    console_text.require(original_title.strip(), "list field", refusal=record_store.SubmissionError)
+    title_findings = "\n".join(filter(None, (title_refusal, console_text.fast_refusal(original_title.strip(), "list field"))))
     draft = f"## {title.strip()}\n\n{body.lstrip()}" if body.strip() else f"## {title.strip()}"
-    console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError)
+    try:
+        console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError,
+                             one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(title_findings))
+    except record_store.SubmissionError as error:
+        raise record_store.SubmissionError("\n".join(filter(None, (title_findings, str(error))))) from None
+    if title_findings:
+        raise record_store.SubmissionError(title_findings)
 
 
 def require_submitted_title(words: str, kind: object) -> None:
@@ -810,6 +819,14 @@ def _mapped_producer(member: staff.StaffRow, members: staff.StaffSnapshot) -> pr
     return mapped
 
 
+def _filing_label(reply: ServerReply, item_type: ItemType, words: str) -> str:
+    number = reply.fields.get("list_number")
+    if type(number) is int and number > 0:
+        return filing_number_label(number)
+    title = new_item_dialog.submitted_title(words, FILED_KINDS[item_type])
+    return review_submissions.submission_title(title, word_cut=item_type in (ItemType.BUG, ItemType.ENHANCEMENT))
+
+
 def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
     """File one Bug for a stable request key and return its receipt."""
     members = staff.snapshot()
@@ -825,12 +842,9 @@ def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
                              _draft_requester(caller))
     reply = post_item(address, options, ItemType.BUG, draft, words, caller=filing_identity(caller))
     if reply.status == 200 or (reply.status == 409 and reply.fields.get("code") == "already_filed"):
-        number = reply.fields.get("list_number")
-        if type(number) is int and number > 0:
-            return filing_number_label(number, label="Bug")
-        identity = reply.fields.get("id")
-        if isinstance(identity, str) and identity:
-            return f"Bug {identity}"
+        number, identity = reply.fields.get("list_number"), reply.fields.get("id")
+        if (type(number) is int and number > 0) or (isinstance(identity, str) and identity):
+            return _filing_label(reply, ItemType.BUG, words)
     raise record_store.SubmissionError(_server_error(reply))
 
 
@@ -915,16 +929,19 @@ def _assignment_notices(title: str, producer_id: staff.StaffId, keeper: staff.St
         return (), "At least one assignment notice failed. The List item is saved."
     title = title if title.endswith((".", "?", "!")) else title + "."
     if producer_assigns:
-        return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it."),), ""
+        return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it.",
+                                                            producer_name=producer.name),), ""
     showrunner = producer_map.showrunner_of(member, members)
     if base_kind(showrunner.kind) == "showrunner":
         notices = (
-            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}."),
+            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}.",
+                                                    producer_name=producer.name),
             review_submissions.ListAssignmentNotice(showrunner.id, "showrunner", f"{title} "
                 + f"Send design questions on this item to {producer.name}.", producer_name=producer.name),
         )
         return notices, ""
-    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} The item has no assigned showrunner.")
+    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} The item has no assigned showrunner.",
+                                                       producer_name=producer.name)
     return (notice,), "At least one assignment notice failed. The List item is saved."
 
 
@@ -933,9 +950,10 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
     if notice.role == "producer":
         launcher = cast(str, getattr(the_list, "_LAUNCHER"))
         update = ", ".join(f"`{option}`" for option in the_list.PRODUCER_SCHEDULE_UPDATE_OPTIONS)
+        source = shlex.quote(notice.producer_name or notice.recipient)
         return (f"You are the producer of item {number}: {notice.text}\n"
                 + f"Run `{launcher} list --all --latest-status` to read it. "
-                + f"Run `{launcher} update --id {identity}` to update it. Use any of {update}.")
+                + f"Run `{launcher} update --id {identity} --source {source}` to update it. Use any of {update}.")
     if notice.producer_name:
         return f"{notice.producer_name} is the producer of item {number}: {notice.text}"
     return f"Item {number}: {notice.text}"
@@ -954,7 +972,7 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
                 notice.recipient, the_list.list_sender_name(members), message, key, notice.recipient, "--recipient-kind", notice.role)
         else:
             outcome, error = change_page.owned_words_outcome(owner, the_list.list_sender_name(members), message, key, "--recipient-kind", notice.role)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
+    except (OSError, subprocess.SubprocessError, UnicodeError, change_page.FinalSendFailure) as failure:
         error = str(failure)
     else:
         if isinstance(outcome, change_page.UnprovedDelivery):
@@ -1300,13 +1318,12 @@ def main(arguments: list[str] | None = None) -> int:
                     return draft_session, path, draft
             return args.session, scope, NoPendingListDraft()
 
-        title_refusal: list_records.ListError | None = None
+        title_refusal = ""
         try:
             require_submitted_title(words, FILED_KINDS[item_type])
         except list_records.ListError as error:
-            if isinstance(find_draft(member)[2], NoPendingListDraft):
-                raise
-            title_refusal = error
+            # A new draft gets the title refusal with the text review: one refusal (List 2474).
+            title_refusal = str(error)
         scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         producer_note = ""
         with ExitStack() as locks:
@@ -1314,8 +1331,6 @@ def main(arguments: list[str] | None = None) -> int:
                 _ = locks.enter_context(exclusive(folder.with_suffix(".lock")))
             draft_session, path, draft = find_draft(member)
             if isinstance(draft, NoPendingListDraft):
-                if title_refusal is not None:
-                    raise title_refusal
                 if isinstance(member, producer_map.UnknownMember):
                     print(unknown_name(member, members))
                     return Outcome.UNKNOWN_NAME
@@ -1329,7 +1344,7 @@ def main(arguments: list[str] | None = None) -> int:
                     print(f"new_item: {recipient.reason}", file=sys.stderr)
                     return Outcome.REFUSED
                 key = console_text.draft_key("new-item", args.session, member.id, item_type)
-                _review_draft(key, item_type, words)
+                _review_draft(key, item_type, words, title_refusal=title_refusal)
                 draft = PendingListDraft("r6-" + secrets.token_hex(16), recipient.id,
                                          new_item_dialog.PageRecipient.PRODUCER, member.id, reference, requester)
                 path = scope / f"{draft.request_id}.draft"
@@ -1354,7 +1369,10 @@ def main(arguments: list[str] | None = None) -> int:
                 key = console_text.draft_key("new-item", draft_session, draft.assignee, item_type)
                 console_text.clear_refusal(key)
         if reply.status != 200:
-            print(f"new_item: {_server_error(reply)}", file=sys.stderr)
+            reason = _server_error(reply)
+            if reply.status == 409 and reply.fields.get("code") == "already_filed":
+                reason = f"Already filed as {_filing_label(reply, item_type, words)}. The server did not save the edits."
+            print(f"new_item: {reason}", file=sys.stderr)
             return Outcome.FAILED
     except FilingRefused as error:
         if error.reason in (FilingRefusal.INVALID_SCHEDULE, FilingRefusal.UNAVAILABLE_OWNER, FilingRefusal.UNAVAILABLE_PRODUCER):
@@ -1386,9 +1404,7 @@ def main(arguments: list[str] | None = None) -> int:
     if type(number) is int and number > 0:
         filed = f"{filing_number_label(number)}."
     else:
-        review_id = reply.fields.get("id")
-        saved = f"Filed as {review_id} in Review." if isinstance(review_id, str) and review_id else "Filed a Review item."
-        filed = f"{saved} No List row was filed."
+        filed = f"Filed “{_filing_label(reply, item_type, words)}” in Review. No List row was filed."
     print(f"{item_type.value.capitalize()} → {assignee}.{producer_note} {filed}{delivery}")
     return Outcome.FILED
 

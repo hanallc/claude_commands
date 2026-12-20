@@ -126,7 +126,7 @@ def _request(move: WorkerMove, source: str, terminal: str, operation: str = "") 
     return common
 
 
-def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, prompt: str) -> bool:
+def _transcript_paths(move: WorkerMove, opened: worker_panes.OpenWorker) -> list[Path]:
     if move.family == "codex":
         home = opened.row.home
         if not isinstance(home, staff.SessionHome):
@@ -139,6 +139,21 @@ def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, pr
         paths = session_records.transcript_locations(move.row.current_session)
     if not paths:
         raise FileNotFoundError("The continuation transcript is unavailable.")
+    return paths
+
+
+def _waits_after_a_reply(move: WorkerMove, opened: worker_panes.OpenWorker) -> bool:
+    """The worker's last turn ended with a reply, so it is not in the middle of its pass."""
+    try:
+        source = max(_transcript_paths(move, opened), key=lambda path: path.stat().st_mtime)
+        return worker_admission.turn_ended_with_reply(source)
+    except (OSError, ValueError):
+        # Without proof that the turn ended, the move keeps the pass going.
+        return False
+
+
+def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, prompt: str) -> bool:
+    paths = _transcript_paths(move, opened)
     unreadable = False
     for path in paths:
         for entry in worker_admission.transcript_entries(path, set()):
@@ -184,6 +199,10 @@ def _continue_pass(move: WorkerMove, opened: worker_panes.OpenWorker, source: st
         passed = worker_panes.worker_pass(move.row, move.run)
         detached = detached or detached_runs.resume_context(move.run / detached_runs.DETACHED_RUNS_DIR, move.row.name)
         if passed.get("status") not in ("active", "refused") and not detached:
+            return True
+        # A worker that ended its turn with a reply waits for a result or an answer. A prompt to continue would
+        # start a finished or abandoned pass again (lfofix, Dec 19). A refused pass still continues on the new account.
+        if passed.get("status") == "active" and not detached and _waits_after_a_reply(move, opened):
             return True
         own = BusyPass(str(passed["instance_id"])) if passed.get("status") in ("active", "refused") else NO_OWN_PASS
         prompt = resume_message(move.why, move=AccountMove(source, target), own_pass=own, detached=detached)
@@ -288,8 +307,7 @@ def _resume_destination(move: WorkerMove, decision: WorkerResume, hold: worker_p
     common = _request(move, source, terminal, claim.request.operation if isinstance(claim, moves.MemberMoveClaim) else move.operation)
     began = time.monotonic()
     if isinstance(state, worker_panes.OpenWorker):
-        settings = conf.read("shutdown")
-        stop_seconds = sum(settings.whole(key) for key in ("stop_grace_seconds", "kill_grace_seconds", "move_stop_margin_seconds"))
+        stop_seconds = moves.worker_stop_seconds()
         stopped = restart.stop_row(move.row, move.client, deadline=time.monotonic() + stop_seconds)
         fresh = _observe(move)
         if not stopped or not isinstance(fresh, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):

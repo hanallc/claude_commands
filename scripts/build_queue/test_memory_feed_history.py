@@ -3004,14 +3004,14 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(list(stops), [group.group_id])
         view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([
-            state(group, view, running=True, line=line({}, "", 0)),
-            state(held, view, running=False, line=line(stops, "", 0)),
-            state(group, view, running=False, line=line(stops, "linus x", 63)),
-            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
-            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
-            state(group, view, running=False, line=line({}, "linus x", 63)),
-            state(group, view, running=False, line=line({}, "", 63)),
-            state(group, view, running=False, line=line({}, "", 0))], [
+            state(group, view, running=True, line=line({}, {}, 0)),
+            state(held, view, running=False, line=line(stops, {}, 0)),
+            state(group, view, running=False, line=line(stops, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, {}, 0)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, {}, 0)),
+            state(group, view, running=False, line=line({}, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({}, {"other": "other x"}, 63)),
+            state(group, view, running=False, line=line({}, {}, 0))], [
             f"The merge unit prepares test run {group.run_count + 1}.",
             "held, because a test run gave no result. Waits for the merge unit to send the merge group again",
             "stopped, because the copy to the Mac failed at the last step",

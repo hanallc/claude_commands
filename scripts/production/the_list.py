@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from enum import Enum, StrEnum
-from functools import cache, cached_property, partial
+from functools import cache, cached_property, lru_cache, partial
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -936,17 +936,24 @@ def open_asks(item: ListItem) -> tuple[Ask, ...]:
     return tuple(ask for ask in item.asks if ask.is_open)
 
 
-def require_title_limit(title: str) -> None:
-    """Check a title supplied for a new or changed item."""
+def title_limit_failure(title: str) -> str:
+    """Return the refusal for a title over the limit, or an empty string."""
     settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
     try:
         limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
     except conf.Unusable as error:
         raise ListError(f"A title needs a valid max_chars.title in {settings.source}.") from error
-    if len(title) > limit:
-        raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
-                        + "A title states the work to do. A Bug title states the fix. "
-                        + "An Enhancement title states the new ability. Put results and details in the status.")
+    if len(title) <= limit:
+        return ""
+    return (f"A title has {len(title)} characters. The limit is {limit}. "
+            + "A title states the work to do. A Bug title states the fix. "
+            + "An Enhancement title states the new ability. Put results and details in the status.")
+
+
+def require_title_limit(title: str) -> None:
+    """Check a title supplied for a new or changed item."""
+    if failure := title_limit_failure(title):
+        raise ListError(failure)
 
 
 # Item 753 (nate, 12-01): each item with no type gets its most likely type from its own words.
@@ -1504,6 +1511,7 @@ class StudioRowFacts(TypedDict):
     replies: list[tuple[str, str, str, str]]
     search_words: NotRequired[tuple[str, str]]
     feedback_recovery: NotRequired[bool]
+    closed_import: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -1546,11 +1554,25 @@ class InvalidListRevision(Enum):
     REJECTED = "the full List reader rejected this revision"
 
 
+ListLinkVersion = tuple[record_store.FileStamp, record_store.FileStamp, record_store.FileStamp, str]
+
+
+def _projection_folder(folder: Path) -> Path:
+    return folder.with_name(f".{folder.name}-projection")
+
+
+def list_link_version(folder: Path) -> ListLinkVersion:
+    """Atomic item and projection replacements change their respective directory stamps."""
+    return (record_store.file_stamp(folder), record_store.file_stamp(_projection_folder(folder)),
+            _projection_allowance_stamp(), user_zone().key)
+
+
 @dataclass(frozen=True)
 class ListProjectionScan:
     rows: tuple[ListProjection, ...]
     unindexed: bool
     unreadable: bool
+    link_versions: tuple[tuple[Path, ListLinkVersion], ...] = ()
 
 
 class _SavedListProjection(TypedDict):
@@ -1572,8 +1594,27 @@ _LIST_PROJECTION_VERSION = 5
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
+@dataclass(frozen=True)
+class PendingListRevision:
+    path: Path
+    stamp: record_store.FileStamp
+    allowance_stamp: record_store.FileStamp
+    zone: str
+
+    def rejected(self) -> bool:
+        return _projection_rejections.get(self.path) == (self.stamp, self.allowance_stamp, self.zone)
+
+
+class ListProjectionSources(dict[Path, record_store.FileStamp]):
+    """Track file stamps and the revisions that still need validation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: list[PendingListRevision] = []
+
+
 def _projection_path(folder: Path, identity: str) -> Path:
-    return folder.with_name(f".{folder.name}-projection") / f"{identity}.json.z"
+    return _projection_folder(folder) / f"{identity}.json.z"
 
 
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
@@ -1854,34 +1895,136 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
             _publish_list_projection(store, store.path(identity))
 
 
+def _closed_import_index(folder: Path) -> Path:
+    return folder.with_name(f".{folder.name}-closed-imports.json")
+
+
+def index_closed_imports(keeper: staff.StaffId, identities: Iterable[str]) -> None:
+    """Record the verified Closed batch under the List lock. Each edit invalidates its own stamp."""
+    store = item_store(keeper)
+    index = _closed_import_index(record_store.folder_identity(store.folder()))
+    stamps: dict[str, record_store.FileStamp] = {}
+    for identity in identities:
+        path = store.path(identity)
+        stamp = record_store.file_stamp(path)
+        item = list_records.load(keeper, identity)
+        if (item.state is not ItemState.CLOSED or item.unread_at is not NoTimestamp.UNSET
+                or item.marks or item.log[0].source != CLOSED_IMPORT_SOURCE or record_store.file_stamp(path) != stamp):
+            raise ListError(f"{identity}: expected an unchanged Closed import")
+        stamps[path.name] = stamp
+    content = json.dumps(stamps, separators=(",", ":"))
+    if not index.exists() or index.read_text() != content:
+        write_locked_atomic(index, content, mode=0o600)
+
+
+CLOSED_IMPORT_SOURCE = "List 2304 archive"
+
+
+@lru_cache(maxsize=8)
+def _import_stamps(index: Path, _revision: record_store.FileStamp) -> dict[str, record_store.FileStamp]:
+    if _revision == record_store.MISSING_STAMP:
+        return {}
+    try:
+        values = cast(dict[str, list[int]], json.loads(index.read_bytes()))
+        return {name: cast(record_store.FileStamp, tuple(value)) for name, value in values.items()}
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        # An unavailable index costs a full scan. It cannot hide a List row.
+        return {}
+
+
+def closed_import(item: ListItem) -> bool:
+    return item.state is ItemState.CLOSED and bool(item.log) and item.log[0].source == CLOSED_IMPORT_SOURCE
+
+
+def projected_import(keeper: staff.StaffId, identity: str, facts: StudioRowFacts) -> bool:
+    if "closed_import" in facts:
+        return facts["closed_import"]
+    # Older projections use the stamp from the original import.
+    folder = list_records.list_folder_identity(keeper)
+    index = _closed_import_index(folder)
+    stamp = _import_stamps(index, record_store.file_stamp(index)).get(identity + ".md")
+    return stamp is not None and stamp == record_store.file_stamp(folder / (identity + ".md"))
+
+
+type DeferredImports = dict[staff.StaffId, list[str]]
+
+
+@lru_cache(maxsize=8192)
+def _list_record_path(folder: Path, name: str) -> Path:
+    return folder / name
+
+
+def _defer_closed_imports(folder: Path, keeper: staff.StaffId, names: list[str], deferred: DeferredImports,
+                          seen: set[Path] | None, source_stamps: dict[Path, record_store.FileStamp] | None) -> list[str]:
+    index = _closed_import_index(folder)
+    imports = _import_stamps(index, record_store.file_stamp(index))
+    if not imports:
+        return names
+    # Resolve the folder once for the whole batch. A changed file needs the normal projection check.
+    remaining = set(names)
+    skipped: list[str] = []
+    descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name, stamp in imports.items():
+            if name not in remaining:
+                continue
+            try:
+                if record_store.stat_stamp(os.stat(name, dir_fd=descriptor, follow_symlinks=False)) != stamp:
+                    continue
+            except OSError:
+                continue
+            remaining.remove(name)
+            skipped.append(name[:-3])
+            path = _list_record_path(folder, name)
+            if seen is not None:
+                seen.add(path)
+            if source_stamps is not None:
+                _ = source_stamps.setdefault(path, stamp)
+    finally:
+        os.close(descriptor)
+    if skipped:
+        deferred[keeper] = skipped
+    return list(remaining)
+
+
 def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = False,
                            sources: record_store.RecordReadFailures | None = None,
                            source_stamps: dict[Path, record_store.FileStamp] | None = None,
                            stopping: Callable[[], bool] = lambda: False,
-                           seen: set[Path] | None = None) -> ListProjectionScan:
+                           seen: set[Path] | None = None,
+                           defer_imports: DeferredImports | None = None) -> ListProjectionScan:
     if stopping():
         return ListProjectionScan((), True, False)
     store = item_store(keeper)
     folder = record_store.folder_identity(store.folder())
     rows: list[ListProjection] = []
     unindexed = unreadable = False
-    allowance = _projection_allowance_stamp()
-    zone = user_zone().key
-    for path in issues.source_paths(folder, "L*.md", sources=[]):
+    version = list_link_version(folder)
+    _, _, allowance, zone = version
+    try:
+        names = os.listdir(folder)
+        if defer_imports is not None:
+            names = _defer_closed_imports(folder, keeper, names, defer_imports, seen, source_stamps)
+    except FileNotFoundError:
+        return ListProjectionScan((), False, False)
+    for name in sorted(names):
         if stopping():
             return ListProjectionScan(tuple(rows), True, unreadable)
-        if not store.valid_id(path.stem):
+        if not name.startswith("L") or not name.endswith(".md"):
             continue
+        path = _list_record_path(folder, name)
         if seen is not None:
             seen.add(path)
         try:
+            if not store.valid_id(path.stem):
+                continue
             row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps, repair=repair)
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
                 row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
-            if pending and source_stamps is not None:
-                # Check the row again after the validator accepts or rejects this revision.
-                source_stamps[path] = record_store.MISSING_STAMP
+            if pending and isinstance(source_stamps, ListProjectionSources):
+                # Acceptance replaces the index file. Rejection changes only the in-memory record.
+                source_stamps.pending.append(PendingListRevision(path, source_stamps[path], allowance, zone))
             unindexed |= pending
         except (OSError, ValueError, RecursionError) as error:
             unreadable = True
@@ -1896,7 +2039,10 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
                 unreadable = True
                 if sources is not None:
                     sources.unavailable.add(path)
-    return ListProjectionScan(tuple(rows), unindexed, unreadable)
+    # Deferred imports leave the rows partial, so their links must not be published as the folder's links.
+    partial = defer_imports is not None and keeper in defer_imports
+    stable = bool(rows) and not (unindexed or unreadable or partial) and version == list_link_version(folder)
+    return ListProjectionScan(tuple(rows), unindexed, unreadable, ((folder, version),) if stable else ())
 
 
 def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
@@ -1904,7 +2050,8 @@ def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) ->
     return _scan_projections(repair=True, stopping=stopping)
 
 
-def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadFailures | None = None,
+def _scan_projections(*, repair: bool = False, defer_imports: DeferredImports | None = None,
+                      sources: record_store.RecordReadFailures | None = None,
                       aliases: dict[Path, list[staff.StaffId]] | None = None,
                       source_stamps: dict[Path, record_store.FileStamp] | None = None,
                       stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
@@ -1913,7 +2060,7 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
     limit = _projection_cache_limit()
     folders = _display_list_folders(lambda keeper: [_projected_list_folder(
                                         keeper, limit, repair=repair, sources=failures, source_stamps=source_stamps,
-                                        stopping=stopping, seen=seen)],
+                                        stopping=stopping, seen=seen, defer_imports=defer_imports)],
                                     sources=failures, aliases=aliases)
     if not stopping():
         with _list_cache_lock:
@@ -1926,16 +2073,18 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
                 _ = _projection_rejections.pop(path, None)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),
-                              bool(failures.unavailable) or any(folder.unreadable for folder in folders))
+                              bool(failures.unavailable) or any(folder.unreadable for folder in folders),
+                              tuple(pair for folder in folders for pair in folder.link_versions))
 
 
-def list_projections(*, require_root: bool = False, sources: record_store.RecordReadFailures | None = None,
+def list_projections(*, require_root: bool = False, defer_imports: DeferredImports | None = None,
+                     sources: record_store.RecordReadFailures | None = None,
                      aliases: dict[Path, list[staff.StaffId]] | None = None,
                      source_stamps: dict[Path, record_store.FileStamp] | None = None) -> ListProjectionScan:
     """Read published rows and mark revisions that still need validation."""
     if require_root and not record_store.saved_path_exists(record_store.state_root()):
         raise IncompleteListScan(f"{record_store.state_root()}: missing List root")
-    return _scan_projections(sources=sources, aliases=aliases, source_stamps=source_stamps)
+    return _scan_projections(sources=sources, aliases=aliases, source_stamps=source_stamps, defer_imports=defer_imports)
 
 
 def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[staff.StaffId]],
@@ -3328,7 +3477,13 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
                     and any(reply.words == answer.text and reply.time == answer.time
                             for reply in item.conversation.replies().values())):
                 continue
-            if answer.read is list_exchange.AnswerRead.UNREAD and isinstance(answer.time, datetime):
+            # The Works verdict at close cannot acknowledge a later reply to a linked change.
+            if not isinstance(answer.time, datetime):
+                continue
+            late_reply = (filing is QuestionFiling.LIVE and current.source is list_exchange.Source.SCOPED_REPLY
+                          and current.source_key in item.reviews and change_keys.split_row_key(current.source_key) is not None
+                          and isinstance(item.closed, datetime) and answer.time > item.closed)
+            if answer.read is list_exchange.AnswerRead.UNREAD or late_reply:
                 author = current.answerer
                 source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
                 returns.append(ItemChange(answer.time, ReturnedAnswer(ReturnedAnswerId(*key), answer.text), source))
@@ -4628,6 +4783,10 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal)
+    if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
+            and result.item.state is ItemState.CLOSED and result.item.reviews):
+        from scripts.production import change_review
+        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
@@ -4713,6 +4872,15 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
+        if item.state is ItemState.CLOSED and review_keys and isinstance(what, ReviewLinksChanged):
+            # List 2304. Only the link and its log entry change. Keep the time of the last work.
+            _require_available_reviews(keeper, identity, review_keys)
+            if changed == item:
+                return UnchangedEdit(item)
+            changed = replace(changed, log=(*item.log, ItemChange(moment, what, source)))
+            validate_item(changed)
+            _save(store, changed, previous_producer=item.producer)
+            return SavedEdit(item, changed)
         conversation = changed.conversation
         if (changed.state is ItemState.CLOSED
                 or (question_move is QuestionMove.READ and changed != item and conversation is not None
@@ -5969,7 +6137,7 @@ def _question_reminder_target(item: ListItem, question: question_record.Question
 def _question_reminder_text(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
                             asked: datetime, owner_name: str, keeper: staff.StaffId) -> str:
     waited = "has no answer" if reminder is QuestionReminder.OWNER else f"still has no answer from {owner_name}"
-    return (f"URGENT: nate asked question {question.question_id} on List item {item.number} at "
+    return (f"URGENT: nate asked a question on List item {item.number} at "
             f"{shown_time(asked, labeled=True)}, and it {waited}. Answer it now. Run this command:\n"
             f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L{item.number} "
             f"--keeper {keeper} --question {question.question_id} --text '<your answer>'\n"
@@ -7347,16 +7515,52 @@ def require_no_open_producer_items(keeper: staff.StaffId, producer: staff.StaffI
         yield
 
 
+def _stored_proposal_key(selection: ReviewByShownId | ReviewByKey, members: staff.StaffSnapshot) -> str:
+    """Find a numbered proposal even when Review omits its card."""
+    from scripts.production import proposal_issue
+    from scripts.review_links import review_items
+
+    by_key = isinstance(selection, ReviewByKey)
+    if by_key:
+        if not selection.value.startswith("proposal/"):
+            return ""
+    elif not proposal_issue.NUMBER.fullmatch(selection.value):
+        return ""
+    stores = record_store.staff_store_folders(record_store.RecordKind.PROPOSAL, members=members)
+    found = ""
+    for path in record_store.stored_paths((Path.home() / "rust/hanadocs/issues", *stores)):
+        key = review_items.proposal_record_key(path)
+        if by_key and key != selection.value:
+            continue
+        fields = record_store.read_header(path, keys=frozenset({"proposal_id"}))
+        number = fields.get("proposal_id", [])
+        if len(number) != 1 or not proposal_issue.NUMBER.fullmatch(number[0]):
+            continue
+        if by_key:
+            return key
+        if number[0] == selection.value:
+            if found:
+                raise ListError(f"ambiguous review id: {selection.value}; {found}, {key}")
+            found = key
+    return found
+
+
 def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
     """Assign the review keys to this item."""
     chosen = tuple(dict.fromkeys(reviews))
     validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
-        _open(item)
         return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *chosen))))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
                        review_keys=chosen).item
+
+
+def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...]) -> None:
+    for row in _scan_change_links(keys):
+        for key in keys:
+            if key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, keeper, identity):
+                raise ListError(f"{identity}: another List item already holds {key}")
 
 
 def link_published_change(destination: list_destination.ListDestination, key: str) -> None:
@@ -7369,9 +7573,7 @@ def link_published_change(destination: list_destination.ListDestination, key: st
 
     with record_store.list_destination_lock():
         identity = f"L{destination.number}"
-        if any(key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, destination.keeper, identity)
-               for row in _scan_change_links(keys)):
-            raise ListError(f"{identity}: another List item already holds {key}")
+        _require_available_reviews(destination.keeper, identity, keys)
         _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
 
 
@@ -10398,28 +10600,33 @@ def producer_id(members: staff.StaffSnapshot, reference: str) -> staff.StaffId:
     return matches[0].id
 
 
-def _check_cli_text_limits(changes: ItemChanges, add_evidence: str | None) -> None:
-    lengths: list[tuple[str, str, int]] = []
+def _cli_text_limit_failures(changes: ItemChanges, add_evidence: str, *, saved_title: str | None) -> dict[str, str]:
+    """Return the length refusal of each field over its limit. A title is checked only when it changes."""
+    failures: dict[str, str] = {}
+    if (title := changes.get("title")) is not None and title != saved_title and (failure := title_limit_failure(title)):
+        failures["title"] = failure
+    lengths: list[tuple[str, str, str, int]] = []
     for field, value in (("latest_status", changes.get("latest_status")), ("next_step", changes.get("next_step"))):
         if value is not None:
-            lengths.append((f"max_chars.{field}", "--" + field.replace("_", "-"), len(value)))
+            lengths.append((field, f"max_chars.{field}", "--" + field.replace("_", "-"), len(value)))
     if "description" in changes:
-        lengths.append(("max_chars.latest_status", "--description", len(changes["description"])))
+        lengths.append(("description", "max_chars.latest_status", "--description", len(changes["description"])))
     if "evidence" in changes:
         longest = max(map(len, changes["evidence"].splitlines()), default=0)
-        lengths.append(("max_chars.evidence_line", "--evidence", longest))
-    if add_evidence is not None:
-        lengths.append(("max_chars.evidence_line", "--add-evidence", len(add_evidence)))
+        lengths.append(("evidence", "max_chars.evidence_line", "--evidence", longest))
+    if add_evidence:
+        lengths.append(("add_evidence", "max_chars.evidence_line", "--add-evidence", len(add_evidence)))
     if not lengths:
-        return
+        return failures
     settings = conf.read("the_list")
-    for key, option, length in lengths:
+    for field, key, option, length in lengths:
         limit = settings.origin(key, conf.positive_whole)
         if not isinstance(limit, conf.UsableLiveValue):
             raise ListError(f"{option} needs a valid {key} in {settings.source}")
         if length > limit.value:
             unit = "characters per line" if key == "max_chars.evidence_line" else "characters"
-            raise ListError(f"{option} limit is {limit.value} {unit}. write it for nate: two short sentences")
+            failures[field] = f"{option} limit is {limit.value} {unit}. write it for nate: two short sentences"
+    return failures
 
 
 def _cli_state(value: str) -> str:
@@ -10479,7 +10686,7 @@ def _check_cli_description_size(keeper: staff.StaffId, identity: str, descriptio
         raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
 
 
-def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
+def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
     text_fields: tuple[Literal["title", "unit", "next_step", "latest_status", "evidence", "done_when",
@@ -10525,13 +10732,19 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
         changes["blocked_by"] = tuple(dependencies)
     if isinstance(related_to, list):
         changes["related_to"] = tuple(int(text.removeprefix("L").removeprefix("#")) for text in cast(list[str], related_to))
-    _check_cli_text_limits(changes, add_evidence)
     return changes
 
 
-def _review_cli_fields(identity: tuple[str, ...] | review.QuestionKey, changes: ItemChanges,
-                       add_evidence: str = "") -> list[review.QuestionKey]:
-    """Check the fields before filing and retain the refused fields for retry."""
+def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
+                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
+    """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
+
+    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
+    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
+    A call that sends a field with an earlier refusal gets no model review. A save clears the
+    refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
+    A new item clears every refusal, because the next new item of the caller uses the same draft.
+    """
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
         ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
@@ -10544,18 +10757,21 @@ def _review_cli_fields(identity: tuple[str, ...] | review.QuestionKey, changes: 
     if isinstance(next_check, CheckCondition):
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
-    console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
-    keys: list[review.QuestionKey] = []
+    limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
+    sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
+    prior = console_text.draft_field_refusals(draft)
+    refused = {key.text for key in prior}
+    keys = [key for _, _, key in sent] + (prior if new_item else [])
+    # One refusal for the item over all fields: after it, no field gets a model review.
+    spent = bool(refused)
     reasons: list[str] = []
-    for name, words in fields:
-        if not words.strip():
-            continue
-        key = (console_text.draft_key("list-field", *identity, name) if isinstance(identity, tuple)
-               else console_text.draft_field_key(identity, name))
-        keys.append(key)
-        outcome = console_text.check(words, "list field", key=key)
-        if reason := console_text.refusal_reason(outcome, "list field"):
-            reasons.append(f"{name}: {reason}")
+    # Check every field so a refusal in this call does not hide feedback for later fields.
+    for name, words, key in sent:
+        limit = limits.get(name, "")
+        outcome = console_text.check(words, "list field", key=None if spent else key,
+                                     one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(limit))
+        if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field")))):
+            reasons.append(f"{name}: {found}")
     if reasons:
         raise ListError("\n".join(reasons))
     return keys
@@ -10706,10 +10922,11 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
     item_text = f"item {item.number}: {item.title}"
     options = PRODUCER_SCHEDULE_UPDATE_OPTIONS if item.state is ItemState.SCHEDULED else _PRODUCER_UPDATE_OPTIONS
     update_options = ", ".join(f"`{option}`" for option in options)
+    source = shlex.quote(producer.name if producer is not None else item.producer)
     notices = (
         ("producer", item.producer, producer, f"You are the producer of {item_text}. {showrunner}\n"
          + f"Run `{_LAUNCHER} list --all --latest-status` to read it. "
-         + f"Run `{_LAUNCHER} update --id {item.id}` to update it. Use any of {update_options}."),
+         + f"Run `{_LAUNCHER} update --id {item.id} --source {source}` to update it. Use any of {update_options}."),
         ("showrunner", item.owner, owner, f"The saved assignment for {item_text} needs a new producer."
          if producer is None else f"{producer.name} is the producer of {item_text}. "
          + f"Send design questions on this item to {producer.name}."),
@@ -11068,8 +11285,9 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
-    changes = _cli_changes(args, record, None)
-    review_keys = _review_cli_fields((keeper, identity), changes)
+    changes = _cli_changes(args, record)
+    # Each caller has its own refusal, so the save of another caller does not clear it (List 2474).
+    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity, caller.member.id), changes)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
     for key in review_keys:
@@ -11152,9 +11370,8 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     caller_id = filer.id if isinstance(filer, staff.StaffRow) else filer
     assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED
     keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError).id
-    changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
+    changes = _resolve_unit_change(_cli_changes(args, record), record)
     title = cast(str, args.title)
-    require_title_limit(title)
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
@@ -11170,7 +11387,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     if owner is None:
         raise ListError(OWNER_REFUSAL)
     draft = console_text.draft_key("list-field", keeper, "new", caller_id)
-    review_keys = _review_cli_fields(draft, changes, add_evidence or "")
+    review_keys = _review_cli_fields(draft, changes, add_evidence or "", new_item=True)
     if add_evidence is not None:
         changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
     schedule_edits = _cli_schedule_edits(args)
@@ -11191,7 +11408,6 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
                requested_by=changes.pop("requested_by", default_requester))
     for key in review_keys:
         console_text.clear_refusal(key)
-    console_text.clear_draft_field_refusals(draft)
     print(item.id)
     return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
 
@@ -11274,12 +11490,12 @@ def main(argv: list[str] | None = None) -> int:
                               if message.request == f"reply/{question}"), None)
                 key = console_text.key_for_identity("reply", f"list/{keeper}/{identity}/{question}")
                 if prior is not None and prior.sender == caller.id and prior.words == console_text.saved_form(text, key):
-                    print(f"answered {identity} {question}")
+                    print(f"answered {item.id}")
                     return 0
             result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
-            print(f"answered {identity} {question}")
+            print(f"answered {item.id}")
             return 0
         list_keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError)
         list_producer = keeper = list_keeper.id
@@ -11390,12 +11606,12 @@ def main(argv: list[str] | None = None) -> int:
             mark_edit = _cli_mark_edit(args)
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
-            changes = _cli_changes(args, record, add_evidence)
-            if (title := changes.get("title")) is not None and title != list_records.load(keeper, identity).title:
-                require_title_limit(title)
+            changes = _cli_changes(args, record)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
-            review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")
+            draft = console_text.draft_key("list-field", keeper, identity, caller.id)
+            saved_title = list_records.load(keeper, identity).title if "title" in changes else None
+            review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
             changed = _update(keeper, identity, changes, source=source or "",
                               add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),
@@ -11459,20 +11675,31 @@ def main(argv: list[str] | None = None) -> int:
             selections = cast(list[ReviewByShownId | ReviewByKey], args.reviews)
             current = list_records.load(keeper, identity)
             uses_shown_id = any(isinstance(selection, ReviewByShownId) for selection in selections)
-            if name == "link":
-                _open(current)
-            elif uses_shown_id:
+            if name == "unlink" and uses_shown_id:
                 _require_open_for_shown_unlink(current)
+            from scripts.production import change_routing
             from scripts.review_links import review_items, review_link
 
-            needs_read = uses_shown_id or (name == "link" and any(selection.value not in current.reviews
-                                                                 for selection in selections))
-            known = ({item.key: item for item in review_items.read(review_link.review_root(), members=record)}
-                     if needs_read else {})
+            known: dict[str, review_items.ReviewItem] = {}
+            previous = change_routing.unrouted_alert_policy
+            change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+            try:
+                if uses_shown_id:
+                    # A shown ID can match several keys. Reuse this scan for mixed selections.
+                    known = {item.key: item for item in review_items.read(review_link.review_root(), members=record)}
+                elif name == "link":
+                    for selection in selections:
+                        key = selection.value
+                        if key not in current.reviews and key not in known:
+                            matches = review_items.records_by_key(review_link.review_root(), key, record)
+                            known.update((item.key, item) for item in matches)
+            finally:
+                change_routing.set_unrouted_alert_policy(previous)
             resolved: list[str] = []
             for selection in selections:
                 if isinstance(selection, ReviewByKey):
-                    if name == "link" and selection.value not in current.reviews and selection.value not in known:
+                    if (name == "link" and selection.value not in current.reviews and selection.value not in known
+                            and not _stored_proposal_key(selection, record)):
                         raise ListError("unknown review key: " + selection.value)
                     resolved.append(selection.value)
                     continue
@@ -11481,6 +11708,9 @@ def main(argv: list[str] | None = None) -> int:
                     choices = ", ".join(f"{item.key} ({item.type.value})" for item in matches)
                     raise ListError(f"ambiguous review id: {selection.value}; {choices}")
                 if not matches:
+                    if name == "link" and (key := _stored_proposal_key(selection, record)):
+                        resolved.append(key)
+                        continue
                     hint = (f"; use --review-key {selection.value}"
                             if name == "unlink" and selection.value in current.reviews else "")
                     raise ListError(f"unknown review id: {selection.value}{hint}")

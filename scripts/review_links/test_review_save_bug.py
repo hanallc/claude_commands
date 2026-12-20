@@ -51,7 +51,8 @@ class SaveFaultTests(unittest.TestCase):
         _ = self.report_failure("Could not save /tmp/second.md at 08:01, request 200.", "b", 1)
         self.assertEqual(first, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT; sent to receiver",
                                  "alert_pending": False})
-        self.sender.assert_called_once_with(f"staff:{self.holder.id}", "review_save_bug", self.alert(0), timeout=ANY)
+        self.sender.assert_called_once_with(f"staff:{self.holder.id}", "review_save_bug", self.alert(0), timeout=ANY,
+                                            key=ANY)
         self.assertIn("Jun 03, 2026, 08:00 EDT", self.alert(0))
         self.assertIn("First look for an open List item", self.alert(0))
         self.assertNotIn("first.md", self.alert(0))
@@ -179,6 +180,50 @@ class SaveFaultTests(unittest.TestCase):
                 faults.recover_pending_alerts(now=NOW + timedelta(seconds=seconds))
                 self.assertEqual(self.sender.call_count, count + 1)
 
+    def test_timed_out_send_stays_pending_and_retries_with_the_same_key(self) -> None:
+        self.sender.side_effect = subprocess.TimeoutExpired(["send"], 15)
+        with self.assertLogs(faults.__name__):
+            first = self.report_failure("offline", "a")
+        self.assertEqual(first, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. " + faults.PENDING,
+                                 "alert_pending": True})
+        self.sender.side_effect = None
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=1))
+        keys = [cast(str, call.kwargs["key"]) for call in self.sender.call_args_list]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(keys[0], keys[1])
+        self.assertTrue(keys[0].startswith("review-save-fault:Review:"))
+        self.assertEqual(self.alert(0), self.alert(1))
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=2))
+        self.assertEqual(self.sender.call_count, 2)
+
+    def test_fault_that_works_again_before_its_first_alert_sends_one_line(self) -> None:
+        self.sender.side_effect = OSError("offline")
+        with self.assertLogs(faults.__name__):
+            _ = self.report_failure("offline", "a")
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW + timedelta(minutes=3))
+        self.sender.side_effect = None
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=4))
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=5))
+        self.assertEqual(self.sender.call_count, 2)
+        self.assertEqual(self.alert(1),
+                         "Review save failed at Jun 03, 2026, 08:00 EDT. It works again since Jun 03, 2026, 08:03 EDT.")
+        self.assertTrue(cast(str, self.sender.call_args_list[1].kwargs["key"]).endswith(":cleared"))
+        _ = self.report_failure("offline", "b", 6)
+        self.assertEqual(self.sender.call_count, 3)
+        self.assertIn("First look for an open List item", self.alert(2))
+
+    def test_a_keyed_send_takes_a_skip_as_an_earlier_accepted_copy(self) -> None:
+        skipped = subprocess.CompletedProcess(["send"], 0, "SKIPPED: key already sent\n", "")
+        run = Mock(return_value=skipped)
+        with patch.object(unrouted_alert, "subprocess", Mock(run=run)):
+            REAL_SEND("staff:x", "review_save_bug", "text", key="review-save-fault:Review:g:0")
+            with self.assertRaises(RuntimeError):
+                REAL_SEND("staff:x", "review_save_bug", "text")
+        command = cast(list[str], run.call_args_list[0].args[0])
+        self.assertEqual(command[command.index("--key") + 1], "review-save-fault:Review:g:0")
+        self.assertIn("--once-per-key", command)
+        self.assertNotIn("--key", cast(list[str], run.call_args_list[1].args[0]))
+
     def test_success_cancels_the_pending_return_of_a_fault(self) -> None:
         _ = self.report_failure("offline", "a")
         faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
@@ -269,6 +314,14 @@ class SaveFaultTests(unittest.TestCase):
         self.assertIn("Source: /tmp/item.md (C1). Stage: details. Error: PermissionError.", self.alert(0))
         self.assertNotIn("private value", self.alert(0))
         self.assertNotIn("report is unreadable", self.alert(0))
+
+    def test_load_names_the_machine_that_staff_did_not_reach(self) -> None:
+        sources = review_items.ReviewSourceStamps(faults.file_source_failure)
+        with patch.object(review_items, "state_root", return_value=record_store.state_root()):
+            sources.skipped(Path("/tmp/hana.md"), "C144", staff.StaffUnreachable("natedev"), stage="change assignment")
+        self.assertIn("Stage: change assignment. Error: StaffUnreachable.", self.alert(0))
+        self.assertIn("natedev not reached.", self.alert(0))
+        self.assertNotIn("Check the failed operation on the page.", self.alert(0))
 
     def test_damaged_state_does_not_stop_a_save_or_a_new_alert(self) -> None:
         root = record_store.state_root() / ".review-save-faults"

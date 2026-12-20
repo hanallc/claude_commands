@@ -2275,8 +2275,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-4-claim-lease")
         fixture.dispatch(worker)
-        with (fixture.root / "conf" / "shutdown.conf").open("a", encoding="utf-8") as settings:
-            _ = settings.write("\n# range: 1..\nmoves.admitted_claim_lease_seconds=30\n")
+        _ = write_config_fixture(fixture.root / "conf/accounts.conf", "move.admitted_claim_lease_seconds=30\n")
 
         renewal: list[Callable[[], None]] = []
         intervals: list[float] = []
@@ -2576,7 +2575,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 worker = fixture.worker(f"i1716-gomez-2-continuation-{late_receipt}")
                 fixture.dispatch(worker)
                 _ = write_config_fixture(fixture.root / "conf/shutdown.conf",
-                    "start_seconds=0.05\nstop_grace_seconds=2\nkill_grace_seconds=5\nmove_stop_margin_seconds=10\n")
+                    "start_seconds=0.05\nstop_grace_seconds=2\nkill_grace_seconds=5\n")
                 transcript = self.continuation_transcript(fixture, worker, "claude2")
                 group_move = accounts.move_workers
                 reports: list[accounts.GroupMoveStarted | accounts.GroupMoveStartFailed] = []
@@ -3375,6 +3374,11 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
 
 class NativeGroupAdmissionTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # Each private checkout has its own trust key. This fixture forbids Git processes.
+        _ = self.enterContext(patch.object(herdr, "repository_trust_key", side_effect=Path))
+
     @staticmethod
     def private_staff(fixture: StopMoveTests) -> staff.StaffSnapshot:
         record = cast(dict[str, object], json.loads(fixture.staff_file.read_text()))

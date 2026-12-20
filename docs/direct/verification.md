@@ -102,9 +102,6 @@ Rules:
   give one slot a run over files a peer owns. User, 2026-10-21: the impl
   worker got the phase-wide run, its 13 warnings were in the test worker's
   files, and the test worker had to be launched again.
-- For a repository-wide type check, commit locally. Run
-  `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
-  The queue reads the local commit. No push is needed.
 - Prove any claimed pre-existing failure on the pre-phase tree before mentioning
   it. Do not stash; use the existing clean tree.
   Use `build_folders.py run --owner O --name N -- CMD...` for a build experiment.

@@ -19,9 +19,6 @@ from scripts.production import staff
 from scripts.production.development_roles import base_kind
 
 ROOT = Path(__file__).resolve().parents[2]
-# The command file commands/producer/morty.md keeps its name, so a name after "producer:" or "producer/" is that
-# command, not a producer reference.
-_COMMAND = r"(?<!producer:)(?<!producer/)"
 
 
 @dataclass(frozen=True)
@@ -40,7 +37,7 @@ def name_pattern(names: Iterable[str]) -> re.Pattern[str]:
     words = sorted({name.casefold() for name in names}, key=len, reverse=True)
     if not words:
         raise ValueError("no producer names to find")
-    return re.compile(_COMMAND + r"(?<![\w-])(?:" + "|".join(map(re.escape, words)) + r")(?![\w-])", re.IGNORECASE)
+    return re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, words)) + r")(?![\w-])", re.IGNORECASE)
 
 
 def is_test_path(path: PurePosixPath) -> bool:

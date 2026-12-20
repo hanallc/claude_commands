@@ -38,6 +38,7 @@ from scripts.mac_test import floor_claims, offload
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib import process_supervisor
+from scripts.production.nightly_test_support import nightly_cgroup
 from scripts.production import checkpoint_gate, merge_bisect, merge_checkpoint, nightly_run, production_doc, staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.copies.standing_copy_test_support import SSH_SOURCE_TRUST, StandingCopyFixture
@@ -414,7 +415,7 @@ class StandingTests(StandingCopyFixture):
               mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets((), ())),
               mock.patch.object(first_step, "canonical_gate_command", return_value=False),
               mock.patch.object(copies, "launch_command", return_value=subprocess.CompletedProcess([], 0)),
-              mock.patch.object(nightly_run, "tell_not_run") as tell):
+              nightly_cgroup(), mock.patch.object(nightly_run, "tell_not_run") as tell):
             command = ("basedpyright", "--repo", str(self.source), "--production", "fixture")
             missing_result = self.cli(*command)
             self._set_standing_items(nightly="L2470")

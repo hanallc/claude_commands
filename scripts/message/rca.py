@@ -8,8 +8,8 @@
   rca.py list
   rca.py remind
 
-A permission alert to the user opens a case: stall_watch.py opens one after its prompt push, and send.py
-after an auto_mode.refused push. A new case sends its owner one message with the steps. An open or started
+A permission alert to the user opens a case: stall_watch.py opens one after its prompt push. send.py opens
+one for an auto_mode.refused record, which sends no push. A new case sends its owner one message with the steps. An open or started
 case for the same session and the same commands counts one more alert instead. The production's showrunner
 gets the notice when its socket is available. Otherwise, the message-owner-notices duty sets the recipient.
 The notice stays pending if the duty has no holder.

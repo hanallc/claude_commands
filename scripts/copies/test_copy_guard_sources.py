@@ -8,6 +8,7 @@ import unittest
 
 from scripts.copies import remote_copy_records
 from scripts.copies import copy_guard
+from scripts.lib.source_scan_test_support import repository_scan
 
 
 class CopyGuardTests(unittest.TestCase):
@@ -15,6 +16,7 @@ class CopyGuardTests(unittest.TestCase):
 
     @classmethod
     @cache
+    @repository_scan()
     def repository_findings(cls) -> tuple[copy_guard.TreeCreation, ...]:
         """Share the strict scan of the unchanged repository between both policy tests."""
         scripts = Path(__file__).resolve().parents[1]

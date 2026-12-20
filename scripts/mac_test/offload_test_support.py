@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, NotRequired, Protocol, TypedDict, cast, override
 from unittest.mock import patch
 
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_start as process_identity
 from scripts.copies.copies_test_support import copies_environment
@@ -652,9 +653,11 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             "BUILD_HOLD_RELEASE_DIR": str(self.root / "release"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "",
-            "PYTHONPYCACHEPREFIX": str(self.private_tools() / "bytecode"),
         }
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        bytecode = child_bytecode_environment(self.private_tools() / "bytecode")
+        if "PYTHONPYCACHEPREFIX" in bytecode:
+            _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        self.environment.update(bytecode)
         self.start_admission()
 
     def start_admission(self) -> None:
@@ -763,6 +766,12 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         _ = ready.write_text("\n".join(line for line in lines
             if not line.startswith("linux_only.") or line.partition("=")[0] in self.config) + "\n")
         _ = ready.replace(self.config_path)
+
+    def use_fixture_probe(self) -> None:
+        """Supply a successful Mac probe for tests of the later copy or run."""
+        result = offload.parse_probe("\n".join(self.fixture["probe_lines"]))
+        self.assertIsInstance(result, offload.ProbeSnapshot)
+        _ = self.enterContext(patch.object(offload, "probe_mac", return_value=result))
 
     def sync_fixture(self) -> None:
         assignments = [f"TEST_HANG_GUARD_SECS={test_hang_guard.TEST_HANG_GUARD_SECS}"]
@@ -1373,7 +1382,7 @@ raise SystemExit(offload.main())
         assert isinstance(key, str)
         return key
 
-    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> None:
+    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> str:
         self.fixture["hold_copy"] = True
         self.sync_fixture()
         process = self.start_command()
@@ -1388,6 +1397,7 @@ raise SystemExit(offload.main())
                 self.assertFalse(any("mirror-use" in event["args"][-1] for event in self.events_for("ssh")))
         finally:
             self.stop_command(process, self.stub_directory / "continue-copy")
+        return output
 
     def sent_command_words(self) -> list[str]:
         self.assertEqual(len(self.events_for("rsync")), 1)

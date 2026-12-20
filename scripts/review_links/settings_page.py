@@ -592,20 +592,24 @@ THEME_SCRIPT = r'''
   add(window.top);
   return found;
  };
- form.addEventListener('submit',async event=>{
+ // The theme changes at the press; a failed save shows the saved theme again.
+ const choose=pageLatestSave({
+  saved:choices.find(button=>button.getAttribute('aria-pressed')==='true').value,
+  show:theme=>{select(theme);for(const page of documents()) page.documentElement.dataset.theme=theme;},
+  send:async theme=>{
+   const body=new URLSearchParams(new FormData(form));
+   body.set('theme',theme);
+   const result=await pageSaveReply(await fetch(form.action,{method:'POST',body}));
+   noteSaveSuccess('Settings');
+   return result.theme;
+  },
+  failed:failure=>showSaveFailure(error,'Settings',failure),
+ });
+ form.addEventListener('submit',event=>{
   event.preventDefault();
-  if(!event.submitter || form.dataset.saving) return;
-  const body=new URLSearchParams(new FormData(form,event.submitter));
-  form.dataset.saving='true';
+  if(!event.submitter) return;
   showActionFailure(error);
-  try{
-   const response=await fetch(form.action,{method:'POST',body});
-   const result=await pageSaveReply(response);
-   select(result.theme);noteSaveSuccess('Settings');
-   for(const page of documents()) page.documentElement.dataset.theme=result.theme;
-  }catch(failure){
-   showSaveFailure(error,'Settings',failure);
-  }finally{delete form.dataset.saving;}
+  choose(event.submitter.value);
  });
 })();
 '''
@@ -654,14 +658,18 @@ function connectSettingsSlider(root){
     if(reason && remaining<=0){showActionFailure(error,reason);return;}
     showActionFailure(error);
     const current=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
-     seconds:remaining>0 ? remaining : 3,reason});
+     seconds:remaining>0 ? remaining : 3,reason,onUndo(){
+      if(toast!==current || form.dataset.saving) return;
+      select(result.previous);
+      return ()=>{if(toast===current) select(result.seconds,!form.dataset.saving);};
+     }});
     current.done.then(undone=>{
      if(toast!==current) return;
-     if(undone) select(result.previous);
+     if(undone) select(result.previous,!form.dataset.saving);
      else if(reason && error.hidden) showActionFailure(error,reason);
     }).catch(failure=>{
      if(toast!==current) return;
-     if(failure.undone) select(result.previous);
+     if(failure.undone) select(result.previous,!form.dataset.saving);
      showActionFailure(error,failure.message);
     });
    }else if(reason){

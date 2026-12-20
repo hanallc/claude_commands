@@ -11,7 +11,7 @@ import unicodedata
 import unittest
 
 from scripts.lib.py_floor_test_support import floor
-from scripts.lib.source_scan_test_support import module_nodes
+from scripts.lib.source_scan_test_support import module_nodes, parse_module, repository_scan
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
 from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
 from scripts.lib.test_process_failure import scans_stream_fallbacks, tree_stream_fallbacks
@@ -89,14 +89,23 @@ def module_unheld_readers(name: str, module: ast.Module) -> list[str]:
     return outside
 
 
-def scan_tree(relative: str, source: str, tree: ast.Module | None, scan: Callable[[ast.Module], list[str]]) -> list[str]:
-    """Scan the floor tree; a file above the floor is parsed again at the interpreter's own version."""
-    if tree is None:
-        try:
-            tree = ast.parse(source, filename=relative)
-        except SyntaxError as error:
-            return [f"{relative}: {error}"]
-    return scan(tree)
+def scan_tree(parsed: ast.Module | str, scan: Callable[[ast.Module], list[str]]) -> list[str]:
+    """Give each policy the same tree or its own copy of the syntax finding."""
+    return [parsed] if isinstance(parsed, str) else scan(parsed)
+
+
+class SourceCacheTests(unittest.TestCase):
+    def test_scans_share_one_parse_and_walk_until_the_source_changes(self) -> None:
+        with repository_scan():
+            first = parse_module("x = 1", "sample.py")
+            second = parse_module("x = 1", "sample.py")
+            self.assertIs(first, second)
+            self.assertIs(module_nodes(first), module_nodes(second))
+            changed = parse_module("x = 2", "sample.py")
+            self.assertIsNot(changed, first)
+            self.assertIsNot(parse_module("x = 2", "sample.py", floor()), changed)
+        self.assertEqual(parse_module.cache_info().currsize, 0)
+        self.assertEqual(module_nodes.cache_info().currsize, 0)
 
 
 class SourceScanTests(unittest.TestCase):
@@ -116,6 +125,7 @@ class SourceScanTests(unittest.TestCase):
 
     @classmethod
     @override
+    @repository_scan()
     def setUpClass(cls) -> None:
         scripts = Path(__file__).resolve().parents[1]
         version = floor()
@@ -133,27 +143,35 @@ class SourceScanTests(unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             tree: ast.Module | None = None
             if path.suffix == ".py":
+                parsed: ast.Module | str
                 try:
-                    tree = ast.parse(source, filename=str(path), feature_version=version)
+                    parsed = parse_module(source, str(path), version)
                 except SyntaxError as error:
                     cls.floor_failures.append(f"{relative}: {error}")
+                    # Use the current grammar for the other checks if only the floor rejects the file.
+                    try:
+                        parsed = parse_module(source, relative)
+                    except SyntaxError as native_error:
+                        parsed = f"{relative}: {native_error}"
+                # The remaining readers handle their own syntax errors when they receive None.
+                tree = parsed if isinstance(parsed, ast.Module) else None
                 if names_a_hang_guard(source):
-                    cls.hang_guard_copies.extend(scan_tree(relative, source, tree,
-                                                           lambda parsed: file_violations(Path(relative), parsed)))
+                    cls.hang_guard_copies.extend(scan_tree(parsed,
+                                                           lambda module: file_violations(Path(relative), module)))
                 if scans_origin_mutations(path, Path(relative)):
-                    cls.origin_mutations.extend(scan_tree(relative, source, tree, lambda parsed: origin_faults(
-                        Path(relative), python_tree_mutations(parsed))))
+                    cls.origin_mutations.extend(scan_tree(parsed, lambda module: origin_faults(
+                        Path(relative), python_tree_mutations(module))))
                 if scans_stream_fallbacks(path):
-                    cls.stream_fallbacks.extend(scan_tree(relative, source, tree, lambda parsed: [
-                        f"{relative}:{line}" for line in tree_stream_fallbacks(parsed)]))
+                    cls.stream_fallbacks.extend(scan_tree(parsed, lambda module: [
+                        f"{relative}:{line}" for line in tree_stream_fallbacks(module)]))
                 if not path.name.startswith("test_") and not path.stem.endswith("_test_support"):
                     if relative != "scripts/lib/build_folders.py" and may_name_a_lease(source):
-                        cls.mirror_lease_uses.extend(scan_tree(relative, source, tree,
-                                                               lambda parsed: module_lease_uses(relative, parsed)))
+                        cls.mirror_lease_uses.extend(scan_tree(parsed,
+                                                               lambda module: module_lease_uses(relative, module)))
                     # A call of local_path names the identifier in the source text.
                     if "local_path" in source:
-                        cls.mirror_unheld_readers.extend(scan_tree(relative, source, tree,
-                                                                   lambda parsed: module_unheld_readers(relative, parsed)))
+                        cls.mirror_unheld_readers.extend(scan_tree(parsed,
+                                                                   lambda module: module_unheld_readers(relative, module)))
             if group:
                 cls.group_signals.extend(group_signal_findings(path, path.relative_to(scripts), source, tree))
             if launch:

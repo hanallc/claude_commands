@@ -18,6 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from enum import Enum
 from itertools import chain
 from pathlib import Path
@@ -29,7 +30,7 @@ from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message.sessions import SessionRecord, sessions_dir as sessions_dir  # noqa: E402
 from scripts.production import staff, session_staff, unit_config  # noqa: E402
 from scripts.agents import remote
-from scripts.lib import unit_runs  # noqa: E402
+from scripts.lib import conf, unit_runs  # noqa: E402
 
 if TYPE_CHECKING:
     from scripts.herdr import pane_reader, herdr
@@ -619,7 +620,7 @@ def _claudes(processes: list[herdr.HerdrProcess], *,
 
 
 def _unproved_pane(place: HerdrPlace, processes: list[herdr.HerdrProcess], claudes: dict[int, list[SessionRecord]],
-                   reason: str, pane: Mapping[str, object], *,
+                   reason: str | ClaudeUnknown, pane: Mapping[str, object], *,
                    registry_problem: str = "", native_identity: str = "") -> LabeledSession:
     """Retain possible unit identities for an unknown result."""
     from scripts.herdr import pane_reader
@@ -637,8 +638,8 @@ def _unproved_pane(place: HerdrPlace, processes: list[herdr.HerdrProcess], claud
     if registry_problem and agent is not None:
         _ = session_staff.collect_anomaly(f"pid {agent.pid} in {place_text(place)}: {registry_problem}",
                                           pid=agent.pid, check_identity=False)
-    return LabeledSession("", ClaudeUnknown(reason), place, process,
-                          session_staff.UnprovedPaneIdentity(frozenset(candidates)))
+    state = ClaudeUnknown(reason) if isinstance(reason, str) else reason
+    return LabeledSession("", state, place, process, session_staff.UnprovedPaneIdentity(frozenset(candidates)))
 
 
 @dataclass(frozen=True)
@@ -666,6 +667,19 @@ def _holder_reason(blocking: Mapping[int, str], observed: Mapping[int, herdr.Her
             command = "unknown command"
         details.append(f"{command} ({relations[ancestry]})")
     return "no foreground agent. Blocking processes are " + ", ".join(details)
+
+
+def codex_launch_reason(error: pane_reader.CodexPaneStarting) -> str:
+    """Report startup only while the process is within the configured limit."""
+    start = sessions.process_start(error.state.pid)
+    if not start:
+        return error.reason
+    try:
+        age = (datetime.now(timezone.utc) - staff.session_started_at(start)).total_seconds()
+        limit = conf.read("direct").number("pane_agent_start_seconds")
+    except (OSError, ValueError, OverflowError):
+        return error.reason
+    return str(error) if 0 <= age < limit else error.reason
 
 
 def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], evidence: ClaudeRegistryEvidence,
@@ -776,6 +790,9 @@ def _herdr_labeled(registry: dict[HerdrPlace, dict[int, list[SessionRecord]]], e
             label = LabeledSession("", ClaudeUnknown(problem or "no live Claude registry record"), place, process, identity,
                                    generation=session_staff.ProvedProcessGeneration(owner.pid, native.started))
             yield ProvedCodexOwner(owner.pid, native.started, identity.id, label)
+        except pane_reader.CodexPaneStarting as error:
+            state = problem or session_staff.UnreportedCodexOwner(codex_launch_reason(error))
+            yield _unproved_pane(place, holders, claudes, state, pane, registry_problem=problem)
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             yield _unproved_pane(place, holders, claudes, problem or str(error), pane, registry_problem=problem)
 

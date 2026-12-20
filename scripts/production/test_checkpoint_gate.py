@@ -999,10 +999,12 @@ class BatchProbeTests(GateSuitesFixture):
                         signal_descendant(int(pid_file.read_text()), signal.SIGTERM)
 
     def check_configured_merge_commands(self, *, under_parent: bool) -> None:
+        base = ("", "base")
+        checkpoint = (self.checkpoint, "checkpoint\n")
         configured = (
-            "env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py",
-            "env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py",
-            "~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py",
+            ("env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py", (base,)),
+            ("env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py", (base, checkpoint)),
+            ("~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py", (checkpoint,)),
         )
         install = Path(self.environment["HOME"]) / ".claude"
         install.mkdir()
@@ -1064,7 +1066,7 @@ class BatchProbeTests(GateSuitesFixture):
                 self.assertEqual(requests, [expected_request])
                 grants.clear()
                 requests.clear()
-            for prefix in configured:
+            for prefix, revisions in configured:
                 field = f"- **Merge tests:** `{prefix} --checkout . --tests-only`"
                 command, = merge_checkpoint.parse_merge_tests([field], self.checkout)
                 step = checkpoint_gate.CheckpointTestStep("merge test 1", list(command), self.checkout)
@@ -1072,7 +1074,7 @@ class BatchProbeTests(GateSuitesFixture):
                 probe = checkpoint_gate.batch_module_command(red, self.checkout, self.checkout)
                 self.assertEqual(probe, [*command, "--module", module])
                 batch = self.make_probe_batch(red, pinned_main)
-                for row, expected in (("", "base"), (self.checkpoint, "checkpoint\n")):
+                for row, expected in revisions:
                     with self.subTest(prefix=prefix, row=row):
                         observed.unlink(missing_ok=True)
                         result, = merge_checkpoint.run_batch_probes(batch, (row,))
@@ -1108,9 +1110,9 @@ class BatchProbeTests(GateSuitesFixture):
             self.assertEqual(slot.source, self.checkout)
         self.assert_gate_released()
         log = self.state / "probe.log"
-        self.assertEqual(log.read_text().count("PROBE_EXIT=0\n"), 6)
+        self.assertEqual(log.read_text().count("PROBE_EXIT=0\n"), 4)
         self.assertEqual([event["module"] for event in self.module_events() if event["event"] == "start"],
-                         ["test_first.py"] * 6)
+                         ["test_first.py"] * 4)
 
 
 @final

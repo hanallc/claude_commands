@@ -568,6 +568,27 @@ class ReviewSnapshot:
     list_detail_sources: frozenset[Path] = frozenset()
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
+    saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
+
+    def stored_question(self, key: str) -> ReviewItem | None:
+        """Read only the requested closed question. Prefer a current open copy."""
+        if not key.startswith('question/'):
+            return None
+        item = pick_list_review((row for row in self.numbered_reviews if row.key == key), self.members)
+        if item is None or item.state is not ReviewState.DONE:
+            return None
+        return review_items.read_cold_question(item, self.members, self.zone)
+
+    def saved_item_url(self, key: str) -> str:
+        if url := self.saved_links.get(key):
+            return url
+        if record := self.stored_question(key):
+            origin = review_items.submission_origin(record)
+            if isinstance(origin, new_item_dialog.ReviewSubmission):
+                if url := self.saved_links.get('submission/question/' + origin.request_id):
+                    return url
+            return page_frame.STUDIO_PAGE_PATH + '#' + urlencode({'stored-question': key})
+        return ''
 
     def __post_init__(self) -> None:
         # The console passes records to List detail. Keep its lookup on the same publication.
@@ -1434,8 +1455,57 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                                             sources=sources, members=members)
 
 
+def saved_item_links(rows: list[the_list.ListReviewRow], numbered: tuple[ReviewItem, ...]) -> dict[str, str]:
+    """Prefer a direct Review link. Use the highest List number to break ties."""
+    targets: dict[str, tuple[bool, int, str]] = {}
+    destinations: dict[ListDestination, str] = {}
+    aliases: list[tuple[str, str]] = []
+
+    def add(key: str, destination: ListDestination, direct: bool = False) -> None:
+        if key and (url := destinations.get(destination)):
+            candidate = (direct, destination.number, url)
+            if key not in targets or candidate > targets[key]:
+                targets[key] = candidate
+
+    for row in rows:
+        item = row.item
+        destination = row.destination
+        destinations[destination] = item_links.ItemLinkTarget(
+            row.keeper, item.number, '', item.state is list_records.ItemState.CLOSED).studio_url()
+        for key in item.reviews:
+            add(key, destination, True)
+        if isinstance(question := item.native_question, list_records.NativeQuestionItem):
+            add(question.source_key, destination)
+        if isinstance(report := item.report, list_records.ListReport):
+            add(report.evidence_key, destination)
+            add(report.original_evidence_key, destination)
+            if report.submission_scope:
+                add(report.submission_scope, destination)
+                aliases.append((report.submission_scope, report.evidence_key))
+
+    for review in numbered:
+        if isinstance(review.source, review_items.InvestigationSource):
+            record = review.source.record
+            if isinstance(record.list_destination, ListDestination):
+                add(review.key, record.list_destination)
+            if record.submission_scope:
+                aliases.append((record.submission_scope, review.key))
+        elif isinstance(origin := review_items.submission_origin(review), new_item_dialog.ReviewSubmission):
+            source = 'submission/question/' + origin.request_id
+            aliases.append((source, review.key))
+            identity = review.id.rpartition('/')[2]
+            aliases.append((new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
+                                                           review.owner, identity, origin.request_id), source))
+    for alias, key in aliases:
+        if key in targets or alias in targets:
+            best = max(targets.get(key, (False, 0, '')), targets.get(alias, (False, 0, '')))
+            targets[alias] = targets[key] = best
+    return {key: value[2] for key, value in targets.items()}
+
+
 @dataclass(frozen=True)
 class PublishedListRecords:
+    saved_links: Mapping[str, str]
     details: dict[ListReviewKey, ReviewItem]
     sources: frozenset[Path]
     item_targets: Mapping[int, item_links.ItemLinkTarget]
@@ -1485,7 +1555,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
         _ = sources.entries.setdefault(path, entries)
     sources.notices.update(inputs.notices)
     published.update(zip(pending, items, strict=True))
-    return PublishedListRecords(published, frozenset(inputs.before_read.keys() - inputs.entries.keys()),
+    return PublishedListRecords(saved_item_links(publication.rows, numbered_reviews), published,
+                                frozenset(inputs.before_read.keys() - inputs.entries.keys()),
                                 item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases))
 
 
@@ -1691,7 +1762,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         submission_keys=submission_keys, source_checks=sources.checks(), list_handoffs=handoffs,
         numbered_reviews=numbered_reviews,
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
-        item_targets=list_records.item_targets)
+        item_targets=list_records.item_targets, saved_links=list_records.saved_links)
     complete = pack_complete_snapshot(snapshot, prepared.started)
     if sources.pending_loads and not actions.unavailable:
         # Review reads card details only when the user opens the card.
@@ -1783,7 +1854,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
     fresh = replace(snapshot, records=records, source_stamps=stamps, source_checks=replace(snapshot.source_checks, entries=folders),
                     list_handoffs=replace(previous, rows=rows, investigation_history=history), numbered_reviews=numbered,
                     list_detail_records=published.details, list_detail_sources=published.sources,
-                    item_targets=published.item_targets, saved_list_records={})
+                    item_targets=published.item_targets, saved_links=published.saved_links, saved_list_records={})
     if not updated:
         return (fresh if fresh.item_targets == snapshot.item_targets
                 else pack_complete_snapshot(replace(fresh, read_at=read_at), started))
@@ -2777,7 +2848,6 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
     )
     metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
     reason = section('Reason', row.reason) if row.reason else ''
-    evidence = section('Withdrawal reason' if row.status == 'withdrawn' else 'Evidence', row.evidence) if row.evidence else ''
     link = '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>' if rebuild else ''
     if rebuild:
         why: list[str] = []
@@ -2796,7 +2866,7 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
             reason += '<p class="rebuild-secondary">The running revision is unknown.</p>'
     form_item = replace(item, actions=('done',)) if row.kind == 'action' and row.status == 'open' else item
     return ('<div class="list-panel review-panel for-you"><div data-review-body>'
-            +page_frame.copy_code_block(row.command)+reason+evidence+link+'</div><div>'+metadata+'</div>'
+            +page_frame.copy_code_block(row.command)+reason+link+'</div><div>'+metadata+'</div>'
             +form(form_item, inputs.browser, inputs.words_rows, record_revision(item, inputs.assets, inputs.members),
                   receivers={"done": page_frame.SendWithoutName.SAVE_ONLY})+'</div>')
 
@@ -3141,7 +3211,7 @@ def shown_filed_followups(item: ReviewItem, *, studio_card: bool) -> frozenset[i
 
 
 def question_body(question: update_registration.OutstandingItem, filed_followups: frozenset[int], *,
-                  heading: str = "Question",
+                  heading: str = "Question", read_only: bool = False,
                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> str:
     """Render the question with its List links when targets are available."""
@@ -3169,6 +3239,8 @@ def question_body(question: update_registration.OutstandingItem, filed_followups
     if 'parts' in question:
         body_question['text'] = ask
     content, choices = change_browser.question_parts(body_question, targets=targets, location=location)
+    if read_only:
+        choices = choices.replace('<input type="radio"', '<input type="radio" disabled')
     lead = change_page.review_text_html(ask, inline=True)
     if targets:
         lead = item_links.link_html(lead, targets.get, location)
@@ -3215,6 +3287,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         heading = change_page.filing_words_heading("Question", filing, names)
         body = question_body(source.record.item, filed_followups, heading=heading,
+                             read_only=inputs.view is ReviewBodyView.LIST_HISTORY,
                              targets=inputs.item_targets, location=question_location)
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
@@ -3745,7 +3818,13 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
         return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
-    if waiting_change(item) or ((item.state == ReviewState.VALIDATING or item.retry_change_ask()) and outcome != 'question'):
+    if waiting_change(item):
+        if outcome not in item.actions:
+            raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
+        if outcome == 'feedback':
+            delivery, answer = review_actions.linked_change_feedback(item, words, status, revision=revision, check=validate)
+            return ReviewActionSave(delivery, answer, words_saved=True)
+    if (item.state == ReviewState.VALIDATING or item.retry_change_ask()) and outcome != 'question':
         raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
     if outcome == 'later':
         until = fields.get('later', [''])[0]
@@ -3943,6 +4022,7 @@ max-height:max(0px,calc(100dvh - var(--draft-bottom) - 8px));overflow:hidden}
 .review-drafts button,.review-drafts ul{background:var(--card);color:var(--ink);border:1px solid var(--line);
 border-radius:8px;font:inherit}
 .review-drafts button{flex:none;min-height:36px;margin:0;padding:5px 12px;font-weight:600}
+.question-choices label:has(input:disabled){opacity:.45;cursor:default}
 .review-drafts button:not(:disabled):hover,.review-drafts [aria-expanded=true]{border-color:var(--accent)}
 .review-drafts ul{box-sizing:border-box;min-height:0;width:min(26rem,calc(100vw - 2 * var(--draft-gutter)));overflow:auto;overscroll-behavior:contain;
 list-style:none;padding:0;margin:0}
@@ -4792,9 +4872,15 @@ function bindCard(row,zone,settings){
   }
   report('');
   let saved=false;
-  const hideForSend=()=>boxFrame?.dispatchEvent(new Event('review-card-sending'));
-  const responseFollowup=row.dataset.type==='response' && outcome==='question';
-  const hold=holdCard(row,responseFollowup ? held=>{if(held) hideForSend();} : undefined);
+  const hold=holdCard(row,undefined,{undoPressed(){
+   if(!boxFrame) return;
+   boxFrame.dispatchEvent(new Event('review-card-undo'));
+   return hideForSend;
+  }});
+  const hideForSend=()=>{
+   if(boxFrame) boxFrame.dispatchEvent(new Event('review-card-sending'));
+   else hold.hide();
+  };
   const finishSave=(message='')=>{
    if(reviewDraftWords(key)){
     hold.restore();
@@ -4815,7 +4901,7 @@ function bindCard(row,zone,settings){
    form,hold,url:card.dataset.actionPath || location.pathname,
    saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
    receiver:sendActionReceiver(form,data,button),button,
-   sending:responseFollowup || data.has('feedback_retry') ? undefined : hideForSend,
+   sending:hideForSend,
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
    saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
    failed:reason=>report('Not saved: '+reason),
@@ -4823,7 +4909,7 @@ function bindCard(row,zone,settings){
    deliveryFailed:report,
    undone:message=>{
     report(message);
-    if(boxFrame) boxFrame.dataset.focusReviewDraft='';
+    if(boxFrame?.hidden) boxFrame.dataset.focusReviewDraft='';
     else form.elements.feedback.focus();
    },
    displayFailed:()=>finishSave('Saved; the item could not refresh.'),
@@ -5138,10 +5224,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   }
  },
  focusKey:()=>focusAfterLoad?.key,
- pinOpenRow:key=>{
-  const pending=pendingSaves.get(key);
-  return (!pending || !pending.toast && pending.keepOpen) && !awaitsHandoff(key);
- },
+ pinOpenRow:key=>!pendingSaves.has(key) && !awaitsHandoff(key),
  unmount:rememberItem,
  rememberItem,
  place:params=>{
@@ -5406,10 +5489,9 @@ function bindForm(row){
  if(!form.elements.feedback) return;
  const send=async(outcome,data,label,button)=>{
    const retrying=data.has('feedback_retry');
-   if(retrying) await view.rowSettled(recordFromDetail(form));
    const current=recordFromDetail(form);
    if(!view.canSubmit(form,data.get('row')) || view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
-    !index.has(key) || cardSubmitBlocked(form,view.rowFading(key)) ||
+    !index.has(key) || cardSubmitBlocked(form,!retrying && view.rowFading(key)) ||
     pendingSaves.has(key) || recoveringForm(key,form) || form.hasAttribute('data-review-saved-draft')) return;
    const row=current;
    recovering.delete(key);
@@ -5423,22 +5505,24 @@ function bindForm(row){
    showActionFailure(notice);
    const validationQuestion=row.dataset.state==='Validating' && outcome==='question';
    const handed=row.dataset.type==='change' && ['validate','question','feedback'].includes(outcome);
-   // A question or feedback on a change or a proposal shows its own result, so its row stays open through the save.
-   const keepOpen=['question','feedback'].includes(outcome) && row.dataset.type==='change';
-   const undoEnabled=content.dataset.undoEnabled==='true';
-   const responseFollowup=outcome==='question' && row.dataset.type==='response';
-   const held=!retrying && undoEnabled && ['later','validate'].includes(outcome);
-   const departing=!retrying && !validationQuestion && !(undoEnabled && responseFollowup);
-   const pending={saved:false,departing,held,keepOpen,toast:false,top:scrollY};
+   const showDetail=['question','feedback'].includes(outcome) && row.dataset.type==='change';
+   const held=!retrying && content.dataset.undoEnabled==='true' && ['later','validate'].includes(outcome);
+   const pending={saved:false,departing:true,held,toast:false,top:scrollY};
    pendingSaves.set(key,pending);pageRefresh.abandon();drawSaveState(key);
    reviewDraftsChanged();
    const request=view.startItemRequest(key),session=view.openSession;
    const closes=outcome==='later' || !['question','feedback','validate'].includes(outcome);
+   const logPosition=view.holdLog();
    const submission=view.preserveRecordRowTop(()=>view.startAction(row));
    const hold=holdCard(row,hidden=>{
     pending.toast=hidden;
     if(hidden){pending.held=true;view.applyAction();}
-   });
+   },{undoPressed(){
+    const departing=pending.departing;
+    pending.departing=false;
+    view.applyAction();
+    return ()=>{pending.departing=departing;};
+   }});
    const reopened=()=>view.openItem?.dataset.key===key && view.opened.has(key) &&
     !view.currentItemRequest(request);
    const showResult=result=>{
@@ -5448,6 +5532,13 @@ function bindForm(row){
    const settle=async()=>{
     pendingSaves.delete(key);setCardSubmitting(form,false);drawSaveState(key);pageRefresh.changed();
     reviewDraftsChanged();
+    if(logPosition && pending.departing && view.currentItemRequest(request)){
+     if(!row.getClientRects().length) await view.rowSettled(row);
+     if(view.currentItemRequest(request)){
+      view.restoreLog(logPosition);
+      window.dispatchEvent(new CustomEvent('review-log-restored',{detail:key}));
+     }
+    }
     if(isDeferredLink(key)){
      const link=deferredLink;
      await afterRowAnimations(()=>{
@@ -5481,7 +5572,7 @@ function bindForm(row){
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
    saved:async result=>{
-    const showOwnDetail=view.currentItemRequest(request) && keepOpen && !result.detail_closed;
+    const showOwnDetail=view.currentItemRequest(request) && showDetail && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}
      : {kind:'success',message:''};
@@ -5502,6 +5593,7 @@ function bindForm(row){
     }
     if(validationQuestion){
      hold.restore();
+     pendingSaves.delete(key);
      view.preserveRecordRowTop(()=>{
       if(result.detail_closed && !reopened()) view.closeCard(key);
       showResult(savedMessage);
@@ -5550,14 +5642,15 @@ function bindForm(row){
     if(view.currentItemRequest(request))
      recordDetails(view.openItem).querySelector('textarea[name="feedback"]')?.focus();
    },
-   displayFailed:wasHeld=>{
+   displayFailed:()=>{
     if(!view.currentItemRequest(request)) return;
+    pendingSaves.delete(key);
     view.preserveRecordRowTop(()=>{
      if(closes){
       view.closeCard(key);
       showResult({kind:'failure',message:'Saved; the item could not refresh.'});
      }else{
-      if(wasHeld) view.applyAction();
+      view.applyAction();
       view.savedItemError(request);
      }
     });
@@ -5620,7 +5713,18 @@ function bindForm(row){
 }
 function bind(){view.replace(false);}
 content.addEventListener('click',event=>{
- if(event.target.matches('[data-retry-review-read]')) void pageRefresh.refresh(true);
+ if(event.target.matches('[data-retry-review-read]')){
+  const button=event.target,notices=content.querySelector('[data-review-source-notices]');
+  notices.hidden=true;
+  button.disabled=true;
+  button.setAttribute('aria-busy','true');
+  void pageRefresh.refresh(true).finally(()=>{
+   notices.hidden=!notices.children.length;
+   button.disabled=false;
+   button.removeAttribute('aria-busy');
+  });
+  return;
+ }
  const chip=event.target.closest('[data-filter-row="type"] [data-filter-value][aria-pressed="false"]');
  const show=content.dataset.show,kind=chip && filterControl.value(chip);
  if(chip && typeChipShow(show,kind==='all' ? '' : kind)!==show)
@@ -5814,7 +5918,11 @@ function renderReviewDrafts(){
   const choice=record.message==='Not saved: '+reviewDraftChoiceChanged ? record.message : '';
   if(entry.choice.textContent!==choice) entry.choice.textContent=choice;
   entry.choice.hidden=!choice;
-  const failure=record.saveFault || saveFailureMessage;
+  const delivering=openingDraftKey===key && Boolean(record.deliveryRetry);
+  entry.message.hidden=delivering;
+  if(delivering) entry.row.setAttribute('aria-busy','true');
+  else entry.row.removeAttribute('aria-busy');
+  const failure=record.saveFault || (record.deliveryRetry && record.message) || saveFailureMessage;
   if(entry.message.textContent!==failure) entry.message.textContent=failure;
   const words=record.edit.draft.feedback;
   if(entry.words.value!==words) entry.words.value=words;
@@ -5947,13 +6055,14 @@ function followItemLink(options){
  legacyReviewPlace(linked);
  const linkedItem = linked.get('jump') || linked.get('item');
  const linkedKey=recordItemLink(linked,reviewRecordLinks).key;
- if(linkedItem && !index.has(linkedKey)){
+ if(linkedItem && !options?.unappliedOnly){
   const query=new URLSearchParams({filed:linkedItem});
+  if(index.has(linkedKey)) query.set('indexed','1');
   if(recordItemKind(linked,reviewRecordLinks)==='id') query.set('item-kind','id');
   void fetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
     .then(response=>response.ok ? response.json() : null)
     .then(filed=>{
-      if(filed?.url && view.itemLinkKey()===linkedKey && !index.has(linkedKey)) location.replace(filed.url);
+      if(filed?.url && view.itemLinkKey()===linkedKey) location.replace(filed.url);
     }).catch(()=>{});
  }
  const applyLink=unappliedOnly=>view.followItemLink({...options,unappliedOnly,beforeJump:key=>{

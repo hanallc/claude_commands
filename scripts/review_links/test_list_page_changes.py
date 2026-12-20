@@ -587,6 +587,67 @@ class ListPageTests(ListPageFixture):
  check(document.querySelectorAll('.studio-change-card').length===1,'Only the expanded change renders its card.');
 """)
 
+    def investigation_detail(self, *titles: str, closed: bool = True, other_link: str = "",
+                             missing: bool = False, answer: str = "") -> str:
+        reports = [investigation.write_record(OWNER.id, title, "What happened?", waiting_why="Work continues.")
+                   for title in titles]
+        if answer:
+            _ = investigation.answer(OWNER.id, reports[0].id, answer)
+        keys = [review_items.investigation_record_key(report) for report in reports]
+        if missing:
+            keys.append(f"investigation/{OWNER.id}/I999")
+        urls = ["/console/review.html?show=all#show=open&" + urlencode({"jump": key}) for key in keys]
+        item = self.add("Check the result", evidence=" ".join([*urls, other_link]).strip())
+        item = the_list.link(MORTY.id, item.id, keys, source="morty")
+        if closed:
+            item = the_list.close(MORTY.id, item.id, "The work is complete.", source="nate")
+        root = self.root / "reviews"
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root),
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        return detail
+
+    def test_closed_investigation_shows_saved_text_without_review_numbers(self) -> None:
+        detail = self.investigation_detail("Check the queue")
+        box = detail.split('<section class="list-investigations">', 1)[1].split('</section>', 1)[0]
+        self.assertIn("<h3>Investigation</h3>", box)
+        self.assertIn("<details><summary>", box)
+        self.assertIn("Check the queue", box)
+        self.assertIn(">Open</span>", box)
+        self.assertIn("What happened?", box)
+        self.assertNotIn("<form", box)
+        self.assertNotIn("<h3>Links</h3>", detail)
+        self.assertNotRegex(re.sub("<[^>]+>", "", detail), r"[ICPQE]\d+")
+        self.assertIn("This item is closed.", detail)
+
+    def test_two_closed_investigations_share_one_box(self) -> None:
+        detail = self.investigation_detail("First question", "Second question", answer="The queue stopped.")
+        self.assertIn("The queue stopped.", detail)
+        self.assertIn(">Answer ready</span>", detail)
+        self.assertIn(">Open</span>", detail)
+        self.assertEqual(detail.count("<h3>Investigation</h3>"), 1)
+        self.assertEqual(detail.count('class="investigation-state"'), 2)
+        self.assertLess(detail.index("First question"), detail.index("Second question"))
+
+    def test_closed_investigation_keeps_other_links(self) -> None:
+        detail = self.investigation_detail("Check the queue", other_link="https://example.invalid/report")
+        links = detail.split("<h3>Links</h3>", 1)[1].split("</section>", 1)[0]
+        self.assertIn("https://example.invalid/report", links)
+        self.assertNotIn("Review item", links)
+
+    def test_missing_investigation_keeps_the_plain_link(self) -> None:
+        detail = self.investigation_detail(missing=True)
+        self.assertNotIn("<h3>Investigation</h3>", detail)
+        self.assertIn("Review item", detail)
+        self.assertIn("%2FI999", detail)
+
+    def test_open_item_keeps_the_investigation_link(self) -> None:
+        detail = self.investigation_detail("Check the queue", closed=False)
+        self.assertNotIn("<h3>Investigation</h3>", detail)
+        self.assertIn("<h3>Links</h3>", detail)
+        self.assertIn("Review item", detail)
+
     def test_a_closed_item_shows_its_changes_with_the_verdict_buttons(self) -> None:
         # List 2929: nate checks the changes of his old finished items, and most of them are Closed.
         item, _, status = self.linked_change_records()
@@ -833,7 +894,7 @@ class ListPageTests(ListPageFixture):
                         target = ['--row', 'C1', '--list', str(page.review_list)]
                         with redirect_stdout(output):
                             self.assertEqual(change_review.main(['show', *target]), 0)
-                        self.assertIn(f'Item: {item.id}', output.getvalue())
+                        self.assertEqual(output.getvalue().splitlines()[0], f'List {item.number} — Keep the List filters and scroll position')
                         output = io.StringIO()
                         with (redirect_stdout(output),
                               patch.object(change_review, 'production_doc', return_value=page.production)):
@@ -957,8 +1018,7 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(reply['reply_pill'], '')
             self.assertEqual(reply.get('change_answer_time'), float(stamp[1]))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_closed_item_with_an_open_agent_question_counts_only_in_answered(self) -> None:
+    def item_with_open_agent_question(self) -> list_records.ListItem:
         item = self.add('Check the window')
         prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/window.md',
             'initial', list_exchange.Direction.QUESTION_TO_NATE, 'Which width?', NOW, OWNER.id, list_exchange.Nate.USER,
@@ -966,6 +1026,33 @@ class ListPageTests(ListPageFixture):
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt,), prompt.question,
                 linked=list_destination.ListDestination(MORTY.id, item.number), owner=OWNER.id, members=staff.snapshot())
+        return list_records.load(MORTY.id, item.id)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_agent_question_with_an_unread_reply_counts_only_in_questions(self) -> None:
+        # List 2425. Item 2900 had an unread reply and still needed an answer from nate.
+        item = self.item_with_open_agent_question()
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'), self.studio_review_server() as origin:
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            markup = without_scripts(list_page.render(status.root, include_counts=False, status=status,
+                                                      query='show=question').decode())
+            self.open_studio_review_fixture(origin, '?show=question')
+            self.studio_review_check(r"""
+ const item=row(1),data=item.dataset;
+ check(data.agentQuestion==='true' && data.replyChip==='answered' && !data.conversationChip,'Item 2900 has both replies pending.');
+ check(!item.hidden && document.querySelector('#filter-show-question').dataset.filterCount==='1','Questions shows the item once.');
+ const answered=document.querySelector('#filter-show-answered');
+ answered.click();await paint();
+ check(item.hidden && answered.dataset.filterCount==='0','Answered excludes the item.');
+""")
+            self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="1"')
+            self.assertRegex(markup, r'data-filter-value="answered"[^>]*data-filter-count="0"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_closed_item_with_an_open_agent_question_counts_only_in_answered(self) -> None:
+        item = self.item_with_open_agent_question()
         _, page, status = self.linked_change_records(item)
         with (patch.object(change_review, '_commit'),
               patch.object(settings_page, 'studio_shows_closed', return_value=False),
@@ -1205,7 +1292,7 @@ class ListPageTests(ListPageFixture):
             image_store.write_record(directory / picture['id'], picture)
         selected, other = (picture['id'] for picture in pictures)
         with (patch.dict(os.environ, {'REVIEW_LINKS_HOST': '127.0.0.1'}),
-              patch.object(change_page, 'send_with_retries', return_value=[])):
+              patch.object(change_page, 'send_once', return_value=[])):
             result = images.submit(root, urlencode({'image': selected, 'action': 'approved',
                 'token': images.request_token(images.console_token(root), selected),
                 'feedback_round': images.feedback_round({'Q1'})}), status)
@@ -1855,9 +1942,10 @@ class ListPageTests(ListPageFixture):
         self.file_answered_studio_question()
         _ = staff.move_duty(staff.Duty.SAVE_FAULTS, MORTY.id)
         _ = write_config_fixture(conf.path('accounts'))
-        with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent"),
-              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert):
+        # Keep both mocks until the server joins the request threads that finish delivery after the reply.
+        with (patch.object(change_page, "send_to_staff", return_value="sent"),
+              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert,
+              self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);

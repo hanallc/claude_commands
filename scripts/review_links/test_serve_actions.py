@@ -46,8 +46,8 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    review_submissions, studio_cache, alerts_page, answer_sources, change_browser, change_page, console, for_you,
-    image_store, images, investigations_page, list_page, refusal_answer_index, review_actions, review_events,
+    record_table, review_submissions, studio_cache, alerts_page, answer_sources, change_browser, change_page, console, for_you,
+    image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
     test_review_page,
 )
@@ -64,7 +64,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
               patch.object(change_page, "studio_alert_targets", return_value=())):
@@ -98,7 +97,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_pending_studio_alert_with_a_missing_question_does_not_block_the_next_alert(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
         with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("The owner is offline.")),
               patch.object(change_page, "studio_alert_targets", return_value=())):
@@ -174,7 +172,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_studio_ask_input_error_releases_the_delivery_attempt(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
         with (patch.object(update_registration, "read_question_record",
                            side_effect=update_registration.InputError("The Question could not be parsed.")),
@@ -2205,6 +2202,9 @@ check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy co
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
  await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
+ page().querySelector('[data-for-you-retry]').click();
+ check(page().querySelector('[data-for-you-unavailable]').hidden,'Retry hides the failure at the press.');
+ await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
  check(!page().querySelector('[data-copy-code]'),'A failed refresh removes the previous Copy control.');
  check(!entry.hidden && entry.hasAttribute('data-stale'),'The badge marks the last count stale.');
 })();
@@ -3312,28 +3312,17 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(request.result(timeout=TEST_HANG_GUARD_SECS), (200, b'{"new": []}'))
             read.assert_called_once()
 
-    def test_investigation_mark_read_saves_and_reports_refused_or_failed_requests(self) -> None:
+    def test_old_investigations_page_redirects_and_studio_reads_list_changes(self) -> None:
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         morty = self.configure_list_keeper()
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))))
         owner = staff.StaffId("fixture-owner")
-        item = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
-        fields = {"owner": owner, "id": item.id,
-                  "token": investigations_page.request_token(self.root, owner, item.id)}
-        self.assertEqual(self.request(investigations_page.PAGE_PATH).status, 303)
-        self.assertEqual(self.post(investigations_page.PAGE_PATH, urlencode(fields))[0], 400)
-        _ = investigation.answer(owner, item.id, "Found it.")
-        for body in (urlencode({**fields, "token": "bad"}), urlencode(fields) + '&owner=other'):
-            with self.subTest(body=body):
-                self.assertEqual(self.post(investigations_page.PAGE_PATH, body)[0], 400)
-                self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.ANSWER_READY)
-        with patch.object(investigations_page, "submit", side_effect=OSError("fixture write failed")):
-            status, body = self.post(investigations_page.PAGE_PATH, urlencode(fields))
-            self.assertEqual(status, 503)
-            self.assertIn(b'"reason"', body)
-        self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.ANSWER_READY)
-        self.assertEqual(self.post(investigations_page.PAGE_PATH, urlencode(fields)), (200, b'{"state": "read"}'))
-        self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.READ)
+        record = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(owner, record.id, "Found it.")
+        # List 595: Investigations is a redirect to Review; no page posts Mark read to it.
+        self.assertEqual(self.request("/console/investigations.html").status, 303)
+        self.assertNotEqual(self.post("/console/investigations.html", urlencode({"owner": owner, "id": record.id}))[0], 200)
+        self.assertEqual(investigation.load(owner, record.id).state, investigation.InvestigationState.ANSWER_READY)
         item = the_list.add(morty.id, "Read the List page", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         response = self.request(studio_page.PAGE_PATH)
@@ -3359,6 +3348,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         no_query = self.request(list_page.PAGE_PATH)
         self.assertEqual(no_query.headers["location"], studio_page.PAGE_PATH)
         self.assertIn(item.title.encode(), self.request(no_query.headers["location"]).body)
+
+    def test_studio_rejects_empty_and_oversized_row_batches(self) -> None:
+        page = self.server.studio_cache.read("")
+        count = record_table.MAX_WINDOW_ROWS + 1
+        screen = studio_cache.StudioScreen(0, 0, (), ((0, 1),) * count, b"")
+        with patch.object(self.server.studio_cache, "read", return_value=replace(page, screen=screen)):
+            for positions in ("", ",".join(map(str, range(count)))):
+                with self.subTest(positions=positions):
+                    reply = self.request(studio_page.PAGE_PATH, headers={"X-Studio-Rows": positions, "If-Match": page.etag})
+                    self.assertEqual(reply.status, 400)
 
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
         keeper, item = self.list_keeper_item("Read the Studio page")
@@ -3418,10 +3417,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn("Read the updated Studio page", difference["rows"])
         self.assertNotIn(stable.title, difference["rows"])
         self.assertIn(f'data-studio-etag="{html.escape(changed.headers["etag"], quote=True)}"', difference["shell"])
-        for validator in ('W/"unknown"', etag):
-            with self.subTest(validator=validator):
-                full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": validator})
-                self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": 'W/"unknown"'})
+        self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        older = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": etag})
+        self.assertEqual((older.status, older.content_type, older.headers["etag"]),
+                         (200, studio_page.DELTA_MEDIA, changed.headers["etag"]))
+        older_delta = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(older.body)))
+        self.assertEqual(older_delta["base"], etag)
+        self.assertEqual(older_delta["rows"], difference["rows"])
         current = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": changed.headers["etag"]})
         self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", changed.headers["etag"]))
         with self.subTest(query="type=bug"):
@@ -3792,7 +3795,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(serve, "tailscale_ip", return_value="100.64.0.9")):
             self.assertEqual(self.request(f"{studio_page.AVATAR_PATH}/all/01-64.webp").status, 403)
 
-    def test_list_serves_published_review_links_and_counts_in_separate_requests(self) -> None:
+    def test_studio_serves_published_review_links_and_counts_without_a_second_request(self) -> None:
         case = self.review_fixture(changes=1)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         snapshot = cache.get()
@@ -3812,9 +3815,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             markup = gzip.decompress(page.body)
             self.assertIn(b"Read the published review", markup)
             self.assertIn(b"1 change for you", markup)
-            self.assertIn(b'data-list-counts-url="/console/studio.html?counts=1"', markup)
-            self.assertNotIn(footer.encode(), markup)
-            counts.assert_not_called()
+            self.assertNotIn(b'data-list-counts-url=', markup)
+            self.assertIn(footer.encode(), markup)
+            etag = page.headers["etag"]
+            refresh = self.request(studio_page.PAGE_PATH, headers={"If-None-Match": etag, studio_page.DELTA_HEADER: "1"})
+            self.assertEqual((refresh.status, refresh.body, refresh.headers["etag"]), (304, b"", etag))
+            counts.assert_called_once()
+            counts.reset_mock()
             with patch.object(list_page, "records", side_effect=AssertionError("The counts request read the List.")):
                 response = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_QUERY}",
                                         headers=encoding)
@@ -3968,7 +3975,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertIn(b"Checking linked reviews", page.body)
                 self.assertNotIn(b"Reviews done", page.body)
                 read.assert_not_called()
-                updates = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+                self.assertNotIn(b'?counts=1', page.body)
+                self.assertIn(f'?{list_page.LINKS_QUERY}'.encode(), page.body)
+                with patch.object(list_page, "counts_strip", side_effect=AssertionError("Links read the counts.")):
+                    updates = self.request(f"{studio_page.PAGE_PATH}?{list_page.LINKS_QUERY}")
                 read.assert_called_once()
                 request = uuid4().hex
                 fields = {"keeper": owner, "id": item.id, "request": request, "words": "Which check passed?",

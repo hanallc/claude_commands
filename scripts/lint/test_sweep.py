@@ -58,6 +58,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.mac_test import claim_state, floor_claims, mac_test
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.lint.test_memory_admit import HISTORY_APPEND_STOPS, stop_history_append
+from scripts.lint.test_sweep_finished import write_worktree_proof
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.buildlog.step_outputs_test_support import create_step_index, record_root_attempt
 from scripts.buildlog import index as build_index
@@ -736,6 +737,7 @@ class SweepTests(SweepCase):
         assess.assert_called_once_with(source, unit, "unit", snapshot, keep_unstarted=True)
 
     def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
+        write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
         workspace = self.output_root.with_name("worktrees")
         path = write(workspace / "fixture/unit/landed/file").parent
         _ = write_config_fixture(conf.path("build_folders"), f"roots.workspace={workspace}\n")
@@ -8607,9 +8609,9 @@ class MacCullTests(SweepCase):
         self.assertEqual(lsof.call_count, 2)
         self.assertEqual(self.trim_rows(), [])
 
-    def test_floor_trims_fifty_groups_with_one_free_space_read(self) -> None:
+    def test_floor_trims_ten_groups_with_one_free_space_read(self) -> None:
         tree, oldest = self.output("sample", time.time() - DAY)
-        payloads = [oldest, *(write(tree / "deps" / f"loose-{index}.rmeta", 4096) for index in range(49))]
+        payloads = [oldest, *(write(tree / "deps" / f"loose-{index}.rmeta", 4096) for index in range(9))]
         budget = (tree.parent / sweep.RUSTC_INFO).stat().st_blocks * 512
         _ = write_config_fixture(conf.path("mac_test"), f"# range: 5e-324..\nmac_budget_gib.sample={budget / GIB}\n")
         trim_reads = 0

@@ -33,13 +33,22 @@ The CLI checks that the encoded Studio form can hold the saved Description and a
 The update logs the producer's name or Morty's `--source`.
 Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
-The model can refuse each CLI List field once. The next save of that field can use revised text.
-The List keeps its character limits and fixed text checks.
+A List CLI `add` or `update` draft gets one refusal in total, over all fields of the item.
+Each caller has its own draft, so the save of another caller does not clear the refusal.
+A refusal by a length limit, a fixed text rule or the model counts as that refusal.
+That refusal names the findings of all sent fields. Each finding starts with its field name.
+After the refusal, later calls skip model review for all fields of the item.
+A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
+A successful `add` clears all refusals of the caller's `add` draft, because the caller's next `add` uses the same draft.
+The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The model sees the first line as a title once. The saved item keeps nate's words.
-The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
+`/new_item` gets the same rule for the title and the words. A title-limit refusal is the one refusal.
+A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
+The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
 Review answers use the saved item and exchange as the draft identity.
 Image captions, change text, nightly candidates, and For You decision text also use the shared check.
 The image caption check covers the title, Look for lines, picture names, and all three review answers together.
@@ -431,3 +440,10 @@ The hook has no delivery implementation yet.
 Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
 
 The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
+
+## Closed imports
+
+Studio shows the saved verdict and the available fields from each live review on an imported Closed item.
+It skips deleted proposals and changes.
+When Studio hides Closed items, the page omits the list of import keys.
+An old link requests only its item.

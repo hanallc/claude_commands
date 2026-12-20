@@ -235,6 +235,26 @@ FileStamp = tuple[int, int, int, int, int, int]
 MISSING_STAMP: FileStamp = (0, 0, 0, 0, 0, 0)
 
 
+def newest_revision[T](build: Callable[[Path, FileStamp], T]) -> Callable[[Path, FileStamp], T]:
+    """Keep one result for each path: the result for its last revision read.
+
+    A result keyed by every revision kept each old revision of a changed file, so the console grew (List 2921).
+    """
+    kept: dict[Path, tuple[FileStamp, T]] = {}
+    lock = Lock()
+
+    def read(path: Path, revision: FileStamp) -> T:
+        with lock:
+            saved = kept.get(path)
+        if saved is not None and saved[0] == revision:
+            return saved[1]
+        result = build(path, revision)
+        with lock:
+            kept[path] = revision, result
+        return result
+    return read
+
+
 class ReviewSourceRevisionChanged(OSError):
     """A prepared source changed before Review could publish it."""
 
@@ -567,6 +587,11 @@ class GitHistoryUnreadable(OSError):
 _BAD_REF = re.compile(r"^fatal: bad object (refs/\S+)$", re.MULTILINE)
 
 
+def _git_timeout() -> int:
+    """Read the time limit for one Git history command. A fixture without the key uses the repository value."""
+    return conf.read_or_repository("production", missing_keys_from_repository=True).whole("record_store.git_timeout_seconds")
+
+
 def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool,
                      history_scope: _HistoryRefs) -> tuple[Path, ...] | None:
     git_options = ["--no-replace-objects"] if history_scope is HistoryScope.CHECKOUT else []
@@ -582,7 +607,7 @@ def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan:
             try:
                 result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
                                          *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
-                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
+                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=_git_timeout())
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise GitHistoryUnreadable(doc, repository, str(error)) from error
             if result.returncode == 0:
@@ -608,7 +633,7 @@ def _ref_tips(repository: Path, history_scope: _HistoryRefs) -> frozenset[str] |
     """Return the starting commits for the same refs as the log."""
     refs = history_scope if isinstance(history_scope, tuple) else (history_scope.value,)
     result = subprocess.run(["git", "-C", str(repository), "rev-list", "--no-walk", *refs],
-                            capture_output=True, text=True, timeout=5)
+                            capture_output=True, text=True, timeout=_git_timeout())
     return frozenset(result.stdout.split()) if result.returncode == 0 else None
 
 
@@ -616,7 +641,7 @@ def _touching_commits(repository: Path, relative: str, include: Iterable[str], e
     """Tell if a commit reachable from `include` and not from `exclude` changes the document."""
     revisions = "".join(f"{tip}\n" for tip in include) + "".join(f"^{tip}\n" for tip in exclude)
     result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs", "rev-list", "--max-count=1",
-                             "--stdin", "--", relative], input=revisions, capture_output=True, text=True, timeout=5)
+                             "--stdin", "--", relative], input=revisions, capture_output=True, text=True, timeout=_git_timeout())
     if result.returncode != 0:
         raise OSError(f"Cannot compare Git refs: {result.stderr.strip()}")
     return bool(result.stdout.strip())
@@ -728,9 +753,10 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     tips = _history_tips(sources, doc.parent, history_scope, cache=bool(history_limit and stamps))
     try:
         folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
-    except GitHistoryUnreadable:
+    except GitHistoryUnreadable as error:
         if cached is None or not stamps or not cached.matches(stamps, tips) or not _stamps_match(stamps):
             raise
+        print(f"kept history used for {doc}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
         folders = cached.folders
     if folders is None:
         return

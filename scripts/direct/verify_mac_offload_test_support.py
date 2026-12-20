@@ -97,7 +97,7 @@ def start_berth_install_on_fake_mac_answer(server: service.AdmissionServer) -> N
             if isinstance(target, target_config.SshTarget):
                 settings = eligibility.probe_settings(configuration.read(target.settings),
                                                       configuration.read("build_targets"))
-                server._start_mac_berth_install(settings)  # pyright: ignore[reportPrivateUsage]
+                server._start_mac_berth_install(settings, claude_head="fixture")  # pyright: ignore[reportPrivateUsage]
         return evidence
 
     server.host_probe = read
@@ -1404,6 +1404,8 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "", "BUILD_TARGETS_NOW": "",
             "BUILD_TARGETS_POLL_S": "0.25",
             "LINT_CONFIG_READER": str(reader),
+            # A lint step would start the real floor sweep over host folders such as /tmp; no test here checks it.
+            "LINT_SKIP_SWEEP": "1",
             "CONF_DIR": str(reader.parent),
             "UNIT_RUN_DIR": str(self.board),
             "UNIT_TEAM_ROLE": "test",

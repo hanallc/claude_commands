@@ -278,7 +278,7 @@ print("SENT: recorded by the fixture")
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
                     recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
-                    ) -> Literal["skipped", "pending"] | None:
+                    ) -> Literal["skipped", "pending", "kept"] | None:
         try:
             return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
@@ -849,9 +849,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(notice["address"], f"session:{producer.current_session}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
-        item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
+        reference = f"List item {item.number}"
         label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
-        expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
+        expected = f"New {kind.value} {reference} from Review." if legacy_notice else f"New {label} {reference}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
         self.assertTrue(notice["urgent"])
@@ -1375,7 +1375,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, case.fixture.showrunner_id)
         _ = write_config_fixture(conf.path("review_links"),
-                                 "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=unrouted-alerts\n")
+                                 "unrouted_alert_recipient=unrouted-alerts\n")
         draft = "s1-" + uuid4().hex
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                            "page_recipient": "producer", "request_id": draft, "recipient_id": producer.id,
@@ -1497,7 +1497,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         _ = write_config_fixture(conf.path('accounts'))
         self.save_alerts.clear()
 
-        def capture_alert(message: str) -> str:
+        def capture_alert(message: str, _key: str) -> str:
             self.save_alerts.append(message)
             return "sent to save-holder"
 
@@ -1783,7 +1783,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def check_studio_ask_recovery(self, mode: Literal["open", "new-alert", "pending-alert"]) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         first_words = "Does the wide layout fit on a laptop?"
         current_words = "Does the compact layout fit on a phone?"
 
@@ -2135,7 +2134,6 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             _ = canonical.write_text(json.dumps({"user_answer": saved, "verdict": {
                 "attempt": attempt, "state": "pending", "recipients": [question.owner],
             }}))
-            _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
             read_fields = delivery_state.read_fields
 
             def read_for_migration(path: Path) -> dict[str, object]:
@@ -2390,7 +2388,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=members))
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         native = investigation.write_record(owner.id, "Check the menu", "The menu hides a choice.",
                                     waiting_why="The owner checks the menu.")
         report = list_records.ListReport(list_records.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
@@ -2418,7 +2416,6 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
         The test client is a loopback address on natedev; a Go from natedev counts (List 1083).
         With waiting, the item waits for nate. With a producer, that row produces the item; else morty does.
         """
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         _ = self.enterContext(patch.object(review_link, "tailscale_ip",
                                           side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__))
         morty, item = self.list_keeper_item("Merge the needsme unit")
@@ -2538,9 +2535,10 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             + "# whole: 1..\ngroup_stop_drain_seconds=10\n"
             + "# whole: 1..\nrate.lookback_minutes=60\n"
             + "# whole: 1..\nrate.last_rise_reach_minutes=15\n"
+            + "# whole: 1..\nrate.restart_usage_report_delay_minutes=5\n"
             + "# whole: 1..\nusage_stale_minutes=10\n"
             + "# whole: 1..\nprofile_publication.peer_timeout_seconds=3\n"
-            + "# range: 0..100\nnext_move_percent=0\n"
+            + "# range: 0..100\nmove.next_percent=0\n"
             + "# whole: 1..\nfault_bug.after_minutes=15\n",
             settings=conf.settings, decimal=conf.decimal)
         _ = (config / "accounts.conf").write_text("\n".join(account_settings) + "\n", encoding="utf-8")
@@ -3403,16 +3401,21 @@ class ReviewPageFixture(unittest.TestCase):
    document.querySelector('[data-review-draft-toggle]').click();
    const button=entry.querySelector('button');
    if(button.disabled) failures.push('Got it remains enabled for the closed Response.');
+   row().querySelector('.list-toggle').click();
+   await until(()=>!row() || !recordIsOpen(row()),'The Response stayed open.');
    const originalReport=reported;
    report=null;
    button.click();
+   if(!button.disabled || !entry.querySelector('p').hidden || entry.getAttribute('aria-busy')!=='true')
+    failures.push('Got it must hide the old failure while delivery starts.');
    await until(()=>retried,'Got it did not retry delivery.');
    if(retried.get('row')!==originalReport.get('row') || retried.get('token')!==originalReport.get('token') ||
     retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
     failures.push('Got it retries the signed delivery without submitting the feedback again.');
    await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!=='Not saved.')
-    failures.push('Clear the old alert when the retry fails.');
+   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!==retryFailure ||
+      entry.querySelector('textarea').value!==words)
+    failures.push('Show the new failure and keep the words before the report arrives.');
    report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
     retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));
    await until(()=>!reviewSaveReports.active,'The retry report did not finish.');
@@ -3853,9 +3856,11 @@ STEPS
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='800px';
   await nextFrame(2);
-  const pageFetch=window.fetch;
+  const pageFetch=window.fetch,originalRow=row(2);
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
+   // Hold the reply until the table removes the original row.
+   await until(()=>!originalRow.isConnected,'the original row to leave');
    shown='fresh';
    return Response.json({answer:'saved',words_saved:true,version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',REPLY});
   };
@@ -3871,9 +3876,13 @@ STEPS
   check(log.scrollTop>0,'The log scrolls before the save.');
   form.elements.feedback.value='Check the log.';
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  let restored=false;
+  window.addEventListener('review-log-restored',event=>{
+   if(event.detail===originalRow.dataset.key) restored=true;
+  });
   form.requestSubmit(form.querySelector('[value="feedback"]'));
-  await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
-  await nextFrame(2);
+  await until(()=>restored && openLog()?.querySelectorAll('[data-log-index]').length>entries,
+   'Review to restore the log position with the saved entry');
   const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
   check(savedLog!==log,'The saved detail replaces the log.');

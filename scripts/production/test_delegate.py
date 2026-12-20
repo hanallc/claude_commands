@@ -168,14 +168,14 @@ class DelegateTests(TestCase):
 
     def test_refuses_words_from_an_older_prompt(self) -> None:
         self.prompt("Tell builds: hold for me.")
-        self.assert_refused("newest typed prompt")
+        self.assert_refused(delegate.UNPROVED_WORDS)
 
     def test_refuses_older_ledger_entry_when_newer_typed_turn_has_no_record(self) -> None:
         self.prompt("Tell builds: hold for me.", typed=False)
-        self.assert_refused("newest typed prompt")
+        self.assert_refused(delegate.UNPROVED_WORDS)
         self.assertEqual(self.commands, [])
 
-    def test_refuses_queued_words_when_the_ledger_has_a_newer_typed_prompt(self) -> None:
+    def test_a_newer_queued_ledger_prompt_keeps_the_turn_words(self) -> None:
         path = self.projects / f"{PRODUCER}.jsonl"
         older = datetime.now(UTC) + timedelta(seconds=1)
         newer = older + timedelta(seconds=1)
@@ -187,62 +187,59 @@ class DelegateTests(TestCase):
         with prompt_ledger.writing(self.ledger) as write:
             write(prompt_ledger.Entry(PRODUCER, latest, newer))
             write(prompt_ledger.Entry(PRODUCER, queued, older, "queued"))
-        self.assert_refused("newest typed prompt")
-        self.assertEqual(self.commands, [])
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
 
         with path.open("a") as stream:
             _ = stream.write(json.dumps(typed_row(latest, newer)) + "\n")
         self.assertEqual(self.invoke(words=new_words), (0, "delivered to builds\n", ""))
+        self.sent = []
+        self.assert_refused(delegate.UNPROVED_WORDS)
 
-    def test_newest_queued_or_unreadable_human_prompt_controls_delegate(self) -> None:
+    def test_prompts_typed_while_delegate_runs_keep_the_turn_words(self) -> None:
         path = self.projects / f"{PRODUCER}.jsonl"
         initial = path.read_text()
         moment = datetime.now(UTC) + timedelta(seconds=1)
-        hold = "Tell builds: hold for me."
-        enqueue = {"type": "queue-operation", "operation": "enqueue", "content": hold,
+        fix = "why don't you fix delegate so it can handle line breaks"
+        enqueue = {"type": "queue-operation", "operation": "enqueue", "content": fix,
                    "timestamp": moment.isoformat()}
-        unreadable = {**queued_row(hold, moment, "queued"), "attachment": {
+        unreadable = {**queued_row(fix, moment, "queued"), "attachment": {
             "type": "queued_command", "origin": {"kind": "human"}, "humanTurn": True, "commandMode": "prompt",
         }}
+        with prompt_ledger.writing(self.ledger) as write:
+            write(prompt_ledger.Entry(PRODUCER, fix, moment))
+            write(prompt_ledger.Entry(PRODUCER, fix, moment, "queued"))
         for rows in (
             (enqueue,),
-            (queued_row(hold, moment, "queued"), absorbed_row("queued")),
+            (queued_row(fix, moment, "queued"), absorbed_row("queued")),
             (unreadable, absorbed_row("queued")),
-            ({**typed_row(hold, moment), "message": {"role": "user", "content": None}},),
         ):
             with self.subTest(rows=rows):
+                self.sent = []
                 _ = path.write_text(initial + "".join(json.dumps(row) + "\n" for row in rows))
-                self.assert_refused("newest typed prompt")
-        self.assertEqual(self.commands, [])
+                self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+                self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS)])
 
         new_words = "check the policy on Mac"
         prompt = f"Tell builds: {new_words}."
-        queued = queued_row(prompt, moment, "queued")
-        absorbed = {**absorbed_row("queued"), "timestamp": (moment + timedelta(seconds=2)).isoformat()}
         with prompt_ledger.writing(self.ledger) as write:
             write(prompt_ledger.Entry(PRODUCER, prompt, moment, "queued"))
-        later_enqueue = {**enqueue, "timestamp": (moment + timedelta(seconds=1)).isoformat()}
-        _ = path.write_text(initial + "".join(json.dumps(row) + "\n" for row in (later_enqueue, queued, absorbed)))
-        self.assert_refused("newest typed prompt", words=new_words)
-
-        original_enqueue = {**enqueue, "content": prompt}
-        _ = path.write_text(initial + "".join(json.dumps(row) + "\n" for row in (original_enqueue, queued, absorbed)))
+        _ = path.write_text(initial + "".join(
+            json.dumps(row) + "\n" for row in (enqueue, queued_row(prompt, moment, "queued"), absorbed_row("queued"))))
         self.assertEqual(self.invoke(words=new_words), (0, "delivered to builds\n", ""))
 
-        latest = f"Tell builds: {WORDS}."
-        later = moment + timedelta(seconds=3)
-        with path.open("a") as stream:
-            _ = stream.write(json.dumps(typed_row(latest, later)) + "\n")
-        with prompt_ledger.writing(self.ledger) as write:
-            write(prompt_ledger.Entry(PRODUCER, latest, later))
-            write(prompt_ledger.Entry(PRODUCER, prompt, moment, "queued"))
-        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+    def test_refuses_words_after_an_unreadable_typed_prompt(self) -> None:
+        moment = datetime.now(UTC) + timedelta(seconds=1)
+        row = {**typed_row("Tell builds: hold for me.", moment), "message": {"role": "user", "content": None}}
+        with (self.projects / f"{PRODUCER}.jsonl").open("a") as stream:
+            _ = stream.write(json.dumps(row) + "\n")
+        self.assert_refused(delegate.UNPROVED_WORDS)
+        self.assertEqual(self.commands, [])
 
     def test_refuses_words_from_a_peer_or_script_prompt(self) -> None:
         self.prompt("Check status.")
         self.prompt(f'<cross-session-message from="tester">{WORDS}</cross-session-message>', typed=False)
         self.prompt(WORDS, typed=False)
-        self.assert_refused("newest typed prompt")
+        self.assert_refused(delegate.UNPROVED_WORDS)
 
     def test_refuses_missing_or_ambiguous_live_names(self) -> None:
         self.assert_refused("matches 0 live staff rows. Live names: builds", to="release")
@@ -343,8 +340,18 @@ class DelegateTests(TestCase):
         self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS)])
         self.assertEqual(self.use()["outcome"], "delivered")
 
-    def test_refuses_newlines(self) -> None:
-        self.assert_refused("one nonempty line", words="go\nstop")
+    def test_matches_words_across_line_breaks_and_space_runs(self) -> None:
+        self.assertEqual(self.invoke(words="go check\n    the Mac  lane"), (0, "delivered to builds\n", ""))
+        self.prompt("Tell builds: go check\n  the Linux\tlane.")
+        self.assertEqual(self.invoke(words="go check the Linux lane"), (0, "delivered to builds\n", ""))
+        self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS),
+                                     ("agent", "prompt", PLACE.pane, "go check the Linux lane")])
+
+    def test_refuses_control_characters_and_empty_words(self) -> None:
+        for words in ("go\x07check", " \n "):
+            with self.subTest(words=words):
+                self.assert_refused(delegate.BAD_WORDS, words=words)
+        self.assertEqual(self.commands, [])
 
     def test_records_an_invalid_call_without_typing(self) -> None:
         errors = io.StringIO()

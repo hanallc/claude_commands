@@ -469,6 +469,33 @@ class CompletionApplied(StrEnum):
     APPLIED = "completion actions applied"
 
 
+def _unsent_dispatch(run: Path, passed: dict[str, object], reply: Path) -> bool:
+    """The compaction helper saves a separate error reply only before prompt submission."""
+    from scripts.direct import pass_record
+
+    delivery = pass_record.dispatch_delivery(passed)
+    state = pass_record.assignment_delivery_state(passed, delivery.completion_id)
+    if state in (pass_record.AssignmentDeliveryState.ACCEPTED, pass_record.AssignmentDeliveryState.STARTED):
+        return False
+    if delivery.reply_file:
+        target = Path(delivery.reply_file)
+        return reply == target.with_name(target.stem + "_dispatch_error" + target.suffix)
+    return reply == run / f"compact-{text(passed.get('instance_id'))}_dispatch_error.txt"
+
+
+def _repair_command(run: Path, phase: str, *, completed: bool, unsent: bool,
+                    failure: str = "The fix worker failed after submission.") -> list[str]:
+    """Refund only a failure before submission."""
+    command = [PYTHON, str(SCRIPTS / "findings.py"), "landed" if completed else "abandon",
+               "--session-dir", str(run), "--phase", phase]
+    if not completed:
+        if unsent:
+            command += ["--reason", "The fix prompt was not submitted."]
+        else:
+            command += ["--edits-landed", "--reason", failure]
+    return command
+
+
 def complete_herdr(run: Path, row: staff.StaffRow, passed: dict[str, object],
                    actions: progress_history.CompletionActions, reply: Path, *,
                    owner: staff.StaffRow, completed: bool = True) -> CompletionApplied | CompletionFailed:
@@ -502,7 +529,8 @@ def complete_herdr(run: Path, row: staff.StaffRow, passed: dict[str, object],
     failure = ""
     if actions.resolve_fix:
         env = dict(os.environ, UNIT_RUN_DIR=str(run), UNIT_TEAM_ROLE=text(passed.get("team_slot")), UNIT_PASS_OWNER="launcher")
-        ledger = [PYTHON, str(SCRIPTS / "findings.py"), "landed", "--session-dir", str(run), "--phase", phase_id]
+        ledger = _repair_command(run, phase_id, completed=completed,
+                                 unsent=not completed and _unsent_dispatch(run, passed, reply))
         result = call(ledger, env, capture=True, check=False)
         if result.returncode:
             command = shlex.join(["env", f"UNIT_TEAM_ROLE={env['UNIT_TEAM_ROLE']}", "UNIT_PASS_OWNER=launcher", *ledger])
@@ -542,10 +570,10 @@ def finish_herdr_recording(run: Path, instance: str, actions: progress_history.C
 
 
 def finish_repair(dispatch: AssignmentResult, code: int) -> bool:
-    ledger = [PYTHON, str(SCRIPTS / "findings.py"), "landed" if code == 0 else "abandon",
-              "--session-dir", str(dispatch.run), "--phase", dispatch.phase]
-    if code:
-        ledger += ["--edits-landed", "--reason", f"the fix worker exited with code {code}"]
+    from scripts.production.worker_codes import ExitCode
+
+    ledger = _repair_command(dispatch.run, dispatch.phase, completed=code == 0, unsent=code == ExitCode.REFUSED,
+                             failure=f"the fix worker exited with code {code}")
     failed = call(ledger, dispatch.env, check=False).returncode != 0
     commands = [ledger]
     if dispatch.pass_open and (code or failed):
@@ -1277,9 +1305,9 @@ def recorded_passes(run: Path) -> list[dict[str, object]]:
 
 def submission_result(result: int) -> int:
     """Publish the named native submission outcome at the command boundary."""
-    from scripts.production import worker as staff_worker
+    from scripts.production.worker_codes import DispatchSubmission
 
-    if result is staff_worker.DispatchSubmission.SUBMITTED:
+    if result is DispatchSubmission.SUBMITTED:
         print("submitted")
     return result
 
@@ -1380,10 +1408,8 @@ def execute_retry_assignment(args: Arguments, env: dict[str, str], instance: uui
 
 
 def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
-    from scripts.direct import pass_record, phase_reservation, progress_history
-    from scripts.herdr import worker_panes
-    from scripts.production import worker
-    from scripts.worktree.worktree_records import resolve_saved_path
+    from scripts.direct import pass_record, progress_history
+    from scripts.production.worker_codes import DispatchSubmission, ExitCode
 
     run = Path(args.session_dir).expanduser().resolve()
     restored = progress_history.restored_assignment(run, args.resume_pass, args.dispatch_id)
@@ -1391,7 +1417,7 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
         refuse(restored.reason)
     if isinstance(restored, progress_history.UncertainDispatch):
         print(f"assign.sh: {restored.reason}", file=sys.stderr)
-        return worker.ExitCode.UNCERTAIN
+        return ExitCode.UNCERTAIN
     record = restored.record
     role = "impl" if args.role == "implement" else args.role
     phase = object_map(record.get("phase"))
@@ -1399,7 +1425,7 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
     if record.get("kind") != role or (args.phase and args.phase != phase_id):
         refuse("The requested role or phase differs from the restored assignment")
     if restored.delivery_state is pass_record.AssignmentDeliveryState.ACCEPTED:
-        return worker.DispatchSubmission.SUBMITTED
+        return DispatchSubmission.SUBMITTED
     delivery = pass_record.dispatch_delivery(record)
     launcher = pass_record.string_list(record.get("launcher_command"))
     command = [PYTHON, str(SCRIPTS / "../production/worker.py"), "assign", role, str(restored.prompt),
@@ -1419,9 +1445,14 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
     if saved.model or saved.effort:
         _, model, effort, _ = resolve_model(saved, role, env)
         command += ["--model", model, "--effort", effort]
+    from scripts.herdr import worker_panes
+
     worker_env = dict(env)
     _ = worker_env.pop(worker_panes.CLAIMED_WORKING_DIR_ENV, None)
     if role != "review" and phase_id != pass_record.AS_BUILT_PHASE:
+        from scripts.direct import phase_reservation
+        from scripts.worktree.worktree_records import resolve_saved_path
+
         directory = phase_reservation.phase_directory(run, phase_id)
         requested = resolve_saved_path(Path(saved.cwd or args.cwd).expanduser().absolute()).resolve()
         claimed = phase_reservation.claimed_launch_directory(directory, requested)
@@ -1432,16 +1463,16 @@ def execute_restored_assignment(args: Arguments, env: dict[str, str]) -> int:
 def main() -> int:
     require_live_director()
     args = parse_arguments()
-    # Help and argument errors exit before these imports.
-    from scripts.herdr import worker_panes
-    from scripts.whoami import quota_state
-
     if args.role in ("designer", "reviewer"):
         return execute_document_job(args, args.role)
     if args.resume_pass:
         return submission_result(execute_restored_assignment(args, dict(os.environ)))
+    from scripts.whoami import quota_state
+
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
+    from scripts.herdr import worker_panes
+
     env = dict(os.environ)
     if held := worker_panes.start_hold(lambda: assignment_launch_kind(args, env)):
         refuse(held.refusal())

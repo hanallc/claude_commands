@@ -306,8 +306,8 @@ def _registered(timer: TimerRegistration, *,
         socket = record["messagingSocketPath"] if record is not None and live else ""
         name = owner.name if live else ""
     result = Showrunner(session=name, socket=socket or "", name=timer.name, zone=timer.zone, doc=doc)
-    if address:
-        result["address"] = address
+    if address or socket:
+        result["address"] = address or target
     return result
 
 
@@ -473,8 +473,7 @@ def current_address(production_name: str, *, deadline: float = math.inf, discove
 def _address_in(production_name: str, runners: list[Showrunner]) -> str:
     for runner in runners:
         if runner["name"] == production_name:
-            socket = runner["socket"]
-            return runner.get("address", f"uds:{socket}" if socket else "")
+            return runner.get("address", "")
     return ""
 
 
@@ -537,7 +536,8 @@ def send_to_address(address: str, key: str, text: str, *, recipient: str,
     """Send to a known session address with the same report as production notices."""
     identity = ("--delivery-id", delivery_id) if delivery_id else ()
     sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
-                           "--text", text, *identity, send_script=SEND, urgent=False), capture_output=True, text=True, check=False)
+                           "--text", text, *identity, send_script=SEND, urgent=False),
+                          capture_output=True, text=True, check=False, env=session_send.notice_environment())
     if sent.returncode != 0:
         return NoticeDelivery((f"could not tell {recipient}: {sent.stderr.strip() or f'send.py exited {sent.returncode}'}",),
                               failed=(recipient,))

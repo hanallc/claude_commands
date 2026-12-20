@@ -139,6 +139,18 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertIs(fresh.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
             self.assertIs(case.cache.read(""), fresh)
 
+        with patch.object(studio_cache, "render_byte_limit", return_value=limit + 2 * len(first.body)):
+            pages = [fresh]
+            for generation in range(3):
+                with self.subTest(generation=generation):
+                    write(case.record, "first")
+                    current = case.cache.read("")
+                    expected = tuple(studio_cache.PreviousStudioRender(page.etag, page.body)
+                                     for page in reversed(pages[-2:]))
+                    pages.append(current)
+                    self.assertEqual(current.history, expected)
+                    self.assertIs(case.cache.read(""), current)
+
     def test_refresh_stops_when_the_cache_drops_the_page_then_its_slot(self) -> None:
         case = self.fixture()
         _ = case.cache.read("show=answered")

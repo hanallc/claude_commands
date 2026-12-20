@@ -8,7 +8,7 @@ import shutil
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -182,7 +182,7 @@ class ListPageFirefoxTests(ListPageFixture):
             {studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_linked_response_stays_open_until_the_undo_toast_shows(self) -> None:
+    def test_linked_response_returns_at_undo_and_hides_again_if_too_late(self) -> None:
         from scripts.review_links.test_page_frame import window_probe_results
 
         page, card = self.linked_response_documents()
@@ -204,28 +204,46 @@ class ListPageFirefoxTests(ListPageFixture):
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,form=frame.contentDocument.querySelector('[data-review-form]');
   const words='Can I use it on a phone?';
-  let releaseHold;
-  view.fetch=url=>String(url).endsWith('/undo') ? Promise.resolve(view.Response.json({outcome:'undone'})) :
-   new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
+  let releaseHold,replyUndo,finishSend;
+  view.fetch=(url,options)=>{
+   if(String(url).endsWith('/undo')) return new Promise(resolve=>{replyUndo=resolve;});
+   if(options?.method!=='POST') return new Promise(resolve=>{finishSend=resolve;});
+   return new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}}));});
+  };
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
-  check(dialog.open && !frame.hidden && !toast(),'The List dialog stays open until the hold response.');
+  check(!dialog.open && frame.hidden && !toast(),'The List dialog closes before the hold response.');
   releaseHold();
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   check(!dialog.open && frame.hidden && toast().querySelector('span').textContent==='Sent to sdlc.',
    'The List dialog closes when the toast names the owner.');
   toast().querySelector('button').click();
+  check(replyUndo && dialog.open && !frame.hidden && frame.hasAttribute('data-saving') &&
+   form.getClientRects().length && form.elements.feedback.value===words,'Undo must show the dialog before the reply.');
+  if(LATE){
+   replyUndo(view.Response.json({outcome:'already sent'},{status:409}));
+   await until(()=>finishSend,'The card did not request the result.');
+   check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result\u2026',
+    'A late Undo must hide the dialog and show the reason.');
+   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true}));
+   await until(()=>!frame.hasAttribute('data-saving'),'The card stayed busy after the result.');
+   return;
+  }
+  replyUndo(view.Response.json({outcome:'undone'}));
   await until(()=>dialog.open && !frame.hasAttribute('data-saving'),'Undo did not reopen the Response.');
   check(!frame.hidden && form.elements.feedback.value===words,'Undo returns the same Response and words.');
  }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+ finally{await fetch('/results',{method:'POST',body:JSON.stringify(failures)});}
 })();
 </script>'''
-        page = page.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+        for late in (False, True):
+            with self.subTest(late=late):
+                script = probe.replace(b"LATE", json.dumps(late).encode())
+                markup = page.replace(b"</body>", script + b"</body>", 1)
+                self.assertEqual(window_probe_results(
+                    {list_page.PAGE_PATH: markup, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_closes_after_got_it_with_whitespace(self) -> None:
@@ -628,15 +646,15 @@ async function inspect(){
   await animationFrames(window);
   check(listFrame.hidden && dialog.open,'Changing console pages keeps a card that has a draft.');
   const beforeReturn=row(),listBeforeReturn=doc.querySelector('[data-list]'),fetchBeforeReturn=win.fetch.bind(win);
-  let releaseCounts,countsStarted;
-  const heldCounts=new Promise(resolve=>{releaseCounts=resolve;});
-  const readingCounts=new Promise(resolve=>{countsStarted=resolve;});
+  let releaseLinks,linksStarted;
+  const heldLinks=new Promise(resolve=>{releaseLinks=resolve;});
+  const readingLinks=new Promise(resolve=>{linksStarted=resolve;});
   win.fetch=async(url,options)=>{
-   if(String(url).includes('?counts=')){countsStarted();await heldCounts;}
+   if(String(url).includes('?linked-reviews=1')){linksStarted();await heldLinks;}
    return fetchBeforeReturn(url,options);
   };
   document.querySelector('.nav-entry[data-page="studio"]').click();
-  await readingCounts;
+  await readingLinks;
   check(doc.querySelector('[data-list]')!==listBeforeReturn && row()===beforeReturn && win.recordIsOpen(row()),
    'The List refreshes and keeps the open row node while it reads links.');
   check(draft.querySelector('[name=feedback]').value==='Keep this draft when I switch tabs.',
@@ -645,7 +663,7 @@ async function inspect(){
   close.click();
   check(!dialog.open && retainedLink && doc.activeElement===retainedLink,
    'Close focuses the retained link while the List loads its links.');
-  releaseCounts();
+  releaseLinks();
   await animationFrames(win);
   check(doc.activeElement===link('sdlc/C1'),'Focus stays on the link after loading.');
   win.fetch=fetchBeforeReturn;
@@ -725,12 +743,12 @@ async function inspect(){
    };
   }
   const fetchCard=cardWin.fetch.bind(cardWin);
-  let undoRequests=0,sendReads=0;
+  let undoRequests=0,sendReads=0,releaseUndo;
   const hold='/send-hold/'+'a'.repeat(24);
   cardWin.fetch=async(url,options)=>{
    if(url===hold+'/undo'){
     undoRequests++;
-    return cardWin.Response.json({outcome:'undone'});
+    return new Promise(resolve=>{releaseUndo=()=>resolve(cardWin.Response.json({outcome:'undone'}));});
    }
    if(url===hold){
     sendReads++;
@@ -752,13 +770,21 @@ async function inspect(){
   const other=await readCard(link('sdlc/C2'));
   check(dialog.open && other.querySelector('[data-state="Done"]') && sendingFrame.hidden,
    'A second card opens while the send waits.');
-  close.click();
   toast().querySelector('button').click();
+  const offer=dialog.querySelector('[data-list-card-undo] button');
+  check(releaseUndo && offer?.textContent==='Open it' && offer.getClientRects().length && sendingFrame.hidden,
+   'Undo offers the first card while the other card remains open.');
+  offer?.click();
+  check(!sendingFrame.hidden && close.disabled && formInCard().elements.feedback.value===words,
+   'Open it shows the draft before the Undo reply.');
+  releaseUndo();
   await changed(dialog,()=>dialog.open && !close.disabled,'Undo reopens the card');
   check(undoRequests===1 && sendReads===0 && status()==='Undone. Edit and send again.' &&
    formInCard().elements.feedback.value===words && card.activeElement===formInCard().elements.feedback,
    'Undo restores the card and focuses its draft.');
   submit('feedback');
+  check(dialog.open && !other.defaultView.frameElement.hidden,'The second card returns after Send.');
+  close.click();
   await changed(document.body,()=>toast()?.querySelector('button'),'the next Review Undo toast shows');
   toast().getAnimations()[0].finish();
   await changed(dialog,()=>dialog.open && !close.disabled,'the refusal reopens the card');
@@ -849,6 +875,9 @@ document.addEventListener('DOMContentLoaded',async()=>{
                                                "Open the linked change. " + "Check each recorded result. " * 160)
                 elif size in ("1474,600", "600,900", "390,900", "500,800", "screenshot"):
                     initial = original.replace("Open the linked change.", instructions)
+                elif size == "standalone":
+                    # A linked change opens its List item. Use an unlinked change for the standalone card.
+                    initial = original.replace("| C1 |", "| C6 |")
                 _ = listing.write_text(initial)
                 browser_root = root / size.replace(",", "x")
                 results: list[list[str]] = []
@@ -924,7 +953,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
                         elif size == "1440,620":
                             route += "&cap=1"
                         elif size == "standalone":
-                            route = review_page.card_url("sdlc/C1") + "&standalone-proof=1"
+                            route = review_page.card_url("sdlc/C6") + "&standalone-proof=1"
                         elif size == "600,900":
                             route += "&phone=1"
                         url = f"http://127.0.0.1:{server.server_port}" + route
@@ -936,7 +965,10 @@ document.addEventListener('DOMContentLoaded',async()=>{
                             result = self.firefox_view(url, None, width, height, complete, dark=True)
                             self.assertEqual(result.returncode, 0, result.stderr)
                         else:
-                            with self.firefox().page(url, width, height, dark=True):
+                            # The desktop case holds the request for links that the published snapshot lacks.
+                            with (patch.object(server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK)
+                                  if size == "1440,1000" else nullcontext(),
+                                  self.firefox().page(url, width, height, dark=True)):
                                 self.assertTrue(complete.wait(35), "The browser must report the overlay results.")
                     finally:
                         complete.set()
@@ -1755,6 +1787,13 @@ const settle=async (done,message)=>{
   check(cards()[0].querySelector('h3')?.textContent==='Merge needsme to main.','The oldest request is first: '+cards().map(card=>card.querySelector('h3')?.textContent).join(' | '));
   check(box().compareDocumentPosition(doc.querySelector('[data-record-filters]'))&Node.DOCUMENT_POSITION_FOLLOWING,
    'The box is above the filters.');
+  check(!box().open,'The box is one closed line.');
+  check(doc.querySelector('[data-record-filters]').getBoundingClientRect().top-box().getBoundingClientRect().bottom<40,
+   'The filters follow the closed line.');
+  check(frame.contentWindow.getComputedStyle(box().querySelector('.go-toggle'),'::after').content==='"Show"',
+   'The closed line says Show.');
+  box().querySelector('summary').click();
+  await settle(()=>box().open,'A click on the line opens the requests.');
   check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','Needs me does not count Go requests.');
   check(doc.querySelector('.list-show-note')?.textContent==='Go requests are not counted here and do not show in this list.',
    'The Show line says that Go requests are not counted.');
@@ -1765,11 +1804,14 @@ const settle=async (done,message)=>{
   check(Math.abs(go.getBoundingClientRect().top-no.getBoundingClientRect().top)<2,'Go and No are on one line.');
   const answered=cards()[0];
   go.click();
+  check(answered.querySelector('.go-pending')?.textContent==='Sending your Go…' || answered.querySelector('.list-go-sent'),
+   'Go shows Sending your Go at once.');
   await settle(()=>answered.querySelector('.list-go-sent')?.textContent===
    'Go sent to sdlc. This log shows when sdlc starts and when it is done.' || cards().length===1,
    'Go changes the card to the Go sent line.');
   await settle(()=>cards().length===1 && box().querySelector('.go-count')?.textContent==='1',
    'The refresh keeps one request in the box.');
+  check(box().open,'The refresh keeps the box open.');
   cards()[0].querySelector('[data-go-box-form="no"] button').click();
   await settle(()=>!box(),'The refresh removes the box after the last answer.');
  }catch(error){errors.push(String(error));}
