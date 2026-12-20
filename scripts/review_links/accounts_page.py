@@ -2277,28 +2277,19 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
                 retryable: Collection[tuple[str, str]] = (), *,
                 shown_after_end: timedelta | Literal["configured"] = "configured",
                 saved: Sequence[moves.MoveProgress] | None = None) -> str:
-    """Show running and recent moves. Keep earlier results available to the open page."""
-    if shown_after_end == "configured":
-        shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
-    newest = next((move for move in history if move.active or
-                   (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)), None)
-    if newest is None:
-        return ""
+    """Show running moves or the most recent result until it expires."""
+    visible = [move for move in history if move.active]
+    if not visible:
+        if shown_after_end == "configured":
+            shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
+        if not history or shown_after_end <= timedelta() or now - _move_ended_at(history[0]) >= shown_after_end:
+            return ""
+        visible.append(history[0])
     current: list[str] = []
-    for move in history:
-        if move is newest or move.active:
-            active = " data-move-active" if move.active else ""
-            usual = _move_start_seconds(move, history if saved is None else saved) if move.active else 0
-            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, usual, now) + "</div>")
-        elif shown_after_end > timedelta():
-            result = _move_count_text(_move_counts(move))
-            if not result and any(isinstance(row.state, moves.MemberMoveFailed) for row in move.members):
-                result = '<span class="mv-count">Did not move</span>'
-            batch = html.escape(move.batch_id, quote=True)
-            current.append(f'<p class="mv-older"><span data-move-batch="{batch}"><strong>{_move_target(move)}</strong>'
-                           + f' <small>· {_move_cause(move)}</small></span>'
-                           + f'<span class="mv-older-result"><small>{_move_stage(move, zone)}'
-                           + (' · ' if result else '') + f'</small>{result}</span></p>')
+    for move in visible:
+        active = " data-move-active" if move.active else ""
+        usual = _move_start_seconds(move, history if saved is None else saved) if move.active else 0
+        current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, usual, now) + "</div>")
     return ('<section class="card mv-card" aria-label="Moves">'
             + '<header class="lg-heading"><h2>Moves</h2><button type="button" class="console-close"'
             + ' data-close-move-progress aria-label="Close" title="Close">×</button></header>'
@@ -2642,13 +2633,6 @@ section.mv-card{width:100%;box-sizing:border-box}
 .mv-attention :is(th,td){padding-block:6px}
 .mv-attention td:nth-child(3){color:var(--ink-2);white-space:nowrap}
 .mv-attention td:last-child{white-space:nowrap}
-.mv-older{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 16px;border-top:1px solid var(--line);
-margin:0;padding:9px 0;font-size:.88rem}
-.mv-older[hidden]{display:none}
-.mv-older:last-child{padding-bottom:0}
-.mv-older small{color:var(--ink-2);font-size:inherit}
-.mv-older-result .mv-count:first-of-type{border-inline-start:0;padding-inline-start:0}
-.mv-older-result .mv-count:last-child{padding-inline-end:0}
 .mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-card>.lg-heading{margin-bottom:8px}

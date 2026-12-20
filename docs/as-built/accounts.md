@@ -1570,6 +1570,10 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
+The Moves card on the Accounts page shows all running moves and hides earlier results.
+When no move runs, the card shows only the most recent move until the card expires.
+The Moves dialog keeps the earlier results.
+
 **Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
 
 Older retries without an original batch ID stay on separate lines.

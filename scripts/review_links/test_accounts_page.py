@@ -227,8 +227,7 @@ class MovesBoardTests(unittest.TestCase):
         older = replace(finished, batch_id="b" * 32, stopped=moves.StoppedGroupMove("claude4", end, restored=False))
         card = accounts_page.moves_board((finished, older), end, timezone.utc,
                                          shown_after_end=shown_after_end)
-        self.assertIn('class="mv-older"', card)
-        self.assertNotIn(f'data-move-back="{older.batch_id}"', card)
+        self.assertNotIn(older.batch_id, card)
         dialog = accounts_page.moves_dialog((finished, older), timezone.utc)
         self.assertIn(f'data-move-back="{finished.batch_id}">Move the 2 back to claude6</button>', dialog)
         self.assertIn(f'data-move-back="{older.batch_id}">Move the 2 back to claude4</button>', dialog)
@@ -596,8 +595,8 @@ class MovesBoardTests(unittest.TestCase):
             self.assertNotIn("Fixture target refused.", view)
             for marker in ('class="mv-count"', 'class="mv-bar"', 'data-move-stage=', 'mv-attention'):
                 self.assertNotIn(marker, view)
-        older = accounts_page.moves_board((move, refused), AT, timezone.utc, shown_after_end=shown)
-        self.assertIn('<span class="mv-count">Did not move</span>', older)
+        running = accounts_page.moves_board((move, refused), AT, timezone.utc, shown_after_end=shown)
+        self.assertNotIn(refused.batch_id, running)
 
     def test_timer_cause_and_waiting_count(self) -> None:
         move = move_progress_fixture()
@@ -791,6 +790,16 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("automatic · claude3 at 0%", accounts_page.moves_board(
             (automatic,), end, timezone.utc, shown_after_end=timedelta(minutes=3)))
 
+    def test_moves_card_shows_only_the_running_move_even_if_another_move_just_ended(self) -> None:
+        current = replace(move_progress_fixture(), group="showrunners")
+        earlier = replace(current, batch_id="a" * 32, group="units", target="claude2",
+                          members=current.members[:2], ended_at=AT + timedelta(minutes=1))
+        now = AT + timedelta(minutes=2)
+        for history in ((current, earlier), (earlier, current)):
+            card = accounts_page.moves_board(history, now, timezone.utc)
+            self.assertIn("showrunners → claude1", card)
+            self.assertNotIn("units → claude2", card)
+
     def test_completed_moves_show_the_end_and_origins_in_earlier_moves(self) -> None:
         move = move_progress_fixture()
         ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
@@ -813,7 +822,9 @@ class MovesBoardTests(unittest.TestCase):
         self.assertNotIn("lfo", board)
         summary = accounts_page.moves_board((finished, earlier, automatic), AT + timedelta(minutes=1), zone,
                                             shown_after_end=timedelta(minutes=10))
-        self.assertEqual(summary.count('class="mv-older"'), 2)
+        self.assertIn("units → claude1", summary)
+        self.assertNotIn("producers → claude2", summary)
+        self.assertNotIn("units → claude4", summary)
         self.assertEqual(summary.count('class="mv-attention"'), 1)
         self.assertIn("Ended Sun 07:01 PST", summary)
         self.assertNotIn('class="mv-current"', board)
