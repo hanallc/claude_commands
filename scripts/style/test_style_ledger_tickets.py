@@ -1213,6 +1213,44 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_build_cli(self) -> None:
+        seed, _, _, ids, checkpoint = self.checkpointed_decision_ticket()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            def command(code: int, action: str, identity: str, *options: str) -> None:
+                before = self.ledger_contents(copy)
+                result = self.cli("held", action, "--id", identity, *options, success=not code)
+                self.assertEqual(result.returncode, code, result.stderr)
+                replies[-1].append((code, result.stdout, result.stderr))
+                if code:
+                    self.assertEqual(self.ledger_contents(copy), before)
+
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                command(2, "built", ids[0])
+                command(2, "unbuilt", ids[1], "--by", "ana")
+                command(2, "built", ids[0], "--commit", checkpoint)
+                command(2, "built", ids[0], "--commit", "absent")
+                command(2, "built", "absent", "--commit", checkpoint)
+                with closing(sqlite3.connect(copy.database)) as db, db:
+                    _ = db.execute("UPDATE tickets SET state='merged' WHERE id='1'")
+                command(2, "built", ids[0], "--commit", self.initial_tip)
+                self._check_writer_rollback(copy, "UPDATE ON held_findings",
+                                            lambda: copy.mark_built_at_merge(ids, checkpoint, style_ledger.NotReadByPerson()))
+                command(0, "built", ids[0], "--commit", checkpoint)
+                command(2, "built", ids[0], "--commit", checkpoint)
+                command(0, "built", ids[0])
+                command(2, "unbuilt", ids[0], "--by", "ana")
+                command(0, "unbuilt", ids[1], "--by", "ana")
+                command(2, "unbuilt", ids[1], "--by", "ana")
+                command(2, "built", ids[1])
+
+        self.compare_ticket_writers(seed, ("build-change",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())

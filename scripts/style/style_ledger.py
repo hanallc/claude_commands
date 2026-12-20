@@ -4919,7 +4919,7 @@ class Ledger:
                                     text=True, capture_output=True, check=False)
             if result.returncode:
                 message = result.stderr.strip()
-                if operation in ("share_checkpoint", "binding_renames", "bulk_release", "ticket_refuse", "recheck_merged"):
+                if operation in ("share_checkpoint", "binding_renames", "bulk_release", "ticket_refuse", "recheck_merged", "build"):
                     message = message.removeprefix("cargo-style: ")
                 if message in ("ledger changed during build checks", "ledger changed during bulk release"):
                     raise ChangedBeforeLock(message)
@@ -11469,12 +11469,49 @@ class Ledger:
         with self.on_demand_tip_facts():
             return retry_on_change(attempt)
 
+    def _rust_build(self, operation: str, inputs: dict[str, object]) -> dict[str, object]:
+        """Commit the checked effects together. A blocked rename keeps its evidence on refusal."""
+        if operation in ("mark_built", "mark_built_at_merge"):
+            inputs["policy"] = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
+
+        def attempt() -> dict[str, object]:
+            reply = self._ticket_read("build", decision={operation: inputs})
+            effects = [json_object(item) for item in json_list(reply["effects"])]
+            ids: list[str] = []
+            for effect in effects:
+                row = json_object(next(iter(effect.values())))
+                if "unbuilt" in effect:
+                    ids.extend(map(text, json_list(row["identities"])))
+                else:
+                    ids.append(text(row["identity"]))
+            def rows() -> tuple[HeldFindingRow, ...]:
+                return self._held_rows("WHERE h.finding_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+
+            findings = rows() if ids else ()
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                if (reply["revision"] != {"revision": self.revision()}
+                        or (ids and (len(findings) != len(ids) or rows() != findings))):
+                    raise ChangedBeforeLock("the findings changed before the build update")
+                now = _now()
+                for effect in effects:
+                    self._write_build_change(now, effect)
+            if "refusal" in reply:
+                raise LedgerError(text(reply["refusal"]))
+            return reply
+
+        return retry_on_change(attempt)
+
     def mark_built(self, finding_id: str) -> None:
         """Mark a filed finding built after a person checked that its change is in the code.
 
         The finding needs a merged build ticket, and a rename must be applied at that ticket's checkpoint.
         The git check runs before the write lock; if the finding or its ticket change before the lock, it starts again.
         """
+
+        if self._ticket_snapshot_available():
+            _ = self._rust_build("mark_built", {"id": finding_id})
+            return
 
         def merged_build_ticket(finding: HeldFinding) -> TicketRecord:
             """The finding's merged build ticket; refuses a finding that is not filed or has none."""
@@ -11521,6 +11558,10 @@ class Ledger:
 
     def mark_unbuilt(self, names: tuple[str, ...], reading: ReadByPerson) -> tuple[str, ...]:
         """Release filed findings from merged proposal tickets after a person finds their changes absent."""
+        if self._ticket_snapshot_available():
+            reply = self._rust_build("mark_unbuilt", {"names": names, "by": reading.by})
+            effect, = json_list(reply["effects"])
+            return tuple(map(text, json_list(json_object(json_object(effect)["unbuilt"])["identities"])))
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             findings = self.named_held(names)
@@ -11556,6 +11597,17 @@ class Ledger:
         The git work runs before the write lock. If the synced tip or a row that decides a finding changes before the
         lock, it starts again.
         """
+        if self._ticket_snapshot_available():
+            reply = self._rust_build("mark_built_at_merge", {
+                "names": names, "merge": merge, "by": reading.by if isinstance(reading, ReadByPerson) else None,
+            })
+            completed: list[BuiltAtMerge] = []
+            for effect in map(json_object, json_list(reply["effects"])):
+                row = json_object(effect["built"])
+                person = text(row["person"])
+                completed.append(BuiltAtMerge(text(row["identity"]), text(reply["commit"]),
+                                              ReadByPerson(person) if person else NotReadByPerson()))
+            return tuple(completed)
         try:
             commit = _git(self.repo, "rev-parse", "--verify", f"{merge}^{{commit}}")
         except CheckCouldNotRun as error:
@@ -11767,6 +11819,11 @@ class Ledger:
         refilings maps each finding to who found the change not in the code: the applied check, or a person.
         A person's reading stays on the row after later changes.
         """
+        if self._ticket_snapshot_available() and refilings:
+            _ = self._rust_build("return_to_filed", {
+                identity: item.by if isinstance(item, ReadByPerson) else None for identity, item in refilings.items()
+            })
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
@@ -11788,6 +11845,9 @@ class Ledger:
 
     def record_person_applied(self, readings: Mapping[str, ReadByPerson]) -> None:
         """Record each person who read the code and found the change of a built finding in it; the findings stay built."""
+        if self._ticket_snapshot_available() and readings:
+            _ = self._rust_build("record_person_applied", {identity: item.by for identity, item in readings.items()})
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
