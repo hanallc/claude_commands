@@ -595,6 +595,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/list_page_test_support.py` | write | StaffRow, StaffId, StaffRoot and StaffSnapshot build the List page fixture staff; snapshot reads it; set_producer_top_item, clear_producer_top_item and settle_priority_request change the private fixture staff file. |
 | `scripts/review_links/studio_cache.py` | read | The kept Studio page stores the staff snapshot of its render; a changed snapshot renders the page again. |
 | `scripts/review_links/studio_page.py` | read | Active producers get Studio tabs. The snapshot comes from `list_page.render`. |
+| `scripts/agents/cast.py` | read | Cast checks the native ID with `native_id` and reads the owner with `initial_snapshot`. It holds `row_operation` during stop and resume. `stop_resume` writes the producer record. |
 | `scripts/agents/clone_session.py` | write | create_session adds the clone with its distinct native ID. |
 | `scripts/agents/code_mode.py` | read | StaffRow supplies the member's CodeMode setting. SessionHome supplies the transcript location. CodeMode and NoCodeMode represent the resume mode. |
 | `scripts/agents/inventory.py` | read | local_snapshot |

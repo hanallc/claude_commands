@@ -62,6 +62,10 @@ State:
   every production; a doc's own **User zone** line is not read.
 - `CHECKOUT` — this session's checkout, which must be on `MERGE_BRANCH`.
 - `SCRATCH` — this session's scratchpad directory, for files that only this session needs.
+  Only if Codex has no scratchpad directory, use these steps.
+  1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py new --task "run:$CODEX_THREAD_ID" --name showrunner` once at session start.
+  2. Use the path that the command prints as your scratchpad path for this session, including scheduled updates.
+  3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py end --task "run:$CODEX_THREAD_ID"` only when you permanently end this thread.
 - `STATE_DIR` — `~/.local/state/showrunner/<staff id>/session`, the showrunner's own state.
   It lasts across a new session id, a restart and a reboot, which a scratchpad does not.
 - `WAITING_STATE_DIR` — `<STATE_DIR>/waiting_state`, the shared `--state-dir` for `ci_points.py` and stateful `waiting.py` calls.
