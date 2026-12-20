@@ -134,8 +134,12 @@ class RefillFacts:
         self.publish(lambda: self.store_input(kind, identities, version, result))
 
     def source_versions(self) -> tuple[tuple[str, int], ...]:
-        versions = tuple(cast(list[tuple[str, int]], self.connection.execute(
-            "SELECT source_table,version FROM refill_tables ORDER BY source_table").fetchall()))
+        if self.rust:
+            versions = tuple((table, version) for table, version in cast(
+                list[tuple[str, int]], self._request("lookup-versions")))
+        else:
+            versions = tuple(cast(list[tuple[str, int]], self.connection.execute(
+                "SELECT source_table,version FROM refill_tables ORDER BY source_table").fetchall()))
         # Queued writes share one copy of unchanged versions instead of one copy each.
         if versions == self._source_versions:
             return self._source_versions
@@ -145,6 +149,9 @@ class RefillFacts:
     def observe_sources(self) -> None:
         """Acknowledge versions whose triggers already marked dependent rows."""
         def publish() -> None:
+            if self.rust:
+                _ = self._request("save-versions")
+                return
             _ = self.connection.execute(
                 "UPDATE refill_tables SET applied_version=version WHERE applied_version<>version")
         self.publish(publish)

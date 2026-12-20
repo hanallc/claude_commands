@@ -33,6 +33,18 @@ class JudgmentCells:
         self.connection: sqlite3.Connection = facts.connection
         self.view: str = view
         self.used: set[tuple[str, str]] = set()
+        self._revision = (-1, -1)
+        self._rows: dict[str, tuple[str, CellState, str, str, str]] = {}
+
+    def _changes(self) -> tuple[int, int]:
+        version = cast(tuple[int], self.connection.execute("PRAGMA data_version").fetchone())
+        return self.connection.total_changes, version[0]
+
+    def _load(self, rule: str, crate: str | None) -> None:
+        if self.facts.rust:
+            self._revision = self._changes()
+            self._rows = cast(dict[str, tuple[str, CellState, str, str, str]], self.facts._request(
+                "lookup-cells", self.facts.catalog, self.view, rule, crate))
 
     def result(self, rule: str, path: str, identity: Callable[[str], str | None], available: Callable[[tuple[str, ...]], bool],
                calculate: Callable[[], tuple[CellState, str]],
@@ -40,13 +52,21 @@ class JudgmentCells:
                tier: str) -> tuple[CellState, str]:
         self.used.add((rule, path))
         key = json.dumps((self.facts.catalog, rule, path, self.view), separators=(",", ":"))
-        stored = cast(tuple[str, CellState, str, int, str, str] | None, self.connection.execute(
-            "SELECT input_identity,state,verdict,dirty_version,objects,tip_reads FROM refill_cells "
-            + "WHERE consumer_key=?", (key,)).fetchone())
-        if stored is not None and not stored[3] and stored[0] == identity(stored[5]):
-            objects = tuple(cast(list[str], json.loads(stored[4])))
-            if available(objects):
-                return stored[1], stored[2]
+        if self.facts.rust:
+            # A caller can change the source rows between two yields.
+            if self._revision != self._changes():
+                self._load(rule, None)
+            saved = self._rows.get(key)
+            if saved is not None and saved[0] == identity(saved[4]) and available(tuple(cast(list[str], json.loads(saved[3])))):
+                return saved[1], saved[2]
+        else:
+            stored = cast(tuple[str, CellState, str, int, str, str] | None, self.connection.execute(
+                "SELECT input_identity,state,verdict,dirty_version,objects,tip_reads FROM refill_cells "
+                + "WHERE consumer_key=?", (key,)).fetchone())
+            if stored is not None and not stored[3] and stored[0] == identity(stored[5]):
+                objects = tuple(cast(list[str], json.loads(stored[4])))
+                if available(objects):
+                    return stored[1], stored[2]
         versions = self.facts.source_versions()
         result = calculate()
         reads = dependencies()
@@ -58,13 +78,18 @@ class JudgmentCells:
         # A newer source mutation retains its dirty work.
         verified = available(objects)
         def publish() -> None:
-            if versions == self.facts.source_versions() and verified:
-                state, verdict = result
-                self.facts.replace_row("refill_cells", {
-                    "consumer_key": key, "catalog": self.facts.catalog, "rule": rule, "path": path, "view": self.view,
-                    "input_identity": current_identity, "state": state, "verdict": verdict, "dirty_version": 0,
-                    "objects": json.dumps(objects), "crate": crate, "family": family, "tier": tier,
-                    "tip_reads": reads.tip_reads})
+            if not verified:
+                return
+            state, verdict = result
+            values: dict[str, object] = {
+                "consumer_key": key, "catalog": self.facts.catalog, "rule": rule, "path": path, "view": self.view,
+                "input_identity": current_identity, "state": state, "verdict": verdict, "dirty_version": 0,
+                "objects": json.dumps(objects), "crate": crate, "family": family, "tier": tier,
+                "tip_reads": reads.tip_reads}
+            if self.facts.rust:
+                _ = self.facts._request("save-cell", {"versions": versions, "values": values, "edges": edges})
+            elif versions == self.facts.source_versions():
+                self.facts.replace_row("refill_cells", values)
                 self.facts.dependencies("refill_cells", key, edges)
         self.facts.publish(publish)
         return result
@@ -73,6 +98,11 @@ class JudgmentCells:
         """Remove vanished membership only within the requested coverage domain."""
         observed = tuple(rules)
         def publish() -> None:
+            if self.facts.rust:
+                _ = self.facts._request("save-domain", {
+                    "catalog": self.facts.catalog, "view": self.view, "rules": observed,
+                    "owner": crate, "used": sorted(self.used), "all_rules": all_rules})
+                return
             observed_rules = observed
             if all_rules:
                 observed_rules = tuple(rule for (rule,) in cast(list[tuple[str]], self.connection.execute(

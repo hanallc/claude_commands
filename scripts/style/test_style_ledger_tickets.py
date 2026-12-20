@@ -311,6 +311,36 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(seed, ("listed-sites", "set-tip") * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_refill_cells(self) -> None:
+        rule = self.rule("refill")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+        seed = self.ledger()
+        results: list[tuple[tuple[style_ledger.Cell, ...], dict[str, int]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                def save() -> None:
+                    style_ledger.record_refill(self.repo, "names", "ready")
+
+                self._check_writer_rollback(copy, "INSERT ON refill_results", save)
+                save()
+                save()
+            self._check_writer_rollback(copy, "INSERT ON refill_cells", lambda: tuple(copy.cells()))
+            paths = tuple(self.sources)
+            for _ in range(2):
+                results.append((tuple(copy.cells()), copy.line_counts(self.initial_tip, paths)))
+            self.assertEqual(results[-2], results[-1])
+            with closing(sqlite3.connect(copy.database)) as db:
+                for table in ("refill_cells", "refill_cell_ancestors", "refill_objects", "refill_results"):
+                    self.assertIsNotNone(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone())
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(results[:2], results[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_listing(self) -> None:
         rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
         ledger = self.ledger()
