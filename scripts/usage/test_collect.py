@@ -175,6 +175,9 @@ class CollectTests(CollectorFixture):
         _ = self.collect()
         self.assertEqual(self.values(self.turns("claude", native), *columns), expected)
         self.assertEqual(self.rows("SELECT count(*) FROM document_usage_turns WHERE job_id = ?", (job_id,))[0][0], 2)
+        sessions = self.rows("SELECT agent_id FROM attribution_inputs WHERE machine = 'natedev' " +
+                             "AND family = 'claude' AND parent_id = '' AND agent_id = ?", (native,))
+        self.assertEqual(self.values(sessions, "agent_id"), [(native,)])
 
     def test_delayed_producer_receipt_changes_only_turns_at_or_after_the_start(self) -> None:
         producer = staff.StaffId(str(uuid4()))
@@ -558,9 +561,9 @@ class CollectTests(CollectorFixture):
         for table, before_rows in rows.items():
             self.assertEqual(self.all_values(self.rows('SELECT * FROM "' + table + '"')), before_rows, table)
 
-    def test_new_store_is_stamped_with_the_request_activity_version(self) -> None:
+    def test_new_store_is_stamped_with_the_attribution_inputs_version(self) -> None:
         _ = self.collect()
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 10)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 11)
 
     def test_codex_requests_record_wait_status_and_work(self) -> None:
         self.write_activity_rollout(self.codex_root / "2026/10/10/rollout-activity.jsonl")
@@ -613,7 +616,7 @@ class CollectTests(CollectorFixture):
         output = self.collect()
         self.assert_source_additions(output, "claude", 0)
         self.assert_source_additions(output, "codex", 0)
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 10)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 11)
         self.assertEqual([cast(str, row["name"]) for row in self.rows("PRAGMA table_info(turns)")][-2:],
                          ["activity", "wait_action"])
         after = self.rows("SELECT machine, family, agent_id, turn_key, input, output FROM turns "
