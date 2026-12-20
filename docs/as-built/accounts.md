@@ -44,6 +44,7 @@ The agent-notes job runs these parts in separate processes:
 7. Phase note pruning.
 8. Producer folder size checks.
 9. Vault commits.
+10. Vault text saves (`vault_save`).
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
 `config/agent_notes.conf` supplies its schedules and process limits.
