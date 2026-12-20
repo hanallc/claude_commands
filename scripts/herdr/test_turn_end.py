@@ -254,9 +254,9 @@ class PassNoticeOrderTests(unittest.TestCase):
             with (patch.object(pass_notices, "_received", return_value=False),
                   patch.object(pass_notices, "_send", side_effect=[
                       send.RecipientResolutionFailed("director unavailable"), send.Result("sent", "")]),
-                  patch.object(pass_notices.unit_runs, "report_anomaly") as report):
+                  patch.object(unit_runs, "report_anomaly") as report):
                 pass_notices.retry(run)
-            self.assertIn("director unavailable", report.call_args.args[0])
+            self.assertIn("director unavailable", cast(str, report.call_args.args[0]))
             self.assertFalse(pass_notices.is_settled(run, route.instance_id, first))
             self.assertTrue(pass_notices.is_settled(run, route.instance_id, second))
 

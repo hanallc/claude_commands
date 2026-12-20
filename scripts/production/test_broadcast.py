@@ -32,7 +32,7 @@ from scripts.agents import remote
 from scripts.herdr import herdr
 from scripts.herdr.place import HerdrPlace
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import codex_daemon, send, test_roster
+from scripts.message import codex_daemon, review_hold, send, test_roster
 from scripts.message import process_table
 from scripts.message import roster
 from scripts.message import session_send, sessions
@@ -222,7 +222,7 @@ class BroadcastTests(unittest.TestCase):
         ))
         _ = self.enterContext(patch.object(broadcast, "SEND", self.root / "send.py"))
         _ = self.enterContext(patch.object(send, "STATE", self.root / "send-state"))
-        _ = self.enterContext(patch.object(send.review_hold, "request_kept_delivery"))
+        _ = self.enterContext(patch.object(review_hold, "request_kept_delivery"))
         _ = self.enterContext(patch.object(roster, "machine_name", return_value="fixture"))
         _ = self.enterContext(patch.object(roster.remote, "other_machine", return_value="mac"))
         _ = self.enterContext(patch.object(process_table, "PS", ["cat", str(self.root / "ps")]))
@@ -625,7 +625,8 @@ class BroadcastTests(unittest.TestCase):
         self.assertNotIn("BROADCAST_NOTICE", output)
         self.assertEqual(notice.call_count, 2)
         self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER))))
-        targets = {call.args[2]: set(call.args[0].split(", ")) for call in notice.call_args_list}
+        targets = {cast(str, call.args[2]): set(cast(str, call.args[0]).split(", "))
+                   for call in notice.call_args_list}
         self.assertEqual(targets, {"Update.": {"session:id-hana", "session:id-ups", "mac session:peer"},
                                    "Units.": {"session:id-trunk"}})
 
@@ -1208,7 +1209,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(len(self.ssh_calls()), 1)
         defer.assert_called_once()
         self.assertEqual(defer.call_args.args[:3], ("session:id-ups", "natedev", "Report."))
-        _, identifier, digest = defer.call_args.args[3].split(":")
+        _, identifier, digest = cast(str, defer.call_args.args[3]).split(":")
         with redirect_stdout(io.StringIO()) as report:
             self.assertEqual(broadcast.main(["--read-notices", identifier]), 0)
         self.assertEqual(json.loads(report.getvalue()), [f"BROADCAST_NOTICE={digest} session:peer"])
