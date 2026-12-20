@@ -51,7 +51,7 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               UncertainDeclarationPath, UncertainScan, UnreadableDeclarationText, applied_check, approved_rename,
                               binding_rename, binding_rename_check, binding_admission_check, declaration_sites, enclosing,
                               inline_modules, module_name)
-from scripts.style import rules, style_config
+from scripts.style import _rule_request, rules, style_config, style_finding
 from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style import style_next_adapter, style_stage_times
@@ -947,10 +947,50 @@ def module_site_readings(repo: Path, path: str, before: str, moves: tuple[FileRe
     return tuple(readings)
 
 
+def _planned_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
+                  pairs: tuple[ApprovedRename, ...], declarations: tuple[ApprovedRename, ...]
+                  ) -> RenamedText | NoRenamedText | UncertainModulePath:
+    contexts: list[dict[str, object]] = []
+    for move in moves:
+        context = _move_context(repo, path, move, _UNCACHED_CRATE_ROOTS)
+        if isinstance(context, NoRenamedText):
+            return context
+        contexts.append(context.wire())
+    with _rule_request.session():
+        reply = _rule_request.read("approved_edits", path=path, source=before, moves=contexts,
+                                   declarations=[(pair.qualifier, pair.parent, pair.old, pair.new) for pair in declarations],
+                                   references=[(pair.parent, pair.old, pair.new) for pair in pairs])
+    if reply.get("refused") == "no_renamed_text":
+        return NoRenamedText()
+    if reply.get("refused") == "uncertain_module_path":
+        return UncertainModulePath()
+    words = tuple(map(style_reader.json_text, style_reader.json_list(reply["words"])))
+    gaps = tuple(tuple(map(style_reader.json_text, style_reader.json_list(group)))
+                 for group in style_reader.json_list(reply["comments"]))
+    if len(gaps) != len(words) + 1:
+        raise style_reader.ReaderError("incomplete module rename plan")
+    return RenamedText(style_footprint.canonical_code(words, gaps), reply["module_sites"] is True)
+
+
+def _move_context(repo: Path, path: str, moved: FileRename,
+                  folders: dict[PurePosixPath, bool] | UncachedCrateRoots) -> style_reader.ModuleMove | NoRenamedText:
+    root = crate_root(repo, moved.old, folders=folders)
+    if isinstance(root, NoCrateRoot):
+        return NoRenamedText()
+    module = style_footprint.crate_module(moved.old, root)
+    if isinstance(module, style_footprint.OutsideCrate):
+        return NoRenamedText()
+    library = crate_library(repo, root)
+    return style_reader.ModuleMove(moved.old, moved.new, style_footprint.crate_module(path, root), module[:-1],
+                                   library.name if isinstance(library, Library) else style_reader.NoCrateLibrary())
+
+
 def renamed_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
                  pairs: tuple[ApprovedRename, ...], *,
                  declarations: tuple[ApprovedRename, ...] = ()) -> RenamedText | NoRenamedText | UncertainModulePath:
     """Apply approved edits to module sites, declarations, and qualified references in the HEAD text."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return _planned_text(repo, path, before, moves, pairs, declarations)
     old = _head_spans(before)
     if isinstance(old, NoRenamedText):
         return old
@@ -1151,6 +1191,9 @@ def binding_worktree_checks(repo: Path, renames: Mapping[str, tuple[BindingRenam
     """Check each file once, from the ticket's saved base (or HEAD before its base is saved)."""
     if not renames:
         return {}
+    if style_config.ticket_source() is style_config.ReaderSource.RUST and not _rule_request.in_setup():
+        with _rule_request.session():
+            return binding_worktree_checks(repo, renames, base, split_paths=split_paths)
     original = style_footprint.RevisionTree(repo, base or "HEAD")
     checks: dict[str, Mapping[BindingRename, AppliedCheck]] = {}
     for path, pairs in renames.items():
@@ -1169,6 +1212,15 @@ def binding_worktree_checks(repo: Path, renames: Mapping[str, tuple[BindingRenam
             checks[path] = binding_admission_check(before, pairs, unchecked, current=edited.decode(errors="replace") if isinstance(edited, bytes) else "").checks
             continue
         before = original.text(path)
+        if style_config.ticket_source() is style_config.ReaderSource.RUST:
+            reply = _rule_request.read("binding_edits", path=path, before=before, after=edited.decode(errors="replace"),
+                                       pairs=[(pair.line, pair.text, pair.old, pair.new) for pair in pairs],
+                                       policy=str(Path(approved_renames.__file__).with_name("rename_policy.toml")))
+            if "refusal" in reply:
+                raise style_reader.ReaderError(style_reader.json_text(reply["refusal"]))
+            results = style_reader.json_list(reply["checks"])
+            checks[path] = {pair: style_finding.applied_check(result) for pair, result in zip(pairs, results, strict=True)}
+            continue
         proof = binding_rename_check(path, before, edited.decode(errors="replace"), pairs)
         checks[path] = binding_admission_check(before, pairs, proof, current=edited.decode(errors="replace")).checks
     return checks
@@ -1683,6 +1735,12 @@ def extraction_caller(text: str, extractions: tuple[style_ledger.HeldFinding, ..
 
 def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_base: str = "") -> int:
     """Read source from repo and approvals from the original ledger."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST and not _rule_request.in_setup():
+        with _rule_request.session():
+            try:
+                return gate_source(ledger, repo, ticket_id, source_base)
+            except style_reader.ReaderError as error:
+                raise style_ledger.CheckCouldNotRun(str(error)) from error
     ticket = ledger.ticket_get(ticket_id)
     if ticket["state"] != "assigned":
         raise style_ledger.LedgerError(f"{ticket_id}: gate requires an assigned ticket")
@@ -3211,18 +3269,11 @@ class EditedFiles:
             contexts: list[style_reader.ModuleMove] = []
             readings[path, text] = {}
             for moved in moves:
-                root = crate_root(self.repo, moved.old, folders=self.ledger.crate_root_folders)
-                if isinstance(root, NoCrateRoot):
-                    readings[path, text][moved] = NoRenamedText()
+                context = _move_context(self.repo, path, moved, self.ledger.crate_root_folders)
+                if isinstance(context, NoRenamedText):
+                    readings[path, text][moved] = context
                     continue
-                module = style_footprint.crate_module(moved.old, root)
-                if isinstance(module, style_footprint.OutsideCrate):
-                    readings[path, text][moved] = NoRenamedText()
-                    continue
-                library = crate_library(self.repo, root)
-                contexts.append(style_reader.ModuleMove(
-                    moved.old, moved.new, style_footprint.crate_module(path, root), module[:-1],
-                    library.name if isinstance(library, Library) else style_reader.NoCrateLibrary()))
+                contexts.append(context)
                 selected.append(moved)
             if contexts:
                 query = style_reader.ModuleQuery(blobs[text], path, tuple(contexts))
