@@ -2638,11 +2638,12 @@ const until=async(test,message)=>{
                 assert metadata is not None
                 rows = ElementTree.fromstring(metadata[0])
                 self.assertEqual([field.text for field in rows.findall("dt")],
-                                 ["Machine", "Working directory", *labels, "Waiting work", "Completion"])
+                                 ["Asked at", "Machine", "Working directory", *labels, "Waiting work",
+                                  "Completion"])
                 values = rows.findall("dd")
-                self.assertEqual(["".join(field.itertext()) for field in values[2:2+len(names)]], list(names))
+                self.assertEqual(["".join(field.itertext()) for field in values[3:3+len(names)]], list(names))
                 if "Item" in labels:
-                    link = values[5].find("a")
+                    link = values[6].find("a")
                     assert link is not None
                     self.assertEqual((link.text, link.get("aria-haspopup")), ("#2403", "dialog"))
                 else:
