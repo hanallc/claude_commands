@@ -2443,7 +2443,7 @@ User 2026-11-13, via builds: "under duration in the running section - it shouldn
 ### Phase 44aj — drain finishes existing work, then holds; clear stops all work at once  · status: done (2147f210be, on main; natedev only)
 **Depends on:** the 44 re-land (44c lets a kept run pass the service hold). The drain part starts on 16a9610e7; the hold part waits for builds' answers to A1–A5.
 
-User 2026-11-13 (item 35, via morty and builds): "hold | drain are two alternatives. hold clears the waiting queue immediately and enters the held state. drain finishes existing queued and running work, then enters the held state. Both prevent new natedev work from running until explicit release. Do not use hold --drain as the new interface. Fast-track this through queue. Update commands, documentation and tests consistently. Preserve the existing immediate hold behavior for running work; report any ambiguity before changing it. Keep the live proof as a separate user-approved step." Proposal: `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/proposals/drain_hold.md`.
+User 2026-11-13 (item 35, via morty and builds): "hold | drain are two alternatives. hold clears the waiting queue immediately and enters the held state. drain finishes existing queued and running work, then enters the held state. Both prevent new natedev work from running until explicit release. Do not use hold --drain as the new interface. Fast-track this through queue. Update commands, documentation and tests consistently. Preserve the existing immediate hold behavior for running work; report any ambiguity before changing it. Keep the live proof as a separate user-approved step." Built: `build_hold.py clear|drain|release` (docs/as-built/build-targets.md:244).
 
 1. `build_hold.py drain --for '<why>'` keeps every run live at its start: each outermost gate (working or waiting) and each hana CI `Runner.Worker`. It stops nothing.
 2. The drain command waits until no kept identity is alive, prints progress each 60 s, then `drained; natedev stays held until release`, and exits 0. Ctrl-C leaves the hold.
@@ -2708,7 +2708,7 @@ Goal: no queue fixture calls bare `mkdtemp`, `git clone` or `git worktree add`. 
 
 **Proof:** tests for each item; one dark desktop shot of the Disks page where a waiting run holds no slot.
 **Restart:** none expected: the change is in the client (`copies.py`, `verify.sh`).
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44ax/work_order.md`. Clone `/session/queue/slotorder`, branch `builds-queue-slotorder`.
+**Work Order:** a scratch copy, not kept. Clone `/session/queue/slotorder`, branch `builds-queue-slotorder`.
 **Built:** checkpoint 2e49fd46c on origin branch `builds-queue-slotorder-cp2`, sent to builds 2026-11-17. It replaces 654dcfcf0, which was red at merge: the Hana render list lacked `first_step.py`, and `first_step` asked for its place outside `queue_place`. A private source copy keeps the repository identity and writes no objects into the source. Three review passes closed five findings. Proof image c1b4e8f2ddc5.
 
 ### Phase 44ay — The other slot users take their slot after admission too  · status: done
@@ -2742,7 +2742,7 @@ Move the other `copies.standing` callers to the 44ax order with the same code: m
 3. The Builds page shows a "Verify" column. The row label keeps the repository and the current step. The tooltip of a verify row gains "Step" and, as its last line, "Call".
 4. A row that is not a verify call has an empty cell. An old client, an old service and old stored state all keep working.
 
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44bb/work_order.md`. Clone `/session/queue/macidle`, branch `builds-queue-verifyverb`.
+**Work Order:** a scratch copy, not kept. Clone `/session/queue/macidle`, branch `builds-queue-verifyverb`.
 **Held user items, not approved for work:** style crate integration, `validate_and_push` and the buildlog tools run their Cargo work through `verify.sh`, so every Rust row has a verb.
 
 ### Phase 44bc — Two more callers take their slot after admission  · status: todo
@@ -2751,7 +2751,7 @@ Move the other `copies.standing` callers to the 44ax order with the same code: m
 1. A scratch command with literal words that contain `=` or quoted brackets asks the queue first. A word the shell changes still keeps the old order.
 2. A bump gate that starts with `verify.sh` checks out its tip once before admission, not twice.
 
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44bc/work_order.md`. Clone `/session/queue/otherslots`.
+**Work Order:** a scratch copy, not kept. Clone `/session/queue/otherslots`.
 
 ### Phase 44be — The nightly merge gate takes its slot after admission, and no test reaches the live queue  · status: todo
 **Depends on:** the gate folder move (natest 4e448078d, 835695d37) on main. builds accepted it on 2026-11-17.
@@ -2760,17 +2760,17 @@ Move the other `copies.standing` callers to the 44ax order with the same code: m
 2. `merge_gate.test_module_environment` gives every test module a private `ADMISSION_SOCKET`. Before this, a fixture without its own socket used the live one; NightlyPushTests did on 2026-11-17.
 3. The hash message carries the promise study: measured nextest use in the build step and the test step, and a proposal.
 
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44be/work_order.md`.
+**Work Order:** a scratch copy, not kept.
 
 ### Phase 44bf — A nextest run holds one memory promise for each step  · status: todo
 **From builds, 2026-11-17 14:3x (ruling on the promise study):** the cargo step keeps its promise from the measured cargo peak. When cargo ends, the run changes its grant to the test promise in one request, with no gap: p90 or higher of the same repository's measured test peak. It keeps its slot and queue age and takes no CPU token while it waits. The wire keeps the step name `nextest` and marks the test part with a new field. Each admission pass logs the head, its need and the unused promise of the holders. The Builds page shows the real wait reason. Hash due 18:00 EST.
 
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44bf/work_order.md`.
+**Work Order:** a scratch copy, not kept.
 
 ### Phase 44bg — The doc verb takes its copy slot only after admission  · status: done
 **From the 44ax live check, 2026-11-17:** a direct `verify.sh doc` call held a copy slot through `copies.py hold` while it waited for admission. Three review rounds on a design with a handoff between two processes found new blockers each time (attempts: `phases/44bg/attempts.md`). The design is now the plain order in one verify.sh process: ask admission, then take the slot and check out the staged tree, then run Cargo under the grant it holds. The source key before checkout is sha256 of the staged tree id plus a newline, the key the checkout has. Hash due 18:15 EST.
 
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44bg/work_order.md`.
+**Work Order:** a scratch copy, not kept.
 
 ### Phase 44bh — The Builds page splits "Other build tools"  · status: moved to report
 **builds, 2026-11-18 22:20 EST:** report owns memory_live.html and memory_feed.py. This phase (#122) moves to report. Queue built it to approval on 11-17 (2dbafa7d9, never sent); branch builds-queue-44bh-buildsplit holds it. It needs a rebuild on main (10 conflicting files).
@@ -2782,12 +2782,12 @@ Move the other `copies.standing` callers to the 44ax order with the same code: m
 ### Phase 44bj — Replace a waiting step and keep its place  · status: todo
 **User go via builds, 2026-11-17 15:3x ("yes you can assign"):** `verify.sh <verb> <args> --replaces <run>`, a repeatable global flag. The new run takes the earliest place of the runs it replaces only if its fresh estimate is at most the sum of their needs; otherwise the service refuses it, the old runs keep their places, and the message names both sizes. The service ends each old wait with "replaced by <run>". verify's joined test step passes the flag through. After 44bg and the gate folder move. Hash due 22:00 EST.
 
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44bj/work_order.md`.
+**Work Order:** a scratch copy, not kept.
 
 ### Phase 44bk — A lint repair keeps the grant its judgment got  · status: done
 **From the 15:33 queue stall, 2026-11-17:** the head `praxis mend` got its grant after 101.8 minutes, then verify.sh cancelled the judgment grant and asked again for the repair; another step became head 12 seconds later. The repair now runs under the judgment grant after owner, tree and need checks. Hash due 17:45 EST.
 
-**Work Order:** `/tmp/claude/unit/2ac94b9b-8a9d-4a9b-b908-b4f87dd4d5d0/phases/44bk/work_order.md`.
+**Work Order:** a scratch copy, not kept.
 
 ### Phase 44bl — A refused release never leaves a reservation active  · status: todo
 **From the 44bk and 44bf reviews, 2026-11-17:** three paths leave a reservation active after a release fails.
