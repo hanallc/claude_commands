@@ -4356,8 +4356,30 @@ class Ledger:
         crate = self._path(crate)
         decisions = tuple(sorted(set((Path(proposal), *proposals)))) if proposal else ()
 
+        def draft(texts: list[PinnedRuleText], stamp: str) -> dict[str, object]:
+            return {
+                "id": id, "unit": unit, "kind": kind, "family": family, "member": crate,
+                "files": json.dumps(files), "rules": json.dumps(rules), "rule": rule,
+                "sites": json.dumps(sites or []), "cells": json.dumps(cells),
+                "proposal": proposal, "decisions": [str(path) for path in decisions],
+                "batch": batch_owner.batch if isinstance(batch_owner, BatchOwner) else None,
+                "finding_ids": json.dumps(finding_ids), "recorded_at": stamp,
+                "pins": [{"rule": pin.rule_id, "blob": pin.blob, "text": list(pin.text)} for pin in texts],
+                "rule_blobs": json.dumps({pin.rule_id: pin.blob for pin in texts}, sort_keys=True),
+            }
+
         def added() -> bool:
             """Whether the ticket exists with these fields; refuses other fields, or findings a proposal cannot build."""
+            if self._ticket_writer is not None:
+                if _decision(self._ticket_writer, "add", draft([], ""), bool(proposals)):
+                    return True
+                if kind == "proposal" and len(decisions) > 1:
+                    snapshot = self._tip(self.synced_commit(), facts=TipFacts.ON_DEMAND)
+                    for identity in finding_ids:
+                        held = self._held(identity)
+                        if snapshot.crate(held.path) != crate or self._component_rule(held.rule).family != family:
+                            raise LedgerError(f"{id}: combined decisions must share one family and crate")
+                return False
             exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
             if exists:
                 previous = self._ticket(id)
@@ -4410,19 +4432,10 @@ class Ledger:
                     raise ChangedBeforeLock(f"{rule_id}: rule changed while pinning; rerun")
                 texts.append(PinnedRuleText(rule_id, hashed, text))
             with self._write_transaction(immediate=True):
-                if added():
+                if (self._ticket_writer is None or len(decisions) > 1) and added():
                     return
                 if self._ticket_source is style_config.ReaderSource.RUST:
-                    result = self._write_rust_ticket("add", {
-                        "id": id, "unit": unit, "kind": kind, "family": family, "member": crate,
-                        "files": json.dumps(files), "rules": json.dumps(rules), "rule": rule,
-                        "sites": json.dumps(sites or []), "cells": json.dumps(cells),
-                        "proposal": proposal, "decisions": [str(path) for path in decisions],
-                        "batch": batch_owner.batch if isinstance(batch_owner, BatchOwner) else None,
-                        "finding_ids": json.dumps(finding_ids), "recorded_at": _now(),
-                        "pins": [{"rule": pin.rule_id, "blob": pin.blob, "text": list(pin.text)} for pin in texts],
-                        "rule_blobs": json.dumps({pin.rule_id: pin.blob for pin in texts}, sort_keys=True),
-                    })
+                    result = self._write_rust_ticket("add", draft(texts, _now()))
                     if result.get("status") not in ("queued", "matching"):
                         raise LedgerError(f"{id}: unexpected cargo style ticket add result")
                     return

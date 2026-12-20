@@ -84,6 +84,48 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.execute("DROP TRIGGER fail_write")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_creation(self) -> None:
+        owner = str(self.fixed_style_units()[0].id)
+        rule = self.rule("creation")
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            def add(identity: str, reason: str = "", *extra: str) -> None:
+                before = self.ledger_contents(copy)
+                result = self.cli("ticket", "add", "--id", identity, "--unit", owner, "--kind", "read",
+                                  "--family", "names", "--crate", ".", "--files", json.dumps([self.sources[0]]),
+                                  "--rules", json.dumps([rule]), *extra, success=not reason)
+                self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
+                self.assertIn(reason, result.stderr)
+                if reason:
+                    self.assertEqual(self.ledger_contents(copy), before)
+                replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+            with mock.patch.object(style_ledger, "ledger_location", return_value=style_ledger.LedgerLocation(self.repo, copy.database)):
+                self._check_writer_rollback(copy, "UPDATE ON ticket_counter", copy.next_ticket_id)
+                self.assertEqual(copy.next_ticket_id(), "1")
+                self._check_writer_rollback(copy, "INSERT ON tickets",
+                    lambda: copy.ticket_add("1", owner, "read", "names", ".", [self.sources[0]], [rule]))
+                add("1")
+                add("1")
+                add("1", "different fields", "--family", "other")
+                add("1", "different proposal decisions", "--proposal", "new")
+                add("01", "positive decimal")
+                add("2", "proposal findings", "--proposal", "new")
+                add("2", "requires filed findings", "--kind", "proposal")
+                add("2", "unknown held finding missing", "--kind", "proposal", "--finding-ids", '["missing"]')
+                with closing(sqlite3.connect(copy.database)) as db, db:
+                    _ = db.execute("UPDATE tickets SET id='old-id'")
+                add("2", "legacy ticket ids")
+                with self.assertRaisesRegex(style_ledger.LedgerError, "legacy ticket ids"):
+                    _ = copy.next_ticket_id()
+
+        self.compare_ticket_writers(seed, ("reserve-id", "reserve-id", "add", "add", "reserve-id"), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_sequence(self) -> None:
         rule = self.rule("sequence")
         blob = self.blob(rule)
