@@ -2701,7 +2701,7 @@ class StopResumeTests(unittest.TestCase):
               patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount("codex1", workers)) as role,
               patch.object(agent_accounts, "codex_home_role_label", return_value="codex2"),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(stop_resume, "heal_account_trust") as trust,
+              patch.object(herdr, "trust_claude_launch") as trust,
               patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
               patch.object(stop_resume, "_exec_in_own_pane", side_effect=SystemExit) as execute):
             with self.assertRaises(SystemExit):
@@ -2745,7 +2745,7 @@ class StopResumeTests(unittest.TestCase):
               patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount("codex1", workers)) as role,
               patch.object(agent_accounts, "codex_home_role_label", return_value="codex2"),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(stop_resume, "heal_account_trust") as trust,
+              patch.object(herdr, "trust_claude_launch") as trust,
               patch.object(stop_resume, "resume_message", return_value="Continue this conversation.") as message,
               patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
               patch.object(os, "chdir"), patch.object(os, "execvpe", side_effect=SystemExit) as execute):
@@ -2818,7 +2818,7 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(accounts, "role_account") as role,
                       patch.object(agent_accounts, "codex_home_role_label", return_value="codex2"),
                       patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-                      patch.object(stop_resume, "heal_account_trust") as trust,
+                      patch.object(herdr, "trust_claude_launch") as trust,
                       patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
                       patch.object(stop_resume, "_exec_in_own_pane", side_effect=SystemExit) as execute):
                     with self.assertRaises(SystemExit):
@@ -4608,6 +4608,31 @@ class StopResumeTests(unittest.TestCase):
                     else:
                         continuation.assert_not_called()
 
+    def test_move_prepares_all_folders_before_the_first_launch(self) -> None:
+        self.add_beta()
+        other = self.root / "studio"
+        other.mkdir()
+        pane_record.write("agents", pane_record.launch("w1:p4", "sid-beta", str(other),
+            {"CLAUDE_CONFIG_DIR": str(self.root / ".claude3")}, ["claude", "-n", "beta"]))
+        target = self.root / ".claude4/.claude.json"
+        def start(*_arguments: str) -> str:
+            self.assertEqual(set(cast(dict[str, object], json.loads(target.read_text())["projects"])), {str(self.root), str(other)})
+            return ""
+        self.start.side_effect = start
+        with patch.object(herdr, "repository_trust_key", side_effect=Path):
+            results = stop_resume.move_sessions(["alpha", "beta"], "claude4", why="limit")
+        self.assertEqual(self.start.call_count, 2)
+        self.assertTrue(all(isinstance(result, stop_resume.ClaudeUp) for result in results), results)
+
+    def test_failed_batch_trust_write_prevents_start(self) -> None:
+        target = self.root / ".claude4/.claude.json"
+        atomic_file.write_text_atomic(target, "invalid JSON")
+        result, = stop_resume.move_sessions(["alpha"], "claude4", why="limit")
+        self.assertIsInstance(result, stop_resume.StopFailed)
+        self.assertIn("trust anomaly", str(result))
+        self.start.assert_not_called()
+        self.assertEqual(target.read_text(), "invalid JSON")
+
     def test_move_writes_target_trust_before_start(self) -> None:
         target = self.root / ".claude4/.claude.json"
         atomic_file.write_text_atomic(target, json.dumps({"projects": {}, "unrelated": "keep"}))
@@ -4626,7 +4651,6 @@ class StopResumeTests(unittest.TestCase):
         result = results[0]
         self.assertIsInstance(result, stop_resume.ClaudeUp)
         assert isinstance(result, stop_resume.ClaudeUp)
-        self.assertEqual(result.trust_copied_from, "")
         line = accounts.move_result_line(result)
         self.assertNotIn("copied folder trust", line)
         self.assertEqual(json.loads(target.read_text())["unrelated"], "keep")
@@ -7800,6 +7824,12 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[command.index("CLAUDE_CONFIG_DIR") - 1], "-u")
         self.assertFalse(any(part.startswith("CLAUDE_CONFIG_DIR=") for part in command))
         self.assertEqual(command[command.index("exec") + 1], "claude")
+        self.assertFalse((home / ".claude.json").exists())
+        with (patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+              patch.object(Path, "cwd", return_value=self.root), patch.object(os, "execvpe") as execute):
+            _ = accounts.exec_prepared_agent("claude", "claude", ["--resume", session],
+                {"HOME": str(home), "RELAUNCH_PROMPT_DELIVERY": "pane"})
+        execute.assert_called_once()
         self.assertIsInstance(herdr.claude_trust(self.root, home / ".claude.json"), herdr.Trusted)
         self.assertEqual(staff.snapshot().by_id(row.id), row)
 

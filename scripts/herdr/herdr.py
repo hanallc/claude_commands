@@ -4410,18 +4410,6 @@ def claude_trust_keys(folder: Path) -> tuple[Path, ...]:
     return tuple(dict.fromkeys((folder, repository_root(folder), repository_trust_key(folder))))
 
 
-def copy_claude_trust(folder: Path, source: Path, target: Path) -> Trusted | Untrusted | UnreadableTrustFile:
-    """Copy only the source account's trust for this folder into the private target file."""
-    present = claude_trust(folder, target)
-    if not (isinstance(present, Untrusted)
-            or isinstance(present, UnreadableTrustFile) and present.error_class == "FileNotFoundError"):
-        return present
-    granted = claude_trust(folder, source)
-    if not isinstance(granted, Trusted):
-        return granted
-    return _write_claude_trust(folder, target, granted.project_key)
-
-
 def _write_claude_trust(folder: Path, target: Path, project_key: Path) -> Trusted | UnreadableTrustFile:
     """Lock the account file through its read and atomic trust update."""
     from scripts.lib import file_lock
@@ -4474,35 +4462,6 @@ def trust_claude_launch(folder: Path, config_dir: Path | ClaudeTrustFile) -> Non
         reason = f"{folder}: trust anomaly: {target}: {result.error_class}"
     reason = " ".join(reason.splitlines())
     raise HerdrFailure(reason)
-
-
-@dataclass(frozen=True)
-class TrustCopied:
-    """The target account lacked trust for the folder, and the account `source` had it."""
-
-    folder: Path
-    account_file: Path
-    source: str
-
-
-def heal_claude_trust(
-    folder: Path, target: Path, sources: Sequence[tuple[str, Path]], *, dry_run: bool,
-) -> Trusted | TrustCopied | Untrusted | UnreadableTrustFile:
-    """Copy trust from the first source that trusts the folder.
-
-    A dry run reports the source without a write.
-    """
-    present = claude_trust(folder, target)
-    if not isinstance(present, Untrusted):
-        return present
-    for label, source in sources:
-        if not isinstance(claude_trust(folder, source), Trusted):
-            continue
-        if dry_run:
-            return TrustCopied(present.folder, target, label)
-        copied = copy_claude_trust(folder, source, target)
-        return TrustCopied(present.folder, target, label) if isinstance(copied, Trusted) else copied
-    return present
 
 
 def repository_root(directory: Path) -> Path:
@@ -6386,20 +6345,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             model_environment = (configuration.environment(prepared.env)
                                  if isinstance(configuration, models_registry.LaunchModelConfiguration) else prepared.env)
             agent_arguments = models_registry.claude_arguments(agent_arguments, model_environment)
-        try:
-            home = Path(prepared.env.get("HOME") or Path.home())
-            config_dir = prepared.env.get("CLAUDE_CONFIG_DIR")
-            if isinstance(destination, ForkTab):
-                target = ClaudeTrustFile((Path(config_dir) if config_dir else home) / ".claude.json")
-                trust_claude_launch(prepared.directory, target)
-                prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
-            elif isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
-                trust_claude_launch(prepared.directory, ClaudeTrustFile(prepared.claude_home.settings_file))
-            else:
-                trust_claude_launch(prepared.directory, Path(config_dir or home / ".claude"))
-        except HerdrFailure as error:
-            print(str(error), file=sys.stderr)
-            return AgentLaunched("", _without_prompt_transport(opening, launched_at, ClaudeTrustNotWritten(str(error))))
+        if isinstance(destination, ForkTab):
+            prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
     terminal = ""
     if (load := _restart_native_load.get()) is not None:
         load.identity = session_id

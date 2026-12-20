@@ -199,7 +199,8 @@ After a reboot, the timer provides the same recovery when the user service start
 On natedev, the NixOS upkeep module starts with a graphical login.
 Recovery before login requires `users.users.${username}.linger = true` and `nate.jobs.herdr-upkeep.needsDesktop = false`.
 
-Claude launches write folder trust in the target account before the process starts.
+The Accounts launcher writes Claude trust after the final account selection, immediately before exec.
+It uses the current folder and the final account home.
 The write uses the repository trust key, or the folder itself outside a repository.
 A failed write prints one anomaly with the folder, account file, and error.
 The launch then returns its failure result without a process start.

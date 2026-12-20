@@ -533,21 +533,12 @@ class ClaudeLaunchTrustTests(RestartTestCase):
         folder = Path.home() / "launch-folder"
         folder.mkdir()
         target = Path.home() / ".claude.json"
-        prepared = herdr.PreparedAgentEnvironment(folder, {})
-
-        def start(*_args: object, **_kwargs: object) -> herdr.PromptSubmissionNotRequired:
-            self.assertTrue(target.is_file(), "legacy account trust must exist before the start")
-            settings = cast(dict[str, dict[str, dict[str, bool]]], json.loads(target.read_text()))
-            self.assertTrue(settings["projects"][str(folder.resolve())]["hasTrustDialogAccepted"])
-            return herdr.PromptSubmissionNotRequired()
-
-        with (patch.object(herdr, "open_tab", return_value="w1:p1"),
-              patch.object(herdr.Herdr, "run_in_pane"),
-              patch.object(herdr, "start_agent", side_effect=start) as started):
-            result = herdr.launch_prepared_agent("agents", herdr.NewTab("workers", "worker"),
-                prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
-        started.assert_called_once()
+        with (patch.object(Path, "cwd", return_value=folder), patch.object(os, "execvpe") as start,
+              patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+              patch.object(session_folder, "configured_root", return_value=folder / "missing")):
+            _ = accounts.exec_prepared_agent("claude", "claude", [], {"HOME": str(Path.home())}, prepared_pane=True)
+        start.assert_called_once()
+        self.assertIsInstance(herdr.claude_trust(folder, target), herdr.Trusted)
         self.assertFalse((Path.home() / ".claude/.claude.json").exists())
 
 
@@ -1737,7 +1728,6 @@ class RestartTests(RestartTestCase):
         _ = self.enterContext(patch.object(stop_resume, "stop_unit_workers", return_value=[], create=True))
         _ = self.enterContext(patch.object(restart, "session_launch", side_effect=self.session_launch))
         _ = self.enterContext(patch.object(accounts, "accounts_home", return_value=self.root))
-        _ = self.enterContext(patch.object(accounts, "trust_sources", return_value=[]))
         _ = self.enterContext(patch.object(herdr, "prepare_session_environment",
             return_value=herdr.PreparedAgentEnvironment(self.root, {})))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.launch))
@@ -4330,12 +4320,6 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 f"anomaly: {registry}: compact_windows.producer: --autocompact 30k is outside 100k to 1M. "
                 + "Use the settings.json window."])
 
-    def test_account_trust_with_the_same_account_keeps_the_file(self) -> None:
-        target = self.root / ".claude2"
-        before = (target / ".claude.json").read_text()
-        self.assertIsInstance(stop_resume.heal_account_trust(self.root, target, target, "test"), herdr.Trusted)
-        self.assertEqual((target / ".claude.json").read_text(), before)
-
     def standalone_codex_row(self) -> staff.StaffRow:
         return replace(self.rows[0], kind="session", unit_type=staff.NotUnit(), home=staff.HomeUnknown(),
                        launch_folder=staff.SessionLaunchFolder(remote.local_machine(), self.root))
@@ -4350,17 +4334,6 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(launch.call_args.args[4], ["-C", str(self.root), "-c",
             'projects={' + json.dumps(str(self.root)) + '={trust_level="trusted"}}', "resume", row.current_session])
 
-    def test_account_trust_reports_anomalies_and_returns_the_result(self) -> None:
-        target = self.root / ".claude4"
-        for result in (herdr.Untrusted(self.root, target / ".claude.json", (self.root,)),
-                       herdr.UnreadableTrustFile(self.root, target / ".claude.json", "ValueError")):
-            with (patch.object(herdr, "heal_claude_trust", return_value=result),
-                  patch("scripts.accounts.accounts.trust_sources", return_value=[]),
-                  redirect_stderr(io.StringIO()) as output):
-                self.assertIs(stop_resume.heal_account_trust(self.root, target, self.root, "test"), result)
-            reason = str(result) if isinstance(result, herdr.UnreadableTrustFile) else f"Claude has not trusted {self.root}"
-            self.assertEqual(output.getvalue(), f"test: trust anomaly: {reason}\n")
-
     def test_saved_codex_record_uses_workers_home_without_claude_trust(self) -> None:
         self.running.clear()
         row = self.standalone_codex_row()
@@ -4372,7 +4345,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         pane_record.write("agents", entry)
         with (patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount("codex1", workers)) as role,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(stop_resume, "heal_account_trust") as trust,
+              patch.object(herdr, "trust_claude_launch") as trust,
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                   "w1:p0", herdr.PromptSubmissionNotRequired())),
               patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
@@ -4393,7 +4366,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         pane_record.write("agents", entry)
         with (patch.object(accounts, "role_account") as role,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(stop_resume, "heal_account_trust") as trust,
+              patch.object(herdr, "trust_claude_launch") as trust,
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                   "w1:p0", herdr.PromptSubmissionNotRequired())),
               patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
@@ -7219,7 +7192,6 @@ class RetainedSplitRestartTests(RestartTestCase):
               patch.object(world, "remember_row_tab"), patch.object(world, "sort_tabs"),
               patch.object(accounts, "role_account", side_effect=role_account),
               patch.object(accounts, "account_dir", return_value=Path(os.environ["CLAUDE_CONFIG_DIR"])),
-              patch.object(restart.stop_resume, "heal_account_trust"),
               patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(restart.restart(), 0)

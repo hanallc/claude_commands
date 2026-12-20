@@ -154,12 +154,12 @@ Every Claude launch writes trust before starting Claude. The target account does
   The writer sets `projects[key].hasTrustDialogAccepted` in the target account's `.claude.json`.
   It holds `accounts.claude_config_lock` across the read and atomic replacement.
   It preserves other settings and writes the file with private permissions.
-  `claude_config_file` selects the account file. The legacy home uses `~/.claude.json`; named accounts use their config directory.
+  An explicit `CLAUDE_CONFIG_DIR` selects its own `.claude.json`. Otherwise Claude uses `$HOME/.claude.json`.
 - `repository_trust_key(folder)` gives the exact repository key from `git rev-parse --git-common-dir`.
   A folder outside Git uses its own resolved path.
   The Git call removes inherited `GIT_*` overrides and disables global and system configuration.
-- `launch_agent`, `restart.start_row`, `add_unit`, and `add_showrunner` use `launch_prepared_agent` for the trust write.
-  The direct `stop_resume` path calls the same trust helper before running its pane command.
+- Herdr launches, restarts and direct resumes use `accounts._exec_program` for the trust write.
+  It uses the current folder and final account home immediately before exec.
   Preflight does not refuse a folder because the account lacks trust.
 - A failed write returns the existing launch failure result and starts no Claude process.
   One anomaly line names the folder, account file, and error.

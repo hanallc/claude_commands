@@ -2022,10 +2022,10 @@ def _launch_member(tool: member_launch.Family, arguments: Sequence[str],
 
 def exec_prepared_agent(tool: member_launch.Family, program: str, arguments: list[str],
                         environment: dict[str, str], *,
-                        member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
-                        ) -> int:
+                        member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
+                        prepared_pane: bool = False) -> int:
     """Exec an agent with a prepared environment from a pane or supervisor."""
-    return _exec_program(tool, program, arguments, environment, member=member)
+    return _exec_program(tool, program, arguments, environment, member=member, prepared_pane=prepared_pane)
 
 
 @dataclass(frozen=True)
@@ -2074,6 +2074,7 @@ def configured_launch_account(launch: member_launch.ConfiguredLaunch) -> Account
 def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
                   environment: dict[str, str], *,
                   member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION,
+                  prepared_pane: bool = False,
                   source: AgentLaunchIdentity | BackgroundClaudeWorker = AgentLaunchIdentity.RESOLVE_FROM_REQUEST,
                   ) -> int:
     from scripts.production import development_roles, staff
@@ -2173,6 +2174,16 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
                 arguments = launch.arguments
+                if (prepared_pane or member != session_folder.FolderOwner.LOOK_UP_SESSION
+                        or isinstance(configured, member_launch.ConfiguredLaunch)
+                        or environment.get("RELAUNCH_PROMPT_DELIVERY") == "pane"):
+                    from scripts.herdr import herdr
+
+                    home = Path(environment.get("CLAUDE_CONFIG_DIR") or environment.get("HOME") or Path.home())
+                    try:
+                        herdr.trust_claude_launch(Path.cwd(), herdr.ClaudeTrustFile(home / ".claude.json"))
+                    except herdr_types.HerdrFailure as error:
+                        raise AccountsError(str(error)) from error
             if tool == "codex":
                 command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
                     environment=environment)
@@ -3235,22 +3246,6 @@ def trust_command(folder: Path, selected: ClaudeLaunchAccount) -> str:
     """The command the user runs to accept trust, then type /exit in Claude."""
     prefix = account_prefix(selected).strip()
     return f"cd {shlex.quote(str(folder))} && {prefix} claude"
-
-
-def trust_sources(target_dir: Path, source_dir: Path | None) -> list[tuple[str, Path]]:
-    """Every other account's trust file on this machine, the session's own source account first.
-
-    `herdr.heal_claude_trust` copies a folder's trust from the first of them that has it.
-    """
-    home = (accounts_home() / ".claude").resolve()
-    candidates = [NamedAccount(claude_config_label(source_dir), source_dir)] if source_dir is not None else []
-    candidates.extend(_existing_named_accounts())
-    sources: dict[Path, tuple[str, Path]] = {}
-    for named in candidates:
-        directory = named.dir.resolve()
-        if directory != target_dir.resolve() and directory not in sources:
-            sources[directory] = (named.label, accounts_home() / ".claude.json" if directory == home else named.dir / ".claude.json")
-    return list(sources.values())
 
 
 def launch_prefix(role: str) -> str:

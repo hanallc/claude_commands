@@ -278,6 +278,11 @@ Setup and account checks detect duplicate sign-ins across homes.
 Cutover journals preserve interrupted identity moves and support an explicit undo.
 Setup waits for Codex to answer `initialize` before it reports success.
 Shared session indexing can require up to twenty minutes.
+Before the first Claude launch, a move writes trust once for each distinct member folder in the target home.
+This lets new Claude processes read all the entries at startup.
+A process that already runs there can still save an older file and erase entries.
+The final launcher writes trust again for its current folder after account selection.
+
 The [trust guide](../accounts.md#trusted-worktrees) describes configured project roots and guarded trust-file updates.
 
 ## Role map and launch selection

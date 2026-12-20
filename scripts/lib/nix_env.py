@@ -39,7 +39,8 @@ class NoEnvrc(NamedTuple):
 class AgentExecGate(Protocol):
     def exec_prepared_agent(self, tool: Literal["claude", "codex"], program: str, arguments: list[str],
                             environment: dict[str, str], *,
-                            member: session_folder.Member | session_folder.FolderOwner = ...) -> int: ...
+                            member: session_folder.Member | session_folder.FolderOwner = ...,
+                            prepared_pane: bool = ...) -> int: ...
 
 
 class Refused(NamedTuple):
@@ -468,7 +469,8 @@ def _exec_claude(options: list[str]) -> int:
         environment = agent_environment(environment)
         if program == "claude":
             program = resolve_program(program, environment=environment)
-        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member)
+        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member,
+                                                     prepared_pane=prepared)
     except (OSError, ValueError) as error:
         detail = error.__cause__ if isinstance(error.__cause__, OSError) else error
         print("nix_env: " + last_line(str(detail), type(detail).__name__), file=sys.stderr)
