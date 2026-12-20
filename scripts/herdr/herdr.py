@@ -1615,7 +1615,7 @@ def _report_pane_notice(message: str) -> None:
                     line = (message + "\n").encode()
                     if line not in stream:
                         unit_runs.report_anomaly(message)
-                        sys.stderr.flush()
+                        _ = sys.stderr.flush()
                 return
         except (OSError, ValueError):
             pass
