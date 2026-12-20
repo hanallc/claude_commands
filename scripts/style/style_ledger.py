@@ -8139,20 +8139,30 @@ class Ledger:
 
     def _rust_decline(self, writer: style_reader.TicketWriter, ids: tuple[str, ...], words: str,
                       provenance: WaiveProvenance, by: str) -> dict[str, DeclineOutcome]:
-        revision = self.revision()
-        findings = tuple(self._held(identity) for identity in ids)
-        _ = _decision(writer, "finding-decline", ids)
-        if not findings:
+        if not ids:
             return {}
+        encoded = json.dumps(ids)
+
+        def selected() -> tuple[HeldFindingRow, ...]:
+            return self._held_rows("JOIN json_each(?) AS chosen ON h.finding_id=chosen.value",
+                                   (encoded,), order_by="chosen.key")
+
+        revision = self.revision()
+        findings = selected()
+        if len(findings) != len(ids):
+            found = {row[0] for row in findings}
+            missing = next(identity for identity in ids if identity not in found)
+            raise LedgerError(f"unknown held finding {missing}")
+        current = _decision(writer, "finding-decline", ids)
         commit = self.synced_commit()
-        result = self._ticket_coverage(decline={"ids": ids})
+        result = self._ticket_coverage(decline={"commit": commit, "current": current})
         groups = cast(list[tuple[str, str, list[str], str]], result["decisions"])
         cells = [(rule, path) for rule, path, _, _ in groups]
         outcomes: dict[str, DeclineOutcome] = {identity: InputChangedSinceJudged()
                                               for identity in cast(list[str], result["unknown"])}
         with self._write_transaction(immediate=True):
             if (self.revision() != revision or self.synced_commit() != commit
-                    or tuple(self._held(identity) for identity in ids) != findings):
+                    or selected() != findings):
                 raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
             rows = cast(list[object], _decision(writer, "finding-decline-cells", cells))
             judgments: list[tuple[int, str]] = []
@@ -12491,7 +12501,8 @@ class Ledger:
                 action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
                 raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
             expected = "absent" if revision is None else {"revision": revision}
-            if (("checkpoint" not in selection and reply["ledger_revision"] != expected)
+            if (("checkpoint" not in selection and "decline" not in selection and "ledger_revision" not in reply)
+                    or reply.get("ledger_revision", expected) != expected
                     or self.selection_revision() != revision):
                 raise ChangedBeforeLock("the ledger changed during coverage")
             return reply
