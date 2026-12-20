@@ -2157,7 +2157,8 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
 
 
 def _move_default_seconds() -> int:
-    return conf.read_or_repository("accounts", missing_keys_from_repository=True).whole("move.start_default_seconds")
+    account_config = conf.read_or_repository("accounts", missing_keys_from_repository=True)
+    return account_config.whole("move.start_default_seconds")
 
 
 def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float | None:
