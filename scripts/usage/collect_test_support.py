@@ -17,7 +17,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar, Literal, Protocol, TypedDict, cast, override
 from collections.abc import Iterable, Iterator
-from types import ModuleType
 from unittest.mock import patch
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -29,11 +28,6 @@ from scripts.production.cli_fixture import invoke_cli
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 COLLECTOR = Path(__file__).with_name("collect.py")
-FAILING_WATCH = """import sys
-print("waste_watch: fixture watch failure", file=sys.stderr)
-print("second line", file=sys.stderr)
-raise SystemExit(1)
-"""
 FIXTURES = Path(__file__).with_name("fixtures") / "collect"
 SESSION = "a1b2c3d4-1111-4111-8111-111111111111"
 THREAD = "a1b2c3d4-2222-4222-8222-222222222222"
@@ -176,15 +170,21 @@ class CollectorFixture(unittest.TestCase):
         self.codex_root = destination / "codex"
         self.agents_path = destination / "agents.jsonl"
 
+    def default_store_environment(self) -> dict[str, str]:
+        home = self.root / "report-home"
+        state = home / ".local/state/usage-model"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.symlink_to(self.state, target_is_directory=True)
+        environment = self.collector_invocation(db=self.db_path)[1]
+        environment.update(HOME=str(home), USAGE_STATE_DIR=str(state))
+        return environment
+
     def build_fixture(self) -> None:
         self.state = self.root / "state"
         self.state.mkdir()
         self.db_path = self.state / "usage.db"
         (self.root / "fixture-repository").mkdir()
         (self.root / "production-docs").mkdir()
-        # Ordinary source/ledger cases do not exercise the waste watcher.
-        # Its CLI handoff and failure behavior retain the explicit watch test.
-        _ = (self.root / "waste_watch_noop.py").write_text("")
         self.use_fixture("basic")
 
     def use_fixture(self, name: str) -> None:
@@ -203,7 +203,6 @@ class CollectorFixture(unittest.TestCase):
         environment["USAGE_STATE_DIR"] = str(self.state)
         environment["HOME"] = str(self.root)
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        environment["USAGE_WASTE_WATCH_SCRIPT"] = str(self.root / "waste_watch_noop.py")
         environment["PATH"] = f"{self.root / 'bin'}:{environment.get('PATH', '')}"
         environment["UNIT_HISTORY_DIR"] = (
             "" if history_override == "empty" else str(self.root / ".local/state/plan-delegate"))
@@ -227,35 +226,11 @@ class CollectorFixture(unittest.TestCase):
             )
         return command, environment
 
-    def cli_with_watch(self, watch_program: str) -> subprocess.CompletedProcess[str]:
-        """Run the collector with `USAGE_WASTE_WATCH_SCRIPT` naming a stub watch that runs `watch_program`."""
-        stub = self.root / "waste_watch_stub.py"
-        _ = stub.write_text(watch_program)
-        command, environment = self.collector_invocation(db=self.db_path)
-        environment["USAGE_WASTE_WATCH_SCRIPT"] = str(stub)
-        return subprocess.run(command, cwd=REPOSITORY, env=environment, capture_output=True, text=True,
-                              check=False, timeout=TEST_HANG_GUARD_SECS)
-
     def cli(self, *, db: Path, machine: str = "natedev",
             history_override: Literal["configured", "empty"] = "configured",
             mac_pass: Literal["skipped", "fixture"] = "skipped") -> subprocess.CompletedProcess[str]:
         command, environment = self.collector_invocation(db=db, machine=machine,
                                                         history_override=history_override, mac_pass=mac_pass)
-        real_run = subprocess.run
-        noop = self.root / "waste_watch_noop.py"
-        fake = ModuleType("collect_noop_watch")
-        fake.__file__ = str(noop)
-
-        def run(arguments: list[str], *, stdin: int, capture_output: bool, text: bool,
-                timeout: float, check: bool) -> subprocess.CompletedProcess[str]:
-            if arguments[:2] == [str(REPOSITORY / "scripts/lib/py"), str(noop)]:
-                def main() -> int:
-                    exec(compile(noop.read_text(), str(noop), "exec"), {**vars(fake), "__name__": "__main__"})
-                    return 0
-                return invoke_cli(fake, main, arguments[2:], os.environ.copy(), Path.cwd())
-            return real_run(arguments, stdin=stdin, capture_output=capture_output, text=text,
-                            timeout=timeout, check=check)
-
         # The iterator resumes after consume_remote has processed its previous
         # record. Signal the fixture after the real attribution transaction,
         # then let its independent connection inspect the committed snapshot.
@@ -271,11 +246,8 @@ class CollectorFixture(unittest.TestCase):
                 if record.get("type") == "attribution_ready":
                     _ = os.write(descriptor, b"1")
 
-        processes = ModuleType("collect_process_fixture")
-        vars(processes).update(vars(subprocess))
-        setattr(processes, "run", run)
         try:
-            with patch.object(collector, "subprocess", processes), patch.object(collector, "remote_records", remote_records):
+            with patch.object(collector, "remote_records", remote_records):
                 return invoke_cli(collector, lambda: collector.main(command[2:]), command[2:], environment, REPOSITORY)
         finally:
             os.close(descriptor)
