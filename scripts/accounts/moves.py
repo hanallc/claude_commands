@@ -1710,6 +1710,13 @@ def use_move_preparation(preparation: MovePreparation) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class LateResume:
+    identity: str
+    move_id: str
+    message: str
+
+
+@dataclass(frozen=True)
 class MoveMemberProgress:
     member: MoveMember
     state: MoveMemberState
@@ -1718,6 +1725,7 @@ class MoveMemberProgress:
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
     resume_message: MoveResumeMessage | None = field(default=None, kw_only=True)
     resume_command: str = field(default="", kw_only=True)
+    late_resume: LateResume | None = field(default=None, kw_only=True)
     waited_for: str = field(default="", kw_only=True)
     retry_batch: str = field(default="", kw_only=True, compare=False)
     writer_ended: bool | None = field(default=None, kw_only=True, compare=False)
@@ -2693,6 +2701,13 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         raise ValueError("invalid move duration")
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
     message = next((item for item in MoveResumeMessage if item.value == fields.get("resume_message")), None)
+    late = None
+    if "late_resume" in fields:
+        saved = _json_object(fields["late_resume"])
+        identity, move_id, text = saved.get("identity"), saved.get("move_id"), saved.get("message")
+        if not isinstance(identity, str) or not isinstance(move_id, str) or not isinstance(text, str):
+            raise ValueError("invalid late resume")
+        late = LateResume(identity, move_id, text)
     command = fields.get("resume_command", "")
     if not isinstance(command, str):
         raise ValueError("invalid resume command")
@@ -2712,7 +2727,7 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     else:
         raise ValueError("invalid move member state")
     return MoveMemberProgress(member, result, kind, source_account, step_times=step_times,
-                              resume_message=message, resume_command=command, waited_for=waited_for)
+                              resume_message=message, resume_command=command, waited_for=waited_for, late_resume=late)
 
 
 def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
@@ -2725,6 +2740,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         fields["resume_message"] = row.resume_message.value
     if row.waited_for:
         fields["waited_for"] = row.waited_for
+    if late := row.late_resume:
+        fields["late_resume"] = {"identity": late.identity, "move_id": late.move_id, "message": late.message}
     if row.resume_command:
         fields["resume_command"] = row.resume_command
     state = row.state
@@ -3159,9 +3176,10 @@ class ClaudeMoveTarget:
     directory: Path
 
 
-def _failed_claude_account(row: MoveMemberProgress) -> str | None:
+def _recoverable_claude_account(row: MoveMemberProgress) -> str | None:
     state = row.state
-    if (row.kind is not MoveMemberKind.REQUEST and isinstance(state, MemberMoveFailed)
+    if (row.kind is not MoveMemberKind.REQUEST and (isinstance(state, MemberMoveFailed)
+            or isinstance(state, MemberMoved) and row.late_resume is not None)
             and not isinstance(state, MemberRetainedOnAccount)
             and isinstance(state.target, str) and state.target.startswith("claude")):
         return state.target
@@ -3172,7 +3190,7 @@ def _can_recover(progress: MoveProgress) -> bool:
     if progress.stopped is not None or progress.stop_requested:
         return False
     active = progress.active
-    return any(_unfinished_row(row) or (not active and _failed_claude_account(row) is not None)
+    return any(_unfinished_row(row) or (not active and _recoverable_claude_account(row) is not None)
                for row in progress.members)
 
 
@@ -3183,7 +3201,7 @@ def _failed_claude_targets(progress: MoveProgress, owners: dict[str, staff.Staff
     accounts = cast(AccountDirectories, cast(object, import_module("scripts.accounts.accounts")))
     targets: dict[str, ClaudeMoveTarget] = {}
     for row in progress.members:
-        target = _failed_claude_account(row)
+        target = _recoverable_claude_account(row)
         if target is None:
             continue
         reference = row.member.reference
@@ -3193,6 +3211,8 @@ def _failed_claude_targets(progress: MoveProgress, owners: dict[str, staff.Staff
             if owner is None:
                 continue
             identity = str(owner.current_session)
+        if row.late_resume and row.late_resume.identity != identity:
+            continue
         if _is_native_session_id(identity):
             targets[reference] = ClaudeMoveTarget(identity, accounts.account_dir(target))
     return targets
@@ -3221,10 +3241,36 @@ def _live_claude_targets(wanted: set[ClaudeMoveTarget]) -> set[ClaudeMoveTarget]
     return found
 
 
+def confirmed_session_move(request: MoveCommon) -> ConfirmedMove:
+    return ConfirmedMove(kind="confirmed", move_id=request["move_id"], tool=request["tool"],
+                         subject=request["subject"], at=datetime.now(timezone.utc).isoformat(),
+                         worker=request["subject"].split(": ", 1)[-1])
+
+
+def _confirm_late_moves(ids: set[str]) -> None:
+    """Correct only the failed outcomes for these launch attempts."""
+    def confirm(value: object) -> object:
+        if not _valid(value):
+            return value
+        row = cast(JournalEntry, value)
+        if row["kind"] == "failed" and row["move_id"] in ids:
+            return confirmed_session_move(row)
+        return value
+
+    path = store_file()
+    with path.open("r+", encoding="utf-8") as source:
+        fcntl.flock(source.fileno(), fcntl.LOCK_EX)
+        _ = worker_names.update_locked_journal(source, path, confirm)
+
+
 def _save_recovered_members(original: TrackedMove, recovered: MoveProgress) -> None:
     """Preserve newer writes and leave a cleared record absent."""
     path = _progress_path(original.progress.batch_id)
     try:
+        ids = {row.late_resume.move_id for row in recovered.members
+               if row.late_resume and isinstance(row.state, MemberMoved)}
+        if ids:
+            _confirm_late_moves(ids)
         with file_lock.exclusive(path.parent / ".lock"):
             if read_tracked_move(path.stem) == original:
                 _write_move_progress(replace(original, progress=recovered), path)
@@ -3273,7 +3319,38 @@ def recorded_move_routes(names: set[str]) -> dict[str, LocalMoveRoute | machines
     return routes
 
 
+def _set_late_receipt(batch: str, late: LateResume, receipt: MoveResumeMessage) -> bool:
+    """Claim the saved message under the progress lock before the relay runs."""
+    path = _progress_path(batch)
+    with file_lock.exclusive(path.parent / ".lock"):
+        record = read_tracked_move(batch)
+        progress = record.progress
+        if progress.stopped or progress.stop_requested:
+            return False
+        claiming = receipt is MoveResumeMessage.PENDING
+        expected = None if claiming else MoveResumeMessage.PENDING
+        members = tuple(replace(row, late_resume=late if claiming else None,
+                                resume_message=receipt)
+                        if row.late_resume == late and isinstance(row.state, MemberMoved)
+                        and row.resume_message is expected
+                        else row for row in progress.members)
+        if members == progress.members:
+            return False
+        _write_move_progress(replace(record, progress=replace(progress, members=members)), path)
+        return True
+
+
 def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
+    """Read progress without sending any messages."""
+    return _recover_moves(recover, None)
+
+
+def complete_late_resumes(deliver: Callable[[str, str], MoveResumeMessage]) -> None:
+    """Only a completion pass can claim and deliver a late message."""
+    _ = _recover_moves(True, deliver)
+
+
+def _recover_moves(recover: bool, deliver: Callable[[str, str], MoveResumeMessage] | None) -> tuple[MoveProgress, ...]:
     """Read recorded batches. Recover results from live sessions when requested."""
     directory = _progress_folder()
     tracked: list[TrackedMove] = []
@@ -3281,6 +3358,8 @@ def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
     for path in directory.glob("*.json"):
         try:
             record = read_tracked_move(path.stem)
+            if deliver is not None and not any(row.late_resume for row in record.progress.members):
+                continue
             if not recover:
                 records.append(record.progress)
                 continue
@@ -3301,7 +3380,8 @@ def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
     candidates = [index for index, progress in enumerate(records) if _can_recover(progress)]
     routes = recorded_move_routes({records[index].machine for index in candidates})
     local_indexes = [index for index in candidates if isinstance(routes.get(records[index].machine), LocalMoveRoute)]
-    owners = (_move_staff() if any(row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
+    owners = (_move_staff() if any(row.kind is MoveMemberKind.STAFF
+                                  and (isinstance(row.state, MemberMoveFailed) or row.late_resume is not None)
                                   for index in local_indexes for row in records[index].members) else {})
     targets: list[dict[str, ClaudeMoveTarget]] = []
     for index in local_indexes:
@@ -3325,6 +3405,18 @@ def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
             recovered = replace(progress, members=members)
             records[index] = recovered
             _save_recovered_members(original, recovered)
+        if deliver is not None:
+            for row in members:
+                late = row.late_resume
+                target = batch.get(row.member.reference)
+                if late is None or target not in live:
+                    continue
+                try:
+                    if _set_late_receipt(progress.batch_id, late, MoveResumeMessage.PENDING):
+                        receipt = deliver(late.identity, late.message)
+                        _ = _set_late_receipt(progress.batch_id, late, receipt)
+                except (OSError, ValueError) as error:
+                    print(f"moves: {progress.batch_id}: late resume: {error}", file=sys.stderr)
     if any(_unfinished_row(row) for index in local_indexes for row in records[index].members):
         homes = {identity: row.home.path.name.removeprefix(".") for identity, row in owners.items()
                  if isinstance(row.home, staff.SessionHome)}

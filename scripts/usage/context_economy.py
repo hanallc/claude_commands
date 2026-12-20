@@ -841,18 +841,21 @@ class _Arguments(argparse.Namespace):
     where: list[SettingsValueMatch]
     codex_root: list[Path]
     projects_root: Path
-    store: Path
+    store: Path | collect.DefaultStore
     checkout: Path
     saved_results: Path
 
     def __init__(self) -> None:
         super().__init__()
         self.projects_root = Path.home() / ".claude/projects"
-        self.store = collect.store_path()
+        self.store = collect.DefaultStore()
         self.checkout = configured_checkout()
         self.saved_results = state_dir() / "context_economy"
         self.where = []
         self.codex_root = []
+
+    def report_store(self) -> Path:
+        return self.store.for_report() if isinstance(self.store, collect.DefaultStore) else self.store
 
 
 def _where(value: str) -> SettingsValueMatch:
@@ -979,7 +982,7 @@ def main(argv: Sequence[str] = ()) -> int:
             print(trend(args.saved_results, args.role))
             return 0
         if args.command == "hourly":
-            print(hourly_rates(args.store))
+            print(hourly_rates(args.report_store()))
             return 0
         now = current_time()
         if args.command == "save" and args.last_week:
@@ -995,6 +998,7 @@ def main(argv: Sequence[str] = ()) -> int:
                 raise ValueError("save needs a name or --last-week")
             since = _bound(args.since, now - timedelta(days=7))
             until = _bound(args.until, now)
+        store = args.report_store()
         machine = socket.gethostname()
         read_since = (since - timedelta(hours=conf.read("context_economy").whole("changes_window_hours"))
                       if args.command == "changes" else since)
@@ -1004,10 +1008,10 @@ def main(argv: Sequence[str] = ()) -> int:
         timelines = {machine: settings_timeline(args.checkout, timeline_start(sessions, read_since), until)}
         if args.command == "changes":
             selected = [session for session in sessions if args.family == "all" or session.family == args.family]
-            analyses = analyze_changes(selected, timelines, args.store, since, until, files=args.files)
+            analyses = analyze_changes(selected, timelines, store, since, until, files=args.files)
             print(render_changes(analyses, since=since, files=args.files, detail=args.detail))
             return 0
-        report = build_report(sessions, timelines, args.store, since, until,
+        report = build_report(sessions, timelines, store, since, until,
                               by=args.by, role=args.role, family=args.family, where=args.where)
         if args.command == "save":
             try:

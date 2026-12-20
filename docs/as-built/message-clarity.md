@@ -648,9 +648,10 @@ A failed phone send permits no other phone path.
 Legacy failure records remain readable by the existing tools.
 
 - An auto-mode refusal sends no push (List 659). `--text-id auto_mode.refused` records it:
-  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the Go steps (exit 0).
+  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the showrunner step (exit 0).
   A session that continues its work sends the user nothing.
-  When the refused step stops work, the item's producer opens the Go ask and the session sends `session.needs_go`, which names what waits.
+  When the refused step stops work, the session sends the block to its showrunner with `send.py --urgent`, and the showrunner unblocks it.
+  A refusal sends no push and no `session.needs_go` (List 5663). `REFUSAL_STOPS_WORK` gives this step in the skip and hold details.
   A free-text refusal push is held before the claim.
   The check matches `auto mode` or `auto-mode`, plus `refused`, `denied` or `stopped`, in its title or text.
   A record after a hold is not skipped by `--repeat-minutes`.
