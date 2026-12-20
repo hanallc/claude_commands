@@ -2960,7 +2960,7 @@ window.fetch=()=>new Promise(resolve=>{
 
         with patch.object(studio_page, "choice", side_effect=min):
             initial = page("0.20").replace("<head>", f"<head><script>Date.now=()=>{NOW.timestamp() * 1000};</script>", 1)
-            initial = initial.replace("data-page-facts ", 'data-page-facts data-studio-etag="W/&quot;first&quot;" ', 1)
+            initial = initial.replace("data-page-facts ", 'data-page-facts data-render-median="5.19" data-render-count="2" data-studio-etag="W/&quot;first&quot;" ', 1)
         added = self.add("A new item for dwight", number=2)
         _ = the_list.update(MORTY.id, added.id, {"producer": DWIGHT.id}, source="morty")
         with patch.object(studio_page, "choice", side_effect=max):
@@ -2978,17 +2978,27 @@ window.fetch=()=>new Promise(resolve=>{
  const status=frozen.querySelector('[data-page-status]');
  const renderTime=status.querySelector('[data-status-render]');
  check(!renderTime.hidden && renderTime.textContent==='render 0.20 s','The first status shows its render time.');
+ check(renderTime.title==='Median 5.19 s of the last 2 renders.' && !renderTime.classList.contains('page-status-slow'),
+  'The warning uses the request time. The hover shows the build times.');
  check(shown.includes('/01-128.webp') && !shown.includes('/02-'),'The first render shows picture 01.');
  check(tab('staff:'+DWIGHT).dataset.filterCount==='0' && tab('all').dataset.filterCount==='1',
   'The first render counts one item.');
  const fetchPage=window.fetch;
  const requestedVersions=[];
- let unchanged=false;
+ let unchanged=false,fullTiming=false;
  window.fetch=(path,options)=>{
   if(path===location.pathname){
    const tag=new Headers(options.headers).get('If-None-Match');
    requestedVersions.push(tag);
-   if(unchanged) return Promise.resolve(new Response(null,{status:304,headers:{ETag:tag}}));
+   if(unchanged){
+    const headers=new Headers({ETag:tag});
+    if(tag==='W/"next"') headers.set('X-Studio-Render','0.03,5.20,3');
+    return Promise.resolve(new Response(null,{status:304,headers}));
+   }
+   if(fullTiming) return fetchPage(path,options).then(response=>{
+    response.headers.set('X-Studio-Render','0.04,5.21,4');
+    return response;
+   });
   }
   return fetchPage(path,options);
  };
@@ -3031,9 +3041,16 @@ window.fetch=()=>new Promise(resolve=>{
   'The refresh keeps the Search words, focus and selection.');
  check(tab('staff:'+DWIGHT).dataset.filterCount==='1' && tab('staff:'+DWIGHT).querySelector('b').textContent==='1'
   && tab('all').dataset.filterCount==='2','The refresh updates the tab counts.');
+ fullTiming=true;
+ await refreshPage();
+ check(renderTime.textContent==='render 0.04 s' && renderTime.title==='Median 5.21 s of the last 4 renders.',
+  'A full refresh uses the header time and build history.');
+ fullTiming=false;
  unchanged=true;
  await refreshPage();
  check(requestedVersions.at(-1)==='W/"next"','The next refresh sends the version of the new rows.');
+ check(renderTime.textContent==='render 0.03 s' && renderTime.title==='Median 5.20 s of the last 3 renders.',
+  'A 304 updates the request time and the build history.');
 '''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('INITIAL_PAGE', json.dumps(initial).replace('</', '<\\/')).replace(
             'FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, add_item=False, markup=initial)

@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -549,6 +550,11 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
 def typing_quiet_seconds() -> float:
     return conf.read_or_repository("review_links").value(
         "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+
+
+def recent_render_times() -> deque[float]:
+    """Keep the last ten successful build times for the status line."""
+    return deque(maxlen=10)
 
 
 def rendered(content: bytes, started: float, read_at: float, *, sequence: int = 0) -> bytes:

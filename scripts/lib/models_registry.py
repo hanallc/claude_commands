@@ -1572,17 +1572,6 @@ def _edit_cli_family(family: Literal["claude", "codex"], configuration: LaunchMo
         print("main: waiting; the next merge or the notes timer adds this row")
 
 
-def worker_registry_tier(text: str) -> str:
-    """Return the worker default without a pass override."""
-    configuration = ConfigurationSources(registry_path(), text, registry_rows.configuration_rows(text))
-    return _worker_registry_tier(configuration)
-
-
-def _worker_registry_tier(configuration: ConfigurationSources) -> str:
-    setting = role_setting(configuration, "worker", "", "service_tier")
-    return setting.value if isinstance(setting, RoleSettingValue) else ""
-
-
 def codex_catalog_pins(configuration: LaunchModelConfiguration) -> Generator[tuple[str, str, str]]:
     """List the Codex models selected by the captured role and CLI settings."""
     rows = registry_rows.role_values(configuration.text)
@@ -2035,7 +2024,7 @@ def _migration_selection(
     profile_keys: tuple[str, ...] = (), role: registry_rows.RoleKind | None = None,
 ) -> MigrationSelection:
     settings = _migration_resolved_launch(configuration, settings, claude_home)
-    tier = stored_tier if settings.kind == "claude" or stored_tier == "pace" else settings.service_tier
+    tier = stored_tier if settings.kind == "claude" else settings.service_tier
     window = (_setting_at_profile_keys(configuration, profile_keys, "compact_window") if profile_keys else
               role_setting(configuration, role, "", "compact_window") if role is not None else RoleSettingAbsent())
     return MigrationSelection(role_profile(settings.kind, settings.model, settings.effort), tier,

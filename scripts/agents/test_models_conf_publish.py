@@ -185,9 +185,9 @@ exit "$status"
 
     def test_service_tiers_publish_by_task_function_and_all_functions(self) -> None:
         original = self.cli.read_text()
-        self.assert_ok(self.default_models("cli.merge_branch", "pace"))
+        self.assert_ok(self.default_models("cli.merge_branch", "default"))
         cli = self.committed("config/cli.conf")
-        self.assertIn("merge_branch.codex.service_tier=pace", cli)
+        self.assertIn("merge_branch.codex.service_tier=default", cli)
         self.assertNotIn("interactive.codex.service_tier", cli)
         self.assert_ok(self.default_models("cli", "flex"))
         cli = self.committed("config/cli.conf")

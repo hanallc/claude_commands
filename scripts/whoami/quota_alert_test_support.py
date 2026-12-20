@@ -123,7 +123,7 @@ def quota_entry_case(arguments: list[str]) -> None:
     from scripts.accounts import refusal_watch
     from scripts.lib import live_settings, mac_wake
     from scripts.maintenance import agent_notes_job
-    from scripts.whoami import codex_pacer, quota_state
+    from scripts.whoami import quota_state
 
     host, entry, observed, left, credits, peer_map = arguments
     source = CodexZeroEpisodeFixture()
@@ -157,10 +157,8 @@ def quota_entry_case(arguments: list[str]) -> None:
         _ = scope.enter_context(mock.patch.object(quota_alert, "relay", return_value=None))
         _ = scope.enter_context(mock.patch.object(note_file, "AGENTS_DIR", source.root))
         _ = scope.enter_context(mock.patch.object(agent_notes, "watch_usage", return_value=[]))
-        _ = scope.enter_context(mock.patch.object(agent_notes, "mark_tier"))
         _ = scope.enter_context(mock.patch.object(agent_notes, "current_session", return_value=None))
         _ = scope.enter_context(mock.patch.object(refusal_watch, "run", return_value=[]))
-        _ = scope.enter_context(mock.patch.object(codex_pacer, "tick"))
         _ = scope.enter_context(mock.patch.object(live_settings, "publish_waiting", return_value=[]))
         _ = scope.enter_context(mock.patch.object(mac_wake, "start", return_value=[]))
         _ = scope.enter_context(mock.patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset())))
@@ -172,7 +170,7 @@ def quota_entry_case(arguments: list[str]) -> None:
         workers_home = agent_accounts.observe_workers_home()
         assert workers_home == source.root / ".codex1", workers_home
         selection = accounts.claude_account_selection()
-        signature = agent_notes.timer_usage_signature(selection, workers_home)
+        signature = agent_notes.timer_usage_signature(selection, workers_home, agent_accounts.numbered_codex_homes())
         usage_store.save_timer_usage(signature, reports, source.now)
         if host == "mac":
             assert peer.called

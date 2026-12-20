@@ -108,7 +108,6 @@ def launch_settings_key(args: list[str], options: dict[str, object], folders: tu
     files = [Path(environment.get(name, str(home / default))) for name, default in (
         ("CODEX_CONFIG_FILE", ".codex/config.toml"), ("CODEX_MODELS_CACHE_FILE", ".codex/models_cache.json"),
         ("CODEX_CATALOG_SYNC_STATE_FILE", ".local/state/codex-agent-catalog-sync/last_success"),
-        ("CODEX_PACER_TIER_FILE", ".local/state/codex-pacer/tier"),
         ("MODELS_CONFIG_FILE", ".claude/config/models.conf"), ("STAFF_CONFIG", ".claude/config/staff.conf"))]
     files.extend(sorted(catalogs.glob("*-cc.json")))
     files.extend([Path(args[4])] + ([Path(claude)] if claude else []))
