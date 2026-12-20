@@ -896,8 +896,8 @@ The gate limits the reason so the next run time and footer fit in the push.
 `nightly.not_run` uses need `note` and the key `nightly-result`.
 Silence keeps the newest push on that key and delivers it when silence ends.
 The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
-The gate reads `nightly_result_push` from `config/gate.conf` before it sends either nightly push.
-The default is `on`. Use `off` to disable the gate's nightly pushes.
+The gate reads `nightly_result_push` from `config/gate.conf` before it sends `nightly.not_run` or `nightly.unassigned`.
+The default is `on`. Use `off` to disable both pushes.
 A failed push leaves the gate result, marker, and owner notice unchanged.
 The timer script handles failures before `gate.py` starts.
 The checkout retains its ignored build files and holds the copies busy lock during the run.
@@ -966,35 +966,33 @@ When the file list exceeds 512 bytes, the notice shows part of the list and give
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
 The gate saves a nightly red row for a failed type check on `main` with `--nightly-report` in `claude-nightly.service`.
 It saves the row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
-The record stores the branch, tree, finish time, failure lines, receipt time, assignment, push state, and last owner alert.
-The receipt time records successful delivery to the production owner.
-When all diagnostics reach their authors, the gate assigns the result to the unit with the most diagnostics.
-When the result needs manual assignment, the production owner receives the result ID.
-Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT`.
-The command accepts a unit director of any production.
-`UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of a unit in the caller's production.
-The command confirms receipt if the original notice has no delivery confirmation.
-An assignment prevents any future push for that result.
-At the deadline, `gate.py nightly-check` sends `nightly.unassigned` once for an unassigned result from the scheduled type check on `main`.
-The push title is `Nightly check failed`.
-The check processes due pushes before it alerts the production owner about unassigned results.
-The alert repeats once in each later deadline window until the fix is assigned.
-`nightly_assign_minutes=30` sets that window in `config/gate.conf`.
-The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
-The check discovers showrunners once when it has a due owner alert.
-It reuses each owner's address for main and nightly alerts in that pass.
-If an owner is unavailable or delivery fails, the other alerts for that owner stay due.
-The next check retries those alerts.
-The `scripts/maintenance/herdr_upkeep.py` job runs this check after the Herdr steps in each 120-second interval.
-The job still runs this check if a Herdr step raises an exception.
-Assignment and the check use the same file lock.
-Assignment and the check skip saved results from other branches and legacy manual type checks.
-The files stay in place.
-If a push fails, the next check retries it while the result stays unassigned.
-Each result push uses need `note` and a separate key, `nightly-result:<id>`.
-The sender suppresses a second accepted push for the complete `datetime` range.
-This also prevents another push when the gate cannot save its acceptance state.
-Silence retains each red result separately.
+The record stores the branch, tree, finish time, failure lines, assignment and notice status.
+The gate assigns the fix to the unit with the most diagnostics before it sends notices.
+If no diagnostic has a known author, the gate uses the verify unit from `config/copies.conf`.
+This rule also covers time limits and runner failures.
+The assigned unit receives the result ID, its diagnostics and the diagnostics without an author.
+Other author units receive their own diagnostics.
+The production owner receives the name of the assigned unit.
+The gate saves the assignment notice until the unit accepts it. It then records the receipt time.
+The gate saves the deadline for assignment before it reads staff data.
+The deadline is `nightly_assign_minutes` after the check ends.
+
+Herdr upkeep runs `gate.py nightly-check` every 120 seconds, even if a Herdr step fails.
+If staff data or the verify unit is unavailable, the gate saves the result without an assignment.
+The next check assigns the verify unit to scheduled results without an assignment.
+It retries pending notices for scheduled checks.
+If the assigned unit left staff before delivery, the check assigns the fix to the verify unit.
+If assignment or delivery fails, the check reports the error and returns 1.
+The next check tries again.
+At or after the deadline, the check sends `nightly.unassigned` only if the assignment attempt leaves the result without a unit.
+It retries a failed push with the same result ID until the sender accepts it or a unit takes the fix.
+A pending notice to an assigned unit never triggers a push.
+The check skips other branches, manual type checks and old full runs.
+The separate `main-red` alerts use the `nightly_assign_minutes` interval.
+
+Use `gate.py nightly-assigned --result ID --unit UNIT` to move a fix to another unit.
+The command accepts a staff ID, a `<production>/<unit>` path or a unit name in the caller's production.
+The command and the check use the same lock.
 The type-failure notice includes the first 20 diagnostic lines, the count of omitted lines, and the checker summary.
 Without a calling session, the gate finds the registered production for the merge branch to select its standing checkout.
 `--production <showrunner name>` can name the production explicitly.
@@ -1970,8 +1968,7 @@ The live migration ran on 2026-12-02 at 09:54 EST.
 The post-migration count was zero in the AWS launch journal and the other checked stores.
 Tip 2 removes the old aliases from the AWS cost report, the AWS prices page, and the queue.
 New gate test fixtures use `gate-tests` as their parent.
-Nightly notices use the `gate-nightly:`, `gate-nightly-unassigned:`, and `gate-nightly-not-run:` keys.
-A notice can repeat once at deployment.
+Nightly notices use the `gate-nightly:` and `gate-nightly-not-run:` keys.
 
 The AWS writer takes `cloud-gate-launches.lock` before it opens the journal.
 Buildlog appenders compare the locked inode with the current path.
