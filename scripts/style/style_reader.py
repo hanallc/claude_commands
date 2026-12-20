@@ -768,9 +768,6 @@ class TicketWriter:
         if migrate and self._execute("schema", {}) != {"status": "applied"}:
             raise ReaderError("the ticket extension did not open the ledger schema")
 
-    def decide(self, operation: str, evidence: object) -> object:
-        return self._execute("decision", {operation: evidence})["result"]
-
     def write(self, action: str, request: dict[str, object] | tuple[str, ...]) -> dict[str, object]:
         return self._execute(action, request)
 

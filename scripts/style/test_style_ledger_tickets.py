@@ -810,6 +810,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             for _ in range(2):
                 copy.handoff_reroute(tip, "second")
             self.assertEqual(copy.pending_handoffs()[0]["sent_to"], "second")
+            with (mock.patch.object(copy, "_is_ancestor", side_effect=[True, False]),
+                  self.assertRaisesRegex(style_ledger.LedgerError, "is not merge evidence on main")):
+                copy.handoff_merged(tip, tip)
+            with (mock.patch.object(copy, "_is_ancestor", return_value=False),
+                  self.assertRaisesRegex(style_ledger.LedgerError, "hand-off is not merged into main")):
+                copy.handoff_merged(tip, tip)
             for _ in range(2):
                 copy.handoff_merged(tip, tip)
             self.assertEqual(copy.pending_handoffs(), ())

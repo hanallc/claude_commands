@@ -29,7 +29,7 @@ from unittest import mock
 
 from scripts.lib.process_group import fixture_process_cleanup, signal_descendant
 from scripts.style import style_sync
-from scripts.style import lint_dir, lint_keeper, style_config, style_plan, style_reader
+from scripts.style import _rule_request, lint_dir, lint_keeper, style_config, style_plan, style_reader
 from scripts.style.worker_group import StyleWorkerGroup
 from scripts.style.style_child_test_support import unqueued_style_children
 from scripts.style.add_style import NoStyleProduction, standing_style_production
@@ -1195,6 +1195,19 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                 self.assertEqual(len(report.getvalue().splitlines()), 1)
                 self.assertTrue(directory.exists())
                 self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+
+    def test_cleanup_retains_the_folder_when_the_open_reader_ends(self) -> None:
+        directory = self.stale_dir("open", 321, registered=False)
+        reader = self.root / "closed"
+        _ = reader.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nsys.stdin.readline()\n")
+        reader.chmod(0o700)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "reader_binary", return_value=reader),
+              _rule_request.session(), redirect_stdout(io.StringIO()) as report):
+            self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertTrue(directory.exists())
+        self.assertEqual(len(report.getvalue().splitlines()), 1)
+        self.assertIn("ticket-work closed the rule stream", report.getvalue())
 
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_cleanup_decisions_match(self) -> None:

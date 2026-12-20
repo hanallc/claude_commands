@@ -715,7 +715,7 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                         cargo = scratch.discover_cargo_outputs(checkout)
                         reviewed = _review_lint_checkout(tree)
 
-        except (Refusal, OSError, ValueError, scratch.ScratchError) as error:
+        except (Refusal, style_reader.ReaderError, OSError, ValueError, scratch.ScratchError) as error:
             return _kept_lint_dir(directory, error)
 
         def prepare() -> bool:
