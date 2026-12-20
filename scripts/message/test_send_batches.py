@@ -1775,6 +1775,27 @@ class SendTests(SendFixture):
         delivered, = self.relayed
         self.assertIn("Contended report.", self.batch_text(delivered))
 
+    def test_incomplete_kept_batch_receipt_prevents_a_second_submission(self) -> None:
+        self.session("recipient", "Recipient")
+        owner = staff.StaffId("session:recipient")
+        message = send.Message(owner, "send.py", "Group", "Report.", "producer-batch:incomplete",
+                               review_batch=True, once_per_key=True)
+        with mock.patch.object(review_hold, "request_kept_delivery"), redirect_stderr(io.StringIO()):
+            send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
+            self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+            self.assertEqual(send.deliver_kept(owner), send.EXIT["failed"])
+            entry, = send.read_queue(send.queue_for(owner))
+            receipt = entry["kept_receipt"]
+            pending = send.pending_deliveries(send.read_key_states()[receipt])
+            self.assertIn(owner, pending)
+            self.outcome = send.Result("sent", "accepted")
+            with mock.patch.object(sessions, "transcript_locations", side_effect=OSError("unreadable")) as scan:
+                result = send.deliver_kept(owner)
+            scan.assert_called()
+            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(result, send.EXIT["failed"])
+            self.assertEqual(send.pending_deliveries(send.read_key_states()[receipt]), pending)
+
     def test_kept_batch_retries_before_one_minute_after_transport_timeout(self) -> None:
         self.check_batch_timeout(late_receipt=False)
 
