@@ -71,6 +71,43 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_fold(self) -> None:
+        rule = self.rule("fold", "tier: D\nfamily: modules\ninput_scope: file\n")
+        path = "crates/alpha/src/widget_tests.rs"
+        self.write(self.sources[0], "#[cfg(test)] mod widget_tests;\n")
+        self.write(path, "fn sample() {}\n")
+        _ = self.commit("Declare the sibling module")
+        ledger = self.ledger()
+        original = ledger.hold(rule, path, 1, "fn sample() {}", "restructure", "Separate item.",
+                               "Split the module into two files.", self.blob(rule), "outside")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            # Reproduce the old fold that included unrelated items.
+            with mock.patch.object(style_ledger, "moves_into_test_file_destination", return_value=True):
+                self.assertEqual(len(copy.fold_test_files()), 1)
+                self.assertEqual(copy.fold_test_files(), ())
+            _ = copy.unfold_test_files()
+            _ = copy.unfold_test_files()
+            self.assertEqual(copy.named_held((original.finding_id,)), (original,))
+
+        self.compare_ticket_writers(ledger, ("fold", "unfold"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_duplicate(self) -> None:
+        _, source, ids = self.decision_findings()
+        ledger = self.ledger()
+        decision = self.root / "qualified.md"
+        duplicate = style_ledger.BareDuplicate(ids[1], ids[0], decision)
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            for _ in range(2):
+                copy.move_issue_findings(source, {ids[0]: decision})
+                copy.withdraw_duplicates((duplicate,))
+                self.assertEqual(copy.moved_findings(source), dict.fromkeys(ids, decision))
+
+        self.compare_ticket_writers(ledger, ("move-issue", "duplicate"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())

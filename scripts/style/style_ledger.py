@@ -7627,10 +7627,16 @@ class Ledger:
                     ticket = self._ticket(finding.build_ticket.ticket)
                     if ticket["state"] not in FINAL_TICKET_STATES:
                         raise LedgerError(f"{finding_id}: live build ticket {ticket['id']}")
-                _ = self._connection.execute(
-                    "UPDATE held_findings SET proposal=?,moved_from=?,updated_at=? WHERE finding_id=?",
-                    (str(decision), str(source), now, finding_id),
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("move-issue", {
+                        "revision": self.revision(), "recorded_at": now, "identity": finding_id,
+                        "source": str(source), "proposal": str(decision),
+                    })
+                else:
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET proposal=?,moved_from=?,updated_at=? WHERE finding_id=?",
+                        (str(decision), str(source), now, finding_id),
+                    )
 
     def withdraw_duplicates(self, duplicates: Iterable[BareDuplicate]) -> None:
         """Withdraw each bare duplicate into its decision in one transaction, and record the finding it duplicates.
@@ -7652,11 +7658,17 @@ class Ledger:
                     if ticket["state"] not in FINAL_TICKET_STATES:
                         raise LedgerError(f"{duplicate.finding_id}: build ticket {ticket['id']} still holds the finding")
                 source = finding.state.proposal
-                _ = self._connection.execute(
-                    "UPDATE held_findings SET state='withdrawn',built_at='',duplicate_of=?,withdrawn_by=0,proposal=?,"
-                    + "moved_from=CASE WHEN ?=proposal THEN moved_from ELSE ? END,updated_at=? WHERE finding_id=?",
-                    (duplicate.qualified, str(duplicate.decision), str(duplicate.decision), str(source), now, duplicate.finding_id),
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("duplicate", {
+                        "revision": self.revision(), "recorded_at": now, "identity": duplicate.finding_id,
+                        "source": str(source), "proposal": str(duplicate.decision), "qualified": duplicate.qualified,
+                    })
+                else:
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET state='withdrawn',built_at='',duplicate_of=?,withdrawn_by=0,proposal=?,"
+                        + "moved_from=CASE WHEN ?=proposal THEN moved_from ELSE ? END,updated_at=? WHERE finding_id=?",
+                        (duplicate.qualified, str(duplicate.decision), str(duplicate.decision), str(source), now, duplicate.finding_id),
+                    )
 
     def record_candidate(self, ticket: str, path: str, line: int, idea: str) -> None:
         path = self._path(path)
@@ -7843,18 +7855,25 @@ class Ledger:
         if len(findings) == 1 and first.finding_id == identity:
             return ()
         now = _now()
-        proposal = str(first.state.proposal) if isinstance(first.state, Filed) else ""
-        _ = self._connection.execute(
-            "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
-            + "proposal,created_at,updated_at,anchor_commit) "
-            + "SELECT ?,rule,path,1,?,'restructure',?,?,rule_blob,ticket,?,?,?, ?,? "
-            + "FROM held_findings WHERE finding_id=? ON CONFLICT(finding_id) DO NOTHING",
-            (identity, text, before, after, held_state_name(first.state), proposal, now, now, anchor, first.finding_id),
-        )
-        _ = self._connection.executemany(
-            "UPDATE held_findings SET state='withdrawn',duplicate_of=?,built_at='',updated_at=? WHERE finding_id=?",
-            [(identity, now, finding.finding_id) for finding in findings if finding.finding_id != identity],
-        )
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("fold", {
+                "revision": self.revision(), "recorded_at": now, "identity": identity, "first": first.finding_id,
+                "text": text, "before": before, "after": after, "anchor": anchor,
+                "members": [item.finding_id for item in findings],
+            })
+        else:
+            proposal = str(first.state.proposal) if isinstance(first.state, Filed) else ""
+            _ = self._connection.execute(
+                "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
+                + "proposal,created_at,updated_at,anchor_commit) "
+                + "SELECT ?,rule,path,1,?,'restructure',?,?,rule_blob,ticket,?,?,?, ?,? "
+                + "FROM held_findings WHERE finding_id=? ON CONFLICT(finding_id) DO NOTHING",
+                (identity, text, before, after, held_state_name(first.state), proposal, now, now, anchor, first.finding_id),
+            )
+            _ = self._connection.executemany(
+                "UPDATE held_findings SET state='withdrawn',duplicate_of=?,built_at='',updated_at=? WHERE finding_id=?",
+                [(identity, now, finding.finding_id) for finding in findings if finding.finding_id != identity],
+            )
         return (FoldedTestFile(first.rule, first.path, identity, len(findings), destination.path),)
 
     def _unfold_plan(self) -> UnfoldPlan:
@@ -7902,14 +7921,20 @@ class Ledger:
                 source.backup(copy)
             now = _now()
             # The row keeps its proposal, so a finding filed before the fold returns to the same decision.
-            _ = self._connection.executemany(
-                "UPDATE held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,"
-                + "duplicate_of='',updated_at=? WHERE finding_id=?",
-                [(now, finding.finding_id) for finding in plan.restored])
-            _ = self._connection.executemany("UPDATE held_findings SET state='withdrawn',updated_at=? WHERE finding_id=?",
-                                             [(now, fold_id) for fold_id in plan.withdrawn])
-            _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
-                                             [(fold_id, now) for fold_id in plan.withdrawn])
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("unfold", {
+                    "revision": self.revision(), "recorded_at": now, "withdrawn": plan.withdrawn,
+                    "restored": [item.finding_id for item in plan.restored],
+                })
+            else:
+                _ = self._connection.executemany(
+                    "UPDATE held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,"
+                    + "duplicate_of='',updated_at=? WHERE finding_id=?",
+                    [(now, finding.finding_id) for finding in plan.restored])
+                _ = self._connection.executemany("UPDATE held_findings SET state='withdrawn',updated_at=? WHERE finding_id=?",
+                                                 [(now, fold_id) for fold_id in plan.withdrawn])
+                _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
+                                                 [(fold_id, now) for fold_id in plan.withdrawn])
         after = self._unfold_plan()
         returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
         if (after.restored or after.withdrawn
