@@ -14050,6 +14050,8 @@ def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
                     if job.done():
                         job.result()
                         del active[owner]
+            if time.monotonic() >= expires:
+                continue
             if wake in ready:
                 _ = os.read(wake, 65536)
             if wake in ready or blocked.difference(active):
@@ -14062,8 +14064,19 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
                             collect_into: ReleaseGroups | None = None) -> dict[staff.StaffId, float]:
     groups: ReleaseGroups = {} if collect_into is None else collect_into
     mailboxes: set[staff.StaffId] = set()
+    def recover(identity: staff.StaffId) -> None:
+        _ = take_kept_request(identity)
+        release_kept(identity, retries)
+
     for path in (STATE / "unresolved-replies").glob("*.jsonl"):
-        mailboxes.add(staff.StaffId(RELAY_REPLY_PREFIX + path.stem))
+        identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
+        if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
+            continue
+        groups.setdefault(identity, []).append(partial(recover, identity))
+    # A direct scan has no wake pipe. Recover replies before scanning their destination queues.
+    if collect_into is None and groups:
+        run_release_groups(groups)
+        groups.clear()
     socket_mailboxes: set[staff.StaffId] = set()
     for watch in (STATE / "postmaster" / "outbox").glob("*.watch"):
         mailboxes.add(staff.StaffId(POSTMASTER_CHECK + watch.stem))
@@ -14071,10 +14084,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
 
     def mailbox(identity: staff.StaffId) -> None:
         ready = take_kept_request(identity)
-        if identity.startswith(RELAY_REPLY_PREFIX):
-            release_kept(identity, retries)
-        else:
-            release_kept(identity, retries, ready=ready or (not respect_deadlines and identity not in socket_mailboxes))
+        release_kept(identity, retries, ready=ready or (not respect_deadlines and identity not in socket_mailboxes))
         if identity in notices:
             notices[identity] = 0.0
 
