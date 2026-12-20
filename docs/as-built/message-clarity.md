@@ -334,6 +334,7 @@ Send forwards a stopped or closed worker's message to its director on the first 
 At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
 Send saves earlier relay receipts for a kept batch before it releases each claim.
 At the copy limit, Send checks all copies of a kept batch until the last attempt reaches `receipt_scan_max_seconds`.
+The first retry after the deadline checks all receipts once more.
 A match records the relay entry and removes the batch. Send submits no more copies during these checks.
 At the copy limit, Send keeps the director group for receipt checks only.
 Each retry checks the saved receipts from newest to oldest. A match confirms acceptance and records the matching relay entry.

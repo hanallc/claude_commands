@@ -11812,10 +11812,9 @@ def check_kept_batch(key: str, receipt: str, entry: QueuedMessage, at_limit: boo
             if claim and claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim:
                 receipts.append(claim["transcript_receipt"])
                 started = attempt["started"]
-        if receipt_scan_expired(started):
-            return False
+    final_scan = at_limit and receipt_scan_expired(started)
     incomplete = False
-    deadline = shared_deadline(math.inf, 3)
+    deadline = shared_deadline(time.monotonic() + delivery_timeout(), 3)
     for index, saved in enumerate(receipts):
         if not at_limit and receipt_scan_expired(started if saved is initial else saved.get("sent_at", started)):
             continue
@@ -11826,6 +11825,9 @@ def check_kept_batch(key: str, receipt: str, entry: QueuedMessage, at_limit: boo
             review_hold.batch_event(STATE, key, "relay", saved["session"], entry_id=saved.get("delivery_id", ""))
             return True
         incomplete |= found is None
+    # A retry can cross the deadline between two scans. Always check the last interval.
+    if final_scan:
+        return False
     return None if incomplete or (at_limit and receipts) else False
 
 
