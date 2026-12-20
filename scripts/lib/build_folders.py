@@ -340,7 +340,7 @@ class SystemTemporaryParent:
 
 @dataclass(frozen=True)
 class UnitRunParent:
-    """Use the director's session run root, else the unit root (unit_runs.new_run_root)."""
+    """Use the run root in the director's session folder."""
 
 
 BuildFolderParent = InheritedTemporaryParent | ExplicitBuildParent | SystemTemporaryParent | UnitRunParent

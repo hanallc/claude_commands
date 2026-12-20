@@ -33,7 +33,7 @@ from scripts.direct.findings_test_support import invoke_findings
 from scripts.direct.test_phase_reservation import make_fixture_worktree
 from scripts.herdr import pane_reader, herdr, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import idle_transcript, live_detached_run
-from scripts.lib import conf, models_registry, unit_runs
+from scripts.lib import conf, models_registry, session_folder, unit_runs
 from scripts.lint import style_review
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
@@ -92,6 +92,7 @@ class FailedLaunchRunTests(HookAssignmentFixture):
             "SCRATCH_ROOT": str(self.session_dir.parent / "scratch"),
             "SCRATCH_HOLDS": str(self.session_dir.parent / "scratch-holds.json"),
         })))
+        Path(os.environ[session_folder.ROOT_ENV]).mkdir(parents=True, exist_ok=True)
         for key in ("CLAUDE_CODE_SESSION_ID", "UNIT_RUN_DIR", "PLAN_DELEGATE_RUN_DIR"):
             _ = os.environ.pop(key, None)
         _ = staff.set_run(self.native.fixture.parent.id, staff.OpenRun(self.session_dir))
@@ -213,6 +214,14 @@ class FailedLaunchRunTests(HookAssignmentFixture):
     def test_prepare_and_end_use_the_codex_id_without_a_claude_id(self) -> None:
         self.assert_prepared_marker_is_removed()
 
+
+    def test_prepare_refuses_a_missing_session_root_and_keeps_the_open_run(self) -> None:
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.home / "missing-sessions")}):
+            result = self.run_command(["bash", str(ROOT / "scripts/direct/prepare_session.sh")])
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("Session ready at ", result.stdout)
+        self.assertIn("session folder", result.stderr)
+        self.assertEqual(self.open_run(), self.session_dir)
 
     def test_prepare_continues_without_a_staff_row_and_refuses_unreadable_staff(self) -> None:
         for state, expected_code in (("missing", 0), ("unreadable", 2)):

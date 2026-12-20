@@ -206,11 +206,13 @@ def run_roots(override: str | Path | None = None, *, strict: bool = False) -> tu
 
 
 def new_run_root() -> Path:
-    """The root for a new run: the director's session folder, else RUN_ROOT before session folders exist."""
+    """Start new runs only in the director's session folder."""
     from scripts.lib import session_folder
 
     folder = session_folder.caller_folder()
-    return RUN_ROOT if folder is None else folder / session_folder.RUN
+    if folder is None:
+        raise ValueError("a new run requires the director's session folder")
+    return folder / session_folder.RUN
 
 
 def _in_session_run_root(folder: Path) -> bool:
