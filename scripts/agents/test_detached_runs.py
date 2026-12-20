@@ -2950,7 +2950,11 @@ sys.exit(1)
         with detached_runs.record_lock(path):
             record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             detached_runs.prepare_command_temp(path, record)
-        return path.with_suffix("") / "tmp"
+        return self.temp_folder(path)
+
+    @staticmethod
+    def temp_folder(path: Path) -> Path:
+        return detached_runs.command_temp_folder(path, cast(detached_runs.RunRecord, json.loads(path.read_text())))
 
     def test_private_temp_recovery_requires_an_empty_group(self) -> None:
         path = self.record(["fixture"])
@@ -3037,7 +3041,7 @@ print(detached_runs.prune_finished(path.parent))
         with (patch.object(atomic_file, "write_text_atomic", side_effect=OSError("fixture")),
               self.assertRaisesRegex(OSError, "fixture")):
             _ = self.reserve_temp(path)
-        parent = path.with_suffix("")
+        parent = self.temp_folder(path).parent
         self.assertFalse(parent.exists())
         parent.mkdir()
         (parent / "data").touch()
@@ -3049,7 +3053,10 @@ print(detached_runs.prune_finished(path.parent))
         script = """
 import os, stat, tempfile
 from pathlib import Path
-root = Path(os.environ["UNIT_DETACHED_RECORD"]).with_suffix("") / "tmp"
+import json
+from scripts.agents import detached_runs
+record = Path(os.environ["UNIT_DETACHED_RECORD"])
+root = detached_runs.command_temp_folder(record, json.loads(record.read_text()))
 for key in ("TMPDIR", "TEMP", "TMP"):
     print(os.environ.get(key))
 print(oct(stat.S_IMODE(root.stat().st_mode)) if root.is_dir() else "missing")
@@ -3059,7 +3066,7 @@ if root.is_dir():
         for inherited in (False, True):
             with self.subTest(inherited=inherited):
                 path = self.record([sys.executable, "-c", script], run_id=f"normal-{inherited}")
-                folder = path.with_suffix("") / "tmp"
+                folder = self.temp_folder(path)
                 with patch.dict(os.environ):
                     for key in ("TMPDIR", "TEMP", "TMP"):
                         if inherited:
@@ -3089,7 +3096,7 @@ print(private)
             record = self.supervise(path)
         self.assertEqual(record.get("exit_code"), 0)
         self.assertTrue((selected / "data").is_file())
-        folder = path.with_suffix("") / "tmp"
+        folder = self.temp_folder(path)
         self.assertFalse(folder.exists())
         self.assertEqual(Path(record["log"]).read_text().strip(), str(folder))
 
@@ -3114,9 +3121,43 @@ assert marker.is_file()
         self.assertEqual(record.get("exit_code"), 0, Path(record["log"]).read_text())
         for path in (inner, outer):
             with self.subTest(run=path.stem):
-                folder = path.with_suffix("") / "tmp"
+                folder = self.temp_folder(path)
                 self.assertFalse(folder.exists())
                 self.assertEqual(path.with_suffix(".log").read_text().strip(), str(folder))
+
+    def test_private_temp_takes_a_socket_under_a_long_run_folder(self) -> None:
+        script = """
+import os, socket, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(str(Path(folder, "herdr.sock")))
+    print(os.environ["TMPDIR"])
+"""
+        short = Path(self.enterContext(short_socket_directory()))
+        self.enterContext(patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": str(short)}))
+        unit = short / "unit"
+        self.session = unit / "run" / ("a" * 120)
+        self.session.mkdir(parents=True)
+        run_id = "20261220T022650-4079591-e27e@01a2471c-47ad-79f1-944f-95790b395841"
+        path = self.record([sys.executable, "-c", script], run_id=run_id)
+        self.assertGreater(len(os.fsencode(path.with_suffix("") / "tmp")), 108)
+        folder = self.temp_folder(path)
+        self.assertEqual(folder.parent.parent, unit / detached_runs.SHORT_TEMP_ROOT)
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 0, Path(record["log"]).read_text())
+        self.assertEqual(Path(record["log"]).read_text().strip(), str(folder))
+        self.assertFalse(folder.parent.exists())
+        self.assertEqual(list((unit / detached_runs.SHORT_TEMP_ROOT).iterdir()), [])
+        self.assertNotIn("temp_root", record)
+
+    def test_command_keeps_the_caller_temp_folder_for_a_process_that_outlives_it(self) -> None:
+        path = self.record(["printenv", process_stop.DETACHED_OUTER_TEMP_ENV])
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            _ = os.environ.pop(process_stop.DETACHED_OUTER_TEMP_ENV, None)
+            record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 0)
+        self.assertEqual(Path(record["log"]).read_text().strip(), str(self.root))
 
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
         command = ["printenv", "BUILDLOG_OWNER_STAFF_ID"]

@@ -96,6 +96,54 @@ class IncrementalTests(unittest.TestCase):
                 self.db.commit()
                 (self.root / 'expected.db').unlink()
 
+    def test_directors_read_only_appended_complete_lines_in_file_order(self) -> None:
+        runs = self.root / "runs"
+        runs.mkdir()
+        lines = (FIXTURES / "mac/updates/director-handoff.jsonl").read_bytes().splitlines(keepends=True)
+        first = runs / "a.jsonl"
+        second = runs / "b.jsonl"
+        _ = first.write_bytes(lines[0] + lines[1][:-1])
+        _ = second.write_bytes(lines[1])
+        positions: list[int] = []
+        original = collect.complete_lines
+
+        def traced(source: BinaryIO) -> Iterator[tuple[int, bytes]]:
+            positions.append(source.tell())
+            yield from original(source)
+
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root)}):
+            initial = collect.local_directors(self.db, "natedev")
+            self.assertEqual(len(next(iter(initial.values()))), 2)
+            with first.open("ab") as output:
+                _ = output.write(b"\n" + b"".join(lines[2:]))
+            with patch.object(collect, "complete_lines", traced):
+                updated = collect.local_directors(self.db, "natedev")
+        expected: dict[collect.Agent, tuple[Assignment, ...]] = {}
+        for path in (first, second):
+            collect.director_evidence(path.read_bytes().splitlines(), "natedev", expected)
+        self.assertEqual(positions, [len(lines[0])])
+        self.assertEqual(updated, expected)
+        self.assertGreater(len(updated), len(initial))
+
+    def test_version_ten_backfills_agents_and_preserves_cursors_and_roles(self) -> None:
+        _ = self.path.write_bytes(b"".join(self.fixture("codex")))
+        self.resolver = collect.RoleResolver(RoleLog({THREAD: (Assignment(BOUNDARY, "impl", None),)}, ()), set())
+        _ = self.collect_file()
+        before = self.snapshot(self.db)
+        cursors = self.db.execute("SELECT * FROM cursors").fetchall()
+        with self.db:
+            _ = self.db.execute("DELETE FROM attribution_inputs")
+            _ = self.db.execute("PRAGMA user_version = 10")
+        collect.migrate_store(self.db)
+        self.assertEqual(self.db.execute("SELECT * FROM cursors").fetchall(), cursors)
+        query = "SELECT history FROM attribution_inputs WHERE machine = 'natedev' AND agent_id = ?"
+        self.assertEqual(self.db.execute(query, (THREAD,)).fetchone()[0], "")
+        with self.db:
+            collect.reattribute(self.db, "natedev", self.resolver)
+        self.assertEqual(self.collect_file(), 0)
+        self.assertEqual(self.snapshot(self.db), before)
+        self.assertNotEqual(self.db.execute(query, (THREAD,)).fetchone()[0], "")
+
     def test_truncation_replacement_and_same_size_rewrite_start_at_zero(self) -> None:
         data = b''.join(self.fixture('codex'))
         for change in ('truncate', 'replace', 'rewrite'):
@@ -139,6 +187,7 @@ collect.collect_file(db, 'natedev', sys.argv[2], Path(sys.argv[2]), 'codex', col
     def test_reattribution_resolves_only_agents_with_changed_assignments(self) -> None:
         _ = self.path.write_bytes(b''.join(self.fixture('codex')))
         _ = self.collect_file()
+        self.assertEqual(self.db.execute("SELECT agent_id FROM attribution_inputs").fetchone()[0], THREAD)
         with self.db:
             collect.reattribute(self.db, 'natedev', self.resolver)
         with patch.object(self.resolver, 'resolve', wraps=self.resolver.resolve) as resolve:

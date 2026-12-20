@@ -159,13 +159,22 @@ class SubmissionKind(StrEnum):
     BUG = "bug"
 
 
-# The server files these List types in the investigation store (List 1114 adds Task).
-type ListKind = Literal["enhancement", "task"]
-LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "task")
+# The server files these List types in the investigation store (List 1114 adds Task, List 591 adds Feature).
+type ListKind = Literal["enhancement", "feature", "task"]
+LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "feature", "task")
+# An Enhancement (a better thing) and a Feature (a new thing) are filed as reports, as a Bug is:
+# the type starts the title, the words are the description, and nate picks the mockup choice.
+type ReportListKind = Literal["enhancement", "feature"]
+REPORT_LIST_KINDS: tuple[ReportListKind, ...] = ("enhancement", "feature")
+
+
+def report_list_kind(value: object) -> ReportListKind | None:
+    """Read an Enhancement or Feature kind; other values are not report List kinds."""
+    return next((kind for kind in REPORT_LIST_KINDS if kind == value), None)
 
 
 def list_kind(value: object) -> ListKind | None:
-    """Read an Enhancement or Task kind; other values are not List kinds."""
+    """Read an Enhancement, Feature or Task kind; other values are not List kinds."""
     return next((kind for kind in LIST_KINDS if kind == value), None)
 
 
@@ -1167,17 +1176,19 @@ def read_request_id(value: object) -> str:
 
 def read_words(value: object, label: str, maximum: int | None = None, *,
                kind: SubmissionKind | ListKind | None = None) -> str:
-    """Check the user's words before adding the Enhancement prefix."""
+    """Check the user's words before adding the Enhancement or Feature prefix."""
     if maximum is None:
         maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
     words = _text(value, label, maximum)
-    return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {words.lstrip()}" if reported is not None else words
 
 
 def submitted_title(words: str, kind: object) -> str:
     """Read the title line before Review shortens it."""
     title = next((line.strip() for line in words.splitlines() if line.strip()), "")
-    return f"Enhancement: {title}" if title and kind == "enhancement" else title
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {title}" if title and reported is not None else title
 
 
 MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
@@ -1186,9 +1197,9 @@ NO_MOCKUP = "No mockup."
 
 
 def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
-    """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
+    """Check the words, then add the type prefix and the mockup choice of a Bug, Enhancement or Feature."""
     words = read_words(request.words, "Your words", maximum, kind=request.kind)
-    if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
+    if request.kind != SubmissionKind.BUG and report_list_kind(request.kind) is None:
         return words
     if not request.mockup_first:
         return f"{words.rstrip()}\n\n{NO_MOCKUP}"
@@ -1267,6 +1278,7 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
 
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          ("enhancement", "Enhancement", "sparkles"),
+         ("feature", "Feature", "zap"),
          (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
@@ -1667,7 +1679,7 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  const submittedKey = 'console.new-item.submitted';
  const submittedPrefix = submittedKey + '.';
  const reportDraftPrefix = source => 'console.report.pending-send.' + source + '.';
- const isReportKind = kind => kind === 'bug' || kind === 'enhancement';
+ const isReportKind = kind => kind === 'bug' || kind === 'enhancement' || kind === 'feature';
  let nextDraft = 0;
 
  function storedListDraft() {

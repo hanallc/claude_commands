@@ -20,19 +20,23 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
 from functools import cache, cached_property, lru_cache
 from pathlib import Path
 from statistics import median
-from typing import NotRequired, TypedDict, cast, final
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, final
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.production import record_store, the_list
+from scripts.production import record_store, staff, the_list
 from scripts.production.staff import StaffSnapshot
 from scripts.review_links import page_frame, record_table, settings_page, studio_page
+
+if TYPE_CHECKING:
+    from scripts.review_links.review_items import ReviewItem
+
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -382,8 +386,49 @@ class SourceWatcher:
 _READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir", "review_links.source"))
 
 
+@dataclass(frozen=True)
+class ListFolders:
+    """The owners whose List folders the Studio scan can read."""
+
+    root: Path
+    owners: frozenset[tuple[str, int, int]]
+
+    @staticmethod
+    def candidates(root: Path) -> frozenset[Path]:
+        """Watch for a List even if the owner folder appears first."""
+        try:
+            with os.scandir(root) as entries:
+                return frozenset(root / entry.name / "list" for entry in entries if entry.is_dir(follow_symlinks=False))
+        except FileNotFoundError:
+            return frozenset()
+
+    @classmethod
+    def read(cls, root: Path) -> ListFolders:
+        # A List link can point to a different folder with the same owner name.
+        owners: set[tuple[str, int, int]] = set()
+        for path in cls.candidates(root):
+            try:
+                status = path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISDIR(status.st_mode):
+                owners.add((path.parent.name, status.st_dev, status.st_ino))
+        return cls(root, frozenset(owners))
+
+
+class StudioSources(the_list.ListProjectionSources):
+    """Keep the file and Review reads of one Studio render."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: StudioInputs | None = None
+        self.root: Path = record_store.state_root()
+        self.folders: ListFolders | None = None
+        self.reviews: Callable[[Mapping[str, ReviewItem]], bool] | None = None
+
+
 class _ReadCapture(threading.local):
-    stamps: ReadStamps | None = None
+    stamps: StudioSources | None = None
 
 
 _reads = _ReadCapture()
@@ -409,6 +454,9 @@ def _record_read(event: str, args: tuple[object, ...]) -> None:
     if path not in stamps:
         try:
             stamps[path] = record_store.file_stamp(path)
+            if path == stamps.root and event in ("os.listdir", "os.scandir"):
+                # Save the stamp first so the nested scan cannot enter this branch again.
+                stamps.folders = ListFolders.read(path)
         except OSError:
             # No file stamp matches this one, so a page with an unreadable source is not kept.
             stamps[path] = _NO_STAMP
@@ -423,20 +471,36 @@ def _install_hook() -> None:
 
 
 @contextmanager
-def recorded_reads() -> Generator[the_list.ListProjectionSources]:
+def recorded_reads(inputs: StudioInputs | None = None) -> Generator[StudioSources]:
     """Record the stamp of each file and folder that this thread reads in the block."""
     _install_hook()
-    stamps = the_list.ListProjectionSources()
+    stamps = StudioSources()
+    stamps.inputs = inputs
     _reads.stamps = stamps
     try:
         yield stamps
     finally:
         _reads.stamps = None
+        stamps.inputs = None
 
 
-def source_stamps() -> ReadStamps | None:
+def source_stamps() -> StudioSources | None:
     """Give the active capture for reads that only check a file stamp."""
     return _reads.stamps
+
+
+# StaffNames uses every row for aliases. Ignore only worker dispatch and message bookkeeping.
+_STUDIO_FIELDS = tuple(f.name for f in fields(staff.StaffRow)
+                       if f.name not in {"role", "home", "delivery_receipts", "delivery_settlements", "pending_deliveries"})
+
+
+def _same_staff(first: StaffSnapshot, second: StaffSnapshot) -> bool:
+    if first is second:
+        return True
+    if len(first.rows) != len(second.rows) or replace(first, rows=second.rows) != second:
+        return False
+    return all(left is right or all(getattr(left, key) == getattr(right, key) for key in _STUDIO_FIELDS)
+               for left, right in zip(first.rows, second.rows, strict=True))
 
 
 @dataclass(frozen=True, eq=False)
@@ -444,13 +508,19 @@ class StudioInputs:
     """The render inputs that are not List files."""
     members: StaffSnapshot
     zone: ZoneInfo
-    # The version of the published Review records, or empty while a render reads them from disk.
-    reviews: str
+    revision: str
     theme: settings_page.ThemeChoice
+    publication: Mapping[str, ReviewItem] | None = None
+
+    @cached_property
+    def folders(self) -> ListFolders | None:
+        try:
+            return ListFolders.read(record_store.state_root())
+        except OSError:
+            return None
 
     def same(self, other: StudioInputs) -> bool:
-        # A Review rebuild with no change keeps its version, so it leaves the kept page current.
-        return (self.members == other.members and self.zone == other.zone and self.reviews == other.reviews
+        return (_same_staff(self.members, other.members) and self.zone == other.zone and self.revision == other.revision
                 and self.theme == other.theme)
 
 
@@ -625,6 +695,8 @@ class StudioPage:
     screen: StudioScreen | NoStudioDelta = NoStudioDelta.ROWS_UNAVAILABLE
     history: tuple[PreviousStudioRender, ...] = ()
     pending: tuple[the_list.PendingListRevision, ...] = ()
+    folders: ListFolders | None = None
+    reviews: Callable[[Mapping[str, ReviewItem]], bool] | None = None
 
     @property
     def previous(self) -> PreviousStudioRender | NoPreviousStudioRender:
@@ -641,7 +713,10 @@ class StudioPage:
 
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
         return (self.inputs.same(inputs) and not any(revision.rejected() for revision in self.pending)
-                and all(stamp(path) == saved for path, saved in self.stamps.items()))
+                and (self.reviews is None or inputs.publication is not None and self.reviews(inputs.publication))
+                and (self.folders is None or self.folders == inputs.folders)
+                and all(stamp(path) == saved for path, saved in self.stamps.items()
+                        if self.folders is None or path != self.folders.root))
 
     @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
@@ -938,7 +1013,7 @@ class StudioPageCache:
             slots, limit = query_slots(), render_byte_limit()
             inputs = self.inputs()
             started, cpu = time.monotonic(), time.thread_time()
-            with recorded_reads() as stamps:
+            with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
                 body = self.build(query)
             body = settings_page.with_theme(body, inputs.theme)
             etag = f'W/"{uuid4().hex}"'
@@ -946,8 +1021,11 @@ class StudioPageCache:
             body = body.replace(b'data-page-facts data-read-at=', f'{marker} data-read-at='.encode(), 1)
             # A navigation has no measured viewport yet. Use the table's minimum window.
             screen = _screen(body, record_table.MIN_WINDOW_ROWS)
-            page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag, inputs, stamps,
-                              started, time.monotonic() - started, screen, pending=tuple(stamps.pending))
+            # Keep the selected Review copies without retaining the whole publication.
+            page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag,
+                              replace(inputs, publication=None), stamps,
+                              started, time.monotonic() - started, screen, pending=tuple(stamps.pending),
+                              folders=stamps.folders, reviews=stamps.reviews)
             if self.report is not None:
                 cpu_seconds = time.thread_time() - cpu
                 with self._lock:
@@ -988,16 +1066,22 @@ class StudioPageCache:
         last_failure = ''
         first = self.warm_start
         watched: tuple[str, ...] = ()
+        watched_lists: frozenset[Path] = frozenset()
         while not self._stop.is_set():
             registered = False
             if isinstance(self.watch, SourceWatch):
                 with self._lock:
                     kept = tuple(slot.page for slot in self._slots.values() if slot.page is not None)
                 etags = tuple(page.etag for page in kept)
-                if etags != watched or self.watch.needs_rearm():
+                try:
+                    lists = frozenset(path for root in {page.folders.root for page in kept if page.folders is not None}
+                                      for path in ListFolders.candidates(root))
+                except OSError:
+                    lists = watched_lists
+                if etags != watched or lists != watched_lists or self.watch.needs_rearm():
                     registered = self.watch.follow(
-                        {path: stamp for page in kept for path, stamp in page.stamps.items()}, self.input_paths)
-                    watched = etags
+                        {path: stamp for page in kept for path, stamp in page.stamps.items()}, (*self.input_paths, *lists))
+                    watched, watched_lists = etags, lists
                 del kept
                 if not first and not registered:
                     self.watch.pause(self.interval, max(0, self._next_warm - time.monotonic()))

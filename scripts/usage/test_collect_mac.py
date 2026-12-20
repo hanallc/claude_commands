@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from typing import cast, final
 from unittest.mock import patch
 from uuid import uuid4
 
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.usage import collect
 from scripts.usage.collect import REMOTE_BOOTSTRAP, reader_payload
@@ -60,6 +62,28 @@ print(json.dumps({
 
 @final
 class MacCollectTests(MacCollectorFixture):
+    def test_ssh_starts_before_local_collection_and_mac_turns_follow_local_turns(self) -> None:
+        _ = shutil.copytree(self.mac_home / ".claude/projects", self.claude_root, dirs_exist_ok=True)
+        local = collect.collect_local
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(TEST_HANG_GUARD_SECS)
+            port = cast(tuple[str, int], listener.getsockname())[1]
+
+            def during_read(db: sqlite3.Connection, args: collect.CommandLine, sessions: set[collect.Agent]) -> None:
+                with listener.accept()[0] as event:
+                    event.settimeout(TEST_HANG_GUARD_SECS)
+                    self.assertEqual(event.recv(7, socket.MSG_WAITALL), b"waiting")
+                    event.sendall(b"1")
+                    local(db, args, sessions)
+
+            with patch.dict(os.environ, {"USAGE_TEST_WAIT_PORT": str(port)}), patch.object(collect, "collect_local", during_read):
+                _ = self.mac_collect("wait_for_release")
+        rows = self.rows("SELECT machine, min(rowid) AS first, max(rowid) AS last FROM turns GROUP BY machine ORDER BY first")
+        self.assertEqual(self.values(rows, "machine"), [("natedev",), ("mac",)])
+        self.assertLess(cast(int, rows[0]["last"]), cast(int, rows[1]["first"]))
+
     def test_remote_live_codex_reads_both_hard_links_with_main_cursors(self) -> None:
         native = str(uuid4())
         source = self.mac_rollout().with_name("rollout-live.jsonl")
