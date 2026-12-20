@@ -332,6 +332,9 @@ Uncertain ownership or failed closure produces a retained-pane diagnostic.
 The final diff event uses `EventKind.STAGE_READY` for a review with two stages.
 The hook saves the first stage's DONE reply before the second stage starts.
 The director sends the final-diff event with `turn_end.py stage-ready <worker>`.
+A stopped reviewer pane gives the director a notice that names `worker.py restore`.
+`worker.py restore` sends Stage 2 to a reviewer that finished Stage 1 when the final diff is ready.
+A reviewer with a delivered Stage 2 gets no second copy.
 
 ### Hook input sources
 
