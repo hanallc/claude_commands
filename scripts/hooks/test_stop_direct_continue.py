@@ -448,7 +448,7 @@ class DirectorStopTests(unittest.TestCase):
     def test_direct_unit_with_only_waiting_or_old_phases_stops_without_a_wake(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("direct")
-            old = time.time() - ended_work.keep_seconds() - 3600
+            old = time.time() - 2 * ended_work.keep_seconds() - 86400
             fixture.update_progress(open_phases=[{"id": "1", "instance_id": "fixture-phase", "status": "active", "started_at": old}])
             self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc"))
             history = fixture.root / "history" / "run.jsonl"
