@@ -641,6 +641,19 @@ class NamedModelCommandTests(StaffTestCase):
 
 
 class RetiredTestStateTests(StaffTestCase):
+    def test_prune_reports_the_recovery_command_once(self) -> None:
+        from scripts.accounts import moves
+
+        for reason in ("The model registry kept changing.", "The model registry disappeared."):
+            message = f"{reason} Run agents prune-test-state."
+            with (self.subTest(reason=reason),
+                  mock.patch.object(role_map, "is_role_map_host", return_value=True),
+                  mock.patch.object(moves, "test_pin_members", return_value=frozenset()),
+                  mock.patch.object(models_registry, "remove_retired_test_models", side_effect=OSError(message))):
+                with self.assertRaises(staff.StaffRefused) as refusal:
+                    shutdown.cleanup_retired_test_state()
+                self.assertEqual(str(refusal.exception), f"test retirement cleanup is incomplete: {message}")
+
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
         keeper = fixture_member("producer", name="morty")
         _ = self.enterContext(mock.patch.object(staff, "list_keeper_id", return_value=keeper.id))

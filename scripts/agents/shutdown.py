@@ -1181,7 +1181,11 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
         models_registry.remove_retired_test_models(members, pins, pilot_reserved=add_unit.pilot_profile_reserved)
         moves.remove_retired_test_pins(pins)
     except (OSError, ValueError) as error:
-        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {error}. Run agents prune-test-state.") from error
+        recovery = "Run agents prune-test-state."
+        reason = str(error).rstrip()
+        if not reason.endswith(recovery):
+            reason = f"{reason.rstrip('.')}. {recovery}"
+        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {reason}") from error
 
 
 def _retire_member(options: CommandLine) -> int:

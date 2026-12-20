@@ -493,6 +493,29 @@ class AddUnitRerunTests(AddUnitTestCase):
             production = read_production(pilot.parent.name)
         self.assert_fresh_codex_unit(production, pilot.name, case="legacy-missing-pane")
 
+    def test_retirement_after_interrupted_staff_enrollment_releases_the_pilot_name(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        ensure = add_unit.ensure_staff_unit
+
+        def interrupt(*args: object, **kwargs: object) -> None:
+            _ = cast(Callable[..., staff.StaffRow], ensure)(*args, **kwargs)
+            raise SystemExit(91)
+
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            with patch.object(add_unit, "ensure_staff_unit", side_effect=interrupt) as enrollment:
+                self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent", unit_type="merge")
+                enrollment.assert_called_once()
+            member = staff.authority_snapshot().by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            token = uuid4().hex
+            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+            staff.finish_unit_retirement(member.id, token)
+            with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
+                                         unit_type="direct")
+
     def test_retirement_after_a_lost_owner_reply_releases_the_pilot_name(self) -> None:
         pilot = prepare_pilot_launch(self)
         publish = staff.publish_owner
@@ -563,6 +586,36 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertEqual(legacy.read_text(), saved)
             self.assertIn("cannot verify the production", result.stderr)
             self.assertIn(shlex.join(["rm", "--", str(legacy)]), result.stderr)
+
+    def test_upgrade_recovers_the_flat_base_after_a_test_brief_commit(self) -> None:
+        self.check_flat_brief_base(after_commit=True)
+
+    def test_upgrade_recovers_the_flat_base_before_a_test_brief_commit(self) -> None:
+        self.check_flat_brief_base(after_commit=False)
+
+    def check_flat_brief_base(self, *, after_commit: bool) -> None:
+        pilot = prepare_pilot_launch(self)
+        commit = add_unit.commit_unit
+        brief = "Keep the brief after the upgrade."
+
+        def interrupted(request: add_unit.UnitLaunch, transition: add_unit.NoPlanTransition | add_unit.BriefToPlanTransition) -> None:
+            if after_commit:
+                commit(request, transition)
+            raise OSError("interrupted brief commit")
+
+        with patch.object(add_unit, "commit_unit", side_effect=interrupted):
+            stopped = pilot_cli(self, pilot.name, brief, "--account", "codex2")
+        self.assertIn("interrupted brief commit", stopped.stderr)
+        folder = self.checkout / ".git" / "add-unit-admissions"
+        legacy = folder / f"{pilot.name}.base"
+        _ = (folder / pilot.parent.id / legacy.name).rename(legacy)
+        worktree = self.unit_tree(pilot.name)
+        self.assertEqual(legacy.read_text().strip(), self.git("-C", str(worktree), "rev-parse", "HEAD").strip())
+        with patch.object(add_unit, "launch_session", side_effect=Refusal("fixture stopped before launch")):
+            result = pilot_cli(self, pilot.name, brief, "--account", "codex2")
+        self.assertIn("fixture stopped before launch", result.stderr)
+        self.assertEqual(self.git("-C", str(worktree), "rev-parse", "HEAD"), self.git("rev-parse", "HEAD"))
+        self.assertFalse(legacy.exists())
 
     def test_interrupted_admissions_keep_separate_bases_for_same_named_test_units(self) -> None:
         pilot = prepare_pilot_launch(self)
@@ -710,7 +763,13 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_codex_retry_recovers_a_flat_opening_after_a_handoff(self) -> None:
         self.assert_codex_stop_then_retry(replacement=True, legacy=True)
 
-    def assert_codex_stop_then_retry(self, *, replacement: bool = False, legacy: bool = False) -> None:
+    def test_retirement_after_an_interrupted_codex_reopen_releases_the_flat_opening(self) -> None:
+        self.assert_codex_stop_then_retry(replacement=True, retire=True)
+
+    def test_retired_flat_handoff_requires_the_original_codex_receipt(self) -> None:
+        self.assert_codex_stop_then_retry(replacement=True, retire=True, legacy=True)
+
+    def assert_codex_stop_then_retry(self, *, replacement: bool = False, legacy: bool = False, retire: bool = False) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
@@ -736,7 +795,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             _ = rollout.write_text(json.dumps({"type": "event_msg", "timestamp": delivered_at.isoformat(),
                                                "payload": {"type": "user_message", "message": fields["prompt"]}}) + "\n")
         claim = pending.read_bytes()
-        if legacy:
+        if legacy and not retire:
             _ = pending.rename(pending.parent.parent / pending.name)
         pid = 199111
         live_pid = True
@@ -802,14 +861,42 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(pane_reader, "native_process", return_value=native),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(add_unit, "submit_codex_director", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc))) as submit):
-            if not replacement:
+            if not replacement or retire:
                 open_tab.side_effect = TimeoutError("The fixture could not open the pane.")
                 interrupted = pilot_cli(self, pilot.name, "--account", "codex2")
                 self.assertEqual(interrupted.returncode, 2, interrupted.stderr)
                 self.assertIn("The fixture could not open the pane.", interrupted.stderr)
                 self.assertEqual(add_unit.read_opening(pending)["resume"], identity)
                 open_tab.side_effect = None
-            retried = pilot_cli(self, pilot.name, "--account", "codex2")
+            retried = None if retire else pilot_cli(self, pilot.name, "--account", "codex2")
+        if retire:
+            legacy_path = pending.parent.parent / pending.name
+            _ = pending.rename(legacy_path)
+            if legacy:
+                old = {key: value for key, value in add_unit.read_opening(legacy_path).items()
+                       if not key.startswith("handoff_")}
+                _ = legacy_path.write_text(json.dumps(old))
+            with patch.dict(os.environ, self.env):
+                current = staff.authority_snapshot().by_id(member.id)
+                assert current is not None
+                token = uuid4().hex
+                staff.remove_unit_for_retirement(current, pilot.parent, (), token)
+                staff.finish_unit_retirement(member.id, token)
+                with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                if legacy:
+                    saved = legacy_path.read_bytes()
+                    wrong = add_unit.read_opening(legacy_path)
+                    wrong["prompt_confirmed_at"] = wrong["launched_at"]
+                    _ = legacy_path.write_text(json.dumps(wrong))
+                    refused = pilot_cli(self, pilot.name, "--account", "codex2")
+                    self.assertIn("cannot verify the production", refused.stderr)
+                    self.assertEqual(add_unit.read_opening(legacy_path), wrong)
+                    _ = legacy_path.write_bytes(saved)
+                self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new")
+            self.assertFalse(legacy_path.exists())
+            return
+        assert retried is not None
         self.assertEqual(retried.returncode, 0, retried.stderr)
         start.assert_called_once()
         self.assertEqual(start.call_args.args[4][-2:], ["resume", identity])

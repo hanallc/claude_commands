@@ -734,7 +734,23 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         outstanding = selected.keys() & registry_rows.rows(remote).keys()
         outstanding.update(candidates(remote, authority, check_reservation))
         if saved.publication == RegistryPublication.DEFERRED:
-            pending = {(row.section, row.key) for row in registry_rows.changes(committed_text("HEAD"), saved.text)
+            from scripts.lib import main_push_lock
+
+            with ExitStack() as locks:
+                if _on_main(target):
+                    locks.enter_context(main_push_lock.main_push_lock(target.repository))
+                locks.enter_context(_registry_publication_lock(_publish_lock_path(target, path.resolve())))
+                try:
+                    current = revision()
+                    live = conf_reads.read_text(path)
+                    head = committed_text(current[2])
+                    if current[2] != original[2] or live != saved.text or revision() != current:
+                        raise _RegistryChanged
+                except FileNotFoundError:
+                    raise _RegistryChanged from None
+                if outstanding and not main_push_lock.merge_running(target.repository):
+                    raise OSError("No merge will publish the registry changes")
+            pending = {(row.section, row.key) for row in registry_rows.changes(head, live)
                        if not row.replacement}
             if outstanding - pending:
                 raise OSError("The merge cannot publish the removal. Retry after the merge")
