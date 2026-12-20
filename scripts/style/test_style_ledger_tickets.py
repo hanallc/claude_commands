@@ -18,7 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from dataclasses import replace
 from typing import cast, final
@@ -106,6 +106,37 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.reconcile("main", "main"), ())
 
         self.compare_ticket_writers(ledger, ("handoff",) * 4, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_schema_errors(self) -> None:
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            path = self.root / f"error-{source.value}.sqlite"
+            with mock.patch.object(style_config, "ticket_source", return_value=source):
+                with closing(sqlite3.connect(path)) as db, db:
+                    _ = db.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
+                    _ = db.execute("INSERT INTO schema_version VALUES (999)")
+                message = "unsupported ledger schema version 999"
+                with self.assertRaises(style_ledger.CheckCouldNotRun) as failure:
+                    _ = style_ledger.Ledger(self.repo, path)
+                self.assertEqual(str(failure.exception), message)
+                errors = io.StringIO()
+                with (mock.patch.object(sys, "argv", ["style_ledger", "held", "list", "--repo", str(self.repo)]),
+                      mock.patch.object(style_ledger, "open_ledger", side_effect=lambda *a, **kw: style_ledger.Ledger(self.repo, path)),
+                      redirect_stderr(errors), self.assertRaises(SystemExit) as exit_status):
+                    style_ledger.main()
+                self.assertEqual(exit_status.exception.code, 2)
+                self.assertEqual(errors.getvalue(), f"style_ledger: {message}\n")
+                with closing(sqlite3.connect(path)) as db, db:
+                    _ = db.execute("UPDATE schema_version SET version=1")
+                    _ = db.executescript(style_ledger.MIGRATIONS[1])
+                    _ = db.execute("INSERT INTO sync VALUES (1,'saved')")
+                    _ = db.execute("CREATE TABLE listed_rules(conflict TEXT)")
+                    before = tuple(db.iterdump())
+                with self.assertRaisesRegex(sqlite3.OperationalError, "listed_rules already exists"):
+                    _ = style_ledger.Ledger(self.repo, path)
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(tuple(db.iterdump()), before)
+                    self.assertEqual(db.execute("SELECT version FROM schema_version").fetchone(), (1,))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema(self) -> None:

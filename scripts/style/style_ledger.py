@@ -3507,7 +3507,11 @@ class Ledger:
             if self._ticket_source is style_config.ReaderSource.RUST:
                 try:
                     self._ticket_writer = style_reader.TicketWriter(self._connection, migrate=True)
-                except (OSError, sqlite3.Error, style_reader.ReaderError, ValueError) as error:
+                except sqlite3.OperationalError as error:
+                    if re.fullmatch(r"unsupported ledger schema version [0-9]+", str(error)):
+                        raise CheckCouldNotRun(str(error)) from error
+                    raise
+                except (OSError, style_reader.ReaderError, ValueError) as error:
                     raise LedgerError(str(error)) from error
             else:
                 self._open_schema()
