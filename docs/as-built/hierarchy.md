@@ -262,7 +262,7 @@ Fixed remote paths such as `~/.cache` do not provide that lifetime.
 1. Each successful `start` creates a separate run for the worker.
 2. `config/detached_runs.conf` limits each result line to 300 characters and each result message to 2,000 characters.
 3. Keep the 48-hour answer replay separate from any long-term response-time measure.
-4. Keep `unit_runs.py` top-level imports within the standard library. The Mac usage collector ships this file without sibling modules.
+4. The usage collector imports `unit_runs.py` from the local checkout.
 5. Retain the supported `delegate` run-root fallback until its removal condition holds. A calendar date alone does not prove that old runs ended.
 6. Keep diagnostics for unreadable evidence without treating an unrelated process as the target of a staff operation.
 7. Avoid one-process runs of unrelated test modules. Shared fixture state can invalidate their results.

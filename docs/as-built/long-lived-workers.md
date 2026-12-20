@@ -613,9 +613,9 @@ See [production rename](production-rename.md) for unit branch moves.
 
 ### Measurement: `scripts/whoami/worker_usage.py`
 
-`worker_usage.py` reads the usage store through `usage_report.open_read_store` without changing it.
-It reads no rollout, SSH, git or account readings file.
-The collector stores requests, compactions, edits, checkpoints, account readings and role changes from both machines.
+`worker_usage.py` requests local collection before it reads the default usage store.
+With `--db`, it reads only the specified store.
+The collector reads local files. The report includes earlier Mac records when the store contains them.
 The [usage design](usage-ledger.md) defines the worker report, dated model weights and source states.
 The report compares before and after windows, or daily windows around `DEFAULT_T_LIVE`.
 It reports usage per checkpointed phase and names incomplete source evidence.
