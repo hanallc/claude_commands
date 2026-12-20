@@ -24,6 +24,7 @@ from dataclasses import replace
 from typing import cast, final
 from unittest import mock
 from scripts.style import approved_renames, rules
+from scripts.style import refill_cells, refill_facts
 from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.style import style_reader
@@ -309,6 +310,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(reopened.listed_sites(rule), sites)
 
         self.compare_ticket_writers(seed, ("listed-sites", "set-tip") * 2, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_cell_reads(self) -> None:
+        seed = self.ledger()
+        results: list[list[tuple[refill_cells.CellState, str]]] = []
+        for rust in (False, True):
+            with closing(sqlite3.connect(self.root / f"cells-{rust}.sqlite")) as db:
+                with closing(sqlite3.connect(seed.database)) as original:
+                    original.backup(db)
+                if rust:
+                    _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+                calls: list[str] = []
+                db.set_trace_callback(calls.append)
+                for _round in range(2):
+                    cells = refill_cells.JudgmentCells(facts, "synced")
+                    calls.clear()
+                    results.append([cells.result(
+                        "rule", f"{index}.rs", lambda _: "identity", lambda _: True,
+                        lambda: ("open", ""), lambda: refill_cells.CellDependencies(()),
+                        crate="alpha", family="names", tier="C") for index in range(32)])
+                    self.assertEqual(sum("lookup-cells" in call for call in calls), int(rust))
+                self.assertEqual(results[-1], results[-2])
+        self.assertEqual(results[:2], results[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refill_cells(self) -> None:
@@ -914,6 +939,7 @@ import os, sys
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
+from scripts.style import refill_cells, refill_facts
 from scripts.style import style_config, style_ledger, style_reader
 with (patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource(sys.argv[4])),
       patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_READER_BINARY"])),

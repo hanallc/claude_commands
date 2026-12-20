@@ -87,7 +87,12 @@ class JudgmentCells:
                 "objects": json.dumps(objects), "crate": crate, "family": family, "tier": tier,
                 "tip_reads": reads.tip_reads}
             if self.facts.rust:
+                before = self.connection.total_changes
                 _ = self.facts.rust("save-cell", {"versions": versions, "values": values, "edges": edges})
+                # Only this key can change during our save. A rollback can undo it.
+                if self._rule == rule and self._revision[0] == before:
+                    _ = self._rows.pop(key, None)
+                    self._revision = self.connection.total_changes, self._revision[1]
             elif versions == self.facts.source_versions():
                 self.facts.replace_row("refill_cells", values)
                 self.facts.dependencies("refill_cells", key, edges)
