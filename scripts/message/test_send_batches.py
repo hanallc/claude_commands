@@ -4128,6 +4128,65 @@ class SendTests(SendFixture):
         self.assertFalse((key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)).exists())
         self.assertEqual(self.relayed, [])
 
+    def batch_events(self) -> list[dict[str, object]]:
+        path = send.STATE / "batch-events.jsonl"
+        return [send.as_dict(send.loads(line)) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_accepted_batch_keeps_the_transcript_receipt(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Receipt test.").outcome, "kept")
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        message, = self.relayed
+        claim = message.direct_relay_claim
+        assert isinstance(claim, send.DirectRelayClaim)
+        state = send.read_key_states()[claim.key]
+        self.assertFalse(send.pending_deliveries(state))
+        self.assertEqual(state.get("batch_transport"), {"session": "recipient", "text": send.relay_batch_receipt_text(claim)})
+
+    def test_relay_batch_timing_survives_a_busy_message_log(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Timing test.").outcome, "kept")
+        append = repeat_guard.append_jsonl
+
+        def busy(path: Path, entry: object, *, durable: bool = False) -> None:
+            if path == send.STATE / "log.jsonl":
+                raise BlockingIOError("busy log")
+            append(path, entry, durable=durable)
+
+        with mock.patch.object(repeat_guard, "append_jsonl", side_effect=busy), redirect_stderr(io.StringIO()):
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        message, = self.relayed
+        self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()],
+                         [(message.key, "release"), (message.key, "relay")])
+
+    def test_queue_read_records_the_batch_arrival(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        arrival = send.now() + timedelta(minutes=2)
+        with mock.patch.object(send, "now", return_value=arrival):
+            self.assertIn("Original report.", send.pending(send.staff_queue_key(member.id)))
+        events = self.batch_events()
+        self.assertEqual([(row["key"], row["event"]) for row in events], [(receipt, "release"), (receipt, "queue")])
+        self.assertEqual(events[-1]["time"], arrival.isoformat())
+
+    def test_queued_batch_arrives_only_after_pause_acceptance(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        paused = self.pause_producer(send.now())
+        self.assertEqual(send.pending(send.staff_queue_key(member.id)), "")
+        self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+        self.assertIn("Original report.", self.continuation_file().read_text())
+        self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()],
+                         [(receipt, "release"), (receipt, "resume")])
+
+    def test_reserved_batch_arrives_on_resume(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Paused report.").outcome, "kept")
+        paused = self.pause_producer(at)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+        self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+        events = self.batch_events()
+        self.assertEqual([row["event"] for row in events], ["release", "resume"])
+        self.assertEqual(events[0]["key"], events[1]["key"])
+
     def test_a_queued_director_group_is_sent_at_the_next_unlock(self) -> None:
         member, receipt = self.queue_director_group_for_a_stopped_director()
         [entry] = self.kept_entries(member)
