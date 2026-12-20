@@ -969,12 +969,18 @@ def _filing_keys(findings: tuple[style_ledger.HeldFinding, ...], waiting: set[st
             else:
                 keys[finding.finding_id] = decision_key(finding, directories)
         return keys
+    pins: dict[str, set[str]] = {}
+    for finding in findings:
+        if finding.finding_id not in waiting:
+            pins.setdefault(style_ledger.base_rule(finding.rule), set()).add(finding.rule_blob)
+    identities = {key: rules.historical_identities(blobs, definitions[key])
+                  for key, blobs in pins.items() if key in definitions}
     rows: list[dict[str, str]] = []
     for finding in findings:
         definition = definitions.get(style_ledger.base_rule(finding.rule))
         rows.append({"id": finding.finding_id, "path": finding.path, "rule": finding.rule,
                      "blob": finding.rule_blob, "current_identity": definition.judgment_identity if definition else "",
-                     "judged_identity": rules.historical_judgment_identity(finding.rule_blob, definition)
+                     "judged_identity": identities[style_ledger.base_rule(finding.rule)][finding.rule_blob]
                      if definition and finding.finding_id not in waiting else ""})
     plan = _proposal_request({"operation": "filing", "directories": directories,
                               "waiting": sorted(waiting), "findings": rows}, "ticket-work")

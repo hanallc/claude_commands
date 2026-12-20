@@ -59,7 +59,7 @@ def in_setup() -> bool:
 def read(operation: str, **inputs: object) -> dict[str, object]:
     request = json.dumps({"operation": operation, **inputs})
     process = _setup.get()
-    if process is None and operation == "rule_evaluation" and inputs.get("evaluation") == "pin":
+    if process is None and operation == "rule_evaluation" and inputs.get("evaluation") == "pins":
         global _history_reader
         with _history_lock:
             if _history_reader is None or _history_reader.poll() is not None:

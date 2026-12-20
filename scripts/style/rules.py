@@ -213,24 +213,34 @@ def _judgment_identity(text: bytes) -> str:
 class ValidatedRuleHistory:
     """Cache validated identities for one repository and reader."""
 
-    def __init__(self, repo: Path, *, source: style_config.ReaderSource = style_config.ReaderSource.PYTHON) -> None:
+    def __init__(self, repo: Path, repository: RuleRepositoryIdentity, source: style_config.ReaderSource) -> None:
         self.identities: dict[tuple[str, RuleOrigin], str] = {}
         self.lock = threading.Lock()
         self._repo: Path = repo
-        self._read: Callable[[str, Rule], str] = self._rust_identity
+        self._store: tuple[int, int] = repository.object_store_identity
+        self._read: Callable[[list[str], Rule], dict[str, str]] = self._rust_identities
         self._close: Callable[[], None] = lambda: None
         if source is style_config.ReaderSource.PYTHON:
-            self._read, self._close = self._git_reader(repo)
+            read, self._close = self._git_reader(repo)
+            def read_pins(pins: list[str], rule: Rule) -> dict[str, str]:
+                values: dict[str, str] = {}
+                for pin in pins:
+                    try:
+                        values[pin] = read(pin, rule)
+                    except (OSError, ValueError):
+                        values[pin] = ""
+                return values
+
+            self._read = read_pins
             _ = atexit.register(self.close)
 
     def close(self) -> None:
         self._close()
 
-    def _rust_identity(self, blob: str, rule: Rule) -> str:
-        store = RuleRepositoryIdentity.at(self._repo).object_store_identity
-        reply = _rule_request.read("rule_evaluation", evaluation="pin", path=str(rule.path), origin=rule.origin,
-                                   root=str(self._repo), store=store, blob=blob)
-        return json_text(reply["identity"])
+    def _rust_identities(self, pins: list[str], rule: Rule) -> dict[str, str]:
+        reply = _rule_request.read("rule_evaluation", evaluation="pins", path=str(rule.path), origin=rule.origin,
+                                   root=str(self._repo), store=self._store, blobs=pins)
+        return {pin: json_text(value) for pin, value in json_object(reply["identities"]).items()}
 
     @staticmethod
     def _git_reader(repo: Path) -> tuple[Callable[[str, Rule], str], Callable[[], None]]:
@@ -258,19 +268,20 @@ class ValidatedRuleHistory:
 
         return read, close
 
-    def identity(self, blob: str, rule: Rule) -> str:
-        if not re.fullmatch(r"[0-9a-f]{40}", blob):
-            return ""
-        key = (blob, rule.origin)
+    def validated(self, pins: set[str], rule: Rule) -> dict[str, str]:
         with self.lock:
-            if key not in self.identities:
+            missing = [pin for pin in pins if (pin, rule.origin) not in self.identities
+                       and re.fullmatch(r"[0-9a-f]{40}", pin)]
+            if missing:
                 try:
-                    self.identities[key] = self._read(blob, rule)
+                    values = self._read(missing, rule)
                 except ReaderError:
-                    return ""
+                    return dict.fromkeys(pins, "")
                 except (OSError, ValueError):
-                    self.identities[key] = ""
-            return self.identities[key]
+                    values = {}
+                for pin in missing:
+                    self.identities[pin, rule.origin] = values.get(pin, "")
+            return {pin: self.identities.get((pin, rule.origin), "") for pin in pins}
 
 
 @dataclass(frozen=True)
@@ -300,23 +311,33 @@ def _validated_rule_history(repo: Path, repository: RuleRepositoryIdentity) -> V
     key = (repository, source)
     with _RULE_BODIES_LOCK:
         if key not in _RULE_BODIES:
-            _RULE_BODIES[key] = ValidatedRuleHistory(repo, source=source)
+            _RULE_BODIES[key] = ValidatedRuleHistory(repo, repository, source)
         return _RULE_BODIES[key]
 
 
 def historical_judgment_identity(blob: str, rule: Rule) -> str:
     """Read the validated identity of one rule pin. An empty identity gives no proof."""
-    if blob == rule.blob:
-        return rule.judgment_identity
+    return historical_identities({blob}, rule)[blob]
+
+
+def historical_identities(pins: set[str], rule: Rule) -> dict[str, str]:
+    """Validate the old pins of one rule against the same object store."""
+    result = dict.fromkeys(pins, "")
+    if rule.blob in pins:
+        result[rule.blob] = rule.judgment_identity
+    old = pins - {rule.blob}
+    if not old:
+        return result
     repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
-    if repo is None:
-        return ""
-    try:
-        repository = RuleRepositoryIdentity.at(repo)
-        identity = _validated_rule_history(repo, repository).identity(blob, rule)
-        return identity if repository == RuleRepositoryIdentity.at(repo) else ""
-    except OSError:
-        return ""
+    if repo is not None:
+        try:
+            repository = RuleRepositoryIdentity.at(repo)
+            values = _validated_rule_history(repo, repository).validated(old, rule)
+            if repository == RuleRepositoryIdentity.at(repo):
+                result.update(values)
+        except OSError:
+            pass
+    return result
 
 
 def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = "") -> bool:
@@ -329,17 +350,8 @@ def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = 
     current = compared_blob or rule.blob
     if judged_blob == current == rule.blob:
         return bool(rule.judgment_identity)
-    repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
-    if repo is None:
-        return False
-    try:
-        repository = RuleRepositoryIdentity.at(repo)
-        history = _validated_rule_history(repo, repository)
-        old = rule.judgment_identity if judged_blob == rule.blob else history.identity(judged_blob, rule)
-        body = rule.judgment_identity if current == rule.blob else history.identity(current, rule)
-        return bool(old and body and old == body and repository == RuleRepositoryIdentity.at(repo))
-    except OSError:
-        return False
+    identities = historical_identities({judged_blob, current}, rule)
+    return bool(identities[judged_blob] and identities[judged_blob] == identities[current])
 
 
 class RuleValidationError(ValueError):

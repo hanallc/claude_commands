@@ -129,6 +129,15 @@ class RuleComparisons(unittest.TestCase):
             self.assertEqual(rules.historical_judgment_identity(pins[1], current), identity)
             self.assertIsNot(getattr(_rule_request, "_history_reader"), reader)
 
+    def test_known_pins_share_one_request(self) -> None:
+        current, pins = self.history_fixture()
+        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
+            expected = {pin: rules.historical_judgment_identity(pin, current) for pin in pins}
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as requests):
+            self.assertEqual(rules.historical_identities(set(pins), current), expected)
+            self.assertEqual(requests.call_count, 1)
+
     def test_history_process_count(self) -> None:
         current, pins = self.history_fixture()
         with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
