@@ -403,10 +403,33 @@ class WorktreeAttributionTests(unittest.TestCase):
         claim.assert_called_once()
         self.assertIn("no holder overlaps", output.getvalue())
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
-        code, error = self.claim("1", self.first, "--after", "01a25692-9bbe-7182-b112-729e2bd6d7a8")
-        self.assertEqual(code, 1)
-        self.assertIn("order was not recorded", error)
-        self.assertIn("active", error)
+        before = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        after = "01a27284-a231-7fd2-a3b5-d05367b9e9d7"
+        order = ("--before", before, "--after", after)
+        files = directory / phase_reservation.FILES_FILE
+        _ = files.write_text("first.txt\nfolder/\nsecond file.txt\n")
+        with mock.patch.object(phase_reservation, "_run_claim") as retry:
+            code, error = self.claim("1", self.first, *order)
+            self.assertEqual(code, 1)
+            self.assertIn("order was not recorded because the phase has state active", error)
+            self.assertIn("phase worker's session", error)
+            self.assertIn(str(self.first), error)
+            self.assertIn("director session gets session_worktree_mismatch", error)
+            command = ["cargo-berth", "claim", "--reservation", "r1", *order, "--overlap-why",
+                       f"reservation phase 1 integrates before {before} and after {after}."]
+            self.assertEqual(shlex.split(error.splitlines()[-1]),
+                             [*command, "--path", "file:first.txt", "--path", "file:second file.txt"])
+            _ = files.write_text("folder/\n")
+            code, error = self.claim("1", self.first, *order)
+            self.assertEqual(code, 1)
+            self.assertIn("Replace PATH with the overlapping file", error)
+            self.assertEqual(shlex.split(error.splitlines()[-1]), [*command, "PATH"])
+            phase_reservation.committed(directory, phase_reservation.commit_id(self.first, "HEAD"))
+            code, error = self.claim("1", self.first, *order)
+            self.assertEqual(code, 1)
+            self.assertEqual(error, "phase reservation: the order was not recorded because the phase has state "
+                             + phase_reservation.PENDING + "\n")
+        retry.assert_not_called()
 
     def test_order_requires_files_and_a_new_reservation(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
@@ -422,6 +445,9 @@ class WorktreeAttributionTests(unittest.TestCase):
             code, error = self.claim("1", self.first, *order)
         self.assertEqual(code, 1)
         self.assertIn("already holds", error)
+        self.assertEqual(shlex.split(error.splitlines()[-1]), [
+            "cargo-berth", "claim", "--reservation", "r1", *order, "--overlap-why",
+            f"reservation phase 1 integrates after {order[1]}.", "--path", "file:first.txt"])
         answer = phase_reservation.CheckAnswer(phase_reservation.UNCONFIGURED, "", None)
         with mock.patch.object(phase_reservation, "_run_claim", return_value=(answer, {})):
             code, error = self.claim("1", self.first, *order)
