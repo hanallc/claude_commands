@@ -531,14 +531,20 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
                    local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
 
 
+def _stay() -> bool:
+    return False
+
+
 def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                        team_hint: admission_client.TeamRunsHint | admission_client.NoTeamRunsHint
-                       = admission_client.NO_TEAM_RUNS_HINT) -> PlacementEnd:
+                       = admission_client.NO_TEAM_RUNS_HINT,
+                       leave: Callable[[], bool] = _stay) -> PlacementEnd:
     """Send the placement request until the queue gives it a machine or ends its episode.
 
     An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
     gives no machine, and an error, cancel the episode with cancel_reason. A first-step wait names the
-    other waiting runs of its unit through team_hint.
+    other waiting runs of its unit through team_hint. When leave gives True between checks, the wait
+    cancels the episode and gives LeftQueue.
     """
     output = admission_client.WaitOutput(team_hint=team_hint)
     try:
@@ -558,6 +564,9 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
                 time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+                if leave():
+                    answer = admission_client.LeftQueue()
+                    break
         if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
             output.placement_notices(answer, placement_events=False)
             output.finished(left=isinstance(answer, wire.Assignment))

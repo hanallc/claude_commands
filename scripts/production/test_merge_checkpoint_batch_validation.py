@@ -1,8 +1,8 @@
 """Land ordered checkpoint batches against private Git repositories."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import redirect_stdout
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -11,8 +11,10 @@ from unittest.mock import Mock, call, patch
 import os
 import subprocess
 import sys
+import threading
 import unittest
 
+from scripts.build_queue import first_step, placement
 from scripts.lib import code_pin, main_push_lock
 from scripts.production import (
     checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, promotion,
@@ -224,6 +226,53 @@ if not changed.exists():
             _ = self.batch(alpha, beta)
         self.assertGreater(len(self.gates), 1)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+
+    def test_a_search_run_takes_its_folder_only_after_queue_admission(self) -> None:
+        # List 2714 (a): admission comes first, so the numbered search folders never outnumber the admitted runs.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.production_doc(merge_tests_line="- **Merge tests:** `verify.sh test p`", change_review=self.review)
+        self.queue_rows(alpha, beta)
+        gate_checkout = self.gate_checkout
+        held: list[tuple[str, ...]] = []
+        admitted: list[int] = []
+        lock = threading.Lock()
+
+        def numbered() -> int:
+            return sum(1 for path in gate_checkout.parent.glob(f"{gate_checkout.name}-search*")
+                       if path.is_dir() and path.name != f"{gate_checkout.name}-search0")
+
+        class AdmittedStep:
+            adopted: bool = False
+
+            def wait(self, leave: Callable[[], bool]) -> None:
+                del leave
+                with lock:
+                    admitted.append(numbered())
+
+            def handoff(self) -> dict[str, str]:
+                return {}
+
+        @contextmanager
+        def hold(command: Sequence[str], source: Path, environment: Mapping[str, str]) -> Generator[AdmittedStep]:
+            self.assertTrue(source.is_relative_to(gate_checkout.with_name(f"{gate_checkout.name}-search0")), source)
+            self.assertEqual(environment, {placement.MERGE_TEST_RUN_ENV: "1"})
+            with lock:
+                held.append(tuple(command))
+            yield AdmittedStep()
+
+        def verdict(call: GroupGateCall) -> tuple[int, str]:
+            if "beta" in call.present:
+                return (1, "        FAIL [   1.000s] (1/2) fixture::tests beta_red\n")
+            return (0, "")
+
+        with self.gate(verdict), patch.object(first_step, "held_verify_step", side_effect=hold):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assertTrue(held)
+        self.assertTrue(all(command[:2] == ("verify.sh", "test") for command in held), held)
+        # The folders that existed at each admission came from earlier admissions only.
+        self.assertTrue(all(count <= index for index, count in enumerate(sorted(admitted))), admitted)
 
     def test_green_group_with_a_filing_failure_does_not_push(self) -> None:
         alpha = self.row("alpha", 1)

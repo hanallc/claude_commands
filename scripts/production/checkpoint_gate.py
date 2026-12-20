@@ -14,6 +14,7 @@ import tomllib
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from glob import escape as glob_escape
 from itertools import takewhile
@@ -355,6 +356,27 @@ def merge_test_environment() -> dict[str, str]:
     return {}
 
 
+@dataclass
+class FirstStepHandoff:
+    """The environment that lets the first verify command of a run adopt a grant that its caller holds (List 2714)."""
+
+    environment: Mapping[str, str]
+    used: bool = False
+
+
+_FIRST_STEP_HANDOFF = ContextVar[FirstStepHandoff | None]("checkpoint_first_step_handoff", default=None)
+
+
+@contextmanager
+def first_step_handoff(handoff: FirstStepHandoff) -> Generator[None]:
+    """Give handoff to the first verify command that this context runs."""
+    token = _FIRST_STEP_HANDOFF.set(handoff)
+    try:
+        yield
+    finally:
+        _FIRST_STEP_HANDOFF.reset(token)
+
+
 class GateStepLaunch(NamedTuple):
     """One gate step with its own checkout, lease descriptors and environment."""
     command: list[str]
@@ -468,6 +490,11 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
                                   env={**supervisor_environment(os.environ), **merge_test})
+        handoff = _FIRST_STEP_HANDOFF.get()
+        if handoff is not None and not handoff.used and not use_copy and not isinstance(verify_command(command), OtherCommand):
+            handoff.used = True
+            return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                                  env={**os.environ, **merge_test, **handoff.environment})
         if os.environ.get("BUILDLOG_FIRST_STEP_ASSIGNMENT") and not isinstance(verify_command(command), OtherCommand):
             # Give the prepared assignment to one Verify process. Later commands request their own placement.
             environment = {**os.environ, **merge_test}

@@ -1497,7 +1497,12 @@ A group run stops at its first red command (fail fast). Its result holds only th
 Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
 
 The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
-Each live run uses a retained checkout in the merge unit's folder on /build. A publication waits until the live runs end.
+A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`), one run at a time.
+When its first command is a verify command, the run then waits in the build queue for that first step.
+Only after the queue admits the step does the run take a numbered retained checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
+So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant; a local grant ends at the handoff, and the step asks again.
+A run whose first command is not a verify command takes its numbered checkout at once.
+A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
 At a publication, only second runs of red rows can be live. The longest wait is one gate run.
 
 Publish each green part before continuing the bisect:

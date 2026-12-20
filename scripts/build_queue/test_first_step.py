@@ -1053,6 +1053,39 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(refusal.exception.reason, wire.PLACEMENT_REQUEST_MISSING_REASON)
             self.assertIsInstance(admitted.grant, first_step.HandedOff)
 
+    def test_a_held_verify_step_hands_its_route_and_cancels_only_an_unadopted_grant(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            destination = register_scaler(fixture).destination
+            assignment = placement.PlacementAssignment(request.episode, "attempt", destination,
+                request.constraints.source_key, request.owner, request.constraints.session, request.since)
+            for adopted in (False, True):
+                with self.subTest(adopted=adopted):
+                    held = first_step.HeldVerifyStep(request, CopyQueuePosition(request.episode, 5.0),
+                                                     fixture.root / "assignment.json")
+                    with mock.patch.object(queue_place, "wait_for_placement", return_value=wire.Assignment(assignment)):
+                        held.wait(lambda: False)
+                    environment = held.handoff()
+                    self.assertEqual(environment["BUILDLOG_RUN"], f"{request.owner.pid}:{request.owner.start_time}")
+                    self.assertEqual(environment["BUILDLOG_FIRST_STEP_ASSIGNMENT"], str(held.assignment_file))
+                    self.assertEqual(environment["BUILDLOG_FIRST_STEP_SINCE"], "5.0")
+                    self.assertEqual(environment["BUILDLOG_FIRST_STEP_ROUTE"].split("\t")[-2:], [request.episode, "attempt"])
+                    held.adopted = adopted
+                    with mock.patch.object(client, "cancel_placement") as cancel:
+                        held.close()
+                    self.assertEqual(cancel.call_count, 0 if adopted else 1)
+
+    def test_a_held_verify_step_that_leaves_the_queue_is_refused(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            held = first_step.HeldVerifyStep(request, CopyQueuePosition(request.episode, 5.0),
+                                             fixture.root / "assignment.json")
+            with (mock.patch.object(queue_place, "wait_for_placement", return_value=client.LeftQueue()) as wait,
+                  self.assertRaises(first_step.FirstStepRefused)):
+                held.wait(lambda: True)
+            self.assertTrue(cast(Callable[[], bool], wait.call_args.kwargs["leave"])())
+            self.assertIsNone(held.grant)
+
     def test_close_propagates_a_coordinator_mismatch(self) -> None:
         with PlacementFixture() as fixture:
             request = placement_request(fixture)
