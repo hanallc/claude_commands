@@ -2140,6 +2140,37 @@ class SendTests(SendFixture):
         self.assertEqual(self.log()[-1]["kept_event"], "delivered")
         self.assertEqual(send.pending(identity), "")
 
+    def test_forwarded_retry_at_the_relay_deadline_counts_toward_three_copies(self) -> None:
+        self.session("recipient", "Recipient")
+        self.session("writer", "Writer")
+        identity = staff.StaffId("session:recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "socket timeout")
+
+        def forward(message: send.Message, timeout: float) -> send.Result:
+            result = self.relay(message, timeout)
+            if message.to.endswith("writer.sock"):
+                return send.Result("sent", "accepted")
+            timer.return_value = send.worker_lifecycle.effective_deadline()
+            return result
+
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "relay_transcript_received", return_value=False),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(self.send("--to", identity, "--from", "session:writer", "--text", "Report.").outcome, "kept")
+            entry, = send.read_queue(send.queue_for(identity))
+            with (mock.patch.object(time, "monotonic", return_value=time.monotonic()) as timer,
+                  mock.patch.object(send, "relay", side_effect=forward)):
+                send.release_kept(identity, {}, ready=True)
+                self.assertEqual(sum(item.text == "Report." for item in self.relayed), 2)
+                self.assertEqual(send.delivery_copies([send.kept_attempt_key(entry)], identity), 2)
+                for _ in range(4):
+                    send.release_kept(identity, {}, ready=True)
+                    send.release_kept(staff.StaffId("session:writer"), {}, ready=True)
+        self.assertEqual(sum(item.text == "Report." for item in self.relayed), 3)
+        self.assertEqual(sum(item.to.endswith("writer.sock") for item in self.relayed), 1)
+
     def test_retry_uses_its_deadline_and_the_next_release_tells_the_sender(self) -> None:
         self.session("recipient", "Recipient")
         self.session("writer", "Writer")
