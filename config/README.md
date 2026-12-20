@@ -891,6 +891,9 @@ The service retains the last successful reading when the admission service does 
 
 `recording.max_bytes` sets the ffmpeg file cap and the size that marks a clip as capped.
 `retention.max_directory_bytes` sets the size limit for stored clips before recording.
+`scan.dark_level` sets the exclusive upper bound for a dark pixel.
+`scan.min_drop` sets the minimum decrease in gray value from each adjacent frame.
+`scan.min_lost_pixels` sets the minimum number of lost pixels in one row that marks a frame for replacement.
 
 ## shot_report.conf
 
