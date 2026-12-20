@@ -6540,10 +6540,12 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
         self.assertIn("C1 landed", self.messages[0][2])
         self.assertFalse((feature_log.state_dir() / "proposals/page-owner/C1.json").exists())
-        self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent, self.temporary), cleanup)
+        self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent, self.temporary),
+                         replace(cleanup, work=change_review.VerdictWork.SCRATCH))
         shutil.rmtree(self.root / path.split("/")[1])
         before = self.review_list.read_bytes()
-        with patch.object(scratch, "end", wraps=scratch.end) as end:
+        with (patch.object(scratch, "end", wraps=scratch.end) as end,
+              patch.object(change_review, "_commit") as commit):
             cleanup.intent.chmod(0o644)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             end.assert_not_called()
@@ -6551,6 +6553,7 @@ class ChangePageTests(unittest.TestCase):
             cleanup.intent.chmod(0o600)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             end.assert_called_once_with("row:page-owner-C1")
+            commit.assert_not_called()
         self.assertFalse(cleanup.intent.exists())
         self.assertEqual(self.review_list.read_bytes(), before)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])

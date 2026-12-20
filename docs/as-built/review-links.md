@@ -4722,8 +4722,15 @@ The server checks whether the feature proposal can accept the verdict before it 
 The pending intent records the feature proposal and the reason for replacing a wait.
 The server syncs the Review list directory before it closes the feature proposal.
 If the sync fails, recovery retries the sync before it closes the proposal or sends the verdict.
-If Git cannot commit the list, the server logs a warning and continues.
-The next successful commit of the list includes the verdict.
+If Git cannot commit the list, the server logs one warning and continues.
+The server keeps the intent until Git commits the Review list.
+The existing code check starts one retry thread when a verdict needs a commit.
+The retry commits only the list. It sends no message and repeats no feature closeout or linked List fault.
+If another writer already committed the list, Git creates no new commit.
+The server keeps the intent if scratch cleanup still needs it.
+A List close in the server uses the same retry.
+A separate List process or the verdict command saves the intent for the next server start.
+Another list write can commit the verdict first.
 Recovery retries temporary closeout failures.
 A permanent conflict alerts the row's showrunner once and ends the closeout.
 Recovery uses the saved reason to write the same production log entry as the request.

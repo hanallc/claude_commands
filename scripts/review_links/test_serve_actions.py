@@ -945,6 +945,90 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(process.stdout.readline(), 'locked\n')
             yield
 
+    def verdict_tick(self) -> None:
+        with patch.object(serve, "loaded_module_stamps", return_value={}):
+            self.server.next_code_check = 0
+            serve.ReviewLinksServer.service_actions(self.server)
+        thread = self.server.verdict_recovery
+        assert thread is not None
+        thread.join(TEST_HANG_GUARD_SECS)
+        self.assertFalse(thread.is_alive())
+
+    def check_verdict_retry(self, scenario: str) -> None:
+        case = self.review_fixture(changes=1, feature_project=True, use_git=True)
+        listing = case.fixture.review_list
+        intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, "C1").intent
+        key = "page-owner/C1"
+        self.propose_feature(key)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        git = ["git", "-C", str(listing.parent)]
+        with (patch.object(self.server, "service_actions"),
+              patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(change_page, "send_to_staff") as send,
+              patch.object(change_page, "close_feature_log", wraps=change_page.close_feature_log) as closeout,
+              patch.object(change_page, "apply_saved_linked_verdict", wraps=change_page.apply_saved_linked_verdict) as linked):
+            with self.busy_review_repository(listing):
+                status, body = self.post(review_page.PAGE_PATH, case.card_body(cache.get(), key, "works"))
+                self.finish_background_writes()
+                self.assertEqual(status, 200, body)
+                self.assertEqual(case.fixture.proposal(key)["status"], "landed")
+                send.assert_called_once()
+                self.assertTrue(intent.is_file())
+                if scenario == "still busy":
+                    self.verdict_tick()
+                    self.assertTrue(intent.is_file())
+                    self.assertNotEqual(subprocess.run([*git, "rev-parse", "--verify", "HEAD"], capture_output=True).returncode, 0)
+                if scenario == "restart":
+                    _ = self.enterContext(patch.object(change_review, "_verdict_commits", set[Path]()))
+                    self.server.delivery_status = change_page.DeliveryStatus(case.root)
+                    change_page.recover_pending(self.server.delivery_status)
+                    self.assertEqual(change_review.deferred_verdict_commits(case.root), (intent,))
+            if scenario == "other write":
+                change_review.record_review_log(listing, "C1", "Checked.", case.fixture.production)
+            self.verdict_tick()
+            self.assertFalse(intent.exists())
+            self.assertFalse(change_review.deferred_verdict_commits(case.root))
+            self.assertEqual(subprocess.check_output([*git, "show", f"HEAD:{listing.name}"]), listing.read_bytes())
+            self.assertEqual(subprocess.check_output([*git, "rev-list", "--count", "HEAD"]), b"1\n")
+            send.assert_called_once()
+            linked.assert_called_once()
+            self.assertEqual(closeout.call_args_list, [call(key, "works", check_only=True), call(key, "works")])
+
+    def test_list_close_queues_works_for_the_same_timed_retry(self) -> None:
+        case = self.review_fixture(changes=1, use_git=True)
+        listing = case.fixture.review_list
+        keeper = fixture_member("producer", name="morty").id
+        item = the_list.add(keeper, "Check the move", owner=case.fixture.unit.id, source="test", changes={})
+        change_review.save_item_link(listing, "C1", item.id, case.fixture.production)
+        with patch.object(self.server, "service_actions"), patch.object(self.server, "delivery_status", case.status):
+            with (self.busy_review_repository(listing),
+                  patch.object(change_review, "end_row_scratch", return_value=["try folder not checked: busy"])):
+                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",))
+                self.assertEqual(change_review.review_snapshot(listing).reviewed[0]["Verdict"], "works")
+            self.verdict_tick()
+            saved = subprocess.check_output(["git", "-C", str(listing.parent), "show", f"HEAD:{listing.name}"])
+            self.assertEqual(saved, listing.read_bytes())
+            intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, "C1").intent
+            self.assertEqual(change_review.PendingVerdictCleanup.load(intent).work, change_review.VerdictWork.SCRATCH)
+            with patch.object(change_page, "apply_saved_linked_verdict") as linked:
+                change_page.recover_pending(change_page.DeliveryStatus(case.root))
+                linked.assert_not_called()
+            self.assertFalse(intent.exists())
+
+    def test_timed_retry_commits_works_without_another_write(self) -> None:
+        self.check_verdict_retry("idle")
+
+    def test_timed_retry_keeps_works_when_the_lock_is_still_busy(self) -> None:
+        self.check_verdict_retry("still busy")
+
+    def test_restart_restores_the_timed_verdict_retry(self) -> None:
+        self.check_verdict_retry("restart")
+
+    def test_timed_retry_accepts_another_writers_commit(self) -> None:
+        self.check_verdict_retry("other write")
+
     def test_review_saves_works_when_git_is_busy(self) -> None:
         case = self.review_fixture(changes=2, use_git=True)
         listing = case.fixture.review_list
@@ -1031,6 +1115,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(case.fixture.proposal(key)['status'], 'landed')
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
             send.assert_called_once()
+        self.assertTrue(intent.intent.exists())
+        change_page.recover_pending(change_page.DeliveryStatus(case.root))
         self.assertFalse(intent.intent.exists())
 
     def test_review_alerts_once_when_a_durable_feature_closeout_is_permanently_blocked(self) -> None:
