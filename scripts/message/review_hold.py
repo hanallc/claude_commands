@@ -366,6 +366,7 @@ class KeyChanges[T](MutableMapping[str, T]):
 
 
 class _ReleaseKeyState(TypedDict):
+    paused_batches: NotRequired[list[str]]
     last: dict[str, str]
     once_accepted: NotRequired[bool]
 
@@ -2406,6 +2407,29 @@ def director_batch_needs_retry(session: str) -> bool:
         return True
 
 
+def batch_event(directory: Path, key: str, event: str, recipient: str, *,
+                entry_id: str = "", replaces: str = "") -> None:
+    """Save timing evidence independently of the message log and delivery decisions."""
+    from scripts.message import repeat_guard
+
+    row = {"key": key, "event": event, "time": datetime.fromtimestamp(time(), timezone.utc).isoformat(), "to": recipient}
+    if replaces:
+        row["replaces"] = replaces
+    if entry_id:
+        row["entry_id"] = entry_id
+    try:
+        repeat_guard.append_jsonl(directory / "batch-events.jsonl", row)
+    except OSError as error:
+        path = directory / "batch-events" / (uuid4().hex + ".json")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(path, json.dumps(row), new_file_mode=0o600)
+        except OSError as failure:
+            repeat_guard.warn(f"batch accounting lost {row!r}: {error}, {failure}")
+        else:
+            repeat_guard.warn(f"batch accounting saved {key} {event} in {path}: {error}")
+
+
 def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
                            urgent_id: str = "", force: bool = False, schedule: bool = True,
                            attempted: Collection[str] = (),
@@ -2433,6 +2457,7 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
         open_timer = state.open_timer
         _write_state(path, replace(state, messages=(), reservations=(*state.reservations, batch), ready=False,
                                    open_timer=NoScheduledProducerTimer.UNSCHEDULED))
+        batch_event(message_state_directory(), batch.receipt, "release", key.value)
         if isinstance(open_timer, ScheduledProducerTimer):
             _ = _stop_timer(open_timer.unit)
         return batch
@@ -2456,6 +2481,7 @@ def merge_pending_urgent(key: BatchRecipientKey, batch: ReservedMessageBatch) ->
         remaining = tuple(item for item in batch.messages if item.key not in replaced_keys)
         replacement = ReservedMessageBatch(uuid4().hex, (*remaining, *state.messages), urgent_id)
         _write_state(path, replace(state, messages=(), reservations=(replacement,), ready=False))
+        batch_event(message_state_directory(), replacement.receipt, "release", key.value, replaces=batch.receipt)
         return replacement
 
 
@@ -2630,8 +2656,32 @@ def producer_batch_waits_for_resume(key: BatchRecipientKey, batch: ReservedMessa
         return any(transfer.receipt == batch.receipt for transfer in _read_state(key.state_path).paused)
 
 
+def _record_resumed_queue(files: PauseFiles, directory: Path) -> None:
+    """Count only queue entries present in an accepted snapshot."""
+    with lock_message_state(directory):
+        keys = cast(MutableMapping[str, _ReleaseKeyState], read_message_keys(directory, require_readable=True))
+        state = keys.get(files.continuation_key)
+        if not state or not (batches := state.get("paused_batches")):
+            return
+        remaining = set(batches)
+        for key, path in ((files.continuation_key, files.sealed_path), (files.followup_key, files.followup_path)):
+            if remaining and _continuation_accepted(keys, key):
+                contents = path.read_text(encoding="utf-8")
+                for batch in sorted(remaining):
+                    if _key_marker(_pause_once_key(batch)) in contents:
+                        batch_event(directory, batch, "resume", f"staff:{files.identity}")
+                        remaining.remove(batch)
+        if len(remaining) != len(batches):
+            state["paused_batches"] = sorted(remaining)
+            write_message_keys(directory, keys)
+
+
 def finish_director_pause_transfers(files: PauseFiles, at: float, directory: Path) -> None:
     """Account for director groups before the caller under the pause lock removes the open file."""
+    try:
+        _record_resumed_queue(files, directory)
+    except (OSError, ValueError) as error:
+        print(f"batch accounting for {files.continuation_key}: {error}", file=sys.stderr)
     for key in pause_director_batch_keys(files.identity):
         record_resumed_producer_batches(key, at, directory, schedule=False, completed_pause=files)
 
@@ -2657,6 +2707,7 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
             if _pause_transfer_was_accepted(transfer, keys):
                 record_released_acceptances(transfer.messages, f"staff:{recipient}", at, directory=directory,
                                             require_readable=True)
+                batch_event(directory, transfer.receipt, "resume", f"staff:{recipient}")
             else:
                 pending.append(transfer)
         if completed_pause is not None and any(completed_pause.owns_transfer(item.resume_key) for item in pending):

@@ -2967,8 +2967,9 @@ Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
 While a Description editor is suspended, the covering item keeps its pencil visible and disables it.
+An editor that is saving is not suspended, so an item that covers it during the save keeps its pencil enabled.
 The covering item names the item with the open editor and says that Close returns to it.
-A Console item link replaces a Studio Review card and retains its unsent feedback.
+A Console item link replaces a Studio Review card and retains its unsent feedback or its Later date.
 A link to the suspended item restores its editor directly.
 Switching tabs keeps a Studio Review card with unsent feedback.
 Closing the dialog returns focus to the Studio link that opened it.
@@ -4738,8 +4739,17 @@ The all-list page returns JSON with status 200 after `change_review.save_verdict
 Older selected-row pages retain their 303 response.
 The server checks whether the feature proposal can accept the verdict before it saves.
 The pending intent records the feature proposal and the reason for replacing a wait.
-The server syncs the list directory and commits the verdict before it closes the feature proposal.
-If the sync or commit fails, recovery confirms both before it closes the proposal.
+The server syncs the Review list directory before it closes the feature proposal.
+If the sync fails, recovery retries the sync before it closes the proposal or sends the verdict.
+If Git cannot commit the list, the server logs one warning and continues.
+The server keeps the intent until Git commits the Review list.
+The existing code check starts one retry thread when a verdict needs a commit.
+The retry commits only the list. It sends no message and repeats no feature closeout or linked List fault.
+If another writer already committed the list, Git creates no new commit.
+The server keeps the intent if scratch cleanup still needs it.
+A List close in the server uses the same retry.
+A separate List process or the verdict command saves the intent for the next server start.
+Another list write can commit the verdict first.
 Recovery retries temporary closeout failures.
 A permanent conflict alerts the row's showrunner once and ends the closeout.
 Recovery uses the saved reason to write the same production log entry as the request.

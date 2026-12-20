@@ -109,6 +109,8 @@ The director stays held until the continuation has an acceptance receipt, includ
 After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
 The sender also seals the follow-up before delivery.
 Each snapshot carries the IDs of the groups it contains.
+For a queued group, the continuation record lists its batch key in `paused_batches`.
+The `resume` event uses the original batch key only after an accepted snapshot contains the matching marker.
 A retry checks each receipt against its own snapshot and settles the groups in that snapshot.
 A read error keeps the transfer for a retry.
 Resume matches a saved transfer by staff ID and continuation key before it seals the file.
@@ -722,9 +724,10 @@ An explicit `--to` overrides that selection.
 `accounts.producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.
 Invalid settings exclude each producer.
 `settings_report_scope` limits its warning to one per operation.
-A workers swap includes eligible Codex producers.
+A workers swap includes active local Codex showrunners, unit directors and producers unless they are paused.
+Each resumes the same Codex thread on the selected account.
 A producers group move includes eligible Claude producers.
-Units and showrunners retain their existing group selection.
+Claude unit directors and showrunners keep their group selection.
 
 A repeated move selects a stopped producer even when its recorded home already names the target.
 Only proof that the producer runs on the target permits the move to skip it.
@@ -990,7 +993,6 @@ If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
-On natedev, the pass also stops the Codex processes of the same login on the Mac (see `accounts.md`).
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.

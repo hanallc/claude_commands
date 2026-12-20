@@ -27,6 +27,7 @@ from threading import Event
 from typing import Protocol, final, TextIO, cast
 from unittest import mock
 from scripts.adhoc_review import migrate_legacy
+from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.stop_injection_test_support import stop_in_child
@@ -4131,6 +4132,135 @@ class SendTests(SendFixture):
         self.assertFalse(review_hold.has_producer_batch(key))
         self.assertFalse((key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)).exists())
         self.assertEqual(self.relayed, [])
+
+    def batch_events(self) -> list[dict[str, object]]:
+        path = send.STATE / "batch-events.jsonl"
+        return [send.as_dict(send.loads(line)) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_recovered_kept_relay_records_the_original_batch_key(self) -> None:
+        member, batch = self.queue_director_group_for_a_stopped_director()
+        owner = send.staff_queue_key(member.id)
+        entry, = self.kept_entries(member)
+        temporary = "kept:temporary"
+        claim = send.kept_claim_path(owner)
+        claim.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(claim, json.dumps({entry["kept_id"]: temporary}))
+        with send.key_states() as states:
+            states[temporary] = {"last": {}, "pending": {owner: {
+                "started": entry["time"], "limit_seconds": 10, "once_per_key": True,
+                "postmaster": {"stage": "relay-unconfirmed", "entry_id": "original-entry",
+                               "owner_pid": 1, "owner_start": "1", "transcript_receipt": {
+                                   "session": "recipient", "text": "", "body_sha256": "a" * 64,
+                                   "delivery_id": "original-entry"}}}}}
+        with mock.patch.object(send, "relay_transcript_received", return_value=True) as scan:
+            self.assertEqual(send.deliver_kept(member.id), 0)
+            scan.assert_called_once()
+        self.assertFalse(self.relayed)
+        self.assertNotIn(temporary, send.read_key_states())
+        self.assertEqual([(item["key"], item["event"], item.get("entry_id")) for item in self.batch_events()],
+                         [(batch, "release", None), (batch, "relay", "original-entry")])
+
+    def test_codex_daemon_records_batch_arrival(self) -> None:
+        key = "producer-batch:" + "a" * 32
+        target = send.CodexSessionRecipient("codex:recipient", "recipient", "Recipient", self.daemon_owner())
+        message = send.Message(target.address, "send.py", "Group", "Report", key, review_batch=True)
+        with mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()):
+            result = send.deliver_codex(message, target, 10, selection=send.RosterLookup(target.address))
+        self.assertEqual(result.outcome, "sent")
+        self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()], [(key, "codex-queue")])
+
+    def test_codex_pane_records_batch_arrival(self) -> None:
+        key = "producer-batch:" + "b" * 32
+        target = send.CodexPaneRecipient("codex:recipient", HerdrPlace("fixture", "w1:p1"), "recipient")
+        message = send.Message(target.address, "send.py", "Group", "Report", key, review_batch=True)
+        with mock.patch.object(send, "_prompt_pane"):
+            result = send.deliver_codex(message, target, 10, selection=send.RosterLookup(target.address))
+        self.assertEqual(result.outcome, "sent")
+        self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()], [(key, "codex-pane")])
+
+    def test_recovered_daemon_receipt_records_batch_arrival(self) -> None:
+        self.check_codex_batch_recovery(self.producer_batch(), "lost Codex reply")
+        events = self.batch_events()
+        released = [row["key"] for row in events if row["event"] == "release"]
+        self.assertEqual(len(set(released)), 2)
+        self.assertCountEqual([row["key"] for row in events if row["event"] == "codex-queue"], released)
+
+    def test_urgent_replacement_names_the_original_release(self) -> None:
+        at = self.producer_batch().timestamp()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Original report.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at, force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        urgent = review_hold.ReviewMessage("fixture", at, review_hold.URGENT_PREFIX + " Urgent report.")
+        _ = review_hold.keep_producer_message(key, urgent, urgent=True)
+        replacement = review_hold.merge_pending_urgent(key, batch)
+        first, second = self.batch_events()
+        self.assertEqual((first["key"], second["key"]), (batch.receipt, replacement.receipt))
+        self.assertEqual(second["replaces"], batch.receipt)
+
+    def test_accepted_batch_keeps_the_transcript_receipt(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Receipt test.").outcome, "kept")
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        message, = self.relayed
+        claim = message.direct_relay_claim
+        assert isinstance(claim, send.DirectRelayClaim)
+        state = send.read_key_states()[claim.key]
+        self.assertFalse(send.pending_deliveries(state))
+        self.assertEqual(state.get("batch_transport"), {"session": "recipient", "text": send.relay_batch_receipt_text(claim)})
+
+    def test_relay_batch_timing_survives_a_busy_message_log(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Timing test.").outcome, "kept")
+        append = repeat_guard.append_jsonl
+
+        def busy(path: Path, entry: object, *, durable: bool = False) -> None:
+            if path == send.STATE / "log.jsonl":
+                raise BlockingIOError("busy log")
+            append(path, entry, durable=durable)
+
+        with mock.patch.object(repeat_guard, "append_jsonl", side_effect=busy), redirect_stderr(io.StringIO()):
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        message, = self.relayed
+        self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()],
+                         [(message.key, "release"), (message.key, "relay")])
+
+    def test_busy_batch_journal_keeps_a_separate_event(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        with (send.STATE / "batch-events.jsonl").open("a") as journal, redirect_stderr(io.StringIO()):
+            fcntl.flock(journal, fcntl.LOCK_EX)
+            self.assertIn("Original report.", send.pending(send.staff_queue_key(member.id)))
+        saved, = (send.STATE / "batch-events").glob("*.json")
+        row = send.as_dict(send.loads(saved.read_text()))
+        self.assertEqual((row["key"], row["event"]), (receipt, "queue"))
+
+    def test_queue_read_records_the_batch_arrival(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        arrival = send.now() + timedelta(minutes=2, microseconds=456789)
+        with mock.patch.object(review_hold, "time", return_value=arrival.timestamp()):
+            self.assertIn("Original report.", send.pending(send.staff_queue_key(member.id)))
+        events = self.batch_events()
+        self.assertEqual([(row["key"], row["event"]) for row in events], [(receipt, "release"), (receipt, "queue")])
+        self.assertEqual(events[-1]["time"], arrival.isoformat())
+
+    def test_queued_batch_arrives_only_after_pause_acceptance(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        paused = self.pause_producer(send.now())
+        self.assertEqual(send.pending(send.staff_queue_key(member.id)), "")
+        self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+        self.assertIn("Original report.", self.continuation_file().read_text())
+        self.assertEqual([(row["key"], row["event"]) for row in self.batch_events()],
+                         [(receipt, "release"), (receipt, "resume")])
+
+    def test_reserved_batch_arrives_on_resume(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Paused report.").outcome, "kept")
+        paused = self.pause_producer(at)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+        self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+        events = self.batch_events()
+        self.assertEqual([row["event"] for row in events], ["release", "resume"])
+        self.assertEqual(events[0]["key"], events[1]["key"])
 
     def test_a_queued_director_group_is_sent_at_the_next_unlock(self) -> None:
         member, receipt = self.queue_director_group_for_a_stopped_director()

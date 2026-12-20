@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 
 from scripts.production import session_staff, staff, unit_config
-from scripts.agents import pane_record
 from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr
 from scripts.agents.remote import local_machine
@@ -35,7 +34,7 @@ from scripts.production import showrunner_tree
 from scripts.production import unit_lookup
 from scripts.production.production_doc import Production, Refusal, production_field, read_production, staged_notes_directory
 from scripts.production.production_admission import (
-    canonical_document_path, capture_rollout_inventory, complete_document_rebind, prepare_document_rebind,
+    canonical_document_path, complete_document_rebind, prepare_document_rebind,
     require_admission, require_document_receipt,
     require_new_document as require_new_document,
 )
@@ -146,24 +145,6 @@ class MovePlan:
     integration: Path
     merge_branch: str
     destinations: MoveDestinations
-
-
-def require_approval_terminal(action: str) -> None:
-    if (staff.caller_identity() or os.environ.get("CLAUDECODE")
-            or not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))):
-        raise Refusal(f"{action} requires a regular interactive terminal outside an agent session")
-    pid = os.getpid()
-    try:
-        while pid > 1:
-            arguments = pane_record.process_arguments(pid)
-            if herdr.is_claude_process(arguments) or herdr.is_codex_process(arguments):
-                raise Refusal(f"{action} cannot run from an agent process")
-            parent = pane_record.process_parent(pid)
-            if parent < 0 or parent == pid:
-                raise ValueError("invalid process parent")
-            pid = parent
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
-        raise Refusal(f"{action} cannot verify process ancestry: {error}") from error
 
 
 def move_caller(record: staff.StaffSnapshot) -> staff.StaffRow:
@@ -1442,11 +1423,8 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("action", choices=("load", "open", "promote-main", "wrap", "stage-notes",
-                                               "capture-admission-inventory"))
-    _ = parser.add_argument("--production")
-    _ = parser.add_argument("--staff-id", action="append", default=[],
-                            help="capture-admission-inventory: repeat for each existing legacy production")
+    _ = parser.add_argument("action", choices=("load", "open", "promote-main", "wrap", "stage-notes"))
+    _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--no-ci", action="store_true")
     _ = parser.add_argument("--resume", action="store_true")
     _ = parser.add_argument("--scratch", type=Path, help="load: the scratchpad whose state moves to the state directory")
@@ -1458,18 +1436,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         action = cast(str, args.action)
-        name = cast(str | None, args.production)
-        identities = cast(list[str], args.staff_id)
-        if action == "capture-admission-inventory":
-            if name is not None:
-                raise Refusal("capture-admission-inventory accepts only --staff-id")
-            require_approval_terminal(action)
-            print(capture_rollout_inventory(identities))
-            return 0
-        if identities:
-            raise Refusal("only capture-admission-inventory accepts --staff-id")
-        if name is None:
-            parser.error("--production is required")
+        name = cast(str, args.production)
         if action == "stage-notes":
             record = staff.snapshot()
             production = read_production(name, record)

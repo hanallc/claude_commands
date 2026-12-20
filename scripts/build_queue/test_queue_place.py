@@ -563,6 +563,27 @@ class QueuePlaceTests(unittest.TestCase):
             self.assertEqual(poll_times, [0, 1])
             cancel.assert_called_once()
 
+    def test_wait_for_placement_leaves_when_its_caller_asks(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            fixture.configure(waiting_pass_seconds=1)
+            request = placement_request(fixture)
+            clock = FakeClock()
+            polls: list[float] = []
+
+            def poll(_request: wire.PlacementRequest) -> wire.PlacementWait:
+                polls.append(clock.monotonic())
+                return wire.PlacementWait(request.episode, request.since, 1, ())
+
+            with mock.patch.object(queue, "time", clock), \
+                    mock.patch.object(client, "acquire_placement", side_effect=poll), \
+                    mock.patch.object(client, "cancel_placement") as cancel:
+                answer = queue.wait_for_placement(request, "caller left", leave=lambda: bool(polls))
+            self.assertIsInstance(answer, client.LeftQueue)
+            self.assertEqual(polls, [0])
+            cancel.assert_called_once()
+
     def test_leaving_placement_closes_the_mac_busy_terminal_line(self) -> None:
         self.check_terminal_line_closes_on_placement_end(client.LeftQueue())
 
