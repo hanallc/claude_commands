@@ -627,35 +627,63 @@ The recovery records the fallback reason.
 
 ## Adding an account
 
-One terminal run on natedev adds an account on natedev and the Mac:
+The wizard sets up natedev only. Run one command in a terminal on natedev.
 
 ```text
 new-account claude8
 new-account codex3 <login>
 ```
 
-Before the `new-account` command exists, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
-The wizard reads the Mac over ssh with `new_account.py local <folders|folder|login|files> <label>`.
-Each step reads its state from the machines, so a rerun continues at the first open step.
-`new-account --dry-run claude8` reads both machines and shows what each open step would do. It asks nothing, starts no login and writes nothing.
-A failed commit or push stops the run with the reason; when the GitHub keys are cold, run `github-warmup`, then run the wizard again. The rerun pushes the kept commit.
+If the command is unavailable, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
+Use `new-account --dry-run claude8` to preview the steps without questions, sign-in or changes.
+Run the same command without `--dry-run` to continue at the first open step.
+If a commit or push fails, the wizard stops and gives the reason.
+If the GitHub keys are cold, run `github-warmup`, then run the wizard again.
 
-A Claude account has 10 steps:
+### Claude on natedev
 
-1. Folders: `~/.claudeN` on natedev and the Mac.
-2. Browser: on natedev, sign out of claude.ai and sign in as the new account, then press Enter.
-3. Log in: the wizard runs `claude auth login` with `CLAUDE_CONFIG_DIR` on the new folder. It stops when another home or note holds the login, or when another home's login changed.
-4. Account note: written from the natedev login; the footer then shows the label.
-5. Browser: the same on the Mac.
-6. Log in: run the printed command in a terminal on the Mac, then press Enter. The Mac keychain is not open over ssh.
-7. Settings: the three `~/.claude/settings.json` lines; one y/N, then a commit on main, a push and a Mac pull.
-8. Config: the footer color in `config/statusline.conf`; committed and pushed the same way.
-9. Rebuild: the alias lines in both nixos shell modules (one y/N for the nixos commit and push), then a rebuild prompt for each machine.
-10. Check: the command, the footer name and the Accounts row on both machines.
+1. **Folders** — The wizard prepares `~/.claudeN`.
+2. **Browser** — Sign out of claude.ai. Sign in with the new account. Press Enter.
+3. **Log in** — The wizard runs `claude auth login` with `CLAUDE_CONFIG_DIR` set to the new folder.
+   It stops if another home or note has that login or another home changes its login.
+4. **Account note** — The wizard writes the login to the account note for the footer.
+5. **Settings** — Approve the missing permissions in `~/.claude/settings.json`. The wizard commits the changes and pushes main.
+6. **Config** — The wizard adds the footer color to `config/statusline.conf`, commits the change and pushes main.
+7. **Rebuild** — Approve the aliases in `modules/linux/shell.nix`. The wizard commits and pushes the changes. Approve the rebuild on natedev.
+8. **Check** — The wizard checks the account directory. Check the account row in Hana console under Accounts.
 
-A Codex account has 6 steps: account note (from the login argument), folders, log in on natedev, log in on the Mac, rebuild and check.
-A new Codex account is a spare until `accounts.py swap workers codexN`.
-The wizard never shows a token or a secret. A step that the user refuses stays open; the wizard does not do it another way.
+### Codex on natedev
+
+1. **Account note** — The wizard uses the login from the command.
+2. **Folders** — The wizard prepares `~/.codexN`.
+3. **Log in** — Sign in to chatgpt.com with the new account. Press Enter to start `codex login`.
+4. **Rebuild** — Approve the Linux aliases and the rebuild on natedev.
+5. **Check** — The wizard checks the Codex home.
+
+A new Codex account stays spare until you run `accounts.py swap workers codexN`.
+
+### Manual setup on a Mac
+
+Use a terminal on the Mac. Replace the example label with your account label throughout.
+For Codex, make sure the account note is available on the Mac first.
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py setup <label>` with the actual label.
+2. Sign in to claude.ai or chatgpt.com in the browser with the new account.
+3. Run the matching command in the Mac terminal.
+
+   ```sh
+   env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$HOME/.claude8" claude auth login
+   env CODEX_HOME="$HOME/.codex3" codex login
+   ```
+
+4. Add the matching alias to `modules/darwin/shell.nix` in the nixos checkout.
+
+   ```nix
+   claude8 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec claude8";
+   codex3 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec codex3";
+   ```
+
+5. Run `rebuild` on the Mac.
 
 ## Setting up a new directory
 
