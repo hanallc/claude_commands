@@ -11467,9 +11467,12 @@ class Ledger:
                 "SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?", (ticket, path),
             ).fetchone():
                 raise LedgerError(f"{ticket}: {path} was yielded")
-            _ = self._connection.execute(
-                f"INSERT INTO rule_generations VALUES ({base_rule_sql(':rule')},:blob,0) ON CONFLICT(rule) DO NOTHING",
-                {"rule": rule, "blob": rule_blob})
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._ensure_rust_ticket("generation", (base_rule(rule), rule_blob))
+            else:
+                _ = self._connection.execute(
+                    f"INSERT INTO rule_generations VALUES ({base_rule_sql(':rule')},:blob,0) ON CONFLICT(rule) DO NOTHING",
+                    {"rule": rule, "blob": rule_blob})
             generation = cast(tuple[int], self._connection.execute(
                 f"SELECT generation FROM rule_generations WHERE rule={base_rule_sql(':rule')}", {"rule": rule}).fetchone())[0]
             yield generation
@@ -11539,14 +11542,29 @@ class Ledger:
                         f"{rule}: {path}: cannot record held without a live held finding.{inactive}\n"
                         + "A waived finding is the user's decision and does not make a cell held; "
                         + "hold a new finding with held add first, or record waived when only waived findings remain.")
-            _ = self._connection.execute(
-                'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
-                + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker) '
-                + 'DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,recorded_at=excluded.recorded_at,declared_scope=excluded.declared_scope,read_files=excluded.read_files,generation=excluded.generation',
-                (rule, rule_blob, scope, fingerprint, path, tip.commit, verdict, detail, ticket, worker,
-                 datetime.now(timezone.utc).isoformat(), input_scope,
-                 json.dumps(read_files.paths if isinstance(read_files, ReadFiles) else None), generation),
-            )
+            self._save_judgment(rule, rule_blob, scope, fingerprint, path, tip.commit, verdict, detail, ticket, worker,
+                                input_scope, json.dumps(read_files.paths if isinstance(read_files, ReadFiles) else None), generation)
+
+    def _save_judgment(self, rule: str, blob: str, scope: CellInputScope, fingerprint: str, path: str, commit: str,
+                       verdict: Verdict, detail: str, ticket: str, worker: str, declared: DeclaredInputScope,
+                       reads: str, generation: int) -> None:
+        now = _now()
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("record", {
+                "rule": rule, "blob": blob, "scope": scope, "fingerprint": fingerprint, "path": path, "commit": commit,
+                "verdict": verdict, "detail": detail, "ticket": ticket, "worker": worker, "recorded_at": now,
+                "declared": declared, "reads": reads, "generation": generation,
+            })
+            return
+        update = "verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,recorded_at=excluded.recorded_at,"
+        if verdict != "removed":
+            update += "declared_scope=excluded.declared_scope,read_files=excluded.read_files,"
+        _ = self._connection.execute(
+            'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
+            + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker) '
+            + "DO UPDATE SET " + update + "generation=excluded.generation",
+            (rule, blob, scope, fingerprint, path, commit, verdict, detail, ticket, worker, now, declared, reads, generation),
+        )
 
     def correct_clean_to_held(
         self, ticket: str, rule: str, path: str, *, mode: HeldCellCorrectionMode = HeldCellCorrectionMode.APPLY,
@@ -11576,12 +11594,18 @@ class Ledger:
                 raise LedgerError(f"{ticket}: {rule} {path}: cannot correct clean to held without open held rows")
             state = HeldCellCorrectionState.WOULD_CORRECT
             if mode == HeldCellCorrectionMode.APPLY:
-                _ = self._connection.execute("UPDATE judgments SET verdict='held' WHERE id=?", (judgment_id,))
-                _ = self._connection.execute(
-                    "INSERT INTO held_cell_corrections "
-                    + "(judgment_id,ticket,rule,path,old_outcome,new_outcome,finding_ids,corrected_at) "
-                    + "VALUES (?,?,?,?,'clean','held',?,?)",
-                    (judgment_id, ticket, rule, path, json.dumps(identities), _now()))
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("correct", {
+                        "judgment": judgment_id, "ticket": ticket, "rule": rule, "path": path,
+                        "identities": json.dumps(identities), "now": _now(),
+                    })
+                else:
+                    _ = self._connection.execute("UPDATE judgments SET verdict='held' WHERE id=?", (judgment_id,))
+                    _ = self._connection.execute(
+                        "INSERT INTO held_cell_corrections "
+                        + "(judgment_id,ticket,rule,path,old_outcome,new_outcome,finding_ids,corrected_at) "
+                        + "VALUES (?,?,?,?,'clean','held',?,?)",
+                        (judgment_id, ticket, rule, path, json.dumps(identities), _now()))
                 state = HeldCellCorrectionState.CORRECTED
             return CleanCellHeldCorrection(ticket, rule, path, judgment_id, identities, state)
 
@@ -11642,14 +11666,9 @@ class Ledger:
             raise LedgerError(f"{path}: no commit of {ticket_id}'s own deletes it")
         scope = _cell_scope(definition, path, self._tip(deleting))
         with self._record_write(ticket_id, rule, path, rule_blob) as generation:
-            _ = self._connection.execute(
-                'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
-                + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker) '
-                + "DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,recorded_at=excluded.recorded_at,generation=excluded.generation",
-                # A removed row has no inputs, so its fingerprint is empty and no tip matches it.
-                (rule, rule_blob, scope, "", path, deleting, "removed", detail, ticket_id, worker,
-                 datetime.now(timezone.utc).isoformat(), DeclaredInputScope.RULE, json.dumps(None), generation),
-            )
+            # A removed row has no inputs. No tip matches its empty fingerprint.
+            self._save_judgment(rule, rule_blob, scope, "", path, deleting, "removed", detail, ticket_id, worker,
+                                DeclaredInputScope.RULE, json.dumps(None), generation)
         return removed_cell(ticket_id, rule, path, deleting)
 
     def latest_held_judgments(self) -> dict[tuple[str, str], str]:

@@ -81,6 +81,55 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.execute("DROP TRIGGER fail_write")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_record(self) -> None:
+        ledger, rule, _ = self.removed_ticket()
+        kept, removed = self.sources[:2]
+        (self.repo / removed).unlink()
+        deleting = self.commit("Remove the second file")
+        blob = self.blob(rule)
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def record() -> None:
+                copy.record(rule, kept, self.initial_tip, blob, "clean", ticket="1", worker="judge",
+                            input_scope=style_ledger.DeclaredInputScope.RULE)
+
+            self._check_writer_rollback(copy, "INSERT ON judgments", record)
+            for _ in range(2):
+                record()
+                self.record_removed(copy, rule, removed, deleting)
+            self.assertEqual(self.cell_rows(copy, kept), [(self.initial_tip, "clean")])
+            self.assertEqual(self.cell_rows(copy, removed), [(deleting, "removed")])
+
+        self.compare_ticket_writers(ledger, ("generation", "record") * 5, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_correction(self) -> None:
+        rule = self.rule("correction")
+        path = self.sources[0]
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+        ledger.ticket_assign("1", "main")
+        _ = ledger.ticket_base("1")
+        ledger.record(rule, path, self.initial_tip, self.blob(rule), "clean", ticket="1", worker="judge")
+        finding = ledger.hold(rule, path, 1, "pub fn value() -> u32 { 1 }", "restructure", "before", "after",
+                              self.blob(rule), "1")
+        ledger.file_held(finding.finding_id, self.root / "decision.md")
+        ledger.ticket_checkpoint("1", self.initial_tip)
+        _ = ledger.ticket_merge("1")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "INSERT ON held_cell_corrections",
+                                        lambda: copy.correct_clean_to_held("1", rule, path))
+            self.assertEqual(copy.correct_clean_to_held("1", rule, path).state, style_ledger.HeldCellCorrectionState.CORRECTED)
+            before = self.ledger_contents(copy)
+            retry = copy.correct_clean_to_held("1", rule, path)
+            self.assertEqual(retry.state, style_ledger.HeldCellCorrectionState.ALREADY_CORRECTED)
+            self.assertEqual(self.ledger_contents(copy), before)
+
+        self.compare_ticket_writers(ledger, ("correct", "correct"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_staff(self) -> None:
         first = self.fixed_style_units()[0]
         rule = self.rule("read")
