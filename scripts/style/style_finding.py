@@ -118,7 +118,8 @@ def _rule_snapshot(catalog: Sequence[rules.Rule], pins: Mapping[str, set[str]]) 
 
 def follow_proofs(repo: Path, database: Path, ids: Sequence[str], catalog: Sequence[rules.Rule],
                   pins: Mapping[str, set[str]], approved: Callable[[Path], bool], *,
-                  outside: Callable[..., dict[str, object]] | None = None) -> FindingReplies:
+                  outside: Callable[..., dict[str, object]] | None = None,
+                  follow: Callable[[Path, Path], dict[str, object]] | None = None) -> FindingReplies:
     """Read every declaration and request approval only for decisions that affect a proof."""
     with tempfile.TemporaryDirectory(prefix="style-finding-") as folder:
         rules_path = Path(folder) / "rules.json"
@@ -129,8 +130,11 @@ def follow_proofs(repo: Path, database: Path, ids: Sequence[str], catalog: Seque
         decisions: dict[str, str] = {}
         while True:
             _ = approvals_path.write_text(json.dumps({"decisions": decisions}), encoding="utf-8")
-            reply = _read_rows(repo, database, ids, _DECLARATION_SCHEMA,
-                               ("--rules", str(rules_path), "--approvals", str(approvals_path)))
+            if follow is None:
+                reply = _read_rows(repo, database, ids, _DECLARATION_SCHEMA,
+                                   ("--rules", str(rules_path), "--approvals", str(approvals_path)))
+            else:
+                reply = _decode(follow(rules_path, approvals_path), ids)
             requested = tuple(dict.fromkeys(text(outcome["path"]) for row in reply.rows
                               if "declaration" in row
                               and (outcome := json_object(row["declaration"]))["status"] == "approval_unobserved"))

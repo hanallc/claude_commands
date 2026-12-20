@@ -948,6 +948,24 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(outputs[0], outputs[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_follow_summary(self) -> None:
+        seed = self.ledger()
+        identity = self.renamed_parent(seed)
+        _ = self.commit_tip(seed, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+        replies: list[tuple[style_ledger.DeclarationOutcome, ...]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with copy.follow_outcomes():
+                with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
+                    _ = copy.follow_declarations([identity], self.initial_tip, lambda _: True)
+                self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: self.follow_approved(copy, [identity]))
+                replies.append(self.follow_approved(copy, [identity]))
+                replies.append(self.follow_approved(copy, [identity]))
+
+        self.compare_ticket_writers(seed, ("follow", "follow"), exercise)
+        self.assertEqual(replies[:2], replies[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_follow(self) -> None:
         ledger = self.ledger()
         identity = self.renamed_parent(ledger)

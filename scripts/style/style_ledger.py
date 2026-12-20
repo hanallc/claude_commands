@@ -1598,8 +1598,11 @@ def _rust_outside_refusal(value: object) -> OutsideRenameNotProven:
         case kind:
             raise LedgerError(f"cargo style returned unknown mapped evidence {kind!r}")
     candidates = json_object(proof["candidates"])
-    examined: OutsideCandidates | NoOutsideCandidates
-    if candidates["kind"] == "examined_candidates":
+    examined: OutsideCandidates | OutsideCandidateCounts | NoOutsideCandidates
+    if candidates["kind"] == "examined_candidates" and "check_counts" in candidates:
+        counts = {OutsideFailure(key): number(count) for key, count in json_object(candidates["check_counts"]).items()}
+        examined = OutsideCandidateCounts(number(candidates["total"]), number(candidates["passed"]), counts)
+    elif candidates["kind"] == "examined_candidates":
         examined = OutsideCandidates(tuple(
             OutsideCandidate(text(item["path"]), style_finding.declaration(item["declaration"]),
                                           number(item["line"]), number(item["unchanged"]),
@@ -4905,9 +4908,9 @@ class Ledger:
             "edit": {"action": action, **edit}, "plan": self._reservation_json(plan) if plan else None,
         })
 
-    def _ticket_read(self, operation: str, **inputs: object) -> dict[str, object]:
-        """Read committed rows before the caller takes the write lock."""
-        if self._connection.in_transaction:
+    def _ticket_read(self, operation: str, *, locked: bool = False, **inputs: object) -> dict[str, object]:
+        """Only pass locked immediately after BEGIN IMMEDIATE, before any writes."""
+        if self._connection.in_transaction and not locked:
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
@@ -11108,10 +11111,12 @@ class Ledger:
 
     def _use_finding_reader(self) -> bool:
         # Selection effects can read changes in their open transaction.
-        return self._finding_source == style_config.ReaderSource.RUST and not self._publishing_selection
+        return (not self._publishing_selection and not self._connection.in_transaction
+                and (self._ticket_writer is not None or self._finding_source == style_config.ReaderSource.RUST))
 
     def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
-                          approved: Callable[[Path], bool], *, outside: bool = False) -> tuple[dict[str, object], ...]:
+                          approved: Callable[[Path], bool], *, outside: bool = False,
+                          changes: dict[str, object] | None = None) -> tuple[dict[str, object], ...]:
         ids = tuple(finding.finding_id for finding in findings)
         pins: dict[str, set[str]] = defaultdict(set)
         for finding in findings:
@@ -11121,9 +11126,19 @@ class Ledger:
             + f"WHERE {base_rule_sql('rule')} IN (SELECT value FROM json_each(?))", (json.dumps(list(pins)),)
         ).fetchall()):
             pins[base_rule(rule)].add(pin)
+
+        def follow(rules: Path, approvals: Path) -> dict[str, object]:
+            reply = self._ticket_read("follow", locked=changes is not None, ids=ids, tip=at, rules=str(rules),
+                                      approvals=str(approvals), outcomes_only=self._follow_outcomes_only)
+            if changes is not None:
+                for key in ("moves", "renames", "removals"):
+                    changes[key] = reply[key]
+            return reply
+
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
-                                                outside=self._ticket_read if outside else None)
+                                                outside=self._ticket_read if outside else None,
+                                                follow=follow if not outside and self._ticket_writer is not None else None)
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:
@@ -11135,12 +11150,13 @@ class Ledger:
         return reply.rows
 
     def _proposal_declarations(self, ids: tuple[str, ...], at: str,
-                               approved: Callable[[Path], bool]) -> tuple[DeclarationReading, Mapping[str, str]]:
+                               approved: Callable[[Path], bool], *,
+                               changes: dict[str, object] | None = None) -> tuple[DeclarationReading, Mapping[str, str]]:
         if not ids:
             return DeclarationReading(at, ()), {}
         revision = self.selection_revision()
         findings = self._requested_findings(ids)
-        rows = self._rust_follow_rows(findings, at, revision, approved)
+        rows = self._rust_follow_rows(findings, at, revision, approved, changes=changes)
         try:
             outcomes = tuple(_rust_declaration_outcome(finding, row) for finding, row in zip(findings, rows, strict=True))
             if self._follow_outcomes_only:
@@ -11207,8 +11223,9 @@ class Ledger:
                     raise moved_tip()
                 changed_ids = tuple(item.finding.finding_id for item in changed)
                 anchors: Mapping[str, str]
+                changes: dict[str, object] = {}
                 if tip is None:
-                    current, anchors = self._proposal_declarations(changed_ids, at, approved)
+                    current, anchors = self._proposal_declarations(changed_ids, at, approved, changes=changes)
                 else:
                     current = self._declaration_reading(changed_ids, tip, approved)
                     anchors = {}
@@ -11227,7 +11244,9 @@ class Ledger:
                         return anchors[finding.finding_id]
                     return self._coordinate_commit(finding)
 
-                if self._ticket_source is style_config.ReaderSource.RUST:
+                if changes:
+                    self._apply_rust_ticket("follow", {"revision": self.revision(), "recorded_at": now, "tip": at, **changes})
+                elif self._ticket_source is style_config.ReaderSource.RUST:
                     def relocation(original: HeldFinding, path: str, line: int) -> dict[str, object]:
                         return {"identity": original.finding_id, "path": path, "line": line, "from_path": original.path,
                                 "from_line": original.line, "from_commit": coordinate_commit(original)}
