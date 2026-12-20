@@ -306,6 +306,46 @@ class ForYouPageTests(unittest.TestCase):
                                              for_you_page.PAGE_PATH, "chrome"), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_all_cards_have_one_width_and_one_inner_space(self) -> None:
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")
+        _ = write_config_fixture(settings / "console.conf", "status.review.age_limit_seconds=120\n")
+        answers = (update_registration.RefusalAnswer("Allow", "The worker runs the command."),
+                   update_registration.RefusalAnswer("Refuse", "The worker stops this step."))
+        refusal = update_registration.RefusalCard("The worker runs the tests.", "The check refused the command.", "Bash",
+                                                  "cargo test", 0, answers)
+        rows = (for_you.ForYouRow("question/fixture/L7.md", "action", "Allow the tests?", "", "", "", "fixture",
+                                  "Allow the tests?", "", "", "open", "automatic", "", refusal=refusal),
+                for_you.ForYouRow("action/fixture", "action", "Restore access", "github-warmup", "natedev", "",
+                                  "fixture", "The login requires the user.", "", "", "open", "manual", ""))
+        source = for_you.UnavailableSource("Studio: List item L7 could not be read: no exchange id", "", partial=True)
+        with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
+              patch.object(refused_actions, "retry_minutes", return_value=1),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot(rows, (source,)))):
+            page = for_you_page.render()
+        probe = br"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  frameElement.style.width='1440px';
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const cards=[...document.querySelectorAll('article[data-action]')];
+  const column=document.querySelector('[data-for-you-cards]').getBoundingClientRect();
+  if(cards.length!==2) failures.push('The page shows '+cards.length+' cards.');
+  for(const card of cards){
+   const box=card.getBoundingClientRect();
+   if(box.left!==column.left||box.width!==column.width) failures.push('The card does not fill the page column.');
+   if(getComputedStyle(card).padding!=='24px') failures.push('The card has a different inner space.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = page.replace(b"</body>", probe + b"</body>", 1)
+        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: page},
+                                             for_you_page.PAGE_PATH, "chrome"), [[]])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
     def test_recovered_frame_uses_the_configured_status_age_limit(self) -> None:
         settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")

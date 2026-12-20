@@ -343,11 +343,13 @@ STYLE = '<style>' + item_links.NUMBER_STYLE + REFUSAL_STYLE + '''
 main{max-width:none}
 [data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
 [data-for-you-cards]>[hidden]{display:none}
-.for-you-refusal{box-sizing:border-box;width:min(720px,100%);margin-inline:auto;padding:24px;border:1px solid var(--line);
+[data-for-you-cards]>[data-for-you-partial]{margin-bottom:0}
+[data-for-you-unavailable]>p{margin-top:0}
+.for-you-refusal{padding:24px;border:1px solid var(--line);
  border-radius:12px;background:var(--card)}
 .for-you-refusal [role="status"]{margin:8px 0 0;color:var(--ink-2)}
 .for-you-card{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:24px;
-padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+padding:24px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
 .for-you-card p{margin:0;color:var(--ink-2)}
 .for-you-card p[role="status"]{overflow-wrap:anywhere}
