@@ -970,7 +970,7 @@ The reader selects staff members under the moved parent.
 It reads each member's backend and current native session.
 The member's `KnownWorkerRole` supplies the child's role without a history fallback.
 A Claude child uses its `impl_worker_<slot>.json` record and the matching status file.
-The status reader searches the run root and `phases/*`; it does not search `tmp/**`.
+The status reader searches the run root and the work folders of the run; it does not search `tmp/**`.
 A readable status other than `implementing`, including `capacity_exhausted`, gives `Idle`.
 An unavailable child does not hide another child's result.
 

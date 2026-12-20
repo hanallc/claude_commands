@@ -80,12 +80,15 @@ class WorkFolderTest(unittest.TestCase):
             (self.unit / name).mkdir(parents=True)
 
     def test_a_phase_uses_its_saved_work_folder(self) -> None:
-        for phase, folder in (("48", "L2899"), ("49", "L2899/reviewer"), ("new", "new")):
+        edit = phase_paths.EDIT_WORK_PREFIX + "1a2b"
+        for phase, folder in (("48", "L2899"), ("49", "L2899/reviewer"), (edit, f"unit/edits/{edit}")):
             with self.subTest(phase=phase):
                 directory = phase_paths.phase_directory(self.run_folder, phase)
                 self.assertEqual(directory, self.unit / folder)
                 self.assertEqual(phase_paths.run_directory(directory), self.run_folder)
                 self.assertEqual(phase_paths.phase_name(directory), phase)
+        for phase, folder in (("new", "task-new"), ("l3061-docs", "L3061"), ("l2899-docs", "L2899/docs")):
+            self.assertEqual(phase_paths.phase_directory(self.run_folder, phase), self.unit / folder)
         with self.assertRaises(ValueError):
             _ = phase_paths.phase_directory(self.run_folder, "/")
 

@@ -364,7 +364,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/phase_table.py` | read | active, snapshot |
 | `scripts/direct/phase_wait_holder.py` | read | snapshot, by_id, StaffId, StaffRow; verify.sh runs it through verify_helper |
 | `scripts/direct/plan_history.py` | read | snapshot |
-| `scripts/direct/prepare_session.sh` | write | set-run (shell), line 24; stores the prepared run path |
+| `scripts/direct/prepare_run.py` | read | initial_snapshot, StaffRow, OpenRun |
+| `scripts/direct/prepare_session.sh` | write | set-run (shell); stores the prepared run path |
 | `scripts/direct/progress_history.py` | write | active, initial_snapshot, snapshot, set_worker_role, set_run, clear_run |
 | `scripts/direct/recorder_fixture.py` | read | PresentWorktree |
 | `scripts/direct/remove_workers.py` | read | local_snapshot, runtime_id |

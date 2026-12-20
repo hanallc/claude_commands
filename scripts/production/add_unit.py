@@ -899,7 +899,7 @@ def _pilot_worker_result(run: Path, source: Path, members: PilotAssignmentStaff,
             or isinstance(open_run, staff.OpenRun) and run == open_run.path.resolve()):
         raise Refusal("--run must identify the test unit run")
     state = unit_runs.read_run_fields(run, strict=True)
-    if state.get(unit_runs.OWNER_FIELD) != members.unit.id or not source.is_relative_to(run):
+    if state.get(unit_runs.OWNER_FIELD) != members.unit.id or not source.is_relative_to(unit_runs.work_root(run)):
         raise Refusal("the worker reply must be inside the test unit run")
     matches: list[tuple[str, str]] = []
     for passed in pass_record.pass_slots(state).values():

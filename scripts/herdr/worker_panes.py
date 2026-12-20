@@ -109,7 +109,7 @@ def review_artifact_refusal(run: Path, paths: EnrolledPaths, *artifacts: Path) -
         return AdmissionRefused("the showrunner run directory overlaps a checkout")
     for artifact in artifacts:
         path = artifact.absolute()
-        if ".." in path.parts or not path.is_relative_to(root):
+        if ".." in path.parts or not path.is_relative_to(unit_runs.work_root(root)):
             return AdmissionRefused("showrunner review orders and replies must stay in the run directory")
         if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
             return AdmissionRefused(f"{path}: showrunner review paths cannot contain symbolic links")

@@ -695,7 +695,7 @@ The bubblewrap proofs write these records (`removal_bwrap_test_support`). The li
 The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
 For `ended-phase-data`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-phase-data` are `ended phase data`.
-This kind covers only `<run>/phases/<phase>/bulk/` in a closed phase. The sweep keeps the phase notes.
+This kind covers only the `bulk/` folder in the work folder of a closed phase. The sweep keeps the phase notes.
 A `bulk/KEEP` file gives the reason to keep the data and prevents removal.
 Remove mode requires both `ended-phase-data-removal-proof.json` and nate's approval of `ended-phase-data`.
 The approval words for `ended-work-folder` are `folders of ended work`.

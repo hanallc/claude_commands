@@ -35,7 +35,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
   - Removal of a new kind starts only after nate's yes to its first list and three clean trial lists (nate's removal rule).
   - The history in `~/.local/state/plan-delegate` stays, and its readers still read it.
   - A start keeps its own history file. The recorder state names the file, so no reader uses a folder name. One file never holds two starts, so a reader of the first start line stays correct.
-  - Style tickets as items are List 5720, not this plan. A style ticket keeps its `style-<n>` folder and its end time in `work.json`.
+  - A style ticket stays in the style list and gets no List item (nate, List 5720, 2026-12-20). Its folder is `style-<n>`, with kind `style` and its end time in `work.json`.
   - The cleanup follows later folder changes of the work queue plan (List 5722). Folder names can change.
   - Removal of the old run folders is List 5700 (builds), not this plan.
 
@@ -213,7 +213,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** Tests cover each step of the rule, Delivered, an unknown item and an unreadable record. A test renames a folder, and the result is the same. One trial list on natedev removes nothing. The affected gate passes.
 
-### Phase 5 — New starts use the new tree  · status: todo
+### Phase 5 — New starts use the new tree  · status: built
 
 **Depends on:** Phases 2, 3
 
@@ -223,28 +223,34 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Spec:**
 - `prepare_session.sh` gives `/session/<unit>/unit` and no random folder name. With an open run it gives that run, so a second start continues it.
-- `_start_run` makes a new `run_id` and a new history file when the state in `unit/` has ended. It moves the ended state aside in one step, so a stop between the steps leaves a readable state. Pending add-ons stay.
+- `prepare_run.py` finds the folder for `prepare_session.sh`.
+- `_start_run` makes a new `run_id` and a new history file when the state in `unit/` has ended. It moves the ended state to `unit/ended_runs/<run id>.json` in one rename, so a stop between the steps leaves a readable state. All other files of `unit/` stay, also the pending add-ons.
 - The naming rule gives the folder name: `L2899`, `rich-text-phase-8`, `style-2066`, `merge-415`, `task-x`. A second open piece of work with the same item is a part, for example `L3061/reviewer`.
-- Write the name in `work_names` of the recorder state before the first file of the phase. A new start in `unit/` keeps the names of open work.
+- `progress_history.py work-folder` writes the name in `work_names` of the recorder state, makes the folder and prints it. The director runs it after `start-run` and before the first file of the phase.
+- A new start in `unit/` keeps all names, because the pending release of a completed phase still reads its folder. A plan phase or a style ticket that uses the number of other work gets a new name.
 - The state backup of `state_backup_peer.py` checks that each saved path is inside the run folder. Change these checks to accept the work folders of the unit.
 - A `unit/` folder that another staff member's open run uses is refused with the name of that member.
 - `end_session.sh` ends the run and keeps `unit/`.
-- TMPDIR, and the temporary files of Claude and Chrome, are in `unit/tmp/`.
-- The file claim of an edit with no phase (today's `adhoc-edit-*` folders) goes into one file in `unit/`. It makes no folder.
-- A unit with an open run in the old tree stays there until phase 6.
+- The file claim of an edit with no phase (today's `adhoc-edit-*` folders) goes into `unit/edits/<name>/`. It makes no folder at the top of the unit folder, and each checkout keeps its own lock.
+- A unit with an open run in the old tree stays there until phase 7.
 - Update each command and doc that names `run/<id>` or `phases/`.
 
 **Files:**
+- `scripts/direct/prepare_run.py` — new; the open run or the unit folder
 - `scripts/direct/prepare_session.sh` — the new folder
-- `scripts/direct/end_session.sh` — keep `unit/`
+- `scripts/direct/work_names.py` — new; the naming rule
+- `scripts/direct/phase_paths.py` — names of new phases, `unit/edits`
 - `scripts/direct/progress_history.py` — a new start in a used folder
 - `scripts/direct/phase_reservation.py` — claims of an edit with no phase
 - `scripts/direct/recorder_state.py` — `work_names`
 - `scripts/backup/state_backup_peer.py` — run and work folder paths
-- `scripts/lib/build_folders.py` — `stable --unit-root`
-- `scripts/lib/unit_runs.py` — `new_run_root`
-- `scripts/lib/session_folder.py` — the temporary folder
+- `scripts/lib/unit_runs.py` — `work_root`, the folder that holds a run and its work folders
+- `scripts/production/worker.py` — worker replies in a work folder
+- `scripts/production/add_unit.py` — the worker reply of a test unit
+- `scripts/herdr/worker_panes.py` — review files in a work folder
+- `scripts/style/style_plan.py` — the folder of a ticket
 - `commands/unit/direct.md` — `SESSION_DIR`, `PHASE_DIR`, `bulk/`
+- `commands/unit/merge.md` — the folder of a merge
 - `docs/direct/compose_work_order.md` — paths
 - `docs/direct/launch_implementation.md` — paths
 - `docs/direct/style_unit.md` — paths
@@ -258,7 +264,34 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** A test starts, ends and starts a unit again, and each start has its own history file. One real unit start on natedev shows the new tree. The affected gate passes.
 
-### Phase 6 — Move open runs  · status: todo
+### Phase 6 — Temporary files in the unit folder  · status: todo
+
+**Depends on:** Phase 5
+
+#### Work Order
+
+**Goal:** The temporary files of a session do not mix with its work folders.
+
+**Spec:**
+- TMPDIR, and the temporary files of Claude and Chrome, are in `/session/<name>/unit/tmp/`.
+- Each session folder launcher and each sweep rule that names these folders uses the new path.
+- A live session keeps its temporary folder until its next start.
+
+**Files:**
+- `scripts/lib/session_folder.py` — the temporary folder
+- `scripts/lib/unit_runs.py` — `run_temp_path`
+- `scripts/lint/tmp_sweep.py` — the temporary folders
+
+**Workers:** 1 writer: one path with its readers, so nothing splits
+- `impl` — every file
+
+**State:** none
+
+**Constraints from prior phases:** Phase 5 makes `unit/`.
+
+**Acceptance gate:** A new session on natedev has only work folders and `unit/` in its folder. The affected gate passes.
+
+### Phase 7 — Move open runs  · status: todo
 
 **Depends on:** Phase 5
 
@@ -288,9 +321,9 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** Tests stop the move after each step, then run it again. A copy of one real unit moves and gives the same board. The affected gate passes.
 
-### Phase 7 — Remove the run level code  · status: todo
+### Phase 8 — Remove the run level code  · status: todo
 
-**Depends on:** Phase 6
+**Depends on:** Phase 7
 
 #### Work Order
 
@@ -314,6 +347,6 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **State:** none
 
-**Constraints from prior phases:** Phase 6 moved each open run.
+**Constraints from prior phases:** Phase 7 moved each open run.
 
 **Acceptance gate:** A search finds no code for the run level. The affected gate passes.

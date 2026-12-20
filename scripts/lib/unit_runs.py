@@ -2,9 +2,8 @@
 """Read run folders and the open run in each director's staff row.
 
 Staff supplies each run's current owner. Run records keep task history.
-A new run folder goes in its director's session folder, at <session root>/<name>/run/<run id>
-(user decision 8, 2026-11-15). Each such `run` folder is a run root, so a run keeps its id.
-A unit with no run level has one run folder, at <session root>/<name>/unit. Its recorder state holds the run id.
+A unit has one run folder, at <session root>/<name>/unit. Its recorder state holds the run id.
+An older run folder is at <session root>/<name>/run/<run id>. Each such `run` folder is a run root, so a run keeps its id.
 Older run folders stay in /tmp/claude/unit or the former delegate root until they end.
 """
 from __future__ import annotations
@@ -262,6 +261,13 @@ def is_unit_run(folder: Path) -> bool:
     folder = folder.resolve()
     return (any(folder.is_relative_to(root.resolve()) for root in (RUN_ROOT, FORMER_RUN_ROOT))
             or _in_session_run(folder))
+
+
+def work_root(run: Path) -> Path:
+    """The folder that holds the run's own files and its work folders."""
+    from scripts.lib import session_folder
+
+    return run.parent if session_folder.is_unit_folder(run) else run
 
 
 def run_temp_path(run: Path) -> Path:
