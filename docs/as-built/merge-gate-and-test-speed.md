@@ -1371,24 +1371,30 @@ The showrunner supplies the target and any missing invocation.
 A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
 `take-bump` saves the approved single checkpoint claim before it removes the row.
 Run `take-bump` again to recover the arguments if dispatch stops.
-One worker holds the bump execution lock from input validation through completion.
+The queue stores pending claims by ID in `bump-claim.json`. It also reads the older single claim.
+Each merge unit recovers only claims for productions it serves or productions without a merge unit.
+A pending claim for another unit does not block a new claim.
+One worker holds the production's bump execution lock from input validation through completion.
 A refusal releases that worker's claim and returns the same request ID without approval.
 A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
 A machine fault, or a stop after the push, keeps the claim for a retry.
 A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
 The next promotion carries that merge to main.
 The queue refuses approval or migration for a checkpoint with a live bump claim.
-A group skips checkpoints with live bump claims.
+A group skips checkpoints with live bump claims, explicit bumps, and fixes for open `merge blocking` items.
+Only `take-bump` takes these fixes.
 A merge unit uses `claim-group` and `take-bump` only for productions it serves or productions without a merge unit.
 The same rule applies to recovery. Other callers can claim any production.
+If a production lookup fails, the merge unit skips that production and reports the error once per command.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 A merge run for one destination claims the first eligible rows of its own destination and branch.
 A row of another destination ahead of them holds none of them.
 A claim waits only for an unfinished group of its own destination and branch.
 A claim with no destination skips each destination with an unfinished group and takes the next one.
 When every destination has an unfinished group, the claim refuses with the group to run first.
-`add` sends an urgent "merge line" notice to the merge unit that serves the destination of the row.
-When a group ends, each other merge unit with free rows gets the same notice. The unit of the ended group gets none.
+`add` sends an urgent "merge line" notice to the line owner and the merge unit that serves the destination.
+When a group ends, the line owner and each unit with free rows get one notice each.
+The unit of the ended group gets none.
 When a group publishes to the merge branch of a production, the merge unit of that production gets an urgent notice to run the CI and land of that branch.
 This notice has its own key, so it does not replace an unread notice about waiting rows.
 The calling merge unit gets no notice. A failed notice prints one line and does not stop the change.

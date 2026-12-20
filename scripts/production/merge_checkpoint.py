@@ -6067,7 +6067,7 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
 def _notify_bump_owner(request: MergeRequest, head: str, tip: str) -> None:
     label = f"{request.unit.name} {request.phase}"
     try:
-        if row := land_queue.pending_bump():
+        if row := land_queue.pending_bump(request.production.name):
             label = row["label"]
     except (OSError, ValueError, KeyError) as error:
         print(f"bump notice: cannot read the row label for {label}: {error}", flush=True)
