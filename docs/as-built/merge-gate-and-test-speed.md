@@ -1379,6 +1379,8 @@ A failed run whose merge is on its destination branch completes the claim, so `t
 The next promotion carries that merge to main.
 The queue refuses approval or migration for a checkpoint with a live bump claim.
 A group skips checkpoints with live bump claims.
+A merge unit uses `claim-group` and `take-bump` only for productions it serves or productions without a merge unit.
+The same rule applies to recovery. Other callers can claim any production.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 A merge run for one destination claims the first eligible rows of its own destination and branch.
 A row of another destination ahead of them holds none of them.

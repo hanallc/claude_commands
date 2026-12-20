@@ -820,14 +820,47 @@ class LandQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(land_queue.Refusal, f"Run group {first.group_id} before claiming another group"):
             _ = land_queue.claim_group()
 
-    def test_list_and_recovery_name_only_a_group_of_the_row_or_caller_destination(self) -> None:
-        """linus Dec 14: list and recover-group named group 52 of another destination for every row and unit."""
+    def _merge_caller(self) -> staff.StaffRow:
         self._private_list()
         merger = staff.StaffRow(staff.StaffId("5c1d6a8e-3f4b-4e8a-9a51-0d2f4b7c9e13"), "unit", "merger",
                                 staff.ReportsTo(RUNNER.id), unit_type=staff.UnitDetails("merge"),
                                 current_session=staff.StaffId("9b0e2d71-6c3a-4f58-8e14-7a5d3c2b1f60"))
         _ = (self.root / "staff.json").write_text(
             json.dumps({"schema": 1, "rows": [row.to_json() for row in (OTHER, RUNNER, merger)]}), encoding="utf-8")
+        return merger
+
+    def test_claim_group_skips_another_merge_units_row(self) -> None:
+        merger = self._merge_caller()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        self._add_approved("other-production l1", "a" * 40, destination="different")
+        self._add_approved("unit-1 l1", "1" * 40)
+        before = self._rows()["other-production l1"]
+        self.merge_units.update({"example": merger, "different": RUNNER})
+        with patch.object(staff, "caller_identity", return_value=str(merger.current_session)):
+            group = self._claim()
+        self.assertEqual(group.pinned.production, "example")
+        self.assertEqual([member.row.unit for member in group.members], ["unit-1"])
+        self.assertEqual(self._rows()["other-production l1"], before)
+        self.assertFalse(before.get("claimed_by"))
+
+    def test_take_bump_skips_another_merge_units_row_and_pending_claim(self) -> None:
+        merger = self._merge_caller()
+        self._add_approved("other-production l1", "a" * 40, destination="different", bump=True)
+        self._add_approved("unit-1 l1", "1" * 40, bump=True)
+        before = self._rows()["other-production l1"]
+        self.merge_units.update({"example": merger, "different": RUNNER})
+        with patch.object(staff, "caller_identity", return_value=str(merger.current_session)):
+            command = land_queue.take_bump()
+            self.assertEqual(shlex.split(command)[:2], ["--production", "example"])
+            self.assertEqual(self._rows()["other-production l1"], before)
+            self.merge_units.update({"example": RUNNER, "different": merger})
+            self.assertEqual(land_queue.take_bump(), "")
+            self.merge_units["example"] = merger
+            self.assertEqual(land_queue.take_bump(), command)
+
+    def test_list_and_recovery_name_only_a_group_of_the_row_or_caller_destination(self) -> None:
+        """linus Dec 14: list and recover-group named group 52 of another destination for every row and unit."""
+        merger = self._merge_caller()
         _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
         self._add_approved("unit-1 l1", "1" * 40, destination="example")
         first = land_queue.claim_group(destination=("example", "production"),

@@ -907,7 +907,7 @@ def _saved_claim(group: merge_group_record.GroupRecord) -> Claim:
     return Claim(group.group_id, path, group.pinned.production)
 
 
-def _fetch_queued_commits() -> None:
+def _fetch_queued_commits(serves: Callable[[str], bool]) -> None:
     """Fetch the missing unit commits of ready rows before the claim takes the queue lock.
 
     A failed fetch changes nothing here: the row check under the lock then refuses that row alone.
@@ -918,23 +918,25 @@ def _fetch_queued_commits() -> None:
     if isinstance(read, NoLine):
         return
     for row in read:
-        if _ready(row) and not row.get("bump") and (entry := _claim_request(row)) is not None:
+        if (_ready(row) and not row.get("bump") and serves(_target(row)[0])
+                and (entry := _claim_request(row)) is not None):
             _ = fetch_queued_commit(_target(row)[0], entry.invocation)
 
 
 def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[str, str] | None = None,
                 requested: Collection[BatchCommit] = ()) -> Claim | None:
-    """Claim the ready compatible rows in line order.
+    """Claim compatible ready rows in line order for the productions the caller serves.
 
     With a destination, the claim reads only the rows of that destination and branch.
     """
     from scripts.production import merge_group_record
 
-    _fetch_queued_commits()
+    serves = _caller_serves()
+    _fetch_queued_commits(serves)
     with _reconciled() as (items, groups):
         _release_finished_groups(items, groups, retry_filing=retry_filing)
         # A group stopped by a remote with no connection runs again at the next line pass, with no hand step (List 2831).
-        if destination is None and not requested and (rerun := _rerun_group(groups)) is not None:
+        if destination is None and not requested and (rerun := _rerun_group(groups, serves)) is not None:
             return _saved_claim(rerun)
         pending = pending_bump()
         eligible: list[tuple[LineItem, _ClaimEntry]] = []
@@ -942,7 +944,7 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
         returned: set[BatchCommit] = set()
         with _check_holds(items, retry_filing) as held:
             for row in tuple(items):
-                if not _ready(row) or held(row) or row.get("bump", False):
+                if not serves(_target(row)[0]) or not _ready(row) or held(row) or row.get("bump", False):
                     continue
                 entry = _claim_request(row)
                 if entry is not None and entry.review_trial_refusal:
@@ -1147,11 +1149,14 @@ def run_bump_claim(claim_id: str, arguments: list[str]) -> Generator[BumpExecuti
 
 
 def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
-    """Recover a pending bump or save the next ready single command."""
+    """Recover or claim a bump for a production the caller serves."""
     from scripts.production import merge_bisect, merge_group_record
 
+    serves = _caller_serves()
     with _reconciled() as (items, groups), _check_holds(items, retry_filing) as held:
         if (pending := _active_bump()) is not None:
+            if not serves(_target(pending["row"])[0]):
+                return ""
             running = land_runs.running_lands()
             if (file_lock.probe_existing_exclusive(_bump_execution_lock()) is file_lock.LockAvailability.HELD
                     or any(land_runs.holds(running, commit) for commit in pending["row"]["commits"])):
@@ -1162,7 +1167,8 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
         # nate, Dec 11: the merge unit takes a fix for a red main first, with no bump add and no stop order.
-        ordered = sorted(((_red_fix(row), index, row) for index, row in enumerate(items)), key=lambda entry: not entry[0])
+        candidates = ((_red_fix(row), index, row) for index, row in enumerate(items) if serves(_target(row)[0]))
+        ordered = sorted(candidates, key=lambda entry: not entry[0])
         for red_fix, index, row in ordered:
             if ((row.get("bump", False) or red_fix) and _ready(row) and (entry := _claim_request(row)) is not None
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
@@ -1397,12 +1403,12 @@ def clear_rerun(group_id: str) -> None:
     _rerun_path(group_id).unlink(missing_ok=True)
 
 
-def _rerun_group(groups: dict[str, merge_group_record.GroupRecord]) -> merge_group_record.GroupRecord | None:
+def _rerun_group(groups: dict[str, merge_group_record.GroupRecord],
+                 serves: Callable[[str], bool]) -> merge_group_record.GroupRecord | None:
     """The first open group with a rerun request that the caller serves and no run holds."""
     from scripts.production import merge_group_record
 
     running = land_runs.running_lands()
-    serves = _caller_serves()
     for group in groups.values():
         if not _rerun_path(group.group_id).exists():
             continue
