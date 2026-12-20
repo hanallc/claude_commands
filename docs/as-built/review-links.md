@@ -3868,7 +3868,15 @@ A status repeats the answer when each word it adds, except words such as "answer
 A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
-The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+The menu lists Bug, Enhancement, Investigation, Proposal, Efficiency and Task.
+The first five choices convert the question immediately and send no notice.
+**Task** shows the question owner under **Where it goes**.
+Use **Change** to select another assignee from the New item choices.
+Press **Make it a Task** to confirm the assignment.
+The Task keeps the producer and uses the assignee as its owner.
+If the assignee is a unit, the Task records the unit name. Otherwise, Studio clears the unit field.
+Studio sends the assignee one notice with the item number and the question and answer.
+If the save fails, Studio restores the question and shows the error.
 The menu opens next to its button and fits inside the browser window.
 A choice keeps the item number, its words and its log.
 The item saves the chosen type and moves to **Working**. Its unread mark clears.
@@ -3876,7 +3884,7 @@ An open linked card immediately shows the saved type icon, title and tags.
 Efficiency saves the **Proposal** type and adds the `efficiency` tag.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
-The save sends no message. The converted item has no conversion menu.
+The converted item has no conversion menu.
 An older conversion could leave a stored **Question** type with no question source.
 The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).
