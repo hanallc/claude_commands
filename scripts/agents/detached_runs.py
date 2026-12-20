@@ -1568,9 +1568,10 @@ def _prune_finished_locked(runs: Path) -> list[str]:
     from scripts.build_hold.override_guard import SharedStateWriteRefused
 
     removed: list[str] = []
-    for log in runs.glob("*.supervisor"):
-        if not log.with_suffix(".json").exists() and not _finished_within(log, {}):
-            log.unlink(missing_ok=True)
+    for pattern in ("*.supervisor", "*.log"):
+        for log in runs.glob(pattern):
+            if not log.with_suffix(".json").exists() and not _finished_within(log, {}):
+                log.unlink(missing_ok=True)
     for path in sorted(runs.glob("*.json")):
         run_id = path.stem
         with record_lock(path):
@@ -2197,20 +2198,30 @@ def _start_waiter(record: Path, log: IO[str], cwd: str, environment: dict[str, s
                                        cwd=cwd, env=environment,
                                        pass_fds=(report_end.fileno(), release_end.fileno(),
                                                  watch_end.fileno(), done_end.fileno()))
-        if _admit_waiter(record, process.pid, scope, pin, reader, writer):
-            # The waiter closes the pipe on exit. A signal creates an empty file while the command still runs.
-            from threading import Thread
+        try:
+            if _admit_waiter(record, process.pid, scope, pin, reader, writer):
+                # The waiter closes the pipe on exit. A signal creates an empty file while the command still runs.
+                from threading import Thread
 
-            monitor = subprocess.Popen(
-                ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
-                 "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
-                cwd="/", env=_run_environment(), start_new_session=True)
-            Thread(target=monitor.wait, daemon=True).start()
-            _ = writer.write(b"go\n")
+                monitor = subprocess.Popen(
+                    ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
+                     "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
+                    cwd="/", env=_run_environment(), start_new_session=True)
+                Thread(target=monitor.wait, daemon=True).start()
+                _ = writer.write(b"go\n")
+                return process
+            if pin:
+                raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
             return process
-        if pin:
-            raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
-        return process
+        except (OSError, PinnedSupervisorStartFailed):
+            try:
+                if command_group(record) is not None:
+                    _ = stop_command(record, "the supervisor could not start", stop_pass=False)
+            finally:
+                # The waiter writes its exit file before it exits. Remove the file only after that write.
+                writer.close()
+                _ = process.wait(timeout=DETACHED_RUN_START_GRACE_SECS)
+            raise
 
 
 def _admit_waiter(record: Path, waiter: int, scope: process_stop.ScopeUnit,
@@ -2273,7 +2284,7 @@ def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, stream: IO[str],
         _complete_start_cleanup(runs, reaped, prune=False)
     try:
         run_id = Path(cast(str, stream.name)).stem
-        if not any(path.stem != run_id for pattern in ("*.json", "*.supervisor") for path in runs.glob(pattern)):
+        if not any(path.stem != run_id for path in runs.iterdir() if path.suffix in {".json", ".supervisor", ".log"}):
             return
         script = source / "scripts/agents/detached_runs.py"
         command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
@@ -2461,8 +2472,10 @@ def command_start(args: argparse.Namespace) -> int:
                     supervisor = _launch_supervisor(record_path, cleanup_log, cwd)
             except (OSError, PinnedSupervisorStartFailed) as error:
                 with record_lock(record_path):
-                    record_path.unlink(missing_ok=True)
-                    log_path.unlink(missing_ok=True)
+                    for pattern in _RUN_FILES:
+                        path = runs / pattern.format(run_id)
+                        if path != supervisor_log:
+                            path.unlink(missing_ok=True)
                 print(error, file=cleanup_log)
                 print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):

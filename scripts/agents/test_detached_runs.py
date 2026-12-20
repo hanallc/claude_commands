@@ -490,6 +490,41 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertTrue((pin / ".detached").is_file())
         self.assertIn(f"{pin} (verify, cleanup interrupted by SIGTERM)", errors.getvalue())
 
+    def test_monitor_failure_stops_the_admitted_command_and_removes_its_files(self) -> None:
+        spawn = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
+
+        def fail_monitor(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
+            if arguments[3:4] == ["stop-watch"]:
+                record = Path(arguments[-1])
+                self.assertTrue(record.with_suffix(".command-active").exists())
+                record.with_suffix(".run-slice").touch()
+                raise OSError("monitor failed")
+            return spawn(arguments, **options)
+
+        with (patch.object(subprocess, "Popen", new=fail_monitor),
+              patch.object(detached_runs, "_finish_launch_arguments", return_value=["/bin/true"]),
+              patch.object(detached_runs, "stop_command", wraps=detached_runs.stop_command) as stop,
+              contextlib.redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(OSError, "monitor failed")):
+            _ = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "true"])
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        log, = runs.glob("*.supervisor")
+        self.assertEqual(list(runs.glob(f"{log.stem}.*")), [log])
+        stop.assert_called_once_with(log.with_suffix(".json"), ANY, stop_pass=False)
+
+    def test_prune_removes_old_logs_from_a_failed_start(self) -> None:
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(exist_ok=True)
+        for suffix in (".supervisor", ".log"):
+            log = runs / ("failed" + suffix)
+            log.touch()
+            os.utime(log, (0, 0))
+        recent = runs / "recent.log"
+        recent.touch()
+        _ = detached_runs.prune_finished(runs)
+        self.assertEqual(list(runs.glob("failed.*")), [])
+        self.assertTrue(recent.exists())
+
     def test_missing_waiter_keeps_orphan_output_in_the_failed_start_log(self) -> None:
         orphan = self.record(["fixture"])
         self.update_record(orphan, pid=0, started_at=0)
