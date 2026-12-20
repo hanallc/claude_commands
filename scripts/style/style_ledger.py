@@ -4884,6 +4884,21 @@ class Ledger:
             "edit": {"action": action, **edit}, "plan": self._reservation_json(plan) if plan else None,
         })
 
+    def _ticket_read(self, operation: str, **inputs: object) -> dict[str, object]:
+        """Read committed rows before the caller takes the write lock."""
+        if self._connection.in_transaction:
+            raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
+        action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
+        try:
+            result = subprocess.run([style_reader.reader_binary(), "ticket", action, "--repo", self.repo,
+                                     "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
+                                    text=True, capture_output=True, check=False)
+            if result.returncode:
+                raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
+            return style_reader.json_object(cast(object, json.loads(result.stdout)))
+        except (OSError, style_reader.ReaderError, json.JSONDecodeError) as error:
+            raise LedgerError(str(error)) from error
+
     @_ticket_operation("yield")
     def ticket_yield(self, id: str, path: str) -> tuple[str, ...]:
         """Give up the assigned ticket's work on path, and return the proposal findings that the yield frees.
@@ -4911,7 +4926,16 @@ class Ledger:
             if recorded(ticket):
                 return ()
             findings = tuple(self._held(finding_id) for finding_id in ticket["finding_ids"])
-            read = self._yielded_findings(ticket, findings, path)
+            revision = self.revision() if self._ticket_writer is not None else None
+            needs = tuple(self.finding_needs(item.finding_id) for item in findings) if revision is not None else ()
+            if self._ticket_writer is None:
+                read = self._yielded_findings(ticket, findings, path)
+            else:
+                plan = self._ticket_read("yield_path", id=id, path=path)
+                if plan.get("revision") != revision:
+                    raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                read = (FindingYield(tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"]))),
+                                     style_reader.json_text(plan["commit"])) if "commit" in plan else FileYield())
             freed = read.freed if isinstance(read, FindingYield) else ()
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -4919,7 +4943,9 @@ class Ledger:
                 self._check_publication_mutation(id)
                 if recorded(current):
                     return ()
-                if current != ticket or tuple(self._held(finding_id) for finding_id in current["finding_ids"]) != findings:
+                if (current != ticket or tuple(self._held(finding_id) for finding_id in current["finding_ids"]) != findings
+                        or (self._ticket_writer is not None and (self.revision() != revision
+                            or tuple(self.finding_needs(item.finding_id) for item in findings) != needs))):
                     raise ChangedBeforeLock(f"{id}: the ticket changed while it yielded {path}; rerun")
                 if isinstance(read, FindingYield) and (current["base"] or self.synced_commit()) != read.read_commit:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
@@ -4966,10 +4992,22 @@ class Ledger:
             if not named:
                 return ()
             tip = self.synced_commit()
-            _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
+            revision = self.revision() if self._ticket_writer is not None else None
+            if self._ticket_writer is None:
+                _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
             findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
             needs = tuple(self.finding_needs(finding.finding_id) for finding in findings)
-            paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
+            if self._ticket_writer is None:
+                paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
+            else:
+                plan = self._ticket_read("yield_findings", id=id, named=identities)
+                if (plan.get("revision") != revision or plan.get("tip") != tip
+                        or plan.get("base") != ticket["base"] or plan.get("named") != list(named)):
+                    raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                paths = {key: tuple(map(style_reader.json_text, style_reader.json_list(value)))
+                         for key, value in style_reader.json_object(plan["paths"]).items()}
+                yielded = tuple(YieldedFinding(style_reader.json_text(row["finding_id"]), style_reader.json_text(row["reason"]))
+                                for row in map(style_reader.json_object, style_reader.json_list(plan["freed"])))
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 current = self._ticket(id)
@@ -4977,6 +5015,7 @@ class Ledger:
                 if not pending(current):
                     return ()
                 if (current != ticket or self.synced_commit() != tip
+                        or (self._ticket_writer is not None and self.revision() != revision)
                         or tuple(self._held(identity) for identity in current["finding_ids"]) != findings
                         or tuple(self.finding_needs(finding.finding_id) for finding in findings) != needs):
                     raise ChangedBeforeLock(f"{id}: the ticket or its edit paths changed during yield; rerun")

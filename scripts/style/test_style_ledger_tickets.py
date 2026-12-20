@@ -1615,6 +1615,35 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_yield_cli(self) -> None:
+        _, named, _ = self.yield_proposal(
+            (self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"),
+            companions=((self.sources[1], "type", "u8", "u16"),),
+        )
+        seed = self.ledger()
+        results: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            results.append([])
+            self._check_writer_rollback(copy, "INSERT ON ticket_yields",
+                                        lambda: copy.ticket_yield("7001", self.sources[2]))
+            self._check_writer_rollback(copy, "INSERT ON ticket_finding_yields",
+                                        lambda: copy.ticket_yield_findings("7001", (named,)))
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for flag, value, code in (("--path", "missing.rs", 2), ("--finding", "missing", 2),
+                                          ("--path", self.sources[2], 0), ("--path", self.sources[2], 0)):
+                    before = self.ledger_contents(copy)
+                    result = self.cli("ticket", "yield", "--id", "7001", flag, value, success=not code)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    results[-1].append((code, result.stdout, result.stderr))
+                    if code:
+                        self.assertEqual(self.ledger_contents(copy), before)
+
+        self.compare_ticket_writers(seed, ("yield-path", "yield-findings", "yield-path", "reservation"), exercise)
+        self.assertEqual(results[0], results[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yields(self) -> None:
         _, named, _ = self.yield_proposal(
             (self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"),
