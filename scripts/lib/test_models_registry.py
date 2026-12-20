@@ -242,6 +242,29 @@ mac.hosts=mac-fixture.local
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(result.stdout.strip(), tier)
 
+    def test_a_profile_edit_during_a_merge_is_live_at_once_and_the_merge_publishes_it(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {'roles': {'designer': 'codex:gpt-test:high'}})
+        self.seed()
+        base = path.read_text()
+        owner = models_registry.resolve_profile_owner("designer", "i1716-registry-1-layout", staff.StaffSnapshot(()))
+        replacement = models_registry.role_profile("claude", "opus", "high")
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+        with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
+            edit = models_registry.prepare_profile_edit("designer", owner, "", models_registry.preview_snapshot(),
+                                                        replacement)
+            row = owner.key.removesuffix(".model")
+            with main_push_lock.merge_lock(self.repo, "registry-test"):
+                saved = models_registry.apply_profile_edit(edit, owner)
+                self.assertEqual((saved.publication, saved.detail),
+                                 (models_registry.RegistryPublication.DEFERRED, "the running merge adds the rows to main"))
+                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"][row],
+                                 f"{replacement.value()}, codex:gpt-test:high")
+                self.assertEqual(self.git("show", "origin/main:config/models.conf").stdout, base)
+            self.assertTrue(models_registry.publish_pending(path))
+        remote = models_registry.parse_registry(self.git("show", "origin/main:config/models.conf").stdout)
+        self.assertEqual(remote["roles"][row], f"{replacement.value()}, codex:gpt-test:high")
+
     def test_pilot_commit_keeps_pending_rows_and_checks_the_retirement_revision(self) -> None:
         name = f"i1716-{uuid4().hex}-9-pilot"
         parent_id, control_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
@@ -393,11 +416,6 @@ mac.hosts=mac-fixture.local
         with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
             snapshot = models_registry.preview_snapshot()
             edit = models_registry.prepare_profile_edit("designer", owner, "", snapshot, replacement)
-            with main_push_lock.merge_lock(self.repo, "registry-test"):
-                deferred = models_registry.apply_profile_edit(edit, owner)
-                self.assertEqual(deferred.publication, models_registry.RegistryPublication.UNCONFIRMED)
-                self.assertEqual(path.read_text(), snapshot.text)
-                self.assertEqual(self.git("rev-parse", "origin/main").stdout.strip(), original)
             _ = write_registry(path, {'roles': {'designer': 'codex:gpt-test:medium'}}, update=True)
             _ = self.git("commit", "-qam", "change the designer default")
             _ = self.git("push", "-q", "origin", "main")
