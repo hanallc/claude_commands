@@ -795,6 +795,39 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[:11], replies[11:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_history_boundaries(self) -> None:
+        seed, _, restored, checkpoint = self.removed_by_another_ticket()
+        kept = self.sources[0]
+        original = (self.repo / kept).read_text()
+        _ = self.git("checkout", "-q", "-b", "outside", self.initial_tip)
+        self.write(kept, "pub fn outside() {}")
+        outside = self.commit("Change the first file outside the ticket")
+        _ = self.git("checkout", "-q", "main")
+        self.write(kept, "pub fn temporary() {}")
+        _ = self.commit("Change the first file")
+        self.write(kept, original)
+        end = self.commit("Revert the first file")
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET checkpoint=? WHERE id='8001'", (outside,))
+            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','8001')")
+        _ = self.git("branch", "style-base", self.initial_tip)
+        seed.set_tip(self.initial_tip, "style-base")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            ticket = copy.ticket_get("1")
+            for _ in range(2):
+                self.assertEqual(copy.ticket_changed_paths(ticket, end), {kept, restored})
+                evidence = copy.checkpoint_restamps(ticket, checkpoint)
+                assert isinstance(evidence, style_ledger.CheckpointRestamps)
+                self.assertEqual([row.judgment_id for row in evidence.carried],
+                                 [row.judgment_id for row in evidence.latest if row.path == kept])
+            with self.assertRaises(style_ledger.GitReadFailed):
+                _ = copy.ticket_changed_paths(ticket, "f" * 40)
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_removed_git_refusals(self) -> None:
         self.write("README.md", "Before the ticket")
         _ = self.commit("Start after the initial tip")

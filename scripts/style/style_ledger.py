@@ -5691,8 +5691,9 @@ class Ledger:
     def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str) -> frozenset[str]:
         """Read ticket_changed_paths for a ticket with a base, with a style tip the caller already resolved."""
         if self._ticket_writer is not None:
-            checkpoints = cast(list[str], _decision(self._ticket_writer, "reservation-peers", ticket["id"]))
-            imported = {commit for commit in checkpoints if self._is_ancestor(commit, end)}
+            changed = self._history(self._ticket_writer, {"changed": {
+                "ticket": ticket["id"], "base": ticket["base"], "end": end, "style": style_tip}})
+            return frozenset(os.fsdecode(bytes(raw)) for raw in cast(list[list[int]], changed))
         else:
             peers = cast(list[tuple[str]], self._connection.execute(
                 "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer "
@@ -6614,6 +6615,36 @@ class Ledger:
                            for finding_id, checkpoint in rows)
             return self._record_build_checks(checks)
 
+    def _history(self, writer: style_reader.TicketWriter, request: dict[str, object]) -> object:
+        result = _decision(writer, "history", str(self.repo), request)
+        if isinstance(result, dict):
+            failure = cast(dict[str, object], result)
+            raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], failure["git"])),
+                                cast(int, failure["status"]), str(failure["stderr"]))
+        return result
+
+    def _carry_ids(self, writer: style_reader.TicketWriter, ticket: TicketRecord, checkpoint: str,
+                   latest: tuple[TicketJudgment, ...], removals: frozenset[tuple[int, str, str, str, str]]) -> set[int]:
+        boundaries: dict[tuple[str, str], list[str]] = {}
+        for _, _, rule, path, commit in sorted(removals):
+            boundaries.setdefault((rule, path), []).append(commit)
+        candidates: list[dict[str, object]] = []
+        for row in latest:
+            if row.verdict == "removed" or row.commit == checkpoint:
+                continue
+            try:
+                if self._component_rule(row.rule).family != ticket["family"]:
+                    continue
+            except GitReadFailed:
+                raise
+            except LedgerError:
+                continue
+            candidates.append({"id": row.judgment_id, "commit": row.commit,
+                               "paths": (row.path, *row.reads.paths) if isinstance(row.reads, ReadFiles) else (row.path,),
+                               "removals": boundaries.get((row.rule, row.path), [])})
+        return set(cast(list[int], self._history(writer, {"carry": {
+            "base": ticket["base"], "end": checkpoint, "judgments": candidates}})))
+
     def checkpoint_restamps(self, ticket: TicketRecord, checkpoint: str) -> CheckpointRestamps | NoRestamps:
         """The verdicts of this ticket that carry across edits made only by this ticket."""
         if not ticket["base"] or not self._is_ancestor(ticket["base"], checkpoint):
@@ -6623,8 +6654,10 @@ class Ledger:
         self._catalog = self._load_rules()
         tip = self._tip(checkpoint)
         # Commits inherited at the start or merged from another branch are not ours.
-        own_commits = set(_git(self.repo, "rev-list", "--first-parent", checkpoint,
-                               "^" + ticket["base"]).splitlines())
+        selected = (self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
+                    if self._ticket_writer is not None else None)
+        own_commits = set[str]() if selected is not None else set(_git(
+            self.repo, "rev-list", "--first-parent", checkpoint, "^" + ticket["base"]).splitlines())
         carried: list[CarriedVerdict] = []
         changes: dict[tuple[str, tuple[str, ...]], set[str]] = {}
         for judgment in latest:
@@ -6635,19 +6668,23 @@ class Ledger:
                 definition = self._component_rule(judgment.rule)
                 if definition.family != ticket["family"] or judgment.commit == checkpoint:
                     continue
-                if not self._is_ancestor(judgment.commit, checkpoint):
-                    continue
-                # A removal in the checkpoint by any ticket ends the cell, so a verdict before it does not carry.
-                after = self._rows_after_removals(self._judgments(judgment.rule, judgment.path), checkpoint)
-                if judgment.commit not in {row.commit for row in after if row.verdict != "removed"}:
-                    continue
-                paths = (judgment.path, *judgment.reads.paths) if isinstance(judgment.reads, ReadFiles) else (judgment.path,)
-                key = judgment.commit, paths
-                if key not in changes:
-                    changes[key] = set(_git(self.repo, "rev-list", "--full-history", checkpoint,
-                                            "^" + judgment.commit, "--", *paths).splitlines())
-                if not changes[key] <= own_commits:
-                    continue
+                if selected is not None:
+                    if judgment.judgment_id not in selected:
+                        continue
+                else:
+                    if not self._is_ancestor(judgment.commit, checkpoint):
+                        continue
+                    # A removal in the checkpoint by any ticket ends the cell, so a verdict before it does not carry.
+                    after = self._rows_after_removals(self._judgments(judgment.rule, judgment.path), checkpoint)
+                    if judgment.commit not in {row.commit for row in after if row.verdict != "removed"}:
+                        continue
+                    paths = (judgment.path, *judgment.reads.paths) if isinstance(judgment.reads, ReadFiles) else (judgment.path,)
+                    key = judgment.commit, paths
+                    if key not in changes:
+                        changes[key] = set(_git(self.repo, "rev-list", "--full-history", checkpoint,
+                                                "^" + judgment.commit, "--", *paths).splitlines())
+                    if not changes[key] <= own_commits:
+                        continue
                 scope = _comparison_scope(judgment.declared_scope, _cell_scope(definition, judgment.path, tip))
                 fingerprint = (_read_fingerprint(tip, judgment.path, judgment.reads) if isinstance(judgment.reads, ReadFiles)
                                else self._fingerprint(tip, scope, judgment.path))
@@ -12064,20 +12101,24 @@ class Ledger:
         if not isinstance(self._file_at(commit, path), MissingFile):
             raise LedgerError(f"{path}: still in the tree at {commit[:7]}")
         # The newest first-parent delete, then its parents: more than one parent is a merge.
-        removing = _git(self.repo, "log", "--first-parent", "--diff-merges=first-parent", "--diff-filter=D", "--no-renames",
-                        "--no-patch", "--format=%H %P", "-n", "1", commit, "^" + base, "--", path).split()
-        if removing:
-            deleting = removing[0]
-            if len(removing) > 2:
-                raise LedgerError(f"{path}: merge {deleting[:7]} deletes it, not a commit of {ticket_id}'s own")
-        elif isinstance(at_start, MissingFile):
-            # A refill read the cell at a synced tip before the delete; the commit under the start that deleted it ends it.
-            deleting = _git(self.repo, "log", "--diff-filter=D", "--no-renames", "--no-patch", "--format=%H", "-n", "1",
-                            base, "--", path).strip()
-            if not deleting:
-                raise LedgerError(f"{path}: not a file at the ticket's start {base[:7]}, and no commit deletes it")
+        if self._ticket_writer is not None:
+            deleting = style_reader.json_text(self._history(self._ticket_writer, {"deleted": {
+                "ticket": ticket_id, "base": base, "end": commit, "path": path, "absent": isinstance(at_start, MissingFile)}}))
         else:
-            raise LedgerError(f"{path}: no commit of {ticket_id}'s own deletes it")
+            removing = _git(self.repo, "log", "--first-parent", "--diff-merges=first-parent", "--diff-filter=D", "--no-renames",
+                            "--no-patch", "--format=%H %P", "-n", "1", commit, "^" + base, "--", path).split()
+            if removing:
+                deleting = removing[0]
+                if len(removing) > 2:
+                    raise LedgerError(f"{path}: merge {deleting[:7]} deletes it, not a commit of {ticket_id}'s own")
+            elif isinstance(at_start, MissingFile):
+                # A refill read the cell at a synced tip before the delete; the commit under the start that deleted it ends it.
+                deleting = _git(self.repo, "log", "--diff-filter=D", "--no-renames", "--no-patch", "--format=%H", "-n", "1",
+                                base, "--", path).strip()
+                if not deleting:
+                    raise LedgerError(f"{path}: not a file at the ticket's start {base[:7]}, and no commit deletes it")
+            else:
+                raise LedgerError(f"{path}: no commit of {ticket_id}'s own deletes it")
         scope = _cell_scope(definition, path, self._tip(deleting))
         with self._record_write(ticket_id, rule, path, rule_blob) as generation:
             # A removed row has no inputs. No tip matches its empty fingerprint.
