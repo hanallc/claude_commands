@@ -79,7 +79,9 @@ class PrepareRunTests(AssignLauncherFixture):
 
     def test_a_folder_with_the_open_run_of_another_member_is_refused(self) -> None:
         run = self.new_unit_folder()
-        other = staff.local_snapshot().parent_of(self.owner())
+        parent = self.owner().parent
+        assert isinstance(parent, staff.ReportsTo)
+        other = staff.by_id(parent.id)
         assert other is not None
         _ = staff.clear_run(self.owner().id, run)
         _ = staff.set_run(other.id, staff.OpenRun(run))
