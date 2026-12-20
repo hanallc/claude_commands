@@ -9531,7 +9531,6 @@ with patch.object(fcntl, "flock", admission):
         session_dir = self.start_run("still-open-57c", 40_000)
         self.start_numbered_phase(session_dir, "57c", 40_010)
         directory = phase_reservation.phase_directory(session_dir, "57c")
-        directory.mkdir(parents=True)
         worktree = directory / phase_reservation.WORKTREE_FILE
         _ = worktree.write_text(str(self.working_dir) + "\n", encoding="utf-8")
         scratch = self.root / "scratch"
