@@ -265,20 +265,41 @@ class LandQueueTests(unittest.TestCase):
         """linus, Dec 13 (List 2467): a held row waited for the producer to close the item after the fix merged."""
         red, other = self._held_behind_a_red_fix()
 
-        self.assertEqual(land_queue.release_red_fix_holds("c" * 40), f"{OTHER.id}/{red.id}")
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), f"{OTHER.id}/{red.id}")
 
         rows = self._rows()
         self.assertEqual(rows["builds held"].get("held_on"), [])
         self.assertEqual(rows["builds other"].get("held_on"), [f"{OTHER.id}/{other.id}"])
         self.assertIsNot(list_records.load(OTHER.id, red.id).state, list_records.ItemState.CLOSED)
-        self.assertEqual(land_queue.release_red_fix_holds("c" * 40), "")
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), "")
 
     def test_a_gate_of_another_commit_keeps_the_holds(self) -> None:
         red, _other = self._held_behind_a_red_fix()
 
-        self.assertEqual(land_queue.release_red_fix_holds("d" * 40), "")
+        self.assertEqual(land_queue.release_red_fix_holds("example", "d" * 40), "")
 
         self.assertEqual(self._rows()["builds held"].get("held_on"), [f"{OTHER.id}/{red.id}"])
+
+    def test_same_red_fix_commit_in_two_productions_releases_separate_items(self) -> None:
+        red, other = self._held_behind_a_red_fix()
+        first = shlex.split(land_queue.take_bump())
+        with land_queue.run_bump_claim(first[3], first) as run:
+            run.finish()
+        self._add_approved("other fix", "c" * 40, item=other.id, destination="different")
+        self.assertIn("different", shlex.split(land_queue.take_bump()))
+        saved = cast(dict[str, str], json.loads((self.root / "red-fix-gates.json").read_text()))
+        self.assertCountEqual(saved.values(), [f"{OTHER.id}/{red.id}", f"{OTHER.id}/{other.id}"])
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), f"{OTHER.id}/{red.id}")
+        self.assertEqual(self._rows()["builds other"].get("held_on"), [f"{OTHER.id}/{other.id}"])
+        self.assertEqual(land_queue.release_red_fix_holds("different", "c" * 40), f"{OTHER.id}/{other.id}")
+        self.assertEqual(self._rows()["builds other"].get("held_on"), [])
+
+    def test_green_gate_reads_a_legacy_red_fix_key(self) -> None:
+        red, _other = self._held_behind_a_red_fix()
+        item = f"{OTHER.id}/{red.id}"
+        _ = (self.root / "red-fix-gates.json").write_text(json.dumps({"c" * 40: item}))
+        self.assertEqual(land_queue.release_red_fix_holds("example", "c" * 40), item)
+        self.assertEqual(self._rows()["builds held"].get("held_on"), [])
 
     def test_next_releases_a_row_only_when_both_items_close(self) -> None:
         self._private_list()
@@ -849,6 +870,42 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self._rows()["other-production l1"], before)
         self.assertFalse(before.get("claimed_by"))
 
+    def _use_legacy_claim(self, claim_id: str) -> None:
+        path = self.root / "bump-claim.json"
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        if "row" not in saved:
+            _ = path.write_text(json.dumps(saved[claim_id]))
+
+    def test_old_worker_blocks_bump_recovery_and_execution(self) -> None:
+        self._private_list()
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        command = land_queue.take_bump()
+        words = shlex.split(command)
+        self._use_legacy_claim(words[3])
+        with file_lock.exclusive(self.root / "bump-execution.lock"):
+            with self.subTest(action="recover"):
+                self.assertEqual(land_queue.take_bump(), "")
+            with self.subTest(action="run"), self.assertRaisesRegex(land_queue.Refusal, "already runs"):
+                with land_queue.run_bump_claim(words[3], words):
+                    pass
+        self.assertEqual(land_queue.take_bump(), command)
+        with land_queue.run_bump_claim(words[3], words):
+            self.assertIs(file_lock.probe_existing_exclusive(self.root / "bump-execution.lock"),
+                          file_lock.LockAvailability.HELD)
+
+    def test_failed_staff_read_refuses_claims_once(self) -> None:
+        self._private_list()
+        self._add_approved("unit-1 l1", "1" * 40)
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        with patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("staff read failed")):
+            for action in ("claim-group", "take-bump", "recover-group"):
+                with self.subTest(action=action):
+                    status, output, error = self.run_line(action)
+                    self.assertEqual((status, output), (1, ""))
+                    self.assertEqual(error.count("staff read failed"), 1)
+        with patch.object(staff, "snapshot", side_effect=staff.StaffAbsent("no staff record")):
+            self.assertIn("a" * 40, land_queue.take_bump())
+
     def test_two_merge_units_can_run_their_own_bumps_and_keep_red_fixes_out_of_groups(self) -> None:
         merger = self._merge_caller()
         other = replace(OWNER, unit_type=staff.UnitDetails("merge"))
@@ -862,9 +919,7 @@ class LandQueueTests(unittest.TestCase):
             first = shlex.split(land_queue.take_bump())
             self.assertEqual(first[:2], ["--production", "example"])
         # Start the second claim with the first claim in the older file format.
-        path = self.root / "bump-claim.json"
-        saved = cast(dict[str, land_queue.BumpClaim], json.loads(path.read_text()))
-        _ = path.write_text(json.dumps(saved[first[3]]))
+        self._use_legacy_claim(first[3])
         with patch.object(staff, "caller_identity", return_value=str(other.current_session)):
             second = shlex.split(land_queue.take_bump())
             self.assertEqual(second[:2], ["--production", "different"])

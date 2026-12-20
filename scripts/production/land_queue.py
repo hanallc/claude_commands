@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import re
@@ -1122,21 +1123,28 @@ def _read_red_fixes() -> dict[str, str]:
 
 def _open_red_fixes() -> dict[str, str]:
     """Read prior red fixes and keep those that still block merges."""
-    return {commit: reference for commit, reference in _read_red_fixes().items()
+    return {key: reference for key, reference in _read_red_fixes().items()
             if _open_blocking(_find_list_item(reference))}
 
 
-def release_red_fix_holds(commit: str) -> str:
+def _red_fix_key(destination: str, commit: str) -> str:
+    return f"{destination}:{commit}"
+
+
+def release_red_fix_holds(destination: str, commit: str) -> str:
     """Release the holds on the List item of a red fix after its green bump gate. Return the item, or "".
 
     List 2467: rows held on a main-red item waited until a producer closed the item,
     after the fix had merged and its gate was green. The item stays open for its producer.
     """
-    if commit not in _read_red_fixes():
+    key = _red_fix_key(destination, commit)
+    fixes = _read_red_fixes()
+    if key not in fixes and commit not in fixes:
         return ""
     with edited(skip_unchanged=True) as items:
         fixes = _read_red_fixes()
-        if not (item := fixes.pop(commit, "")):
+        # Older gates saved only the commit.
+        if not (item := fixes.pop(key if key in fixes else commit, "")):
             return ""
         number = _item_number(item)
         for row in items:
@@ -1144,6 +1152,21 @@ def release_red_fix_holds(commit: str) -> str:
                 row["held_on"] = [hold for hold in holds if not number or _item_number(hold) != number]
         write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
     return item
+
+
+@contextmanager
+def _legacy_bump_lock() -> Generator[file_lock.LockResult]:
+    """Older workers take this lock exclusively. New workers share it across productions."""
+    path = land_runs.state_dir() / "bump-execution.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.open_lock_file(path) as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield file_lock.LockResult.BUSY
+            return
+        with file_lock.recorded(stream.fileno(), path):
+            yield file_lock.LockResult.ACQUIRED
 
 
 def _bump_execution_lock(destination: str) -> Path:
@@ -1156,8 +1179,9 @@ def run_bump_claim(claim_id: str, arguments: list[str]) -> Generator[BumpExecuti
     """Keep one worker in control of the bump through validation and completion."""
     if len(arguments) < 2 or arguments[0] != "--production":
         raise Refusal("The bump arguments do not match a live bump claim. Run take-bump.")
-    with file_lock.exclusive(_bump_execution_lock(arguments[1]), wait=False) as lock:
-        if lock is file_lock.LockResult.BUSY:
+    with (_legacy_bump_lock() as legacy,
+          file_lock.exclusive(_bump_execution_lock(arguments[1]), wait=False) as lock):
+        if file_lock.LockResult.BUSY in (legacy, lock):
             raise Refusal("A worker already runs the bump claim.")
         with _reconciled(skip_unchanged=True):
             claim = _active_bumps().get(claim_id)
@@ -1169,9 +1193,16 @@ def run_bump_claim(claim_id: str, arguments: list[str]) -> Generator[BumpExecuti
 
 def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
     """Recover or claim a bump for a production the caller serves."""
+    serves = _caller_serves()
+    with _legacy_bump_lock() as legacy:
+        if legacy is file_lock.LockResult.BUSY:
+            return ""
+        return _take_bump(serves, retry_filing)
+
+
+def _take_bump(serves: Callable[[str], bool], retry_filing: RetryFiling | None) -> str:
     from scripts.production import merge_bisect, merge_group_record
 
-    serves = _caller_serves()
     with _reconciled() as (items, groups), _check_holds(items, retry_filing) as held:
         for pending in _active_bumps().values():
             destination = _target(pending["row"])[0]
@@ -1196,7 +1227,7 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
                 if red_fix:
-                    fixes[entry.row.commit] = row.get("item", "")
+                    fixes[_red_fix_key(_target(row)[0], entry.row.commit)] = row.get("item", "")
                     write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
                 _remove_request(items, row, f"bump {_bump_id(claim)}")
                 return shlex.join(_bump_words(claim))
@@ -1505,9 +1536,10 @@ def _recoverable_group(groups: dict[str, merge_group_record.GroupRecord],
 
 def recover_group(*, retry_filing: RetryFiling | None = None) -> Claim | None:
     """Find interrupted work or a requested resume before the next claim."""
+    serves = _caller_serves()
     with _reconciled() as (items, groups):
         _release_finished_groups(items, groups, retry_filing=retry_filing)
-        group = _recoverable_group(groups, serves=_caller_serves())
+        group = _recoverable_group(groups, serves=serves)
         return _saved_claim(group) if group is not None else None
 
 
@@ -1520,10 +1552,15 @@ def _caller_serves() -> Callable[[str], bool]:
     unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
     try:
         record = staff.snapshot()
-        identity = staff.caller_identity()
-    except unreadable:
+    except staff.StaffAbsent:
         return lambda _production: True
-    caller = record.by_current_session(identity) if identity else None
+    except unreadable as error:
+        raise Refusal(f"cannot read staff: {error}") from error
+    try:
+        identity = staff.caller_identity()
+        caller = record.by_current_session(identity) if identity else None
+    except unreadable as error:
+        raise Refusal(f"cannot identify caller: {error}") from error
     if caller is None or caller.unit_type != staff.UnitDetails("merge"):
         return lambda _production: True
 

@@ -48,7 +48,7 @@ class BumpGateTests(unittest.TestCase):
             self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], ["unit", "showrunner"])
             self.assertEqual(send.call_count, 2)
             for call in send.call_args_list:
-                self.assertNotIn("HERDR_BIN", call.kwargs["env"])
+                self.assertNotIn("HERDR_BIN", cast(dict[str, str], call.kwargs["env"]))
 
     def test_only_the_first_verify_command_receives_the_copy_assignment(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -151,7 +151,7 @@ class BumpGateTests(unittest.TestCase):
                       mock.patch.object(land_queue, "release_red_fix_holds", return_value="L7") as release):
                     checkpoint_gate.save_record(record_path, bump_record(root))
                     self.assertEqual(bump_gate.run_gate(record_path), 0)
-                    self.assertEqual(release.call_args_list, [mock.call("checkpoint")] if saved else [])
+                    self.assertEqual(release.call_args_list, [mock.call("production", "checkpoint")] if saved else [])
 
     def test_bump_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
         with TemporaryDirectory() as temporary:

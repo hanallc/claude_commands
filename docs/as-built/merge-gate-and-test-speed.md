@@ -1375,6 +1375,8 @@ The queue stores pending claims by ID in `bump-claim.json`. It also reads the ol
 Each merge unit recovers only claims for productions it serves or productions without a merge unit.
 A pending claim for another unit does not block a new claim.
 One worker holds the production's bump execution lock from input validation through completion.
+Workers also share `bump-execution.lock` during claims and execution.
+An older worker holds this lock exclusively, which prevents duplicate execution.
 A refusal releases that worker's claim and returns the same request ID without approval.
 A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
 A machine fault, or a stop after the push, keeps the claim for a retry.
@@ -1385,6 +1387,7 @@ A group skips checkpoints with live bump claims, explicit bumps, and fixes for o
 Only `take-bump` takes these fixes.
 A merge unit uses `claim-group` and `take-bump` only for productions it serves or productions without a merge unit.
 The same rule applies to recovery. Other callers can claim any production.
+An absent staff record permits all productions. A failed staff read stops the claim and reports the error once.
 If a production lookup fails, the merge unit skips that production and reports the error once per command.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 A merge run for one destination claims the first eligible rows of its own destination and branch.
@@ -1625,8 +1628,9 @@ Release a held row only after every blocking item closes, or after a green bump 
 A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
 `take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
 `land_queue.py list` shows it as `red fix: next for take-bump`.
-`take-bump` saves the commit and List item of a red fix in `red-fix-gates.json`.
-When the bump gate of that commit is green, the gate removes the item from the holds of every row.
+`take-bump` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
+A green bump gate removes the matching item from the holds of every row.
+The gate also reads older entries that use only the commit as the key.
 The item stays open for its producer. A red or blocked gate keeps the holds (linus, Dec 13).
 If filing fails, hold the row and notify the merge unit.
 Retry filing on the next claim.
