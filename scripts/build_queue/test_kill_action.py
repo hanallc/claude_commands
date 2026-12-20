@@ -2367,7 +2367,8 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             connection.shutdown(socket.SHUT_WR)
             self.assertEqual(connection.recv(1), b"")
             _ = events.write_text("populated 0\n")
-            owner = path.with_suffix("")
+            owner = detached_runs.command_temp_folder(
+                path, cast(detached_runs.RunRecord, json.loads(path.read_text()))).parent
             self.assertTrue((owner / "tmp").is_dir())
             before = {file.name: file.read_bytes() for file in path.parent.iterdir()
                       if file != owner and not file.name.lstrip(".").startswith(path.stem + ".")}

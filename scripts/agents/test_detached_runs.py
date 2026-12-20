@@ -3054,6 +3054,14 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as l
         self.assertEqual(list((unit / detached_runs.SHORT_TEMP_ROOT).iterdir()), [])
         self.assertNotIn("temp_root", record)
 
+    def test_command_keeps_the_caller_temp_folder_for_a_process_that_outlives_it(self) -> None:
+        path = self.record(["printenv", process_stop.DETACHED_OUTER_TEMP_ENV])
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            _ = os.environ.pop(process_stop.DETACHED_OUTER_TEMP_ENV, None)
+            record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 0)
+        self.assertEqual(Path(record["log"]).read_text().strip(), str(self.root))
+
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
         command = ["printenv", "BUILDLOG_OWNER_STAFF_ID"]
         path = self.record(command)

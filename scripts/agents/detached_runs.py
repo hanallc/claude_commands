@@ -1494,7 +1494,7 @@ def prepare_command_temp(path: Path, record: RunRecord) -> None:
     if "temp_owner" in record:
         raise FileExistsError(f"{path.stem} already owns a temporary directory")
     root, name = _command_temp_place(path, record)
-    root.mkdir(0o700, exist_ok=True)
+    root.mkdir(0o700, parents=True, exist_ok=True)
     with _directory(str(root)) as parent:
         os.mkdir(name, 0o700, dir_fd=parent)
         try:
@@ -3067,6 +3067,7 @@ def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], 
         "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
     })
     folder = str(command_temp_folder(path.resolve(), record))
+    _ = environment.setdefault(process_stop.DETACHED_OUTER_TEMP_ENV, environment.get("TMPDIR", ""))
     if "temp_owner" in record:
         environment.update(TMPDIR=folder, TEMP=folder, TMP=folder)
     else:
