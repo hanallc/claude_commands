@@ -119,9 +119,13 @@ The default machine is `natedev`. The collector uses these paths by default.
    Below version 9, the migration renames stored `account_role_changes` rows with role `seats` to `workers`.
    Below version 10, it adds missing `activity` and `wait_action` columns and clears all cursors.
    This forces a full local read and a full read on the next successful Mac connection.
-   The migration sets `user_version` to 10.
-5. `collect_local` reads Claude transcripts, Codex rollouts, run history and the role log. It then calls `reattribute`.
-6. `collect_mac` reads Mac sources. With `--no-mac`, the collector marks each Mac source as `skipped`.
+   Below version 11, the migration adds missing agents from `turns` to `attribution_inputs` with empty signatures.
+   It keeps version 10 cursors and sets `user_version` to 11.
+5. `collect_mac` sends the Mac cursors, contexts and test IDs through SSH before `collect_local` starts.
+   A reader copies Mac output to a temporary file during local collection.
+   With `--no-mac`, the collector skips SSH and marks each Mac source as `skipped`.
+6. The main thread saves local results first.
+   Then `consume_remote` reads the temporary file and the remaining SSH output in order.
 7. `outcomes.collect` reads baseline readings, live readings, account role changes and checkpoints on natedev.
 
 **Reading a file.** `read_file(machine, path, family, previous) -> Iterator[Turn | Compaction | Opening | Edit | Folder | FileCursor]` is the one reader, used on natedev and on the Mac. `cursors(machine, path, offset)` holds each file's offset. A file whose size equals its cursor is skipped; a changed file is read from its start and yields only measurements at or past the cursor, then its new cursor; a file smaller than its cursor is read from zero; a line with no trailing newline waits for the next pass. Session files are read before `subagents/` files. Codex rollouts are parsed by `scripts/usage/rollouts.py` (`decode_rollout`, `token_usage`, `is_compaction`, `is_edit`, `KnownThreadOpening`).
@@ -133,9 +137,9 @@ The default machine is `natedev`. The collector uses these paths by default.
 
 **Agent identity.** In Python an agent is `ClaudeSession(machine, agent_id) | ClaudeSubagent(machine, parent_id, agent_id) | CodexThread(machine, agent_id)`; `parent_id` is `''` in SQL except for a subagent. The kind and machine come from which family's log, on which machine, holds the agent, never from the id's form. A subagent's parent comes from its transcript path, `<parent stem>/subagents/agent-<agent_id>.jsonl`.
 
-Two DISTINCT queries use the covering index `turns_agent_at` without reading the table.
+The collector reads agent identities from the primary key index on `attribution_inputs`.
 `known_sessions` selects Claude agent IDs with an empty `parent_id`.
-`reattribute` selects the family, parent ID and agent ID for one machine.
+`reattribute` selects the family, parent ID, agent ID and role signature for one machine.
 Codex rows identify threads. A nonempty parent ID identifies a Claude subagent. Other Claude rows identify sessions.
 
 **Request activity** (`scripts/usage/activity.py`, standard library only, shipped to the Mac). Each request is `Working() | Waiting(action) | PostingStatus()`, decided from atoms of the request's items: a final answer or any work atom makes it work; else any wait atom makes it wait, named by the first; else any status atom makes it a status post; else work. A Codex request's items are the `response_item` lines before its `token_count` record (`CodexContext.evidence`, also in the replayed prefix); a Claude request's are the lines of one message key, so a multi-line message takes the merged result and the merge `UPDATE` replaces `activity` and `wait_action`. A re-read Codex row that conflicts sets them with an `UPDATE` and does not count as added.
@@ -147,7 +151,7 @@ Codex rows identify threads. A nonempty parent ID identifies a Claude subagent. 
 
 **Token classes.** Claude: `input`, `cache_write_5m`, `cache_write_1h` (cache creation beyond the two `ephemeral_*` classes counts as 5-minute), `cache_read`, `output`. Codex: uncached input is `input`, cached input is `cache_read`, cache writes are 0. `before_first_edit` is 1 until the agent's first `Edit`, `Write` or `NotebookEdit` call (Claude) or the first record `is_edit` accepts (Codex), and the message holding that call is 0.
 
-### Store: `<state_dir()>/usage.db`, `PRAGMA user_version` 10
+### Store: `<state_dir()>/usage.db`, `PRAGMA user_version` 11
 
 Every stored time is UTC ISO-8601 text ending `+00:00`.
 
@@ -215,7 +219,16 @@ A match sets `mapping` to `mapped`. Otherwise, the collector stores `unmapped` w
 - The whole log, with its prefix merge, is used only for a Claude session whose 8-hex prefix matches exactly one known session and has a recorded `worker` history. Every other identity is looked up by exact id.
 - A `review` role with no lens is `lens_state = 'unrecorded'`.
 
-`reattribute` re-resolves every stored turn of the machine on every pass, so a late role-log line corrects earlier turns without adding rows. An `unreadable` role log leaves stored attribution as it was.
+The collector saves the first valid director record per agent and run file in `director_starts`.
+It reads complete lines from a separate `director:` cursor on each machine.
+It combines the records in sorted file order and removes duplicate assignments.
+The Mac receives its saved records with the request and returns the updated snapshot.
+
+Each turn writer registers new agents and their role signatures in `attribution_inputs`.
+`known_sessions` combines Claude session paths with registered Claude sessions that have no parent.
+`reattribute` checks each registered agent and reads its turns only when the signature changes.
+An empty signature forces one check.
+An unreadable role log leaves stored attribution unchanged.
 
 ### Staff attribution and its effect on live data
 
@@ -283,7 +296,12 @@ SSH uses `BatchMode=yes`. The SSH configuration limits connection setup to 10 se
 After three unanswered checks at 15-second intervals, SSH disconnects after about 45 seconds of silence.
 A responsive connection has no overall time limit.
 
-`collect_mac` runs `python3 -c REMOTE_BOOTSTRAP` over `ssh -o BatchMode=yes natemccoy@mac` (`MAC_HOST`). It appends `; printf "\nrc=%s\n" "$?"`. `reader_payload` sends the sources of `scripts/usage/activity.py`, `agents_log.py`, `rollouts.py` and `collect.py`, in that order, and the stored Mac cursors on stdin; the bootstrap loads them under their module names and calls `read_mac(offsets)`. The Mac needs `python3` and no checkout, and nothing is written to its disk.
+`collect_mac` runs `python3 -c REMOTE_BOOTSTRAP` through `ssh -o BatchMode=yes natemccoy@mac`.
+The remote shell appends the exit status to the stream.
+`reader_payload` supplies the Python modules, cursors, contexts and test IDs on standard input.
+The bootstrap loads the modules and calls `read_mac(offsets, contexts, test_ids)`.
+The Mac needs Python 3 and no checkout.
+The reader writes no files on the Mac.
 
 `read_mac` prints one JSON record per line: `manifest`; `agents.jsonl` as base64 `chunk` records; one `director` record per run-history director; `attribution_ready`; then per changed file a `file` record, one `measurement` per turn, compaction, opening, edit or folder (`kind` names which), one `outcome` per kept run-history event, and its `cursor`, or `problem` when the file cannot be read. Transcripts and run-history files never cross the link.
 
@@ -611,7 +629,7 @@ No job runs the command on a schedule. nixos 03c7c81 removed `modules/common/tra
 `scripts/lib/transcripts.py` owns the seekable binary reader for both forms.
 Decompression uses zstd and temporary disk storage rather than holding the transcript in memory.
 Usage collection, context economy, and screenshot reports use it.
-Reply review and Codex pacing use it.
+Reply review uses it.
 Inventory and build-launch collection also use it.
 The folder audit uses it for transcript discovery, creation commands, and session start times.
 The screenshot report sends the same reader source to the Mac.

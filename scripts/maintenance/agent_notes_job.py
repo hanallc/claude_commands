@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import process_group
@@ -101,18 +100,17 @@ def run_job() -> list[PartResult]:
             if result.outcome is Outcome.SUCCESS:
                 history.record(result.part.value, time.time())
 
-        # Quota and the pacer read completed notes. The vault parts follow the writers.
+        # The quota check reads the completed notes. The vault parts follow the writers.
         vault_parts = (Part.VAULT, Part.VAULT_SAVE)
         with ThreadPoolExecutor(max_workers=len(Part)) as pool:
             tasks = {part: pool.submit(run_part, part, cadence, deadline)
-                     for part, cadence in due.items() if part not in (Part.QUOTA, Part.PACER, *vault_parts)}
-            def after_notes(part: Part) -> PartResult:
+                     for part, cadence in due.items() if part not in (Part.QUOTA, *vault_parts)}
+            def after_notes() -> PartResult:
                 if Part.NOTES in tasks:
                     _ = tasks[Part.NOTES].result()
-                return run_part(part, due[part], deadline)
-            for part in (Part.QUOTA, Part.PACER):
-                if part in due:
-                    tasks[part] = pool.submit(after_notes, part)
+                return run_part(Part.QUOTA, due[Part.QUOTA], deadline)
+            if Part.QUOTA in due:
+                tasks[Part.QUOTA] = pool.submit(after_notes)
             for task in as_completed(tasks.values()):
                 record(task.result())
         for part in vault_parts:
@@ -144,25 +142,16 @@ def perform(part: Part) -> int:
 
 
 def _perform(part: Part) -> int:
-    if part in (Part.NOTES, Part.QUOTA, Part.PACER):
-        if TYPE_CHECKING:
-            from scripts.whoami import agent_notes, codex_pacer
-        else:
-            from scripts.whoami import agent_notes
-            from scripts.whoami import codex_pacer
-        from scripts.whoami import note_file
+    if part in (Part.NOTES, Part.QUOTA):
+        from scripts.whoami import agent_notes, note_file
         if part is Part.NOTES:
             for line in agent_notes.update(include_warnings=False):
                 print(line)
-            from scripts.accounts import account_faults, accounts, forecast_log, role_activity
+            from scripts.accounts import account_faults, accounts, role_activity
             # The notes are written. Any other error fails this part with its traceback, so a defect shows.
             now = datetime.now(timezone.utc)
             try:
                 reading = accounts.read_status(source=accounts.StoredUsageOnly())
-                try:
-                    forecast_log.sample(reading)
-                except Exception as error:
-                    print(f"forecast log: {' '.join(str(error).split())}")
                 role_activity.sample(reading, now)
             except (OSError, ValueError) as error:
                 print(f"role activity: {' '.join(str(error).split())}")
@@ -175,7 +164,7 @@ def _perform(part: Part) -> int:
                             print(line)
                     except (OSError, ValueError) as error:
                         print(f"account faults: {' '.join(str(error).split())}")
-        elif part is Part.QUOTA:
+        else:
             from scripts.accounts import accounts
             from scripts.lib import live_settings, mac_wake
             from scripts.whoami import quota_alert
@@ -184,8 +173,8 @@ def _perform(part: Part) -> int:
             workers = agent_accounts.observe_workers_home()
             now = datetime.now(timezone.utc)
             selection = accounts.claude_account_selection()
-            signature = agent_notes.timer_usage_signature(selection, workers)
-            saved = usage_store.recent_timer_usage(signature, now)
+            signature = agent_notes.timer_usage_signature(selection, workers, agent_accounts.numbered_codex_homes())
+            saved = usage_store.recent_timer_usage(signature, now, usage_store.usage_stale_after())
             reports = saved.reports if isinstance(saved, usage_store.RecentTimerUsage) else []
             observed = saved.observed_at if isinstance(saved, usage_store.RecentTimerUsage) else now
             readings = quota_alert.codex_alert_pass(workers, reports, observed)
@@ -200,8 +189,6 @@ def _perform(part: Part) -> int:
                     lines.extend(mac_wake.start())
             for line in lines:
                 print(line)
-        else:
-            agent_notes.mark_tier(codex_pacer.tick(list(note_file.read_notes())))
     elif part is Part.REFUSALS:
         from scripts.whoami import quota_alert
 
@@ -212,7 +199,8 @@ def _perform(part: Part) -> int:
 
             def refresh_refusal_usage() -> None:
                 refreshed = agent_notes.refresh_usage(accounts.claude_account_selection(),
-                    agent_accounts.observe_workers_home(), agent_notes.claude_note_logins(note_file.read_notes()))
+                    agent_accounts.codex_homes(agent_accounts.observe_workers_home()),
+                    agent_notes.claude_note_logins(note_file.read_notes()))
                 for line in refreshed.messages:
                     print(line)
 

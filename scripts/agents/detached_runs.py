@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -217,6 +218,8 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     item: ItemPayload
     temp_owner: str
     temp_folder: str
+    temp_root: str
+    temp_name: str
 
 
 def _recorded_item(raw: object) -> ItemRecord:
@@ -234,7 +237,9 @@ def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
                 for key in ("worker_park_confirmed", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
-            and isinstance(fields.get("temp_folder", ""), str))
+            and isinstance(fields.get("temp_folder", ""), str)
+            and isinstance(fields.get("temp_root", ""), str)
+            and isinstance(fields.get("temp_name", ""), str))
 
 
 def _is_run_record(fields: dict[str, object]) -> TypeGuard[RunRecord]:
@@ -523,6 +528,8 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
         _ = fields.pop("slice_cleanup_pending", None)
         _ = fields.pop("temp_owner", None)
         _ = fields.pop("temp_folder", None)
+        _ = fields.pop("temp_root", None)
+        _ = fields.pop("temp_name", None)
         if fields.get("scope_error"):
             _ = fields.pop("finished_at", None)
         elif current["status"] == "running":
@@ -1433,23 +1440,50 @@ def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: 
         os.rmdir(name, dir_fd=parent)
 
 
+SHORT_TEMP_ROOT = "t"
+
+
+def _command_temp_place(path: Path, record: RunRecord) -> tuple[Path, str]:
+    """The parent and name of the command's temporary folder owner.
+
+    A Unix socket path has a limit of 108 bytes. So the owner is a short name in the session folder,
+    not the run record path. A record from before this rule keeps the owner beside the record.
+    """
+    from scripts.lib.session_folder import RUN
+
+    if "temp_root" in record:
+        return Path(record["temp_root"]), record.get("temp_name", "")
+    if "temp_owner" in record:
+        return path.parent, path.stem
+    session = Path(record["session_dir"]).absolute()
+    base = session.parent.parent if session.parent.name == RUN else session
+    return base / SHORT_TEMP_ROOT, hashlib.sha256(record["run_id"].encode()).hexdigest()[:12]
+
+
+def command_temp_folder(path: Path, record: RunRecord) -> Path:
+    """The TMPDIR of the detached command."""
+    root, name = _command_temp_place(path, record)
+    return root / name / "tmp"
+
+
 def _remove_command_temp(path: Path, record: RunRecord) -> None:
     """Use only the two directories that the launcher reserved under the record lock."""
     if "temp_owner" not in record:
         return
-    if path.stem in (".", "..") or path.name != record["run_id"] + ".json":
+    root, name = _command_temp_place(path, record)
+    if name in ("", ".", "..") or "/" in name or path.name != record["run_id"] + ".json":
         raise OSError("invalid temporary directory owner")
-    with _directory(str(path.parent)) as runs:
+    with _directory(str(root)) as parent:
         try:
-            with _directory(path.stem, runs) as owner:
+            with _directory(name, parent) as owner:
                 if _directory_identity(os.fstat(owner)) != record["temp_owner"]:
-                    raise OSError(f"temporary directory owner changed: {path.stem}")
+                    raise OSError(f"temporary directory owner changed: {name}")
                 if "temp_folder" in record:
                     with contextlib.suppress(FileNotFoundError):
                         _remove_owned_directory(owner, "tmp", record["temp_folder"], contents=True)
-            _remove_owned_directory(runs, path.stem, record["temp_owner"], contents=False)
+            _remove_owned_directory(parent, name, record["temp_owner"], contents=False)
         except FileNotFoundError:
-            if os.path.lexists(path.with_suffix("")):
+            if os.path.lexists(root / name):
                 raise
 
 
@@ -1459,10 +1493,14 @@ def prepare_command_temp(path: Path, record: RunRecord) -> None:
         raise ValueError("invalid temporary directory owner")
     if "temp_owner" in record:
         raise FileExistsError(f"{path.stem} already owns a temporary directory")
-    with _directory(str(path.parent)) as runs:
-        os.mkdir(path.stem, 0o700, dir_fd=runs)
+    root, name = _command_temp_place(path, record)
+    root.mkdir(0o700, parents=True, exist_ok=True)
+    with _directory(str(root)) as parent:
+        os.mkdir(name, 0o700, dir_fd=parent)
         try:
-            with _directory(path.stem, runs) as owner:
+            record["temp_root"] = str(root)
+            record["temp_name"] = name
+            with _directory(name, parent) as owner:
                 record["temp_owner"] = _directory_identity(os.fstat(owner))
                 os.mkdir("tmp", 0o700, dir_fd=owner)
                 with _directory("tmp", owner) as folder:
@@ -1646,6 +1684,10 @@ def _prune_finished_locked(runs: Path) -> list[str]:
     from scripts.build_hold.override_guard import SharedStateWriteRefused
 
     removed: list[str] = []
+    for pattern in ("*.supervisor", "*.log"):
+        for log in runs.glob(pattern):
+            if not log.with_suffix(".json").exists() and not _finished_within(log, {}):
+                log.unlink(missing_ok=True)
     for path in sorted(runs.glob("*.json")):
         run_id = path.stem
         with record_lock(path):
@@ -2211,7 +2253,7 @@ def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch:
     return [*_waiter_entry(source), "finish", str(record)]
 
 
-def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
+def _launch_supervisor(record: Path, log: IO[str], cwd: str, *,
                        pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = _run_environment()
@@ -2246,14 +2288,15 @@ case $DETACHED_WAIT_LOCALE in
 esac
 unset DETACHED_WAIT_LOCALE
 log=$3
-export TMPDIR="${UNIT_DETACHED_RECORD%.json}/tmp"
+export TMPDIR="$UNIT_DETACHED_TEMP"
 export TEMP="$TMPDIR" TMP="$TMPDIR"
+unset UNIT_DETACHED_TEMP
 shift 3
 exec "$@" </dev/null >>"$log" 2>&1
 """
 
 
-def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str, str], launch_args: list[str],
+def _start_waiter(record: Path, log: IO[str], cwd: str, environment: dict[str, str], launch_args: list[str],
                   source: Path, prefix: list[str], plain: list[str], scoped: list[str],
                   scope: process_stop.ScopeUnit, pin: verify_script_pin.VerifyScriptPin | None) -> subprocess.Popen[bytes]:
     with contextlib.ExitStack() as stack:
@@ -2282,27 +2325,37 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
                                        cwd=cwd, env=environment,
                                        pass_fds=(report_end.fileno(), release_end.fileno(),
                                                  watch_end.fileno(), done_end.fileno()))
-        if _admit_waiter(record, process.pid, scope, pin, reader, writer):
-            # The waiter closes the pipe on exit. A signal creates an empty file while the command still runs.
-            from threading import Thread
+        try:
+            if _admit_waiter(record, process.pid, scope, pin, reader, writer):
+                # The waiter closes the pipe on exit. A signal creates an empty file while the command still runs.
+                from threading import Thread
 
-            monitor = subprocess.Popen(
-                ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
-                 "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
-                cwd="/", env=_run_environment(), start_new_session=True)
-            Thread(target=monitor.wait, daemon=True).start()
-            with record_lock(record):
-                current = _read_record(record)
-                prepare_command_temp(record, current)
-                try:
-                    _ = writer.write(b"go\n")
-                except OSError:
-                    _remove_command_temp(record, current)
-                    raise
+                monitor = subprocess.Popen(
+                    ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
+                     "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
+                    cwd="/", env=_run_environment(), start_new_session=True)
+                Thread(target=monitor.wait, daemon=True).start()
+                with record_lock(record):
+                    current = _read_record(record)
+                    prepare_command_temp(record, current)
+                    try:
+                        _ = writer.write(b"go\n")
+                    except OSError:
+                        _remove_command_temp(record, current)
+                        raise
+                return process
+            if pin:
+                raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
             return process
-        if pin:
-            raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
-        return process
+        except (OSError, PinnedSupervisorStartFailed):
+            try:
+                if command_group(record) is not None:
+                    _ = stop_command(record, "the supervisor could not start", stop_pass=False)
+            finally:
+                # The waiter writes its exit file before it exits. Remove the file only after that write.
+                writer.close()
+                _ = process.wait(timeout=DETACHED_RUN_START_GRACE_SECS)
+            raise
 
 
 def _admit_waiter(record: Path, waiter: int, scope: process_stop.ScopeUnit,
@@ -2351,36 +2404,29 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+def _launch_pinned_supervisor(record: Path, log: IO[str], cwd: str,
                               pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Accept the script copy before the workload can start."""
     return _launch_supervisor(record, log, cwd, pin=pin)
 
 
-def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None, source: Path) -> None:
+def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, stream: IO[str], source: Path) -> None:
     """Send orphan results outside admission. Prune old records in a separate process."""
     from threading import Thread
 
-    try:
-        descriptor = os.open(log, os.O_WRONLY | os.O_APPEND) if log is not None else None
-    except OSError:
-        descriptor = None
-    if descriptor is None or log is None:
+    with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
         _complete_start_cleanup(runs, reaped, prune=False)
-        return
     try:
-        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
-                _complete_start_cleanup(runs, reaped, prune=False)
-            if not any(path.stem != log.stem for path in runs.glob("*.json")):
-                return
-            script = source / "scripts/agents/detached_runs.py"
-            command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
-                       "--start-cleanup", "prune"]
-            environment = {key: value for key, value in _run_environment().items()
-                           if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
-            cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                                       start_new_session=True, env=environment)
+        run_id = Path(cast(str, stream.name)).stem
+        if not any(path.stem != run_id for path in runs.iterdir() if path.suffix in {".json", ".supervisor", ".log"}):
+            return
+        script = source / "scripts/agents/detached_runs.py"
+        command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
+                   "--start-cleanup", "prune"]
+        environment = {key: value for key, value in _run_environment().items()
+                       if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
+        cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                   start_new_session=True, env=environment)
         Thread(target=cleanup.wait, daemon=True).start()
     except OSError as error:
         print(f"detached_runs: could not launch old run cleanup in {runs}: {error}", file=sys.stderr)
@@ -2486,7 +2532,7 @@ def command_start(args: argparse.Namespace) -> int:
     runs.mkdir(parents=True, exist_ok=True)
     cwd = os.getcwd()
     reaped = OrphanReapResult()
-    cleanup_log: Path | None = None
+    cleanup_log: IO[str] | None = None
     finish_source = _main_checkout(Path(__file__).resolve().parents[2])
     try:
         with contextlib.ExitStack() as locks:
@@ -2517,12 +2563,14 @@ def command_start(args: argparse.Namespace) -> int:
             if refusal := _start_refusal(Path(session_dir)):
                 print(f"detached_runs: {session_dir}: {refusal}", file=sys.stderr)
                 return 2
-            reaped = _reap_orphans_locked(runs)
             run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}"
             if isinstance(target, PaneRunSeat):
                 run_id += f"@{identity}"
             record_path = runs / f"{run_id}.json"
             log_path = runs / f"{run_id}.log"
+            supervisor_log = record_path.with_suffix(".supervisor")
+            cleanup_log = supervisor_log.open("a", encoding="utf-8")
+            reaped = _reap_orphans_locked(runs)
             pin = _verify_command_pin(command)
             if isinstance(pin, verify_script_pin.VerifyScriptPin):
                 finish_source = pin.repository
@@ -2550,22 +2598,27 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
-            log_path.touch()
-            supervisor_log = record_path.with_suffix(".supervisor")
-            with supervisor_log.open("ab") as log:
+            try:
+                log_path.touch()
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
-                    try:
-                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
-                    except (OSError, PinnedSupervisorStartFailed) as error:
-                        record_path.unlink(missing_ok=True)
-                        print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
-                        return PINNED_SUPERVISOR_START_FAILED
+                    supervisor = _launch_pinned_supervisor(record_path, cleanup_log, cwd, pin)
                 else:
-                    try:
-                        supervisor = _launch_supervisor(record_path, log, cwd)
-                    except OSError:
-                        record_path.unlink(missing_ok=True)
-                        raise
+                    supervisor = _launch_supervisor(record_path, cleanup_log, cwd)
+            except (OSError, PinnedSupervisorStartFailed, subprocess.TimeoutExpired) as error:
+                with record_lock(record_path), cancellation.deferred_stops():
+                    for pattern in _RUN_FILES:
+                        cancellation.check()
+                        path = runs / pattern.format(run_id)
+                        if path != supervisor_log:
+                            path.unlink(missing_ok=True)
+                    for pattern in _RUN_LOCKS:
+                        cancellation.check()
+                        process_stop.remove_idle_run_lock(runs / pattern.format(run_id))
+                print(error, file=cleanup_log)
+                print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
+                if isinstance(pin, verify_script_pin.VerifyScriptPin):
+                    return PINNED_SUPERVISOR_START_FAILED
+                raise
             record["pid"] = supervisor.pid
             started = process_start.process_start(supervisor.pid)
             if isinstance(started, process_start.Started):
@@ -2580,9 +2633,10 @@ def command_start(args: argparse.Namespace) -> int:
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
               + "its result arrives as your next message", flush=True)
-        cleanup_log = supervisor_log
     finally:
-        _launch_start_cleanup(runs, reaped, cleanup_log, finish_source)
+        if cleanup_log is not None:
+            with cleanup_log:
+                _launch_start_cleanup(runs, reaped, cleanup_log, finish_source)
     return 0
 
 
@@ -3027,9 +3081,12 @@ def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], 
         "UNIT_DETACHED_RECORD": str(path.resolve()),
         "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
     })
+    folder = str(command_temp_folder(path.resolve(), record))
+    _ = environment.setdefault(process_stop.DETACHED_OUTER_TEMP_ENV, environment.get("TMPDIR", ""))
     if "temp_owner" in record:
-        folder = str(path.resolve().with_suffix("") / "tmp")
         environment.update(TMPDIR=folder, TEMP=folder, TMP=folder)
+    else:
+        environment["UNIT_DETACHED_TEMP"] = folder
     if "item" in record:
         from scripts.copies.copies import item_environment
 

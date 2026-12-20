@@ -2459,13 +2459,13 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         self.phase_samples([4 * GIB], changes={"filters": []})
         self.phase_samples([20 * GIB], width=16, changes={"filters": ["other"]})
         self.assertEqual(gate.test_phase_need_from_rows(step_estimator.anonymous_history_rows(self.root / "admission/anon_peaks.jsonl"), gate.read_reservation(path), "test-host", NOW, 1.2),
-                         admission_records.TestPhaseNeed(5 * GIB, 4, 8, 8, "same_width", margin=1.2, filters="any_filter"))
+                         admission_records.TestPhaseNeed(5 * GIB, 4, 8, 8, "same_width", margin=1.2, history_filters="any_filter_set"))
 
     def test_new_filter_set_keeps_the_width_rule_and_the_floor(self) -> None:
         path = self.phase_step()
         self.phase_samples([GIB // 10, GIB // 5], width=4, changes={"filters": ["other"]})
         self.assertEqual(gate.test_phase_need_from_rows(step_estimator.anonymous_history_rows(self.root / "admission/anon_peaks.jsonl"), gate.read_reservation(path), "test-host", NOW, 1.2),
-                         admission_records.TestPhaseNeed(GIB, 2, 8, 4, "scaled_up", margin=1.2, filters="any_filter"))
+                         admission_records.TestPhaseNeed(GIB, 2, 8, 4, "scaled_up", margin=1.2, history_filters="any_filter_set"))
 
     def test_exact_filter_history_precedes_other_filter_sets(self) -> None:
         path = self.phase_step()
@@ -2525,10 +2525,10 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         del legacy_shape["share_percent"]
         with patch.object(progress, "peak_share_percent", side_effect=AssertionError("legacy shape read current share")):
             self.assertEqual(gate.read_need_basis(legacy_shape), admission_records.ShapeRankedPeak(14, 10))
-        self.assertNotIn("filters", gate.test_phase_need_record(self.phase_need))
-        self.assertEqual(gate.read_test_phase_need({**gate.test_phase_need_record(self.phase_need), "filters": "other"}),
+        self.assertNotIn("history_filters", gate.test_phase_need_record(self.phase_need))
+        self.assertEqual(gate.read_test_phase_need({**gate.test_phase_need_record(self.phase_need), "history_filters": "other"}),
                          gate.NoTestPhaseNeed("not_recorded"))
-        for need in (self.phase_need, replace(self.phase_need, margin=1.75), replace(self.phase_need, filters="any_filter"),
+        for need in (self.phase_need, replace(self.phase_need, margin=1.75), replace(self.phase_need, history_filters="any_filter_set"),
                      gate.NoTestPhaseNeed("no_width"),
                      gate.NoTestPhaseNeed("no_history"), gate.NoTestPhaseNeed("not_recorded")):
             with self.subTest(need=need):

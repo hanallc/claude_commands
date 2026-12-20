@@ -10,7 +10,10 @@ except FileNotFoundError:
 import argparse
 import base64
 from bisect import bisect_right
-from contextlib import redirect_stdout
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, redirect_stdout
+from itertools import chain
+from threading import Event
 import fcntl
 import json
 import hashlib
@@ -27,7 +30,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast, override
+from typing import TYPE_CHECKING, TextIO, Literal, cast, override
 
 if TYPE_CHECKING:
     from scripts.usage.outcomes import ProductionScope
@@ -89,7 +92,8 @@ LOG_FAMILIES: tuple[LogFamily, ...] = ("claude", "codex", "history")
 FILE_NAMED_CODEX_KEYS_VERSION = 8
 WORKER_ACCOUNT_ROLES_VERSION = 9
 REQUEST_ACTIVITY_VERSION = 10
-STORE_VERSION = REQUEST_ACTIVITY_VERSION
+ATTRIBUTION_INPUTS_VERSION = 11
+STORE_VERSION = ATTRIBUTION_INPUTS_VERSION
 MAX_SQLITE_INTEGER = (1 << 63) - 1
 
 
@@ -675,6 +679,10 @@ CREATE TABLE IF NOT EXISTS cursors (
     machine TEXT NOT NULL, path TEXT NOT NULL, offset INTEGER NOT NULL, context TEXT,
     PRIMARY KEY (machine, path)
 );
+CREATE TABLE IF NOT EXISTS director_starts (
+    machine TEXT NOT NULL, path TEXT NOT NULL, family TEXT NOT NULL, agent_id TEXT NOT NULL, at TEXT NOT NULL,
+    PRIMARY KEY (machine, path, family, agent_id)
+);
 CREATE TABLE IF NOT EXISTS attribution_inputs (
     machine TEXT NOT NULL, family TEXT NOT NULL, parent_id TEXT NOT NULL,
     agent_id TEXT NOT NULL, history TEXT NOT NULL,
@@ -798,14 +806,18 @@ def migrate_store(db: sqlite3.Connection) -> None:
                 for name, definition in ADDED_TURN_COLUMNS:
                     if name not in present:
                         _ = db.execute(f"ALTER TABLE turns ADD COLUMN {name} {definition}")
+                _ = db.execute("DELETE FROM cursors")
             if version < WORKER_ACCOUNT_ROLES_VERSION:
                 _ = db.execute("""
                     INSERT OR IGNORE INTO account_role_changes (machine, at, role, label)
                     SELECT machine, at, 'workers', label FROM account_role_changes WHERE role = 'seats'
                 """)
                 _ = db.execute("DELETE FROM account_role_changes WHERE role = 'seats'")
-            # Every source is read again; a re-read row takes its request activity.
-            _ = db.execute("DELETE FROM cursors")
+            if version < ATTRIBUTION_INPUTS_VERSION:
+                _ = db.execute("""
+                    INSERT OR IGNORE INTO attribution_inputs
+                    SELECT DISTINCT machine, family, parent_id, agent_id, '' FROM turns
+                """)
             _ = db.execute(f"PRAGMA user_version = {STORE_VERSION}")
 
 
@@ -856,6 +868,19 @@ class RoleResolver:
                 matches = candidates.get(prefix, set())
                 if len(matches) == 1:
                     self.worker_ids.update(matches)
+
+    def signature(self, agent: Agent) -> str:
+        agent_id = agent.agent_id
+        history = (*self.log.assignments.get(agent_id, ()),
+                   *(self.log.assignments.get(agent_id[:8], ())
+                     if isinstance(agent, ClaudeSession) and agent_id in self.worker_ids else ()),
+                   *self.directors.get(agent, ()), *self.producers.get(agent, ()))
+        return hashlib.sha256(repr(history).encode()).hexdigest()
+
+    def register_turn(self, db: sqlite3.Connection, agent: Agent) -> None:
+        machine, family, _, parent_id, agent_id = identity_columns(agent)
+        _ = db.execute("INSERT OR IGNORE INTO attribution_inputs VALUES (?, ?, ?, ?, ?)",
+                       (machine, family, parent_id, agent_id, self.signature(agent)))
 
     def resolve(self, agent: Agent, at: datetime) -> Attribution:
         if agent not in self.histories:
@@ -917,6 +942,8 @@ def save_measurement(db: sqlite3.Connection, value: Measurement, resolver: RoleR
                          model, effort, tokens.input, tokens.cache_write_5m, tokens.cache_write_1h,
                          tokens.cache_read, tokens.output, int(value.before_first_edit),
                          *attribution_columns(resolver.resolve(value.agent, value.at)), activity, action))
+    if result.rowcount:
+        resolver.register_turn(db, value.agent)
     if result.rowcount == 0 and family == "claude":
         # A later line of the message has seen at least the earlier lines' blocks.
         _ = db.execute("UPDATE turns SET input = MAX(input, ?), " +
@@ -959,7 +986,8 @@ def save_measurement(db: sqlite3.Connection, value: Measurement, resolver: RoleR
     return result.rowcount
 
 
-def save_job_usage(db: sqlite3.Connection, machine: str, receipt: JobUsageReceipt) -> int:
+def save_job_usage(db: sqlite3.Connection, machine: str, receipt: JobUsageReceipt,
+                   resolver: RoleResolver | None = None) -> int:
     job = receipt.job
     _, family, kind, parent_id, agent_id = identity_columns(job.agent)
     if job.host != machine:
@@ -987,6 +1015,9 @@ def save_job_usage(db: sqlite3.Connection, machine: str, receipt: JobUsageReceip
                                    turn.model.value if isinstance(turn.model, ReportedModel) else "unreported",
                                    turn.effort.value if isinstance(turn.effort, ReportedEffort) else None,
                                    *counts, 1, job.role, None, "recorded", "not_applicable", "unclassified", None))
+            if inserted.rowcount:
+                # Standalone receipts carry a fixed role without a role log.
+                (resolver or RoleResolver(RoleLog({}, ()), set())).register_turn(db, job.agent)
             native = None
             if not inserted.rowcount:
                 # Claude can share a request across native sessions on the same host.
@@ -1048,22 +1079,15 @@ def save_job_usage(db: sqlite3.Connection, machine: str, receipt: JobUsageReceip
 
 
 def reattribute(db: sqlite3.Connection, machine: str, resolver: RoleResolver) -> None:
-    agents = db.execute("SELECT DISTINCT family, parent_id, agent_id FROM turns WHERE machine = ?", (machine,))
+    agents = db.execute("SELECT family, parent_id, agent_id, history FROM attribution_inputs WHERE machine = ?", (machine,))
     for agent_row in cast(Iterable[sqlite3.Row], agents):
-        family, parent_id, agent_id = cast(tuple[str, str, str], tuple(agent_row))
+        family, parent_id, agent_id, saved = cast(tuple[str, str, str, str], tuple(agent_row))
         agent = (CodexThread(machine, agent_id) if family == "codex" else
                  ClaudeSubagent(machine, parent_id, agent_id) if parent_id else
                  ClaudeSession(machine, agent_id))
-        history = (*resolver.log.assignments.get(agent_id, ()),
-                   *(resolver.log.assignments.get(agent_id[:8], ())
-                     if isinstance(agent, ClaudeSession) and agent_id in resolver.worker_ids else ()),
-                   *resolver.directors.get(agent, ()), *resolver.producers.get(agent, ()))
-        signature = hashlib.sha256(repr(history).encode()).hexdigest()
+        signature = resolver.signature(agent)
         key = (machine, family, parent_id, agent_id)
-        saved = cast(sqlite3.Row | None, db.execute(
-            "SELECT history FROM attribution_inputs WHERE machine = ? AND family = ? " +
-            "AND parent_id = ? AND agent_id = ?", key).fetchone())
-        if saved is not None and saved[0] == signature:
+        if saved == signature:
             continue
         rows = db.execute("SELECT machine, family, kind, parent_id, agent_id, turn_key, at, " +
                           "role, lens, attribution, lens_state FROM turns t " +
@@ -1080,9 +1104,8 @@ def reattribute(db: sqlite3.Connection, machine: str, resolver: RoleResolver) ->
                 _ = db.execute("UPDATE turns SET role = ?, lens = ?, attribution = ?, lens_state = ? " +
                                "WHERE machine = ? AND family = ? AND parent_id = ? AND agent_id = ? AND turn_key = ?",
                                (*columns, *key, row["turn_key"]))
-        _ = db.execute("INSERT INTO attribution_inputs VALUES (?, ?, ?, ?, ?) " +
-                       "ON CONFLICT(machine, family, parent_id, agent_id) DO UPDATE SET history = excluded.history",
-                       (*key, signature))
+        _ = db.execute("UPDATE attribution_inputs SET history = ? WHERE machine = ? AND family = ? " +
+                       "AND parent_id = ? AND agent_id = ?", (signature, *key))
 
 
 def cursor_at(db: sqlite3.Connection, machine: str, path: str) -> int:
@@ -1277,7 +1300,7 @@ def collect_file(db: sqlite3.Connection, machine: str, path: str, local_path: Pa
 
 def known_sessions(db: sqlite3.Connection, machine: str, paths: Iterable[Path]) -> set[str]:
     sessions = {uncompressed_path(path).stem for path in paths if path.parent.name != "subagents"}
-    rows = db.execute("SELECT DISTINCT agent_id FROM turns " +
+    rows = db.execute("SELECT agent_id FROM attribution_inputs " +
                       "WHERE machine = ? AND family = 'claude' AND parent_id = ''", (machine,))
     sessions.update(cast(str, row[0]) for row in cast(Iterable[sqlite3.Row], rows))
     return sessions
@@ -1344,13 +1367,13 @@ def read_history_file(machine: str, path: Path, previous: int) -> Iterator[RunHi
         return
     if size < previous:
         previous = 0
-    completed = 0
+    completed = previous
     with path.open("rb") as source:
+        _ = source.seek(previous)
         for offset, line in complete_lines(source):
-            if offset >= previous:
-                event = history_event(json_fields(line), machine, path.stem)
-                if isinstance(event, RunHistoryEvent):
-                    yield event
+            event = history_event(json_fields(line), machine, path.stem)
+            if isinstance(event, RunHistoryEvent):
+                yield event
             completed = offset + len(line)
     yield FileCursor(completed)
 
@@ -1438,15 +1461,88 @@ def director_evidence(lines: Iterable[bytes], machine: str,
             evidence[agent] = (*evidence.get(agent, ()), assignment)
 
 
-def local_directors(machine: str) -> dict[Agent, tuple[Assignment, ...]]:
-    evidence: dict[Agent, tuple[Assignment, ...]] = {}
+DIRECTOR_CURSOR = "director:"
+
+
+@dataclass
+class RunDirectors:
+    offset: int
+    identity: str
+    starts: dict[Agent, datetime] = field(default_factory=dict)
+
+
+def saved_directors(db: sqlite3.Connection, machine: str) -> dict[str, RunDirectors]:
+    rows = db.execute("SELECT path, offset, context FROM cursors WHERE machine = ? AND path GLOB 'director:*'",
+                      (machine,))
+    runs = {path.removeprefix(DIRECTOR_CURSOR): RunDirectors(offset, identity)
+            for path, offset, identity in cast(Iterable[tuple[str, int, str]], rows)}
+    rows = db.execute("SELECT path, family, agent_id, at FROM director_starts WHERE machine = ?", (machine,))
+    for path, family, agent_id, at in cast(Iterable[tuple[str, str, str, str]], rows):
+        if path in runs:
+            agent = ClaudeSession(machine, agent_id) if family == "claude" else CodexThread(machine, agent_id)
+            runs[path].starts[agent] = datetime.fromisoformat(at)
+    return runs
+
+
+def read_directors(machine: str, saved: dict[str, RunDirectors]) -> dict[str, RunDirectors]:
+    runs: dict[str, RunDirectors] = {}
     for path in sorted((history_root() / "runs").glob("*.jsonl")):
         try:
+            stat = path.stat()
+            identity = f"{stat.st_dev}:{stat.st_ino}"
+            stamp = f"{identity}:{stat.st_mtime_ns}"
+            previous = saved.get(str(path))
+            run = RunDirectors(0, stamp)
+            if previous and previous.identity.startswith(identity + ":"):
+                if stat.st_size == previous.offset and stamp == previous.identity:
+                    runs[str(path)] = previous
+                    continue
+                if stat.st_size > previous.offset:
+                    run = RunDirectors(previous.offset, stamp, previous.starts.copy())
             with path.open("rb") as source:
-                director_evidence(source, machine, evidence)
+                _ = source.seek(run.offset)
+                evidence: dict[Agent, tuple[Assignment, ...]] = {}
+                def new_lines() -> Iterator[bytes]:
+                    for offset, line in complete_lines(source):
+                        run.offset = offset + len(line)
+                        yield line
+
+                director_evidence(new_lines(), machine, evidence)
+                for agent, entries in evidence.items():
+                    _ = run.starts.setdefault(agent, entries[0].at)
+                # A partial last line belongs to the next pass.
+                runs[str(path)] = run
         except OSError:
             continue
+    return runs
+
+
+def save_directors(db: sqlite3.Connection, machine: str, saved: dict[str, RunDirectors],
+                   runs: dict[str, RunDirectors]) -> dict[Agent, tuple[Assignment, ...]]:
+    evidence: dict[Agent, tuple[Assignment, ...]] = {}
+    for path in saved.keys() - runs.keys():
+        _ = db.execute("DELETE FROM cursors WHERE machine = ? AND path = ?", (machine, DIRECTOR_CURSOR + path))
+        _ = db.execute("DELETE FROM director_starts WHERE machine = ? AND path = ?", (machine, path))
+    for path, run in runs.items():
+        previous = saved.get(path)
+        if run != previous:
+            save_cursor(db, machine, DIRECTOR_CURSOR + path, FileCursor(run.offset, run.identity))
+            if not previous or previous.starts != run.starts:
+                _ = db.execute("DELETE FROM director_starts WHERE machine = ? AND path = ?", (machine, path))
+                _ = db.executemany("INSERT INTO director_starts VALUES (?, ?, ?, ?, ?)",
+                                   ((machine, path, identity_columns(agent)[1], agent.agent_id, at.isoformat())
+                                    for agent, at in run.starts.items()))
+        for agent, at in run.starts.items():
+            assignment = Assignment(at, "director", None, True)
+            if assignment not in evidence.get(agent, ()):
+                evidence[agent] = (*evidence.get(agent, ()), assignment)
     return evidence
+
+
+def local_directors(db: sqlite3.Connection, machine: str) -> dict[Agent, tuple[Assignment, ...]]:
+    saved = saved_directors(db, machine)
+    with db:
+        return save_directors(db, machine, saved, read_directors(machine, saved))
 
 
 def import_test_usage_sessions(db: sqlite3.Connection) -> set[Agent]:
@@ -1648,7 +1744,7 @@ def job_usage_paths() -> tuple[tuple[Path, ...], SourceState]:
         return (), SourceState.UNREADABLE
 
 
-def local_job_usage(db: sqlite3.Connection, machine: str) -> None:
+def local_job_usage(db: sqlite3.Connection, machine: str, resolver: RoleResolver) -> None:
     paths, state = job_usage_paths()
     if state is SourceState.MISSING:
         return
@@ -1656,7 +1752,7 @@ def local_job_usage(db: sqlite3.Connection, machine: str) -> None:
     for path in paths:
         try:
             receipt = decode_job_usage(json_fields(path.read_bytes()), path.name)
-            added += save_job_usage(db, machine, receipt)
+            added += save_job_usage(db, machine, receipt, resolver)
         except (OSError, ValueError) as error:
             state = SourceState.PARTIAL
             print(f"usage collect: {path.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
@@ -1677,7 +1773,7 @@ def collect_local(db: sqlite3.Connection, args: CommandLine, test_sessions: set[
     codex, codex_state = codex_scan_paths(args.codex_root, contexts, test_ids["codex"])
     history, history_state = source_paths(history_root() / "runs", "history")
     log, log_state = role_source(args.agents_log)
-    resolver = RoleResolver(log, known_sessions(db, args.machine, claude), local_directors(args.machine),
+    resolver = RoleResolver(log, known_sessions(db, args.machine, claude), local_directors(db, args.machine),
                             producers=producers)
     with db:
         if log_state is not SourceState.UNREADABLE:
@@ -1701,7 +1797,7 @@ def collect_local(db: sqlite3.Connection, args: CommandLine, test_sessions: set[
             save_turn_source(db, args.machine, family, state)
         source_line(args.machine, family, added, state)
     source_line(args.machine, "agents", 0, log_state, f"; {len(log.problems)} problems")
-    local_job_usage(db, args.machine)
+    local_job_usage(db, args.machine, resolver)
 
 
 # Only the bootstrap is a separate program; all reading uses this module.
@@ -1794,12 +1890,22 @@ def read_mac(offsets: dict[str, int], contexts: dict[str, str], test_ids: dict[F
                  "claude_state": claude_state.value, "codex_state": codex_state.value,
                  "history_state": history_state.value})
     send_role_log(state_dir() / "agents.jsonl")
-    for agent, assignments_for_agent in local_directors("mac").items():
-        for assignment in assignments_for_agent:
-            emit_remote({"type": "director", "agent": agent_record(agent),
-                         "at": assignment.at.isoformat(), "role": assignment.role,
-                         "approximate": assignment.approximate})
-    emit_remote({"type": "attribution_ready"})
+    prior_runs: dict[str, RunDirectors] = {}
+    for key, offset in offsets.items():
+        if key.startswith(DIRECTOR_CURSOR):
+            identity, starts = cast(tuple[str, list[tuple[str, str, str]]], json.loads(contexts[key]))
+            run = RunDirectors(offset, identity)
+            for family_name, agent_id, at in starts:
+                agent = ClaudeSession("mac", agent_id) if family_name == "claude" else CodexThread("mac", agent_id)
+                run.starts[agent] = datetime.fromisoformat(at)
+            prior_runs[key.removeprefix(DIRECTOR_CURSOR)] = run
+    runs = read_directors("mac", prior_runs)
+    for name, run in runs.items():
+        for agent, start in run.starts.items():
+            emit_remote({"type": "director", "agent": agent_record(agent), "path": name,
+                         "at": start.isoformat(), "role": "director", "approximate": True})
+    emit_remote({"type": "attribution_ready", "runs": [
+        {"path": name, "offset": run.offset, "identity": run.identity} for name, run in runs.items()]})
     sources: dict[LogFamily, Iterable[Path]] = {"claude": claude, "codex": codex, "history": history}
     for family, paths in sources.items():
         for path in paths:
@@ -2084,8 +2190,8 @@ def consume_remote(db: sqlite3.Connection, lines: Iterable[str], machine: str, s
     for family in LOG_FAMILIES:
         progress.states[family] = remote_state(manifest, f"{family}_state")
     snapshot: RoleSourceSnapshot | RoleSnapshotPending = RoleSnapshotPending()
-    directors: dict[Agent, tuple[Assignment, ...]] = {}
-    resolver = RoleResolver(RoleLog({}, ()), known_sessions(db, machine, paths), directors)
+    starts: dict[str, dict[Agent, datetime]] = {}
+    resolver = RoleResolver(RoleLog({}, ()), known_sessions(db, machine, paths))
     attribution_ready = False
     received_path = scratch / "source"
     for record in records:
@@ -2097,9 +2203,20 @@ def consume_remote(db: sqlite3.Connection, lines: Iterable[str], machine: str, s
         if record_type == "attribution_ready":
             if attribution_ready or not isinstance(snapshot, RoleSourceSnapshot):
                 raise RemoteReadFailed("unexpected remote attribution marker")
-            resolver = RoleResolver(snapshot.log, known_sessions(db, machine, paths), directors,
-                                    producers=producer_starts(db, machine))
+            inventory = record.get("runs")
+            if not isinstance(inventory, list):
+                raise RemoteReadFailed("remote director inventory missing")
+            runs: dict[str, RunDirectors] = {}
+            for item in cast(list[object], inventory):
+                fields = object_fields(item)
+                name = remote_string(fields, "path")
+                runs[name] = RunDirectors(remote_integer(fields, "offset"), remote_string(fields, "identity"),
+                                          starts.pop(name, {}))
+            if starts:
+                raise RemoteReadFailed("remote director path missing")
             with db:
+                directors = save_directors(db, machine, saved_directors(db, machine), runs)
+                resolver = RoleResolver(snapshot.log, resolver.sessions, directors, producers=producer_starts(db, machine))
                 if snapshot.state is not SourceState.UNREADABLE:
                     reattribute(db, machine, resolver)
                 save_role_source(db, machine, snapshot.log, snapshot.state)
@@ -2109,7 +2226,7 @@ def consume_remote(db: sqlite3.Connection, lines: Iterable[str], machine: str, s
         if record_type == "job_usage" and attribution_ready:
             try:
                 receipt = decode_job_usage(remote_object(record, "receipt"), remote_string(record, "name"))
-                progress.job_turns += save_job_usage(db, machine, receipt)
+                progress.job_turns += save_job_usage(db, machine, receipt, resolver)
                 progress.completed_files += 1
                 if progress.job_state is SourceState.MISSING:
                     progress.job_state = SourceState.READY
@@ -2125,10 +2242,7 @@ def consume_remote(db: sqlite3.Connection, lines: Iterable[str], machine: str, s
             if attribution_ready or isinstance(snapshot, RoleSnapshotPending):
                 raise RemoteReadFailed("unexpected remote director evidence")
             evidence = remote_director(record, machine)
-            assignment = Assignment(evidence.at, "director", None, True)
-            history = directors.get(evidence.agent, ())
-            if assignment not in history:
-                directors[evidence.agent] = (*history, assignment)
+            starts.setdefault(remote_string(record, "path"), {})[evidence.agent] = evidence.at
             continue
         if record_type == "problem":
             family_name = remote_string(record, "family")
@@ -2187,12 +2301,36 @@ def reader_payload(offsets: dict[str, int], contexts: dict[str, str] | None = No
                       separators=(",", ":"))
 
 
-def collect_mac(db: sqlite3.Connection, test_sessions: set[Agent]) -> None:
+def buffer_mac(output: Iterable[str], spool: TextIO, local_complete: Event) -> None:
+    # Hand the pipe to the main thread at a record boundary.
+    for line in output:
+        _ = spool.write(line)
+        if local_complete.is_set():
+            break
+
+
+@dataclass(frozen=True)
+class MacReadInProgress:
+    directory: Path
+    process: subprocess.Popen[str]
+    output: Iterable[str]
+    errors: TextIO
+    spool: TextIO
+    local_complete: Event
+    buffered: Future[None]
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            _ = self.process.wait()
+
+
+def collect_mac(db: sqlite3.Connection, test_sessions: set[Agent], resources: ExitStack) -> MacReadInProgress | RemoteReadFailed:
+    """Start the Mac read. The pass owns the resources until both reads finish."""
     from scripts.lib import build_folders
 
     machine = "mac"
     test_ids = test_ids_by_family(machine, test_sessions.union(producer_starts(db, machine)))
-    progress = MacReadProgress()
     cursors = cast(Iterable[sqlite3.Row], db.execute("SELECT path, offset, context FROM cursors WHERE machine = ?",
                                                    (machine,)))
     offsets: dict[str, int] = {}
@@ -2202,36 +2340,57 @@ def collect_mac(db: sqlite3.Connection, test_sessions: set[Agent]) -> None:
         offsets[path] = offset
         if test_ids["codex"] and context is not None:
             contexts[path] = context
+    for name, run in saved_directors(db, machine).items():
+        contexts[DIRECTOR_CURSOR + name] = json.dumps((run.identity, [
+            (identity_columns(agent)[1], agent.agent_id, at.isoformat()) for agent, at in run.starts.items()]))
     command = shlex.join(("python3", "-c", REMOTE_BOOTSTRAP)) + '; printf "\\nrc=%s\\n" "$?"'
+    try:
+        payload = reader_payload(offsets, contexts, test_ids)
+        directory = resources.enter_context(build_folders.tool_folder("usage-mac"))
+        errors = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
+        spool = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as request:
+            _ = request.write(payload)
+            _ = request.seek(0)
+            process = resources.enter_context(subprocess.Popen(
+                ["ssh", "-o", "BatchMode=yes", MAC_HOST, command],
+                stdin=request, stdout=subprocess.PIPE, stderr=errors,
+                text=True, encoding="utf-8", errors="strict"))
+        output = process.stdout
+        if output is None:
+            process.terminate()
+            raise RemoteReadFailed("ssh produced no stream")
+        local_complete = Event()
+        pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+        started = MacReadInProgress(directory, process, output, errors, spool, local_complete,
+                                    pool.submit(buffer_mac, output, spool, local_complete))
+        # Stop ssh before the pool joins the reader if local collection fails.
+        _ = resources.callback(started.stop)
+        return started
+    except (OSError, UnicodeError, RemoteReadFailed) as error:
+        return RemoteReadFailed(str(error))
+
+
+def finish_mac(db: sqlite3.Connection, started: MacReadInProgress | RemoteReadFailed) -> None:
+    machine = "mac"
+    progress = MacReadProgress()
     detail = ""
     ssh_detail = ""
     try:
-        payload = reader_payload(offsets, contexts, test_ids)
-        with build_folders.tool_folder("usage-mac") as directory, tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errors:
-            process: subprocess.Popen[str] = subprocess.Popen(
-                ["ssh", "-o", "BatchMode=yes", MAC_HOST, command],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-                text=True, encoding="utf-8", errors="strict")
-            try:
-                remote_input = process.stdin
-                if remote_input is None:
-                    raise RemoteReadFailed("ssh produced no input stream")
-                with remote_input:
-                    _ = remote_input.write(payload)
-                output = process.stdout
-                if output is None:
-                    raise RemoteReadFailed("ssh produced no stream")
-                with output:
-                    consume_remote(db, output, machine, Path(directory), progress)
-                status = process.wait()
-                if status != 0:
-                    raise RemoteReadFailed(f"ssh exited {status}")
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    _ = process.wait()
-                _ = errors.seek(0)
-                ssh_detail = next((line.strip() for line in errors if line.strip()), "")
+        if isinstance(started, RemoteReadFailed):
+            raise started
+        try:
+            started.local_complete.set()
+            started.buffered.result()
+            _ = started.spool.seek(0)
+            consume_remote(db, chain(started.spool, started.output), machine, started.directory, progress)
+            status = started.process.wait()
+            if status != 0:
+                raise RemoteReadFailed(f"ssh exited {status}")
+        finally:
+            started.stop()
+            _ = started.errors.seek(0)
+            ssh_detail = next((line.strip() for line in started.errors if line.strip()), "")
     except (OSError, UnicodeError, RemoteReadFailed) as error:
         state = SourceState.PARTIAL if progress.completed_files else SourceState.UNREACHABLE
         progress.states = {family: state for family in LOG_FAMILIES}
@@ -2379,15 +2538,17 @@ def collect_pass(args: CommandLine) -> int:
         _ = db.executescript(SCHEMA)
         migrate_store(db)
         test_sessions = import_test_usage_sessions(db)
-        collect_local(db, args, test_sessions)
-        if args.no_mac:
-            with db:
-                for family in LOG_FAMILIES:
-                    save_turn_source(db, "mac", family, SourceState.SKIPPED)
-            for source in (*LOG_FAMILIES, "agents"):
-                source_line("mac", source, 0, SourceState.SKIPPED)
-        else:
-            collect_mac(db, test_sessions)
+        with ExitStack() as resources:
+            started = None if args.no_mac else collect_mac(db, test_sessions, resources)
+            collect_local(db, args, test_sessions)
+            if started is not None:
+                finish_mac(db, started)
+            else:
+                with db:
+                    for family in LOG_FAMILIES:
+                        save_turn_source(db, "mac", family, SourceState.SKIPPED)
+                for source in (*LOG_FAMILIES, "agents"):
+                    source_line("mac", source, 0, SourceState.SKIPPED)
         reader = outcomes.IncrementalLogReader(complete_lines, json_fields, cursor_at,
                                               lambda ledger, machine, path, offset:
                                               save_cursor(ledger, machine, path, FileCursor(offset)))

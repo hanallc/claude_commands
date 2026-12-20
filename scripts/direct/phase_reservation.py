@@ -2764,6 +2764,17 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     return 0
 
 
+type ClaimOrder = dict[str, Literal["--before", "--after"]]
+
+
+def _skip_claim(order: ClaimOrder, reason: str) -> int:
+    if order:
+        print(f"phase reservation: the order was not recorded because {reason}", file=sys.stderr)
+        return 1
+    print(f"phase reservation: {reason}")
+    return 0
+
+
 def _claim_command(args: argparse.Namespace) -> int:
     """Choose the checkout and claim the phase's listed files before dispatch.
 
@@ -2772,6 +2783,13 @@ def _claim_command(args: argparse.Namespace) -> int:
     """
     from scripts.berth import work_name
 
+    before = cast(list[str], args.before)
+    after = cast(list[str], args.after)
+    if conflicts := set(before).intersection(after):
+        print(f"phase reservation: both --before and --after name {', '.join(sorted(conflicts))}", file=sys.stderr)
+        return 2
+    order: ClaimOrder = {holder: "--before" for holder in before}
+    order.update({holder: "--after" for holder in after})
     session_dir = Path(cast(str, args.session_dir))
     directory = phase_directory(session_dir, cast(str, args.phase))
     repo_argument = cast(str | None, args.repo)
@@ -2789,7 +2807,7 @@ def _claim_command(args: argparse.Namespace) -> int:
                 root = _record_claim_checkout(directory, requested.resolve() if requested is not None else None, home,
                                               repo_argument=repo_argument, launch=launch_cwd is not None)
                 if root is not None:
-                    return _claim_files_locked(session_dir, directory, root)
+                    return _claim_files_locked(session_dir, directory, root, order)
         if start.resolve().is_relative_to(copy_record.worktree_root()):
             raise StateRefused(f"{start}: Git cannot read this path inside the worktree model")
         if repo_argument is not None:
@@ -2799,8 +2817,7 @@ def _claim_command(args: argparse.Namespace) -> int:
     except (ValueError, OSError) as refused:
         print(f"phase_reservation: {refused}", file=sys.stderr)
         return 2
-    print("phase reservation: no repository or no files to claim; still awaiting first touch")
-    return 0
+    return _skip_claim(order, "no repository or no files to claim; still awaiting first touch")
 
 
 def _work_name_history_directory() -> Path:
@@ -2977,24 +2994,61 @@ def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot)
     return []
 
 
+def _order_arguments(unit: str, phase: str, order: ClaimOrder) -> list[str]:
+    flags = [argument for holder, flag in order.items() for argument in (flag, holder)]
+    first = [holder for holder, flag in order.items() if flag == "--before"]
+    last = [holder for holder, flag in order.items() if flag == "--after"]
+    clauses = [f"before {', '.join(first)}"] if first else []
+    if last:
+        clauses.append(f"after {', '.join(last)}")
+    why = f"{unit} phase {phase} integrates {' and '.join(clauses)}."
+    return [*flags, "--overlap-why", why]
+
+
+def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) -> str:
+    if not reservation:
+        return ""
+    unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
+    entries = _phase_files(phase)
+    files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
+    command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
+                          *_order_arguments(unit.name, phase.phase, order), *(files or ["PATH"])])
+    hint = ""
+    if not files:
+        hint = " Replace PATH with the overlapping file."
+    elif any(entry.endswith("/") for entry in entries):
+        hint = " Add the overlapping file if the command does not name it."
+    return (f".\nRun this command in the phase worker's session from the phase checkout at {phase.worktree.root}."
+            + f" The director session gets session_worktree_mismatch.{hint}\n{command}")
+
+
 def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
-                owner: staff.StaffRow | None = None) -> CheckAnswer:
+                owner: staff.StaffRow | None = None, order: ClaimOrder | None = None) -> CheckAnswer:
     root = phase.worktree.root
     run = phase.directory.parent.parent
     key = _require_work_name(run, session_id, phase.phase)
     if held := _held_acquisition(root, phase, key):
+        if order:
+            return CheckAnswer("claim_refused", "the order was not recorded because the phase already holds its reservation"
+                               + _active_order_help(phase, held.reservation_id, order), None)
         return CheckAnswer(CLEAR, "the phase already holds its reservation", held)
     if not _uses_explicit_claim(phase, key, owner):
+        if order:
+            return CheckAnswer("claim_refused", "the order was not recorded because the phase uses a legacy check", None)
         return check(root, scopes, key)
     baseline = read_baseline_file(phase.directory / BASELINE_FILE)
     if not baseline:
+        if order:
+            return CheckAnswer("claim_refused", "the order was not recorded because the phase has no baseline", None)
         return _check_berth(root, _file_arguments(scopes), key)
     record = staff.snapshot()
     unit = owner if owner is not None else _run_unit(run, record)
     target = _claim_target(root, unit, record)
     command = ["cargo-berth", "claim", *target, "--head", baseline, *_file_arguments(scopes), "--json"]
     answer, data = _run_claim(root, key, baseline, command)
-    if answer.status != "answered" or not data:
+    if order and answer.acquisition is not None:
+        print("phase reservation: no holder overlaps, so no order was recorded")
+    if answer.status != "answered" and not (order and answer.status == "blocked_by_overlap"):
         return answer
     blockers = data.get("blockers")
     if not isinstance(blockers, list) or not blockers:
@@ -3003,10 +3057,15 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
         holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
     except StateRefused as error:
         return CheckAnswer("malformed", str(error), None)
-    order = [argument for holder in holders for argument in ("--after", holder)]
-    why = f"{unit.name} phase {phase.phase} integrates after {', '.join(holders)}."
-    retry = [*command[:-1], *order, "--overlap-why", why, "--json"]
+    requested: ClaimOrder = order or {}
+    if missing := set(requested).difference(holders):
+        return CheckAnswer("claim_refused", f"The order names nonholders {', '.join(sorted(missing))}. "
+                           + f"Overlapping holders are {', '.join(holders)}.", None)
+    resolved: ClaimOrder = {holder: requested[holder] if holder in requested else "--after" for holder in holders}
+    retry = [*command[:-1], *_order_arguments(unit.name, phase.phase, resolved), "--json"]
     answer, refused = _run_claim(root, key, baseline, retry)
+    if order and answer.status in FAILS_OPEN:
+        return answer
     if answer.acquisition is not None:
         return answer
     recovery = _claim_retry_recovery(root, key, retry, answer.status, refused, _string(data.get("reservation_id")))
@@ -3083,6 +3142,9 @@ def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple
     status, message = _string(envelope.get("status")), _string(envelope.get("message"))
     payload = _object(envelope.get("payload"))
     data = _object(payload.get("data")) if payload.get("kind") == "claim" else {}
+    if status == "blocked_by_overlap" and data.get("status") == "blocked":
+        # Only an answered claim lists the holders in the claim payload's blockers field.
+        data["blockers"] = envelope.get("blocked_by")
     if status != "claimed" or result.returncode:
         if status == "answered" and (result.returncode or not data):
             return CheckAnswer("malformed", message or "cargo-berth claim did not report its answer", None), {}
@@ -3241,27 +3303,31 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
         return reservation
 
 
-def _claim_files_locked(session_dir: Path, directory: Path, root: Path) -> int:
+def _claim_files_locked(session_dir: Path, directory: Path, root: Path, order: ClaimOrder) -> int:
     """Check the phase's listed files while the checkout is locked."""
     phases = open_phases(session_dir)
     phase = next((open_phase for open_phase in phases if open_phase.directory == directory), None)
     state = read_state(phase.directory) if phase is not None else {}
-    if phase is not None and _string(state.get("kind")) in HOLDS_RESERVATION:
+    kind = _string(state.get("kind"))
+    if order and kind != AWAITING_FIRST_TOUCH:
+        reason = f"the phase has state {kind or 'unknown'}"
+        if kind == ACTIVE and phase is not None:
+            reason += _active_order_help(phase, _recorded(state), order)
+        return _skip_claim(order, reason)
+    if phase is not None and kind in HOLDS_RESERVATION:
         _ = _require_work_name(session_dir, staff.caller_identity(), phase.phase)
-    if phase is not None and _string(state.get("kind")) not in HOLDS_RESERVATION:
+    if phase is not None and kind not in HOLDS_RESERVATION:
         _ = _start_work_name(phase)
-    if phase is None or _string(state.get("kind")) != AWAITING_FIRST_TOUCH:
-        print(f"phase reservation: {_string(state.get('kind')) or 'no state'}; nothing to claim")
+    if phase is None or kind != AWAITING_FIRST_TOUCH:
+        print(f"phase reservation: {kind or 'no state'}; nothing to claim")
         return 0
     scopes = [entry for entry in _phase_files(phase) if not entry.endswith("/")]
     if not scopes:
-        print("phase reservation: no repository or no files to claim; still awaiting first touch")
-        return 0
+        return _skip_claim(order, "no repository or no files to claim; still awaiting first touch")
     session_id = staff.caller_identity()
-    answer = _claim_work(phase, scopes, session_id)
+    answer = _claim_work(phase, scopes, session_id, order=order)
     if answer.status in FAILS_OPEN:
-        print(f"phase reservation: cargo-berth claim answered {answer.status}; still awaiting first touch")
-        return 0
+        return _skip_claim(order, f"cargo-berth claim answered {answer.status}; still awaiting first touch")
     if answer.status != CLEAR:
         print(f"phase reservation: cargo-berth claim answered {answer.status}: {answer.message}", file=sys.stderr)
         return 1
@@ -3488,6 +3554,8 @@ def main(argv: list[str]) -> int:
     claim = commands.add_parser("claim", help="acquire a phase's reservation over its files before its workers open")
     _ = claim.add_argument("--session-dir", required=True)
     _ = claim.add_argument("--phase", required=True)
+    _ = claim.add_argument("--before", action="append", default=[], metavar="RESERVATION_ID")
+    _ = claim.add_argument("--after", action="append", default=[], metavar="RESERVATION_ID")
     checkout = claim.add_mutually_exclusive_group()
     _ = checkout.add_argument("--repo")
     _ = checkout.add_argument("--launch-cwd", help="use this checkout for the first launch")

@@ -258,8 +258,7 @@ The resolver applies these rules:
 
 An empty effort uses the native client default.
 
-Codex tiers are `fast`, `flex`, `default`, or `pace`.
-`pace` uses the recent `codex_pacer.py` value and defaults to `default` when unavailable or older than ten minutes.
+Codex tiers are `fast`, `flex`, or `default`.
 An absent tier inherits `service_tier` from the Codex config.
 Claude rows have no service tier.
 

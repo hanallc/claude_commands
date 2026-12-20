@@ -166,7 +166,8 @@ The Settings page refreshes the dates as soon as the save succeeds.
 It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
-The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.
+The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Feature, Task, and Scheduled.
+Enhancement changes an existing thing. Feature adds a new thing.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -445,6 +446,10 @@ After one minute, the line shows the age in whole minutes, without a clock time 
 Round trip covers request start through the first frame after the data appears.
 Render time comes from the server or the data writer.
 The browser does not estimate render time.
+Studio measures the request on the server.
+For the first load, the timer stops before the server compresses the page.
+It includes any wait for a new page. The warning uses this request time.
+The hover shows the median build time and the count of up to 10 successful Studio renders.
 `config/console.conf` sets timing limits, the Reading delay and each page's age limit.
 `status.review.age_limit_seconds` supplies the age limit for Review and the legacy renderers.
 Values above the timing limits use `--warning`.
@@ -682,6 +687,8 @@ The desktop rail and phone navigation show the count beside the icon.
 The entry opens `/console/?page=for-you`.
 The console loads `/console/for-you.html` in its page frame.
 Each open card shows the title, reason, machine, working directory, and command.
+The **Requested** row shows the original request time or **Not recorded**.
+The time turns gold at 24 hours on the next refresh. The page keeps unchanged cards in place.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
 The close line names the check or says the user clears the card when it is done.
@@ -876,7 +883,9 @@ It uses the same action reader as the For you page.
 That reader excludes cleared rebuild cards from the Review chip and status line counts.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
-The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
+The first row, **Asked at**, shows the original request time in the user's time zone.
+A rebuild uses the oldest active request. If the time is missing, the row shows **Not recorded**.
+The card also shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Open actions show Done for both manual and automatic completion.
 Review shows the same confirmation for both methods.
@@ -2162,6 +2171,9 @@ Each render has an ETag in the HTML and the response headers.
 The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
 Studio keeps the displayed rows and their data time.
+The initial Studio document carries the request time, median build time and render count in its status line.
+For full refreshes, deltas and 304 responses, the browser reads these values from the `X-Studio-Render` header.
+These values leave the cached body, ETag and delta unchanged.
 The successful read keeps the status live.
 Studio refreshes the counts from other pages and retries eligible Closed rows.
 The cache also keeps the preceding render of each query, including queries with filters.
@@ -2173,10 +2185,14 @@ Studio builds the new list from the delta and the retained rows, then applies it
 The server sends the full page if the delta is unavailable or the request has no eligible ETag.
 Requests for a delivery still read the full response.
 Studio reads individual item details with the `detail=1` query.
-A read gets the kept page while each of these stays the same:
-- every file and folder that the render opened for reading or listed, by its file stamp before the read;
-- the staff snapshot, the user zone, the saved theme and the version of the published Review records.
-  A Review rebuild with no change keeps its version, so the kept page stays current.
+A read gets the kept page while these inputs stay the same.
+- Studio checks the stamps of the files and folders that the render reads.
+  For the state root, Studio compares the names of owners with List folders. It ignores temporary files in the root.
+- Studio checks every staff row because names and aliases can conflict.
+  It ignores the worker role, session home, delivery receipts, delivery settlements and pending deliveries.
+- Studio checks the user zone, the saved theme and the holds for Sequence unlinks.
+- Studio checks the Review copies and inline question targets that the render used.
+  A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
 Reads of a retained query share one render.
@@ -2191,7 +2207,8 @@ A background worker keeps the start query (no filters) and each query read in th
 - After a write, it renders the query again before the next read.
 - The shared inotify reader wakes the Studio worker for a source event.
 - The Studio worker checks stamps as soon as its watch registration changes.
-- A change to the published Review version also wakes the Studio worker.
+- Each full or partial Review publication wakes the Studio worker.
+  The worker checks the linked copies and inline targets even when the Review version stays the same.
 - When a watch is unavailable, Studio checks its sources every second.
 - At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
   A read during this render gets the kept page.
@@ -2200,6 +2217,7 @@ The worker drops a query after its warm time, so the next read of that query ren
 A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
+The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
 Each process keeps the List items it decodes with `list_records.load`, by path.
@@ -2313,7 +2331,7 @@ A second click reverses that order.
 
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show filters.
 The rows go in this order: the Filter line with Owner and Tag, then Type, then Show.
-The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Feature, Investigation, Proposal, Question and Task.
 The last chip, No type, has no icon and counts the items with no type. It shows only while an item has no type (item 753); a saved No type place then reads as All.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
@@ -2441,6 +2459,10 @@ The words match when one text contains them exactly. Otherwise each typed word m
 Words break only at ASCII spaces and marks, so Python and the browser split the same words.
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
+Studio marks the matching letters in gold in List rows, Org chart items and the title and description of an open item (List 1217).
+For example, `stdio` marks `St` and `dio` in `Studio`.
+The List marks the rows in view and a few nearby rows. It updates the marks as you scroll.
+A refresh keeps the marks. Clearing the search removes them.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total adds the Needs me, Question, and Answered chip counts.
 A zero-count chip stays visible and dimmed, except the Question and Answering chips.
@@ -3642,6 +3664,7 @@ The Studio uses the List status age limit and has no `status.studio` key.
 The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
+The Org chart uses the same sticky header as the List. At phone widths, only the title stays in view.
 The body holds the current view. The switch updates the pressed state of both buttons.
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
@@ -3868,7 +3891,15 @@ A status repeats the answer when each word it adds, except words such as "answer
 A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
-The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+The menu lists Bug, Enhancement, Investigation, Proposal, Efficiency and Task.
+The first five choices convert the question immediately and send no notice.
+**Task** shows the question owner under **Where it goes**.
+Use **Change** to select another assignee from the New item choices.
+Press **Make it a Task** to confirm the assignment.
+The Task keeps the producer and uses the assignee as its owner.
+If the assignee is a unit, the Task records the unit name. Otherwise, Studio clears the unit field.
+Studio sends the assignee one notice with the item number and the question and answer.
+If the save fails, Studio restores the question and shows the error.
 The menu opens next to its button and fits inside the browser window.
 A choice keeps the item number, its words and its log.
 The item saves the chosen type and moves to **Working**. Its unread mark clears.
@@ -3876,7 +3907,7 @@ An open linked card immediately shows the saved type icon, title and tags.
 Efficiency saves the **Proposal** type and adds the `efficiency` tag.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
-The save sends no message. The converted item has no conversion menu.
+The converted item has no conversion menu.
 An older conversion could leave a stored **Question** type with no question source.
 The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).

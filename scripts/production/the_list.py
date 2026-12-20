@@ -4368,6 +4368,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
             return ReportKind.BUG
         case investigation.InvestigationPurpose.ENHANCEMENT:
             return ReportKind.ENHANCEMENT
+        case investigation.InvestigationPurpose.FEATURE:
+            return ReportKind.FEATURE
         case investigation.InvestigationPurpose.TASK:
             return ReportKind.TASK
         case investigation.InvestigationPurpose.LIST_INVESTIGATION:
@@ -4377,7 +4379,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
 
 
 def report_from_investigation(record: investigation.Investigation, kind: ReportKind, key: str) -> ListReport:
-    words = record.question.removeprefix("Enhancement: ") if kind is ReportKind.ENHANCEMENT else record.question
+    words = (record.question.removeprefix(f"{kind.value}: ") if kind in (ReportKind.ENHANCEMENT, ReportKind.FEATURE)
+             else record.question)
     return ListReport(kind, key, words, record.submission_scope or NoReportScope.NATIVE_RECORD)
 
 
@@ -8182,6 +8185,7 @@ class WorkItemKind(StrEnum):
     INVESTIGATION = "Investigation"
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
+    TASK = "Task"
 
 
 # These kinds use the tags of the items moved from their Review sources (List 758, 759 and 760).
@@ -8250,9 +8254,29 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
             _clear_exchange_journal(source.reservation.with_suffix(".pending"))
 
 
-def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
+@dataclass(frozen=True)
+class TaskAssignment:
+    assignee: staff.StaffId
+    request: str
+
+
+class WorkItemAssignment(Enum):
+    KEEP = "keep the question assignment"
+
+
+def task_choices(members: staff.StaffSnapshot) -> review_submissions.NewItemRoutingOptions:
+    from scripts.review_links import review_submissions
+
+    return review_submissions.new_item_routing("studio", conf.read_or_repository("console"), members)
+
+
+def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str,
+                   assignment: TaskAssignment | WorkItemAssignment = WorkItemAssignment.KEEP) -> ListItem:
     """Make a question a Working item and keep its number, words and log."""
     item_type = ItemType.PROPOSAL if kind is WorkItemKind.EFFICIENCY else ItemType(kind.value)
+
+    if (kind is WorkItemKind.TASK) != isinstance(assignment, TaskAssignment):
+        raise ListError("The assignee is unavailable. Choose another assignee.")
 
     def edit(item: ListItem, _: datetime) -> ListItem:
         if not isinstance(item.question_kind, QuestionItemKind):
@@ -8264,6 +8288,13 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         converted = replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING, item_type=item_type,
                             closed=NoTimestamp.UNSET, closing_words="",
                             native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+        if isinstance(assignment, TaskAssignment):
+            members = staff.snapshot()
+            choices = task_choices(members)
+            if not any(row["id"] == assignment.assignee for row in (*choices["recipients"], *choices["assignees"])):
+                raise ListError("The assignee is unavailable. Choose another assignee.")
+            unit = _review_unit_name(ReviewListUnit(assignment.assignee), members)
+            converted = replace(converted, owner=assignment.assignee, unit=unit)
         refusal_prompt = _refusal_prompt(item) if source == PAGE_SOURCE else None
         if refusal_prompt is not None:
             converted = with_marks(converted, converted.marks - {ItemMark.NEEDS_ME})
@@ -8277,13 +8308,31 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         return converted
 
     def event(item: ListItem) -> FieldChange:
-        return FieldChange("Updated", {"title": item.title, "state": item.state, "item_type": item_type})
+        fields: LogFields = {"title": item.title, "state": item.state, "item_type": item_type}
+        if isinstance(assignment, TaskAssignment):
+            fields.update(owner=item.owner, unit=item.unit)
+        return FieldChange("Updated", fields)
+
+    def notify(before: ListItem, item: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        if not isinstance(assignment, TaskAssignment):
+            return ()
+        words = [item_description(before) or item.title]
+        for exchange in question_item_exchanges(before):
+            if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
+                words.extend((exchange.question, exchange.answer.text))
+        for question in before.questions:
+            if isinstance(question.answer, question_record.Answer):
+                words.extend((question.words, question.answer.text))
+        message = new_item_dialog.append_feedback(
+            f"New Task List item {item.number}. You are the assignee.", "\n\n".join(dict.fromkeys(words)))
+        notice = PageFeedback(request_id(assignment.request), message, action="action-words", recipient=assignment.assignee)
+        return (ItemChange(moment, notice, PAGE_SOURCE),)
 
     # The edit logs the tag change after this entry.
     with (_studio_refusal(keeper, identity, source == PAGE_SOURCE) as refusal,
           _lock_question_for_conversion(keeper, identity) as question_source):
         return _change(keeper, identity, edit, event, source,
-                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM, refusal=refusal).item
+                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM, refusal=refusal, follow=notify).item
 
 
 def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,

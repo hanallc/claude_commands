@@ -2741,10 +2741,18 @@ class GateScope:
         """The gate environment. A gate in its own scope is outside the caller's run slice, so it drops that slice.
 
         The AWS gate controller refuses a caller whose run slice names a slice that does not hold it.
+        The gate outlives the caller's detached command, and that run removes its TMPDIR when the command ends.
+        So the gate takes back the TMPDIR of the detached run's caller.
         """
-        if not self.unit:
-            return dict(environment)
-        return {key: value for key, value in environment.items() if key != process_stop.DETACHED_SLICE_ENV}
+        result = dict(environment)
+        if (outer := result.pop(process_stop.DETACHED_OUTER_TEMP_ENV, None)) is not None:
+            for key in ("TMPDIR", "TEMP", "TMP"):
+                _ = result.pop(key, None)
+            if outer:
+                result.update(TMPDIR=outer, TEMP=outer, TMP=outer)
+        if self.unit:
+            _ = result.pop(process_stop.DETACHED_SLICE_ENV, None)
+        return result
 
 
 def gate_scope(merge_head: str) -> GateScope:

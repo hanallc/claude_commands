@@ -39,7 +39,7 @@ from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_de
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import list_records, unrouted_alert
+from scripts.production import list_records, producer_map, unrouted_alert
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
@@ -6292,6 +6292,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(list_records.item_type(stored), list_records.ItemType.ENHANCEMENT)
         expected = {list_records.ReportKind.BUG: list_records.ItemType.BUG, list_records.ReportKind.CHANGE: list_records.ItemType.BUG,
                     list_records.ReportKind.ENHANCEMENT: list_records.ItemType.ENHANCEMENT,
+                    list_records.ReportKind.FEATURE: list_records.ItemType.FEATURE,
                     list_records.ReportKind.INVESTIGATION: list_records.ItemType.INVESTIGATION,
                     list_records.ReportKind.VALIDATION: list_records.ItemType.TASK,
                     list_records.ReportKind.QUESTION: list_records.ItemType.QUESTION,
@@ -6307,7 +6308,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_title_type_reads_a_type_word_before_a_colon(self) -> None:
         cases = {"Bug: the page is slow": list_records.ItemType.BUG, "enhancement : a wider box": list_records.ItemType.ENHANCEMENT,
-                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.NoItemType.ABSENT,
+                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.ItemType.FEATURE,
+                 "Goal: a new page": list_records.NoItemType.ABSENT,
                  "Bug fix without a colon": list_records.NoItemType.ABSENT, "List: Bug: two words": list_records.NoItemType.ABSENT}
         for title, expected in cases.items():
             with self.subTest(title=title):
@@ -6324,15 +6326,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
         old = self.old_record("No type yet")
         self.assertIs(old.item_type, list_records.NoItemType.ABSENT)
         self.assertNotIn("\nitem_type:", (list_records.folder(MORTY.id) / f"{old.id}.md").read_text())
-        for kind, expected in (
-            (the_list.WorkItemKind.BUG, list_records.ItemType.BUG),
-            (the_list.WorkItemKind.ENHANCEMENT, list_records.ItemType.ENHANCEMENT),
-            (the_list.WorkItemKind.INVESTIGATION, list_records.ItemType.INVESTIGATION),
-            (the_list.WorkItemKind.PROPOSAL, list_records.ItemType.PROPOSAL),
-            (the_list.WorkItemKind.EFFICIENCY, list_records.ItemType.PROPOSAL),
+        for kind, expected, owner, unit in (
+            (the_list.WorkItemKind.BUG, list_records.ItemType.BUG, RUNNER, ""),
+            (the_list.WorkItemKind.ENHANCEMENT, list_records.ItemType.ENHANCEMENT, RUNNER, ""),
+            (the_list.WorkItemKind.INVESTIGATION, list_records.ItemType.INVESTIGATION, RUNNER, ""),
+            (the_list.WorkItemKind.PROPOSAL, list_records.ItemType.PROPOSAL, RUNNER, ""),
+            (the_list.WorkItemKind.EFFICIENCY, list_records.ItemType.PROPOSAL, RUNNER, ""),
+            (the_list.WorkItemKind.TASK, list_records.ItemType.TASK, BOB, ""),
+            (the_list.WorkItemKind.TASK, list_records.ItemType.TASK, OWNER, OWNER.name),
         ):
-            with self.subTest(conversion=kind):
-                key = f"submission/question/convert-{kind.value.lower()}"
+            with self.subTest(conversion=kind, owner=owner.name):
+                key = f"submission/question/convert-{kind.value.lower()}-{owner.name}"
                 exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
                     list_exchange.Direction.ANSWER_TO_NATE, "Which width?", START, list_exchange.Nate.USER, RUNNER.id,
                     list_exchange.ExchangeAnswer("Use 800 pixels.", START, list_exchange.AnswerRead.UNREAD))
@@ -6342,8 +6346,28 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 identity = f"L{row.number}"
                 question = the_list.mark_read(row.keeper, identity, source="nate")
                 self.assertIs(question.state, list_records.ItemState.CLOSED)
-                _ = the_list.make_work_item(row.keeper, identity, kind, source="nate")
+                if kind is the_list.WorkItemKind.TASK:
+                    retiring = replace(staff.snapshot(), pending_retire=(BOB.id,))
+                    for unavailable in (staff.StaffId("unknown"), BOB.id):
+                        with (patch.object(staff, "snapshot", return_value=retiring),
+                              self.assertRaisesRegex(list_records.ListError, "The assignee is unavailable")):
+                            _ = the_list.make_work_item(row.keeper, identity, kind, source=list_records.PAGE_SOURCE,
+                                                        assignment=the_list.TaskAssignment(unavailable, "missing"))
+                        self.assertEqual(list_records.load(row.keeper, identity), question)
+                    self.assertEqual(question.producer, MORTY.id)
+                    mapping = producer_map.ProducerMapSnapshot({OWNER.id: BOB.id})
+                    with patch.object(producer_map, "read_rows", return_value=mapping):
+                        _ = the_list.make_work_item(row.keeper, identity, kind, source=list_records.PAGE_SOURCE,
+                                                    assignment=the_list.TaskAssignment(owner.id, "assign"))
+                else:
+                    _ = the_list.make_work_item(row.keeper, identity, kind, source="nate")
                 converted = list_records.load(row.keeper, identity)
+                if kind is the_list.WorkItemKind.TASK:
+                    self.assertEqual((converted.owner, converted.producer, converted.unit), (owner.id, question.producer, unit))
+                    notice = the_list.feedback_requests(converted)["assign"]
+                    self.assertEqual(notice.recipient, owner.id)
+                    self.assertIn("You are the assignee.", notice.words)
+                    self.assertIn("Use 800 pixels.", notice.words)
                 self.assertEqual((converted.item_type, converted.state), (expected, list_records.ItemState.WORKING))
                 self.assertIs(converted.closed, list_records.NoTimestamp.UNSET)
                 self.assertEqual(converted.filed_exchanges, question.filed_exchanges)

@@ -46,8 +46,8 @@ from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
 from scripts.agents import (code_mode, member_account, member_launch, producer_creation, producer_transfer, restart,
                             restart_support, shutdown_failures, shutdown_record, stop_resume, stop_results)
-from scripts.lib import (agent_program, agent_scope, atomic_file, autocompact, build_folders, conf, limit_stops, lock_holder, models_registry, operation_deadline,
-                         process_start, process_stop, unit_runs)
+from scripts.lib import (agent_program, agent_scope, atomic_file, autocompact, build_folders, conf, file_lock, limit_stops, lock_holder,
+                         models_registry, operation_deadline, process_start, process_stop, unit_runs)
 from scripts.lib.agent_scope_test_support import fake_current_scope, run_scope_preamble, split_scope_preamble
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS, write_session_retries_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
@@ -601,6 +601,8 @@ def profile_switch_configuration() -> FixtureConfiguration:
 def write_stop_resume_configuration(configuration: Path) -> None:
     for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
         _ = write_config_fixture(configuration / source.name)
+    # Limit the idle time of the worker that delivers queued messages.
+    _ = write_config_fixture(configuration / "send.conf", "release_worker_max_seconds=1\n")
     write_machine_config(configuration)
     _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
     _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
@@ -663,6 +665,11 @@ class WorkerResumeTests(unittest.TestCase):
 
 
 NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
+
+
+def saved_move_progress() -> moves.MoveProgress:
+    path, = (moves.store_file().parent / "move-progress").glob("*.json")
+    return moves.read_tracked_move(path.stem).progress
 
 
 @final
@@ -3585,6 +3592,8 @@ class StopResumeTests(unittest.TestCase):
         from scripts.production.fake_unit_host import process
         process(os.environ, 123, 1, ["claude"], {}, cwd=self.root)
         _ = self.enterContext(patch.object(stop_resume, "monotonic", lambda: self.clock.elapsed))
+        # Restore the real clock before the cleanup waits for the release worker.
+        self.addCleanup(self.wait_for_release_worker)
         _ = self.enterContext(patch.object(time, "sleep", self.advance))
         _ = self.enterContext(patch.object(unit_runs, "held", return_value=[]))
         _ = self.enterContext(patch.object(pane_record, "seed", self.seed))
@@ -3593,6 +3602,13 @@ class StopResumeTests(unittest.TestCase):
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
         _ = self.enterContext(patch.object(showrunners, "tell", return_value="fixture report"))
 
+
+    def wait_for_release_worker(self) -> None:
+        # The launcher passes this lock to the worker. Both can write under the test root.
+        owner = self.root / "state/message/releases/owner"
+        if owner.exists():
+            with file_lock.exclusive_within(owner, TEST_HANG_GUARD_SECS) as result:
+                self.assertIs(result, file_lock.LockResult.ACQUIRED)
 
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "") -> None:
         RUN_IN_PANE(self.client, pane, command, terminal=terminal)
@@ -9351,6 +9367,7 @@ class StopResumeTests(unittest.TestCase):
                     if batch_setup_unavailable:
                         _ = faults.enter_context(patch.object(
                             review_hold, "producer_batch_minutes", side_effect=batch_setup_failure))
+                    wake = faults.enter_context(patch.object(review_hold, "request_kept_delivery"))
                     run_timer = faults.enter_context(patch.object(review_hold, "_run_timer", return_value=False))
                     result = stop_resume.move_sessions([identity], "claude4", why="maintenance")
                     queued_messages = send.read_queue(send.queue_for(f"session:{identity}"))
@@ -9446,9 +9463,19 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(entry["reason"], reason)
                         self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
                     else:
-                        self.assertEqual(queued_messages, [])
+                        entry, = queued_messages
+                        self.assertEqual(entry["initial_receipt"]["session"], identity)
+                        self.assertEqual(entry["text"], deliveries[0][1].text)
+                        wake.assert_called_once_with(f"session:{identity}")
                         self.assertEqual(relay_errors, [
-                            f"{identity}: prompt anomaly: resume message relay failed: {reason}; delivery unconfirmed"])
+                            f"{identity}: prompt anomaly: resume message kept: {reason}; delivery unconfirmed"])
+                elif isinstance(transport, send.UncertainRelayDelivery):
+                    entry, = queued_messages
+                    self.assertEqual(entry["initial_receipt"]["session"], identity)
+                    self.assertEqual(entry["text"], deliveries[0][1].text)
+                    wake.assert_called_once_with(f"session:{identity}")
+                    self.assertEqual(relay_errors, [
+                        f"{identity}: prompt anomaly: resume message kept: {transport.detail}"])
                 elif transport.outcome == "queued":
                     self.assertEqual(len(queued_messages), 1)
                     self.assertEqual(queued_messages[0]["to"], f"session:{identity}")
@@ -9782,7 +9809,7 @@ class StopResumeTests(unittest.TestCase):
             call(broken, "", "claude4", 0.0, requester="", why="fixture", failure="prompt retirement failed"),
             call(down, "", "claude4", 0.0, requester="", why="fixture", failure="launch failed"),
         ])
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         failed = next(row.state for row in progress.members if row.member.reference == broken)
         assert isinstance(failed, moves.MemberMoveFailed)
         self.assertEqual(failed.reason, "prompt retirement failed")
@@ -9797,7 +9824,7 @@ class StopResumeTests(unittest.TestCase):
               redirect_stderr(io.StringIO()) as errors):
             result = stop_resume.move(identity, "claude4", why="fixture")
         self.assertEqual(result, up)
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         self.assertIsInstance(progress.members[0].state, moves.MemberMoved)
         self.assertIn(f"{identity}: could not record the move: cleanup failed", errors.getvalue())
 
@@ -9810,7 +9837,7 @@ class StopResumeTests(unittest.TestCase):
               redirect_stderr(io.StringIO()) as errors):
             result = stop_resume.move(identity, "claude4", why="fixture")
         self.assertEqual(result, up)
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         self.assertIsInstance(progress.members[0].state, moves.MemberMoved)
         self.assertIn(f"{identity}: could not record the move: journal failed", errors.getvalue())
 
@@ -10264,7 +10291,7 @@ class StopResumeTests(unittest.TestCase):
             identity = args[args.index("--resume") + 1]
             with lock:
                 self.assertIn(identity, stopped)
-            progress, = moves.read_move_progress(recover=False)
+            progress = saved_move_progress()
             row = next(item for item in progress.members if item.member.reference == identity)
             assert isinstance(row.state, moves.MemberMoving)
             self.assertTrue(row.state.stopped)
@@ -11328,7 +11355,7 @@ class MoveNowTests(unittest.TestCase):
                     self.assertEqual([(row["move_id"], row["kind"]) for row in moves.read_moves()],
                                      [(request_row["move_id"], "requested"), (request_row["move_id"], "confirmed")])
                 relay.assert_called_once_with(identity, message)
-                saved, = moves.read_move_progress(recover=False)
+                saved = saved_move_progress()
                 self.assertIs(saved.members[0].resume_message, expected)
                 return
             if detached:
@@ -11338,7 +11365,7 @@ class MoveNowTests(unittest.TestCase):
             else:
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
         watch.assert_called_once()
-        progress, = moves.read_move_progress(recover=False)
+        progress = saved_move_progress()
         member, = progress.members
         self.assertIs(member.resume_message, expected)
         if proof == "target":

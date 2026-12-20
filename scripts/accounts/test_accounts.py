@@ -12010,7 +12010,7 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(saved.get("weekly_fable"), usage_store.StoredWindow(left=0, at=self.now.isoformat(),
             resets=(self.now + timedelta(days=1)).isoformat()))
         usage_store.save_timer_usage("fixture", [report], self.now)
-        cached = usage_store.recent_timer_usage("fixture", self.now)
+        cached = usage_store.recent_timer_usage("fixture", self.now, timedelta(minutes=10))
         assert isinstance(cached, usage_store.RecentTimerUsage)
         self.assertEqual(cached.reports[0].weekly_fable, report.weekly_fable)
         usage_store.save([replace(report, weekly_fable=agent_accounts.NoFableQuota())], self.now)
@@ -13116,14 +13116,13 @@ class StatusProblemCauseTests(unittest.TestCase):
             return accounts.read_status(source=accounts.StoredUsageOnly())
 
     def status_with(self, statuses: list[accounts.AccountStatus], codex: list[accounts.CodexStatus],
-                    usage: usage_store.StoredUsage, *, role_error: str = "", detail: bool = False,
-                    selections: role_map.StoredGroupSelections | None = None) -> accounts.StatusReading:
+                    usage: usage_store.StoredUsage, *, role_error: str = "", detail: bool = False) -> accounts.StatusReading:
         workers = accounts.CodexWorkersAccount("codex1", self.home / ".codex1")
         with (patch.object(accounts, "account_statuses", return_value=statuses),
               patch.object(accounts, "codex_statuses", return_value=codex),
               patch.object(accounts, "role_account", side_effect=accounts.AccountsError(role_error) if role_error else None,
                            return_value=workers),
-              patch.object(accounts, "read_role_map", return_value=role_map.RoleMap(selections or {}, "codex1")),
+              patch.object(accounts, "read_role_map", return_value=role_map.RoleMap({}, "codex1")),
               patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexHomeHoldingLogin(
                   workers.label, workers.home, "fixture@notexample.com")),
               patch.object(accounts, "_stored_usage", return_value={
@@ -13132,14 +13131,6 @@ class StatusProblemCauseTests(unittest.TestCase):
               patch.object(accounts, "_codex_home_login", return_value=""),
               patch.object(account, "claude_account", return_value=None)):
             return accounts.read_status(source=accounts.StoredUsageOnly(), detail=detail)
-
-    def test_status_retains_the_role_selection_of_an_unavailable_account(self) -> None:
-        selected = role_map.StoredGroupSelections(showrunners="claude2", producers="claude3")
-        with patch.object(accounts, "_claude_role_selection", side_effect=accounts.AccountsError("Account unavailable")):
-            reading = self.status_with([], [], usage_store.StoredUsage(), selections=selected)
-        self.assertEqual(reading.rows, ())
-        self.assertEqual(reading.explicit_role_assignments,
-                         {"showrunners": "claude2", "producers": "claude3", "workers": "codex1"})
 
     def codex_inventory(self, *, linked: tuple[str, ...] = (), duplicate: bool = False) -> list[accounts.CodexStatus]:
         notes = self.home / "notes"

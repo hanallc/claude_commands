@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
@@ -27,7 +27,7 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.lib.user_zone import user_zone
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import (
     change_routing, list_exchange, record_store, refused_actions, staff, update_registration,
 )
@@ -249,6 +249,26 @@ def action_row(record: UserAction, requester: str, *, requesters: Requesters | N
                      occurrence=f"{record.key}/{record.clear_revision()}",
                      decision=None if service else record.decision, tab="" if service else record.tab,
                      item=record.item, requesters=requesters)
+
+
+OLD_REQUEST_AGE = timedelta(days=1)
+
+
+@dataclass(frozen=True)
+class RequestTime:
+    moment: datetime
+    label: str
+
+
+def requested_at(row: ForYouRow, zone: tzinfo) -> RequestTime | None:
+    """Use the original request time even after an update."""
+    moment = row.request_time(zone)
+    if moment is None:
+        return None
+    try:
+        return RequestTime(moment, shown_time(moment, zone, labeled=True))
+    except OverflowError:
+        return None
 
 
 def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> review_items.ReviewItem:

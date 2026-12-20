@@ -265,7 +265,8 @@ FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
 STAFF_FILTERS = ("owner", "producer")
 # The shared place script keeps its own fields, so the review page reads its type as before.
 LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
-SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
+SEARCH_NUMBER_PREFIX = r"^#?l?(?=[0-9])"
+SEARCH_FIELDS = {"number": SEARCH_NUMBER_PREFIX, "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
 STATE_SEARCH_TEXT: dict[str, str] = {state: search_fold.fold(state.value)
@@ -1434,7 +1435,7 @@ def work_item_kind(action: str) -> the_list.WorkItemKind | None:
     return next((kind for kind in the_list.WorkItemKind if work_item_action(kind) == action), None)
 
 
-def work_item_menu(item: list_records.ListItem) -> str:
+def work_item_menu(item: list_records.ListItem, members: staff.StaffSnapshot) -> str:
     """Offer conversion when the question has an answer."""
     if the_list.question_item(item) is list_records.NoQuestionItem.ORDINARY or not (
         any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
@@ -1444,10 +1445,21 @@ def work_item_menu(item: list_records.ListItem) -> str:
     choices = ''.join(f'<button role="menuitem" name="action" value="{work_item_action(kind)}">'
                       + f'<b>{kind.value}</b><span>{html.escape(line)}</span></button>'
                       for kind, line in WORK_ITEM_LINES.items())
+    routing = the_list.task_choices(members)
+    data = json.dumps({"recipients": routing["recipients"], "assignees": routing["assignees"],
+                       "owner": item.owner, "ownerName": owner_name(members, item.owner),
+                       "producer": {"id": item.producer, "name": owner_name(members, item.producer)}})
+    task = work_item_action(the_list.WorkItemKind.TASK)
     return ('<div class="work-item-menu" data-work-item-menu>'
             + '<button type="button" aria-haspopup="menu" aria-expanded="false" data-work-item-toggle>'
             + 'Make it a work item ▾</button><div role="menu" popover="manual" hidden>'
-            + f'<p>Item {item.number} keeps its number and your words.</p>{choices}</div></div>')
+            + f'<p>Item {item.number} keeps its number and your words.</p>{choices}'
+            + '<button type="button" role="menuitem" data-task-choice aria-expanded="false">'
+            + '<b>Task</b><span>Assign work to someone.</span></button>'
+            + f'<div data-task-assignment data-new-item-draft data-routing="{html.escape(data)}" hidden>'
+            + f'<button type="submit" name="action" value="{task}">Make it a Task</button></div></div></div>')
+
+
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 CLOSE_ITEM_BUTTON = '<button name="action" value="remove">Close item</button>'
 
@@ -1462,7 +1474,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   unread_answers: frozenset[list_records.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
     question = the_list.question_item(entry.item) is not list_records.NoQuestionItem.ORDINARY
-    menu = work_item_menu(entry.item)
+    menu = work_item_menu(entry.item, members)
     unread = (bool(change_read or unread_answers) or list_records.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
     route = routing.ask_receiver(entry.keeper, entry.item, unread_answers, shown_linked_answer=bool(change_read))
@@ -3566,7 +3578,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
             item, replies.list_ids, shown_linked_answer=bool(replies.linked)):
         can_read = the_list.question_can_mark_read(item, replies.list_ids, shown_linked_answer=bool(replies.linked))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
-                                     mark=TopPriorityMark.HIDDEN, menu=work_item_menu(item), change_read=change_read)
+                                     mark=TopPriorityMark.HIDDEN, menu=work_item_menu(item, names.members), change_read=change_read)
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
                              today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read)
@@ -3696,7 +3708,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
             if (review := reviews.get(key)) and isinstance(review.source, review_items.InvestigationSource):
                 reports.append(review.source.record)
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
-    menu = work_item_menu(item)
+    menu = work_item_menu(item, names.members)
     if replies:
         sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
                                     answer_links=AnswerLinks(entry.keeper, links), show_unread=False)
@@ -4088,7 +4100,18 @@ class NoTagRemoval(Enum):
 
 
 
+class TaskRowAssignment(TypedDict):
+    owner: str
+    owner_html: str
+    owner_sort: str
+    owner_name: str
+    producer: str
+    producer_html: str
+    producer_sort: str
+
+
 class SavedActionState(TypedDict):
+    task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
     unread: str
     unread_sort: float
@@ -4591,6 +4614,8 @@ _SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_r
 def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
+    if fields.get("action") == [work_item_action(the_list.WorkItemKind.TASK)]:
+        required.add("assignee_id")
     joined_sources: set[str] = (
         {PICTURE_DELETE_SOURCE} if accepted_hold and fields.get("action") == ["delete-picture"] else set())
     if (not required <= fields.keys()
@@ -4751,8 +4776,11 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         notice = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
         delivery = _with_action_words(keeper, changed_item, request, notice, words)
     elif (kind := work_item_kind(action)) is not None:
-        changed_item = the_list.make_work_item(keeper, identity, kind, source=list_records.PAGE_SOURCE)
-        delivery = change_page.NoMessageDelivery()
+        assignment = (the_list.TaskAssignment(staff.StaffId(fields["assignee_id"][0]), request)
+                      if kind is the_list.WorkItemKind.TASK else the_list.WorkItemAssignment.KEEP)
+        changed_item = the_list.make_work_item(keeper, identity, kind, source=list_records.PAGE_SOURCE, assignment=assignment)
+        delivery = (_notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
+                    if kind is the_list.WorkItemKind.TASK else change_page.NoMessageDelivery())
     elif action == "read":
         shown_read = shown_reply_read(prefix, fields.get("change_read", [""])[0])
         with change_review.linked_answer_read_lock(root):
@@ -4786,6 +4814,14 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["item_type"] = type_value(current_type)
             state["type_icon_html"] = type_icon(current_type)
             state["tags"] = [tag.text for tag in item.tags]
+        if kind is the_list.WorkItemKind.TASK:
+            names = staff_names.StaffNames(staff.snapshot())
+            cell, sort, search = owner_displays(names, {})(ListRecord(keeper, item))
+            producer = owner_name(names.members, item.producer)
+            state["task_assignment"] = TaskRowAssignment(
+                owner=record_table.identity_value(item.owner), owner_html=cell, owner_sort=sort, owner_name=search,
+                producer=record_table.identity_value(item.producer), producer_html=names.html(item.producer, producer),
+                producer_sort=producer.casefold())
         if edits_description:
             state["description"] = the_list.item_description(item)
             state["description_html"] = description_body_html(item, AnswerLinks(keeper, ListLinks.loaded(keeper)))
@@ -6458,6 +6494,7 @@ max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 @media(960px < width <= 1100px){.list-number-column{width:62px}}
 .list-owner-column{width:var(--list-owner-width,4.5rem)}
 .list-next-step-column{width:23%}
+mark[data-search-match]{background:light-dark(#ffe08a,#ffce66);color:#231600;border-radius:2px}
 .list-owner-name{display:block;overflow-wrap:anywhere;hyphens:none}
 .list-table td[data-label="Next step"]>:first-child{margin-top:0}.list-table td[data-label="Next step"]>:last-child{margin-bottom:0}
 .list-command{contain:inline-size}
@@ -6775,6 +6812,12 @@ border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:
 .work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
+.work-item-menu [data-task-choice][aria-expanded=true]{background:color-mix(in srgb,var(--accent) 16%,transparent)}
+.work-item-menu [data-task-choice][aria-expanded=true] b{color:var(--accent)}
+[data-task-assignment]{padding:10px 8px 4px}
+[data-task-assignment] .page-state-box{padding:10px;margin:0}
+.work-item-menu :is(#review-new-item,[data-task-assignment]) button[type=submit]{display:block;margin:10px 0 0 auto;padding:7px 14px;border-radius:6px;font-weight:600}
+[data-task-assignment] .route-assignees:has([data-assignee-personnel]:not([hidden])){max-width:calc(100% + 32px)}
 .list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
 [data-words-retry]{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -7399,6 +7442,7 @@ async function saveListTag(key,edit,draft,undo){
 # Use the Python case-folding table for browser search.
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
           + page_frame.LIST_ROW_TOGGLE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
+          + fuzzy_search.HIGHLIGHT_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
@@ -7430,8 +7474,9 @@ const [foldRanges,searchCaseFold]=''' + json.dumps(
     (search_fold.RANGES, search_fold.EXCEPTIONS), ensure_ascii=False, separators=(",", ":")) + r''';
 for(const [start,end,step,offset] of foldRanges)
  for(let point=start;point<=end;point+=step) searchCaseFold[point]=String.fromCodePoint(point+offset);
+const foldSearchCharacter=character=>searchCaseFold[character.codePointAt(0)] ?? character;
 const normalizeWords=words=>words.trim().replace(/\r\n?/g,'\n').replace(/\0/g,'\ufffd')
- .replace(/[A-Z\u0080-\u{10ffff}]/gu,character=>searchCaseFold[character.codePointAt(0)] ?? character);
+ .replace(/[A-Z\u0080-\u{10ffff}]/gu,foldSearchCharacter);
 const repairWordWhitespace=''' + json.dumps(the_list.REPORT_WORD_WHITESPACE) + r''';
 function normalizeRepairWords(words){
  let start=0,end=words.length;
@@ -7441,6 +7486,7 @@ function normalizeRepairWords(words){
 }
 const searchFields=Object.entries(''' + json.dumps(SEARCH_FIELDS) + r''').map(([field,pattern])=>
  [field,pattern && new RegExp(pattern)]);
+const searchNumberPrefix=new RegExp(''' + json.dumps(SEARCH_NUMBER_PREFIX) + r''');
 const deliveryParking=''' + json.dumps(list_records.ParkUntilDelivered.DELIVERED) + r''';
 const questionFromNate=''' + json.dumps(list_records.QuestionItemKind.FROM_NATE) + r''';
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
@@ -7842,6 +7888,7 @@ async function readStudioBatches(){
      if(tableView.opened.has(key)) opened=true;
     }
    });
+   if(listSearchQuery) updateSearchWindow();
    if(linked) tableView.followItemLink({inheritFilters:true,revealInView:true});
    else if(opened) tableView.apply(false);
    resumeQuestionFocus();
@@ -8258,6 +8305,8 @@ function loadRowSearch(active){
  })();
 }
 function matchesWords(data,search){
+ // Most short searches match the title. Avoid reading the other fields for these rows.
+ if(data.title?.includes(search)) return true;
  const savedMarks=itemMarks(data);
  const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
  const pill=hiddenStateMark ? undefined : replyPills[data.replyPill];
@@ -8269,6 +8318,78 @@ function matchesWords(data,search){
   field==='requestWords' ? rowSearchValues(data)?.[0] ?? data[field] ?? '' : data[field] || '';
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
+}
+let listSearchQuery='';
+// Read the selection before the rows move. A later read forces a layout.
+function selectedListText(){
+ const selection=getSelection();
+ return selection?.isCollapsed ? null : selection;
+}
+function listHighlighter(selection=selectedListText(),query=listSearchQuery){
+ const mark=fuzzyHighlighter(listSearchQuery,foldSearchCharacter,selection);
+ const digits=query.replace(searchNumberPrefix,'');
+ function number(element){
+  mark(element,digits!==query && element.textContent.includes(digits) ? digits : query);
+ }
+ function fields(scope,selector){
+  for(const field of scope.querySelectorAll(selector)) mark(field,query);
+ }
+ return {number,fields};
+}
+// Measure only after a scroll. At the top, allow for the shortest row and the next few rows.
+const minimumSearchRowHeight=44,searchMargin=4;
+let searchRows=[],searchTop=0;
+const markedItems=new Set();
+function updateSearchWindow(selection=selectedListText(),moved=false){
+ const rows=pendingStudioRows.size ? searchRows.filter(row=>!row.anchor || row.loaded) : searchRows;
+ const rowAt=index=>rows[index].loaded ?? rows[index];
+ let first=0,last=rows.length;
+ if(searchTop>0){
+  while(first<last){
+   const middle=(first+last)>>>1;
+   if(rowAt(middle).getBoundingClientRect().bottom<0) first=middle+1;
+   else last=middle;
+  }
+ }
+ const visible=new Set();
+ const end=Math.min(rows.length,first+Math.ceil(innerHeight/minimumSearchRowHeight)+searchMargin);
+ for(let i=Math.max(0,first-searchMargin);i<end;i++) visible.add(rowAt(i));
+ if(listSearchQuery){
+  if(tableView.openItem) visible.add(tableView.openItem);
+  const card=activeListCard()?.item;
+  if(card) visible.add(card);
+ }
+ const clear=listHighlighter(selection,'');
+ for(const row of markedItems){
+  if(visible.has(row)) continue;
+  if(row.isConnected) highlightItemFields(row,clear);
+  markedItems.delete(row);
+ }
+ const highlight=listHighlighter(selection);
+ for(const row of visible) if(!moved || !markedItems.has(row)) markListItem(row,highlight);
+}
+function moveSearchWindow(){
+ searchTop=scrollY;
+ if(listSearchQuery) updateSearchWindow(selectedListText(),true);
+}
+addEventListener('scroll',moveSearchWindow,{passive:true});
+addEventListener('resize',moveSearchWindow);
+function markListItem(item,highlight=listHighlighter()){
+ markedItems.add(item);
+ highlightItemFields(item,highlight);
+}
+function highlightItemFields(item,highlight){
+ const row=item.querySelector('.list-row');
+ highlight.number(row.querySelector('.list-toggle-number'));
+ highlight.fields(row,'[data-label="Item"] strong,.list-owner-name,[data-label="State"] .list-state');
+ const detail=recordDetails(item);
+ if(detail?.firstChild) highlight.fields(detail,'[data-description-text] > *');
+}
+function markOrgSearch(org,highlight=listHighlighter()){
+ for(const row of org.querySelectorAll('[data-org-row]')){
+  highlight.number(row.querySelector('.org-num'));
+  highlight.fields(row,'.org-title,.org-item .list-state');
+ }
 }
 function hasUnreadReply(data){
  return data.unreadAnswer==='true' || data.unreadChange==='true';
@@ -8327,6 +8448,7 @@ function installListDetail(item,view=tableView){
    void loadListDetail(item,view);return;
   }
   hidePendingPictureRows(detail);
+  if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
   const sequence=detail.querySelector('[data-sequence]');
   if(sequence) installSequenceHolds(sequence);
@@ -8969,7 +9091,8 @@ const tableView=createRecordTable({content:()=>content,
   }
   return closedRowsFailed ? 'Item #'+number+' is closed' : '';
  },
- applied:(_items,active,{rows,matches,count})=>{
+ readTextSelection:query=>query || listSearchQuery ? selectedListText() : null,
+ applied:(items,active,{rows,matches,count,textSelection})=>{
   closedRowsSelection={active,matches,count};
   loadRowSearch(active);
   const showRow=filterControl.row(content,'show');
@@ -8992,16 +9115,26 @@ const tableView=createRecordTable({content:()=>content,
   selectUnseenDeliveries(rows,active,matches);
   mountTitleControls(tableView.openItem);
   mountOpenTagEditor(tableView.openItem);
+  if(active.query || listSearchQuery){
+   const changed=active.query!==listSearchQuery;
+   listSearchQuery=active.query;
+   searchRows=listSearchQuery ? items.filter(item=>!item.hidden) : [];
+   updateSearchWindow(textSelection);
+   if(changed){
+    for(const copy of content.querySelectorAll('[data-record-motion]')) clearFuzzyMarks(copy);
+    const org=document.querySelector('[data-org-view]');
+    if(org) markOrgSearch(org,listHighlighter(textSelection));
+   }
+  }
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters,show})=>{
-  if(search && !matchesWords(data,search)) return;
+  if(closedHidden(data) || search && !matchesWords(data,search)) return;
   const tags=listTagSelection(filters.tag);
   if(tags.length){
    const itemTags=data.tags ? JSON.parse(data.tags) : [];
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
-  if(closedHidden(data)) return;
   return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,
@@ -9925,6 +10058,9 @@ function bindFeedbackForm(form,view=tableView){
    const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
+   const makesTask=action==='work-item-task';
+   if(makesTask) data.set('assignee_id',submitter.closest('[data-task-assignment]').dataset.assignee);
+   else data.delete('assignee_id');
    if(action==='read' && attempt.changeRead) data.set('change_read',attempt.changeRead);
    else data.delete('change_read');
    if(parks || scheduleWrite) data.set('until',parks ? parkingTime : '');
@@ -10080,9 +10216,19 @@ function bindFeedbackForm(form,view=tableView){
      if(releasesLink) restoreLink=view.releaseLink(key);
     };
    }});
-   // Hide the submitted words but keep the priority action available.
-   if(action==='tell' && view===tableView) hold.preview(words);
-   else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
+   let questionIcon;
+   if(makesTask){
+    hold.preview(recordDetails(item));
+    const icon=item.querySelector('[data-label="Item"] [data-item-type]');
+    questionIcon=icon.outerHTML;
+    icon.outerHTML=''' + json.dumps(type_icon(list_records.ItemType.TASK)) + r''';
+    item.dataset.replyPill='';
+    item.dataset.unreadAnswer='false';
+    showListState(item,'Working');
+   }else if(action==='tell' && view===tableView){
+    // Hide the submitted words but keep the priority action available.
+    hold.preview(words);
+   }else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
       action==='unpause' || action==='works')) hold.preview();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
@@ -10255,6 +10401,20 @@ function bindFeedbackForm(form,view=tableView){
     if(makesWorkItem){
      closedKeys.delete(key);
      item.removeAttribute('data-closed-row');
+     if(result.task_assignment){
+      const assigned=result.task_assignment;
+      item.dataset.owner=assigned.owner;
+      item.dataset.ownerName=assigned.owner_name;
+      item.dataset.producer=assigned.producer;
+      if(assigned.producer===data.get('keeper')) item.dataset.keeperProduces='true';
+      else delete item.dataset.keeperProduces;
+      item.querySelector('[data-label="Owner"]').innerHTML=assigned.owner_html;
+      item.querySelector('[data-label="Producer"]').innerHTML=assigned.producer_html;
+      const sort=JSON.parse(item.dataset.sortValues);
+      sort[1]=assigned.owner_sort;
+      sort[2]=assigned.producer_sort;
+      item.dataset.sortValues=JSON.stringify(sort);
+     }
      delete item.dataset.questionItem;
      if(typeof result.item_type==='string'){
       item.dataset.itemType=result.item_type;
@@ -10384,6 +10544,11 @@ function bindFeedbackForm(form,view=tableView){
      void checkActionWords(item,submission,data,{unknown:current?.park_request_saved!==true});
     hold.restore();
     view.preserveRecordRowTop(()=>{
+     if(questionIcon){
+      item.querySelector('[data-label="Item"] [data-item-type]').outerHTML=questionIcon;
+      syncConfirmed(stale);
+      showListState(item,confirmed.state,confirmed.marks);
+     }
      if(stateBeforeRepair!==undefined && !saved){
       // A Not fixed that the server did not save keeps the row in its earlier state.
       showListState(item,stateBeforeRepair);
@@ -10999,6 +11164,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
+ const timing=response.headers?.get("''' + studio_page.RENDER_HEADER + r'''");
+ const [seconds,renderMedian,renderCount]=timing?.split(',') ?? [];
+ const requestFacts=timing ? {renderSeconds:Number(seconds),renderMedian,renderCount} : {};
  const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
@@ -11057,7 +11225,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(closedRowsFailed) loadClosedRowsWhenShown();
   if(content.querySelector('[data-list-review-version]')) void loadListCounts();
   activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
-  return {...shown.facts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
+  return {...shown.facts,...requestFacts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
  }
  if(!fresh) throw new Error('The page has no list.');
  const open=tableView.openItem;
@@ -11091,7 +11259,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(beforeApply) await beforeApply;
   if(!current() || held()) return newer;
  }
- const facts=pageRefreshFacts(page);
+ const facts={...pageRefreshFacts(page),...requestFacts};
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
@@ -11797,6 +11965,7 @@ function showListTitle(key,title,titleSort){
    if(!item) continue;
    setTitleText(item.querySelector('[data-label="Item"] strong'),title);
    item.dataset.title=normalizeWords(title);
+   if(listSearchQuery) markListItem(item);
    const sort=JSON.parse(item.dataset.sortValues);
    sort[4]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
   }
@@ -11874,7 +12043,7 @@ document.addEventListener('submit',event=>{
  event.preventDefault();
  if(!hiddenListControl(event.target)) void submitTitleEditor(event.target);
 });
-function placeWorkItemMenu(panel){
+function placeWorkItemMenu(panel,previousBottom){
  const button=panel.previousElementSibling.getBoundingClientRect();
  const {clientWidth:width,clientHeight:height}=document.documentElement;
  const gap=6,edge=8;
@@ -11890,7 +12059,9 @@ function placeWorkItemMenu(panel){
  const openAbove=above>=menuHeight || above>=below;
  panel.style.maxHeight=Math.max(0,openAbove ? above : below)+'px';
  panel.style.left=Math.max(leftEdge,Math.min(left,rightEdge-menuWidth))+'px';
- panel.style.top=(openAbove ? edge+above-panel.offsetHeight : height-edge-below)+'px';
+ // Keep the lower edge in place when Task expands the menu above its button.
+ const bottom=previousBottom<=button.top && previousBottom>=panel.offsetHeight+edge ? previousBottom : edge+above;
+ panel.style.top=(openAbove ? bottom-panel.offsetHeight : height-edge-below)+'px';
 }
 function setWorkItemMenu(menu,open){
  const toggle=menu.querySelector('[data-work-item-toggle]');
@@ -11901,8 +12072,11 @@ function setWorkItemMenu(menu,open){
   panel.showPopover();
   placeWorkItemMenu(panel);
  }else{
+  panel.picker?.showAssigneeChoices(false);
   panel.hidePopover();
   panel.hidden=true;
+  panel.querySelector('[data-task-choice]').setAttribute('aria-expanded','false');
+  panel.querySelector('[data-task-assignment]').hidden=true;
  }
 }
 function moveOpenWorkItemMenu(event){
@@ -11913,6 +12087,20 @@ document.addEventListener('scroll',moveOpenWorkItemMenu,true);
 window.addEventListener('resize',moveOpenWorkItemMenu);
 document.addEventListener('click',event=>{
  const target=event.target instanceof Element ? event.target : null;
+ const task=target?.closest('[data-task-choice]');
+ if(task){
+  const panel=task.closest('[role=menu]'),box=panel.querySelector('[data-task-assignment]');
+  if(!window.bindTaskAssignment){
+   box.textContent='No producers are available.';
+  }else panel.picker ??= window.bindTaskAssignment(panel,JSON.parse(box.dataset.routing));
+  const bottom=panel.getBoundingClientRect().bottom;
+  task.setAttribute('aria-expanded','true');
+  box.hidden=false;
+  placeWorkItemMenu(panel,bottom);
+  panel.scrollTop=panel.scrollHeight;
+  return;
+ }
+ if(target?.closest('[data-task-assignment]') && !target.closest('button[type=submit]')) return;
  const toggle=target?.closest('[data-work-item-toggle]');
  for(const menu of document.querySelectorAll('[data-work-item-menu]'))
   if(!toggle || !menu.contains(toggle)) setWorkItemMenu(menu,false);
@@ -11927,6 +12115,11 @@ document.addEventListener('keydown',event=>{
  if(!menu?.querySelector(':scope > :popover-open')) return;
  event.preventDefault();
  event.stopPropagation();
+ const panel=menu.querySelector('[role=menu]');
+ if(panel.querySelector('[data-assignees]:not([hidden])')){
+  panel.picker.closeAssigneeChoices();
+  return;
+ }
  setWorkItemMenu(menu,false);
  menu.querySelector('[data-work-item-toggle]').focus();
 },true);
@@ -11988,6 +12181,7 @@ async function submitDescriptionEditor(form){
   saved=true;
   section.dataset.description=result.description;
   text.innerHTML=result.description_html;
+  if(listSearchQuery) markListItem(item);
  }catch(reason){
   text.replaceChildren(...previous);
   text.hidden=true;

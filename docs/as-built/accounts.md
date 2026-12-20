@@ -33,18 +33,17 @@ This document describes the implementation and its constraints.
 Shared whoami modules use canonical `scripts.whoami` imports.
 Loading the same module under two names creates distinct runtime types and breaks state checks across callers.
 
-The agent-notes job runs these parts in separate processes:
+The agent-notes job runs each part in a separate process.
 
 1. Notes.
 2. Quota alerts.
-3. Pacing.
-4. Refusal moves.
-5. Unit recovery.
-6. Login reminders.
-7. Phase note pruning.
-8. Producer folder size checks.
-9. Vault commits.
-10. Vault text saves (`vault_save`).
+3. Refusal moves.
+4. Unit recovery.
+5. Login reminders.
+6. Phase note pruning.
+7. Producer folder size checks.
+8. Vault commits.
+9. Vault text saves (`vault_save`).
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
 `config/agent_notes.conf` supplies its schedules and process limits.
@@ -52,33 +51,6 @@ An invalid schedule block fails its part. The other due parts still run.
 Herdr upkeep handles producer recovery, layout saves and detection rules.
 It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
-
-## Weekly forecast log
-
-The notes part passes its saved account status to `scripts/accounts/forecast_log.py` before the fault watch runs.
-The first notes pass in each UTC hour records one `forecast` row per account.
-The row records the weekly percent left, the read time, the usage rate, the reset time and the predicted empty time.
-The recorder uses the same reading and usage rate as the Accounts page.
-An unavailable value is `null`.
-
-The recorder compares the saved weekly reading with the last reading it sampled for that account.
-Only a newer reading can add an event.
-
-1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
-2. `reset` marks a refill of at least one percentage point or a later boundary after the prior boundary passes.
-   It uses the prior boundary when the new boundary confirms a reset. Otherwise it uses the refill read time.
-3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
-
-`~/.local/state/accounts/forecast_log.jsonl` stores all timestamps in UTC.
-The first pass each UTC day removes rows older than `forecast_log.retention_days`.
-The default is 35 days.
-Other passes read from the end of the log and append new rows.
-The recorder skips invalid JSON and invalid `state` rows.
-The last valid `state` row records each account's last weekly reading and the progress of the role events.
-If the log contains no valid `state` row, the recorder keeps the complete rows within the retention period.
-The forecast log uses `lock.seconds` in `waits.conf` as the wait limit for its directory lock.
-The recorder stores account labels and role names. It makes no new account request.
-A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
 
 ## Producer folder sizes
 
@@ -1441,8 +1413,13 @@ Each note shows its roles and live session count.
 Existing session rows remain as history and supply no current staff facts.
 Unchanged notes are not rewritten.
 Usage reads retain account identity and reading outcome; a failed read never becomes a zero-percent reading.
-Recent usage can be reused, but low quota, resets, queued moves, and identity changes require fresh checks.
-One Codex app-server serves each home within a pass.
+The notes timer subtracts two `parts.notes.interval_seconds` intervals from the `usage_stale_minutes` limit in `config/accounts.conf`.
+It reuses a reading only while its age is below that limit after subtraction.
+A reused reading never becomes stale before the next normal pass.
+The quota part uses the full age limit.
+The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
+A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
+The timer starts one Codex app-server per numbered home on a live read.
 
 ## Machine-local settings and promotion
 

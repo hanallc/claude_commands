@@ -352,7 +352,7 @@ This step runs at most once in each `parts.refusals.interval_seconds`, the caden
 It reads a completion plan that the natedev refusal pass writes, and it completes only the groups in that plan.
 It does nothing when the plan is unreadable or older than three refusal intervals.
 It never changes a group selection.
-The refresher writes no notes, sends no quota alerts, and runs neither the Codex pacer nor refusal moves.
+The refresher writes no notes, sends no quota alerts, and runs no refusal moves.
 Natedev owns those actions.
 Install the scripts before activating `modules/darwin/account-usage.nix`.
 
@@ -364,31 +364,44 @@ unavailable until a logged-in desktop refresh can read it.
 A readable credential entry without a token requires a session or manual login.
 
 Natedev's `agent-notes` job runs `scripts/maintenance/agent_notes_job.py`.
-Notes, quota warnings, the Codex pacer, refusal moves, crash recovery, phase-note
+Notes, quota warnings, refusal moves, crash recovery, phase-note
 pruning, login renewal reminders and the vault commit each run in a separate process.
 The job reads each interval and time limit from `config/agent_notes.conf` on every run.
 The other parts continue when one part runs slowly or fails.
-Quota warnings and the pacer read after the notes part exits.
+The quota check reads the notes after the notes process exits.
 The vault commit runs after the writers exit.
 A rerun skips completed parts until their next interval and retries failed parts.
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
-Notes reuse usage reports for less than ten minutes and keep their original reading times.
-Each notes pass counts sessions from the local roster only.
-Usage reports without credentials stay in `~/.local/state/agent-notes/timer-usage.json`.
+The notes part reads only numbered Codex homes such as `~/.codex1`.
+It starts no app-server for `~/.codex` and saves no report for that home.
+The shared sessions directory stays under `~/.codex`.
 
-An explicit refresh reads at once. A queued account move on the role-map host, a
-weekly or five-hour window at or below 10% remaining on an account in use,
-a passed window reset, or a changed login or account selection also requires a live read.
+The notes timer keeps the original reading times.
+Each pass counts sessions from the local roster only.
+The timer saves reports without credentials in `~/.local/state/agent-notes/timer-usage.json`.
+
+The notes timer subtracts two `parts.notes.interval_seconds` intervals from the `usage_stale_minutes` limit in `config/accounts.conf`.
+It reuses a reading only while its age is below that limit after subtraction.
+A reused reading never becomes stale before the next normal pass.
+The quota part uses the full age limit.
+The timer reads live usage on every pass if the notes limit is zero or less.
+The setting `usage_reuse.low_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
+
+The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
+For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.
+Claude moves use the weekly quota for all models or Fable, as the entry specifies.
+Workers moves use the mapped Codex account's weekly quota in both directions.
+An unknown source or reading, an unreadable queue, or a due reset requires a live read.
+The timer also reads live usage after a login or selection change, on explicit refresh, or when the cache is missing, damaged or expired.
+
 A new Claude refusal refreshes usage
 before placement when a new refusal needs a decision. It does not repeat the notes pass.
 An unchanged refusal already requested, cancelled, continued or assigned to a group
 does not refresh usage. A failed refusal refresh reports one line and keeps placement
 and the watchdog running with stored readings.
-The Codex blocked-command path keeps its own immediate live read. These exceptions
-keep moves and restarts on their existing cadence. A missing or damaged timer cache
-requires a live read.
+The Codex blocked-command path keeps its own immediate live read.
 
 For a readable Claude directory with a stored subscription type, the live usage pass
 uses its on-disk login and plan and sends the stored OAuth token to the usage endpoint.
@@ -614,35 +627,63 @@ The recovery records the fallback reason.
 
 ## Adding an account
 
-One terminal run on natedev adds an account on natedev and the Mac:
+The wizard sets up natedev only. Run one command in a terminal on natedev.
 
 ```text
 new-account claude8
 new-account codex3 <login>
 ```
 
-Before the `new-account` command exists, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
-The wizard reads the Mac over ssh with `new_account.py local <folders|folder|login|files> <label>`.
-Each step reads its state from the machines, so a rerun continues at the first open step.
-`new-account --dry-run claude8` reads both machines and shows what each open step would do. It asks nothing, starts no login and writes nothing.
-A failed commit or push stops the run with the reason; when the GitHub keys are cold, run `github-warmup`, then run the wizard again. The rerun pushes the kept commit.
+If the command is unavailable, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
+Use `new-account --dry-run claude8` to preview the steps without questions, sign-in or changes.
+Run the same command without `--dry-run` to continue at the first open step.
+If a commit or push fails, the wizard stops and gives the reason.
+If the GitHub keys are cold, run `github-warmup`, then run the wizard again.
 
-A Claude account has 10 steps:
+### Claude on natedev
 
-1. Folders: `~/.claudeN` on natedev and the Mac.
-2. Browser: on natedev, sign out of claude.ai and sign in as the new account, then press Enter.
-3. Log in: the wizard runs `claude auth login` with `CLAUDE_CONFIG_DIR` on the new folder. It stops when another home or note holds the login, or when another home's login changed.
-4. Account note: written from the natedev login; the footer then shows the label.
-5. Browser: the same on the Mac.
-6. Log in: run the printed command in a terminal on the Mac, then press Enter. The Mac keychain is not open over ssh.
-7. Settings: the three `~/.claude/settings.json` lines; one y/N, then a commit on main, a push and a Mac pull.
-8. Config: the footer color in `config/statusline.conf`; committed and pushed the same way.
-9. Rebuild: the alias lines in both nixos shell modules (one y/N for the nixos commit and push), then a rebuild prompt for each machine.
-10. Check: the command, the footer name and the Accounts row on both machines.
+1. **Folders** — The wizard prepares `~/.claudeN`.
+2. **Browser** — Sign out of claude.ai. Sign in with the new account. Press Enter.
+3. **Log in** — The wizard runs `claude auth login` with `CLAUDE_CONFIG_DIR` set to the new folder.
+   It stops if another home or note has that login or another home changes its login.
+4. **Account note** — The wizard writes the login to the account note for the footer.
+5. **Settings** — Approve the missing permissions in `~/.claude/settings.json`. The wizard commits the changes and pushes main.
+6. **Config** — The wizard adds the footer color to `config/statusline.conf`, commits the change and pushes main.
+7. **Rebuild** — Approve the aliases in `modules/linux/shell.nix`. The wizard commits and pushes the changes. Approve the rebuild on natedev.
+8. **Check** — The wizard checks the account directory. Check the account row in Hana console under Accounts.
 
-A Codex account has 6 steps: account note (from the login argument), folders, log in on natedev, log in on the Mac, rebuild and check.
-A new Codex account is a spare until `accounts.py swap workers codexN`.
-The wizard never shows a token or a secret. A step that the user refuses stays open; the wizard does not do it another way.
+### Codex on natedev
+
+1. **Account note** — The wizard uses the login from the command.
+2. **Folders** — The wizard prepares `~/.codexN`.
+3. **Log in** — Sign in to chatgpt.com with the new account. Press Enter to start `codex login`.
+4. **Rebuild** — Approve the Linux aliases and the rebuild on natedev.
+5. **Check** — The wizard checks the Codex home.
+
+A new Codex account stays spare until you run `accounts.py swap workers codexN`.
+
+### Manual setup on a Mac
+
+Use a terminal on the Mac. Replace the example label with your account label throughout.
+For Codex, make sure the account note is available on the Mac first.
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py setup <label>` with the actual label.
+2. Sign in to claude.ai or chatgpt.com in the browser with the new account.
+3. Run the matching command in the Mac terminal.
+
+   ```sh
+   env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$HOME/.claude8" claude auth login
+   env CODEX_HOME="$HOME/.codex3" codex login
+   ```
+
+4. Add the matching alias to `modules/darwin/shell.nix` in the nixos checkout.
+
+   ```nix
+   claude8 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec claude8";
+   codex3 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec codex3";
+   ```
+
+5. Run `rebuild` on the Mac.
 
 ## Setting up a new directory
 

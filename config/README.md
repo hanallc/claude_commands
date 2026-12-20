@@ -176,6 +176,17 @@ A tool that only waits for another process to end replaces itself with `scripts/
 
 `document_job_idle_limit_minutes` sets the idle limit for designer and reviewer jobs.
 
+## disks.conf
+
+Only hosts with a `tonnage_file` setting read a version 2 cargo-tonnage report.
+The setting `tonnage_file.natedev=/run/cargo-tonnage/sizes.json` applies only to natedev.
+A missing or unreadable report triggers an immediate fault and alert.
+Hosts without a report path show only capacity for the mounts in `drives`.
+
+The page checks the report every `page.poll_seconds` seconds.
+`cache_seconds` sets the maximum age for capacity and triggers a new walk for an old report.
+`measure.timeout_seconds` limits the time the page waits for a walk.
+
 ## machines.conf
 
 `aliases` lists the workstation SSH aliases.

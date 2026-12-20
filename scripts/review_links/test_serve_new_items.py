@@ -2835,6 +2835,14 @@ addEventListener('DOMContentLoaded', async () => {
             words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
             prefix="Enhancement: ")
 
+    def test_feature_command_files_a_feature_and_prefixes_the_list_title(self) -> None:
+        first_line = "Add a button that opens the run log."
+        item = self.check_new_item_command(
+            kind=new_item.ItemType.FEATURE, review_type=review_items.ReviewType.INVESTIGATION,
+            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            prefix="Feature: ")
+        self.assertIs(list_records.item_type(item), list_records.ItemType.FEATURE)
+
     def test_enhancement_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         words = "Show the next check in the row."
         with self.lose_list_send_response() as responses:
@@ -6615,7 +6623,8 @@ addEventListener('DOMContentLoaded', async () => {
                                 continue
                             request = new_item_dialog.NewItemRequest(
                                 "r6-" + uuid4().hex,
-                                "enhancement" if kind == "enhancement" else "task" if kind == "task" else new_item_dialog.SubmissionKind(kind), owner,
+                                "enhancement" if kind == "enhancement" else "feature" if kind == "feature" else "task" if kind == "task"
+                                else new_item_dialog.SubmissionKind(kind), owner,
                                 f"Check the {kind} record.", new_item_dialog.NoEvidence(), page=page,
                                 page_recipient=new_item_dialog.PageRecipient.PRODUCER)
                             response = self.new_item_http(self.new_item_body(request), finished=True)

@@ -1269,6 +1269,20 @@ class GateScopeEnvironmentTests(unittest.TestCase):
         environment = {process_stop.DETACHED_SLICE_ENV: "builds-detached-r1.slice"}
         self.assertEqual(merge_checkpoint.GateScope("", ()).environment(environment), environment)
 
+    # L5715: the run removed its TMPDIR when the merge command ended, and the bump gate lost its temporary files.
+    def test_a_gate_takes_back_the_caller_temp_folder(self) -> None:
+        run_temp = {"TMPDIR": "/session/u/t/run/tmp", "TEMP": "/session/u/t/run/tmp", "TMP": "/session/u/t/run/tmp"}
+        for unit in ("bump-gate-x.scope", ""):
+            with self.subTest(unit=unit):
+                scope = merge_checkpoint.GateScope(unit, ("systemd-run",) if unit else ())
+                environment = scope.environment({**run_temp, process_stop.DETACHED_OUTER_TEMP_ENV: "/session/u/tmp",
+                                                 "KEEP": "1"})
+                self.assertEqual(environment, {"TMPDIR": "/session/u/tmp", "TEMP": "/session/u/tmp",
+                                               "TMP": "/session/u/tmp", "KEEP": "1"})
+                environment = scope.environment({**run_temp, process_stop.DETACHED_OUTER_TEMP_ENV: "", "KEEP": "1"})
+                self.assertEqual(environment, {"KEEP": "1"})
+                self.assertEqual(scope.environment({**run_temp, "KEEP": "1"}), {**run_temp, "KEEP": "1"})
+
 
 @final
 class MacPromotionPathTests(unittest.TestCase):

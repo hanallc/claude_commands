@@ -1050,9 +1050,9 @@ def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: r
     evidence = studio_card_place(key)
     words = saved.words
     keeper = route["keeper"]
-    # An Enhancement saves with words that start "Enhancement:".
+    # An Enhancement or a Feature saves with words that start with its type, as in "Feature:".
     word_cut = (saved.kind == new_item_dialog.SubmissionKind.BUG
-                or list_records.title_type(words.lstrip()) == list_records.ItemType.ENHANCEMENT)
+                or list_records.title_type(words.lstrip()) in (list_records.ItemType.ENHANCEMENT, list_records.ItemType.FEATURE))
     title = review_submissions.submission_title(words, word_cut=word_cut)
     named = list_records.title_type(title)
     requester = (the_list.filing_requester(route["author"], members) if "author" in route
@@ -1341,6 +1341,7 @@ def claim_saved_assignee_copy(delivery: change_page.MessageDelivery | change_pag
 def recover_interrupted_list_reports(*, stopping: Callable[[], bool] = lambda: False) -> None:
     """Complete native reports even when a delivery claim has no first-message marker."""
     pending = ([investigation.InvestigationPurpose.BUG_REPORT], [investigation.InvestigationPurpose.ENHANCEMENT],
+               [investigation.InvestigationPurpose.FEATURE],
                [investigation.InvestigationPurpose.TASK], [investigation.InvestigationPurpose.LIST_INVESTIGATION])
     try:
         owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
