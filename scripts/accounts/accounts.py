@@ -3092,6 +3092,31 @@ def stop_group_move(group: ClaudeGroup) -> str:
     return "\n".join(lines)
 
 
+def codex_helper_home() -> Path:
+    """Use the test account for helpers that a test session starts."""
+    from scripts.production import development_roles, staff
+
+    session = staff.caller_identity()
+    if not session:
+        return agent_accounts.workers_home()
+    try:
+        caller = staff.by_current_session(session)
+    except staff.StaffAbsent:
+        caller = None
+    except staff.StaffUnreachable:
+        try:
+            caller = staff.local_by_current_session(session)
+        except staff.StaffAbsent:
+            caller = None
+    if caller is None or not development_roles.is_test_kind(caller.kind):
+        return agent_accounts.workers_home()
+    label = read_authoritative_role_map().test.account("codex").label
+    selected = agent_accounts.codex_account_home(label)
+    if not isinstance(selected, agent_accounts.CodexHomeHoldingLogin):
+        raise AccountsError(f"accounts: no signed-in home for the Codex test account {label}")
+    return selected.home
+
+
 def _workers_home() -> Path:
     """Convert an unreadable workers role into the account tool's error."""
     try:
@@ -7275,12 +7300,6 @@ class NoRunningSessionStart:
 
 
 @dataclass(frozen=True)
-class WeeklyObservation:
-    reading: run_out.Reading
-    reset: datetime | note_file.NoResetKnown
-
-
-@dataclass(frozen=True)
 class StatusRow:
     """One account's values, shared by the table and JSON renderers."""
     label: str
@@ -7322,7 +7341,6 @@ class StatusRow:
     fable_observation_time: FableObservationTime | StatusUnavailable = field(default_factory=StatusUnavailable)
     running_since: datetime | NoRunningSessionStart = field(default_factory=NoRunningSessionStart)
     codex_homes_with_same_login: tuple[Path, ...] = ()
-    weekly_observation: WeeklyObservation | None = None
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -7369,7 +7387,6 @@ class StatusReading:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     # These notes tell nate what to do by hand.
     hand_steps: tuple[str, ...] = ()
-    explicit_role_assignments: dict[str, str] | None = None
     local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
     legacy_workers_target: str | None = None
     test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = field(default_factory=role_map.TestAccounts)
@@ -7381,7 +7398,6 @@ class RecordedRoleSelection:
     account: note_file.NumberedAccountLabel
     at: datetime
     source: note_file.NumberedAccountLabel | run_out.UnknownMoveSource
-    source_recorded: bool
     move_id: str
     stopped: bool
 
@@ -7410,8 +7426,7 @@ def _role_selections(lines: Sequence[str]) -> tuple[RecordedRoleSelection, ...]:
         if isinstance(account, note_file.NumberedAccountLabel) and at.tzinfo is not None:
             source_field = fields.get("source_account")
             source = note_file.parse_account_label(source_field) if isinstance(source_field, str) else run_out.UnknownMoveSource()
-            source_recorded = isinstance(source, note_file.NumberedAccountLabel) and source.tool == account.tool
-            if not source_recorded:
+            if not isinstance(source, note_file.NumberedAccountLabel) or source.tool != account.tool:
                 source = run_out.UnknownMoveSource()
                 cause, reason = fields.get("cause"), fields.get("why")
                 if isinstance(cause, str) and isinstance(reason, str):
@@ -7419,9 +7434,7 @@ def _role_selections(lines: Sequence[str]) -> tuple[RecordedRoleSelection, ...]:
                     if isinstance(named, note_file.NumberedAccountLabel) and named.tool == account.tool and named != account:
                         source = named
             move_id = fields.get("move_id")
-            if not isinstance(source, note_file.NumberedAccountLabel):
-                source = run_out.UnknownMoveSource()
-            selections.append(RecordedRoleSelection(role, account, at, source, source_recorded,
+            selections.append(RecordedRoleSelection(role, account, at, source,
                 move_id if isinstance(move_id, str) else "", fields.get("stopped") is True))
     # Stable sorting keeps journal order when selections have the same time.
     return tuple(sorted(selections, key=lambda selection: selection.at))
@@ -7799,7 +7812,6 @@ def _status_row(
     weekly: float | StatusUnavailable | WeeklyNotReadSince = StatusUnavailable()
     resets: datetime | StatusUnavailable = StatusUnavailable()
     stored_weekly_reset: datetime | NoResetKnown = NoResetKnown()
-    weekly_observation = None
     credits = StoredCreditStatus(NO_VALUE, StatusUnavailable())
     claude_reading: ObservedClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = agent_accounts.NoClaudeCreditReading()
     read_at: datetime | StatusUnavailable = StatusUnavailable()
@@ -7823,9 +7835,6 @@ def _status_row(
                 read_at = _stored_time(window["at"]) or StatusUnavailable()
         if window is not None:
             stored_weekly_reset = _stored_time(window["resets"]) or NoResetKnown()
-            if (at := _stored_time(window["at"])) is not None and 0 <= window["left"] <= 100:
-                reset = stored_weekly_reset if isinstance(stored_weekly_reset, datetime) else note_file.NoResetKnown()
-                weekly_observation = WeeklyObservation(run_out.Reading(at, 100 - window["left"]), reset)
         if isinstance(status, CodexStatus) and isinstance(status.startup, agent_accounts.CodexStartupFailure):
             weekly = StatusUnavailable(status.startup.setup_command)
         else:
@@ -7865,8 +7874,7 @@ def _status_row(
         claude_credits=claude_reading.usage if isinstance(claude_reading, ObservedClaudeCreditUsage) else claude_reading,
         claude_credit_read_at=claude_reading.at if isinstance(claude_reading, ObservedClaudeCreditUsage) else StatusUnavailable(),
         fable_observation_time=fable_time,
-        codex_homes_with_same_login=status.homes_with_same_login if isinstance(status, CodexStatus) else (),
-        weekly_observation=weekly_observation)
+        codex_homes_with_same_login=status.homes_with_same_login if isinstance(status, CodexStatus) else ())
 
 
 def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:
@@ -8993,16 +9001,11 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         for problem in _read_failure_problem(row, zone, status.startup if isinstance(status, CodexStatus) else NO_STARTUP_FAILURE, now=now, account_config=account_config):
             _observe_status_problem(_usage_problem_identity(problem, row, status))
     workers_claude_label = ""
-    explicit_role_assignments: dict[str, str] | None = None
     test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = role_map.TestAccounts()
     try:
         groups = group_accounts()
         routes = read_role_map()
         test_routes = routes.test
-        explicit_role_assignments = {role: selected for role in CLAUDE_GROUPS
-                                     if isinstance(selected := groups.get(role), str)}
-        if routes.workers:
-            explicit_role_assignments["workers"] = routes.workers
         workers_claude = routes.workers_claude
         if (isinstance(workers_claude, role_map.NamedWorkersClaudeAccount) and now < workers_claude.until
                 and any(status.label == workers_claude.label for status in statuses)):
@@ -9093,7 +9096,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=local_sessions.claude_registry_unreadable,
                          live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
-                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions, test_routes=test_routes,
+                         local_sessions=local_sessions, test_routes=test_routes,
                          legacy_workers_target=(saved.legacy_workers_target(source.legacy_claude_home, group_directories)
                              if isinstance(source, AccountsPageUsage) and saved is not None else None))
 

@@ -28,14 +28,14 @@ _agents_program() {
     "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/agent_program.py" "$1"
 }
 
-# Resolve the signed-in workers account rather than an inherited CODEX_HOME.
+# Select the signed-in account for the caller's staff kind.
 agents_workers_home() {
     "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../.." <<'PY'
 import sys
 with open(sys.argv[1] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
-from scripts.whoami.agent_accounts import workers_home
+from scripts.accounts.accounts import codex_helper_home
 try:
-    print(workers_home())
+    print(codex_helper_home())
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 PY

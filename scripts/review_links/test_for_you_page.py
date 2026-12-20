@@ -11,6 +11,7 @@ import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime
 from errno import EACCES, EAGAIN
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
@@ -229,6 +230,21 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
         self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', auto)
+
+    def test_requested_time_turns_gold_at_24_hours(self) -> None:
+        row = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
+                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+        zone = ZoneInfo("America/New_York")
+        boundary = datetime.fromisoformat("2026-11-20T01:00:00+00:00").timestamp()
+        with patch("time.time", return_value=boundary - 60):
+            recent = for_you_page.card(row, zone=zone)
+        with patch("time.time", return_value=boundary):
+            old = for_you_page.card(row, zone=zone)
+        with patch("time.time", return_value=boundary + 60):
+            self.assertEqual(old, for_you_page.card(row, zone=zone))
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>'
+        self.assertIn(f"<dt>Requested</dt><dd>{stamp}</dd>", recent)
+        self.assertIn(f'<dt>Requested</dt><dd><span class="old-request">{stamp}</span></dd>', old)
 
     def test_invalid_request_time_keeps_both_cards_on_the_page(self) -> None:
         settings = Path(self.enterContext(tempfile.TemporaryDirectory()))

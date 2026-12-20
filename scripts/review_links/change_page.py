@@ -2736,10 +2736,12 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
         if (wait := send_result.handoff_wait(header)) is not None:
-            if accept_handoff:
+            # Keep the queue receipt for callers that track the queued state.
+            if accept_handoff or header.outcome == "queued":
                 return outcome, error
-            if wait is not send_result.HandoffWait.QUEUED:
-                return UnprovedDelivery("The message is still held.", held=True, kept=header.outcome == "kept"), error
+            if not staff_delivery or wait is not send_result.HandoffWait.QUEUED:
+                kept = not staff_delivery or header.outcome == "kept"
+                return UnprovedDelivery("The message is still held.", held=True, kept=kept), error
         detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
         if header.outcome == "failed" and relay_failed(detail):
             raise FinalSendFailure(detail)
@@ -3364,7 +3366,7 @@ class UnconfirmedDelivery(DeliveryFailure):
 def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str | OutboundReviewMessage, *,
               key: str, skipped: set[staff.StaffId] | None = None,
               pending_recipients: set[staff.StaffId] | None = None,
-              kept_recipients: set[staff.StaffId] | None = None,
+              kept_recipients: set[staff.StaffId] | None = None, accept_kept_staff: bool = False,
               errors: tuple[type[Exception], ...] = SEND_ERRORS,
               confirm: bool = False) -> list[DeliveryFailure]:
     """Send once per recipient. Only send.py controls relay retries."""
@@ -3375,7 +3377,7 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
         try:
             result = outbound.send(target, sender, key)
             if isinstance(result, DeliveryUnconfirmed):
-                if result.kept and kept_recipients is not None:
+                if result.kept and kept_recipients is not None and (accept_kept_staff or not result.needs_staff_receipt):
                     kept_recipients.add(target)
                 elif (confirm or result.needs_staff_receipt) and result.held:
                     # The sender has the words of this key. Another try only adds a copy (List 3052).
@@ -4044,7 +4046,7 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         pending: set[staff.StaffId] = set()
         failures = (send_once(SENDER, delivery.recipients, outbound.text, key=key,
                               confirm=confirm, pending_recipients=pending,
-                              kept_recipients=kept if change_verdict else None) if delivery.recipients
+                              kept_recipients=kept, accept_kept_staff=change_verdict) if delivery.recipients
                     else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
         # A PENDING result lacks the handoff that KEPT and QUEUED prove.
         failures += [DeliveryFailure(recipient, "The sender has not confirmed delivery.") for recipient in sorted(pending)]

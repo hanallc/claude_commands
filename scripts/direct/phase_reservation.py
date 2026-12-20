@@ -2994,6 +2994,34 @@ def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot)
     return []
 
 
+def _order_arguments(unit: str, phase: str, order: ClaimOrder) -> list[str]:
+    flags = [argument for holder, flag in order.items() for argument in (flag, holder)]
+    first = [holder for holder, flag in order.items() if flag == "--before"]
+    last = [holder for holder, flag in order.items() if flag == "--after"]
+    clauses = [f"before {', '.join(first)}"] if first else []
+    if last:
+        clauses.append(f"after {', '.join(last)}")
+    why = f"{unit} phase {phase} integrates {' and '.join(clauses)}."
+    return [*flags, "--overlap-why", why]
+
+
+def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) -> str:
+    if not reservation:
+        return ""
+    unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
+    entries = _phase_files(phase)
+    files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
+    command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
+                          *_order_arguments(unit.name, phase.phase, order), *(files or ["PATH"])])
+    hint = ""
+    if not files:
+        hint = " Replace PATH with the overlapping file."
+    elif any(entry.endswith("/") for entry in entries):
+        hint = " Add the overlapping file if the command does not name it."
+    return (f".\nRun this command in the phase worker's session from the phase checkout at {phase.worktree.root}."
+            + f" The director session gets session_worktree_mismatch.{hint}\n{command}")
+
+
 def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
                 owner: staff.StaffRow | None = None, order: ClaimOrder | None = None) -> CheckAnswer:
     root = phase.worktree.root
@@ -3001,7 +3029,8 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     key = _require_work_name(run, session_id, phase.phase)
     if held := _held_acquisition(root, phase, key):
         if order:
-            return CheckAnswer("claim_refused", "the order was not recorded because the phase already holds its reservation", None)
+            return CheckAnswer("claim_refused", "the order was not recorded because the phase already holds its reservation"
+                               + _active_order_help(phase, held.reservation_id, order), None)
         return CheckAnswer(CLEAR, "the phase already holds its reservation", held)
     if not _uses_explicit_claim(phase, key, owner):
         if order:
@@ -3032,14 +3061,8 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     if missing := set(requested).difference(holders):
         return CheckAnswer("claim_refused", f"The order names nonholders {', '.join(sorted(missing))}. "
                            + f"Overlapping holders are {', '.join(holders)}.", None)
-    flags = [argument for holder in holders for argument in (requested.get(holder, "--after"), holder)]
-    first = [holder for holder in holders if requested.get(holder) == "--before"]
-    last = [holder for holder in holders if requested.get(holder) != "--before"]
-    clauses = [f"before {', '.join(first)}"] if first else []
-    if last:
-        clauses.append(f"after {', '.join(last)}")
-    why = f"{unit.name} phase {phase.phase} integrates {' and '.join(clauses)}."
-    retry = [*command[:-1], *flags, "--overlap-why", why, "--json"]
+    resolved: ClaimOrder = {holder: requested[holder] if holder in requested else "--after" for holder in holders}
+    retry = [*command[:-1], *_order_arguments(unit.name, phase.phase, resolved), "--json"]
     answer, refused = _run_claim(root, key, baseline, retry)
     if order and answer.status in FAILS_OPEN:
         return answer
@@ -3287,7 +3310,10 @@ def _claim_files_locked(session_dir: Path, directory: Path, root: Path, order: C
     state = read_state(phase.directory) if phase is not None else {}
     kind = _string(state.get("kind"))
     if order and kind != AWAITING_FIRST_TOUCH:
-        return _skip_claim(order, f"the phase has state {kind or 'unknown'}")
+        reason = f"the phase has state {kind or 'unknown'}"
+        if kind == ACTIVE and phase is not None:
+            reason += _active_order_help(phase, _recorded(state), order)
+        return _skip_claim(order, reason)
     if phase is not None and kind in HOLDS_RESERVATION:
         _ = _require_work_name(session_dir, staff.caller_identity(), phase.phase)
     if phase is not None and kind not in HOLDS_RESERVATION:

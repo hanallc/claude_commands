@@ -373,6 +373,7 @@ if(orgSwitch && orgView){{
    for(const name of ['src','srcset']) next?.setAttribute(name,picture.getAttribute(name));
   }}
   orgView.replaceChildren(template.content);
+  if(listSearchQuery) markOrgSearch(orgView);
   orgError(orgFailure);
   showChartError();
   if(focus) orgView.querySelector(focus)?.focus();
