@@ -647,7 +647,8 @@ class WorkerCommandTests(unittest.TestCase):
                     code, output, errors = self.command("restore")
                     self.assertEqual((code, errors), (0, ""), errors)
                     self.assertEqual(output.count("reaped detached run orphan"), int(attempt == 0))
-            deliver.assert_called_once_with(opened.row.id)
+            # The first finish and both confirmed resumes request the same queued result.
+            self.assertEqual(deliver.call_args_list, [call(opened.row.id)] * 3)
             self.assertEqual(reap.call_args_list, [call(str(self.run_dir))] * 2)
         saved = worker_lifecycle.read_json_object(path)
         entry, = send.read_queue(send.queue_path(send.staff_queue_key(opened.row.id)))

@@ -11105,6 +11105,15 @@ def resume_run_results(identity: staff.StaffId) -> None:
     path = queue_path(owner)
     if not path.exists():
         return
+    from scripts.direct import progress_history
+    from scripts.herdr import worker_panes
+
+    current = progress_history.recorded_dispatch_run(identity)
+    instance: object = None
+    if isinstance(current, progress_history.RecordedDispatchRun):
+        member = staff.local_snapshot().by_id(identity)
+        if member is not None:
+            instance = worker_panes.worker_pass(member, current.directory).get("instance_id")
     wake = changed = False
     with locked():
         rows = _read_queue_rows(path)
@@ -11113,6 +11122,8 @@ def resume_run_results(identity: staff.StaffId) -> None:
                 continue
             entry = row.message
             if entry["reason"] != RUN_RESULT or _saved_mailbox_key(entry) != owner:
+                continue
+            if "result_pass" in entry and entry["result_pass"] != instance:
                 continue
             # A timer marker does not guarantee a delivery attempt before the deadline.
             wake = True
@@ -11720,6 +11731,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             else:
                 result = _send_kept(entry, receipt)
         except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed) as error:
+            if worker_result:
+                print(f"Worker result for {owner} remains queued: {error}", file=sys.stderr)
             result = Result("retry", str(error))
     accepted = result.outcome in ("sent", "kept", "queued") or (
         result.outcome == "skipped" and is_once_accepted_skip(result.detail))
