@@ -30,7 +30,10 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from scripts.production import list_records
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text
-from scripts.review_links.browser_test_support import PROBE_SAVE_NOTICE, Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
+from scripts.review_links.browser_test_support import (
+    PROBE_SAVE_NOTICE, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    shared_chrome,
+)
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -4146,8 +4149,7 @@ class ImagesServerTests(ImagesFixture):
         _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
         identity = self.register()["id"]
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         browser.navigate(url)
         token = images.request_token(images.console_token(self.root), identity)
         draft = "Keep these unsent words."
@@ -4232,8 +4234,7 @@ class ImagesServerTests(ImagesFixture):
         # Keep the Undo and replay path. The test checks the draft after delivery.
         _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
         identity = self.register()["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
         token = images.request_token(images.console_token(self.root), identity)
         self.submit(urlencode({"image": identity, "token": token, "action": "question", "feedback": "Which check passed?"}))
@@ -4273,8 +4274,7 @@ class ImagesServerTests(ImagesFixture):
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         first, second = (self.register(title)["id"] for title in ("First picture", "Second picture"))
         stale = images.render(self.status)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
 
         def run(expression: str) -> object:
@@ -4390,8 +4390,7 @@ function refreshImages() {
             with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
                 self.assertEqual(self.legacy_answer_post(body)[0], 503)
             images.delete(self.root, identity)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
 
         def run(expression: str) -> object:
@@ -4469,8 +4468,7 @@ function refreshImages() {
         """Send Not approved with words, let the owner delete the picture, and check that the card goes (L837)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         identity = self.register()["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
 
         def run(expression: str) -> object:
             result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
@@ -4518,8 +4516,7 @@ function refreshImages() {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_card_without_a_picture_keeps_the_page_width(self) -> None:
         identity = self.register()["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
 
         def run(expression: str) -> object:
             result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
@@ -4677,8 +4674,7 @@ function refreshImages() {
         self.assertEqual(images.replace_older_copies(self.root, second), (first["id"],))
         current = self.register("Current picture")
         self.assertEqual(images.replace_older_copies(self.root, current), (second["id"],))
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         for link, target, read_only in ((removed, removed, True), (first, current, False)):
             with self.subTest(link=link["id"]):
                 browser.navigate("about:blank")
@@ -4727,8 +4723,7 @@ function refreshImages() {
             round_id = images.feedback_round(set())
             drafts.append((identity, {"words": "Keep the title.", "token": token, "round": round_id,
                                       "retryAction": "feedback", "retryRound": round_id}))
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         seed = """if (location.pathname === PAGE) {
   sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
 }""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps(drafts))
@@ -4770,8 +4765,7 @@ function refreshImages() {
         round_id = images.feedback_round(set())
         draft = {"words": "Keep the title.", "token": token, "round": round_id,
                  "retryAction": "feedback", "retryRound": round_id}
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         seed = """if (location.pathname === PAGE) {
   sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
   window.draftScrolls = [];
@@ -4822,8 +4816,7 @@ function refreshImages() {
         round_id = images.feedback_round(set())
         draft = {"words": "Keep the sequence.", "token": token, "round": round_id,
                  "retryAction": "feedback", "retryRound": round_id}
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         seed = """if (location.pathname === PAGE) {
   sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
 }""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps([[identity, draft]]))
@@ -5643,8 +5636,7 @@ function refreshImages() {
         token = images.request_token(images.console_token(self.root), identity)
         with patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")):
             self.assertEqual(self.legacy_answer_post(self.feedback_body(record, "Keep the border."))[0], 503)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}")
         state = """(() => {
  const card = document.querySelector('[data-image]');
@@ -5689,8 +5681,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(self.feedback_body(linked, "Keep the filters."))
         self.assertEqual(status, 200, payload)
         identity = linked["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}#image={identity}"
         browser.navigate(url)
         result = browser.command("Runtime.evaluate", {"expression": r"""(async () => {
@@ -5721,8 +5712,7 @@ function refreshImages() {
     def test_browser_retires_a_saved_answer_and_shows_the_handoff_wait(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         identity = self.register("Studio top controls")["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}"
         browser.navigate(url)
         words = "Use a darker border."
@@ -5871,8 +5861,7 @@ function refreshImages() {
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
         identity = record["id"]
         directory = images.images_root(self.root)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
         browser.navigate(url)
 
