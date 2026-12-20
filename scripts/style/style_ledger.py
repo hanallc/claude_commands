@@ -11434,7 +11434,18 @@ class Ledger:
             outcome = f"python failed: {error}"
             python_part = "python failed"
         else:
-            python_only, rust_only = python - listed, listed - python
+            if self._ticket_writer is None:
+                python_only, rust_only = python - listed, listed - python
+            else:
+                def rows(sites: set[ListedSite]) -> list[tuple[str, str, str, int, str]]:
+                    return [(site.rule, site.path, site.crate, site.line, site.text) for site in sites]
+
+                request = RefillFacts(self._connection, "", catalog, rust=True).rust
+                assert request is not None
+                left, right = cast(list[list[tuple[str, str, str, int, str]]],
+                                   request("lookup-membership", rows(python), rows(listed)))
+                python_only = {ListedSite(*row) for row in left}
+                rust_only = {ListedSite(*row) for row in right}
             outcome = ("same" if not python_only and not rust_only
                        else f"differ: {len(python_only)} only in python, {len(rust_only)} only in rust")
             python_part = f"python {len(python)} sites"

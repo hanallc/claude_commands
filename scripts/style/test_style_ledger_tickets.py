@@ -391,6 +391,31 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(results[:2], results[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_membership(self) -> None:
+        rule = self.rule("membership", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
+        seed = self.ledger()
+        self.write("docs/readme.md", "Second tip\n")
+        second = self.commit("Change the tip")
+        differences: list[str] = []
+        reply = {style_ledger.ListedSite(rule, self.sources[0], "crates/alpha", 77, "extra")}
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            log = copy.database.parent / style_ledger.MEMBERSHIP_DIFFERENCES
+            offset = len(log.read_text()) if log.exists() else 0
+            with mock.patch.object(copy, "_rust_listed_sites", return_value=reply):
+                self._check_writer_rollback(copy, "INSERT ON listed_sites", lambda: copy.set_tip(self.initial_tip))
+                for tip in (self.initial_tip, second):
+                    copy.set_tip(tip)
+                    self.assertEqual(set(copy.listed_sites(rule)), reply)
+            differences.append(log.read_text()[offset:])
+            self.assertEqual(differences[-1].count("  rust only "), 2)
+            self.assertIn("  python only ", differences[-1])
+
+        with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
+            self.compare_ticket_writers(seed, ("listed-sites",) + ("listed-sites", "set-tip") * 2, exercise)
+        self.assertEqual(differences[0], differences[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_listing(self) -> None:
         rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
         ledger = self.ledger()
