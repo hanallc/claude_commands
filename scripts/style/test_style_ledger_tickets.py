@@ -1838,6 +1838,40 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("yield-findings", "reservation"), yield_named)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_bulk(self) -> None:
+        seed, _, ids = self.refusal_ticket(secondary=True)
+        finding, = seed.named_held(ids[:1])
+        foreign = seed.hold(finding.rule, self.sources[2], 1, "other finding", "rename", "old", "new",
+                            finding.rule_blob, "outside")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            self._check_writer_rollback(copy, "UPDATE ON tickets",
+                                        lambda: copy.ticket_refuse("2", ids[:1], "Nate", "blocked"))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "workspace proof requires"):
+                copy.bulk_share_checkpoint(("2",))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket"):
+                copy.bulk_share_checkpoint(("missing",))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "requires a reason"):
+                _ = copy.bulk_release("2", {ids[0]: " "})
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for named, code in ((("unknown",), 2), ((foreign.finding_id,), 2), ((ids[0], ids[2]), 2),
+                                    ((ids[1],), 2), (ids[:1], 0), (ids[:1], 0)):
+                    before = self.ledger_contents(copy)
+                    args = [part for identity in named for part in ("--finding", identity)]
+                    result = self.cli("ticket", "refuse", "--id", "2", *args, "--by", "Nate",
+                                      "--reason", "blocked", success=not code)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    replies[-1].append((code, result.stdout, result.stderr))
+                    if code:
+                        self.assertEqual(self.ledger_contents(copy), before)
+
+        self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_widen_and_release(self) -> None:
         ledger, _, ids = self.refusal_ticket()
 

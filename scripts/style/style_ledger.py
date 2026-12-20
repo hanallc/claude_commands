@@ -4918,7 +4918,7 @@ class Ledger:
                                      "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
                                     text=True, capture_output=True, check=False)
             if result.returncode:
-                raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
+                raise LedgerError(result.stderr.strip().removeprefix("cargo-style: ") or f"ticket {action} exited {result.returncode}")
             return style_reader.json_object(cast(object, json.loads(result.stdout)))
         except (OSError, style_reader.ReaderError, json.JSONDecodeError) as error:
             raise LedgerError(str(error)) from error
@@ -5127,6 +5127,20 @@ class Ledger:
         members = tuple(sorted(set(ids)))
         if not members:
             return
+        if self._ticket_snapshot_available():
+            def share() -> None:
+                result = self._ticket_read("share_checkpoint", ids=members)
+                with self._connection:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if result["revision"] != {"revision": self.revision()}:
+                        raise ChangedBeforeLock("workspace tickets changed before sharing the checkpoint")
+                    if result["members"] != list(members):
+                        raise LedgerError("unexpected workspace proof group")
+                    self._ensure_rust_ticket("share-checkpoint", members)
+
+            retry_on_change(share)
+            self._binding_proofs.clear()
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             tickets = tuple(self._ticket(id) for id in members)
@@ -5154,8 +5168,21 @@ class Ledger:
                 )
         self._binding_proofs.clear()
 
+    def _rust_binding_renames(self, ticket: TicketRecord, paths: Sequence[str],
+                              commit: str) -> dict[str, tuple[BindingRename, ...]]:
+        result = self._ticket_read("binding_renames", id=ticket["id"], paths=paths, commit=commit)
+        if result["revision"] != {"revision": self.revision()} or self._ticket(ticket["id"]) != ticket:
+            raise ChangedBeforeLock("ticket changed during the binding proof")
+        groups = style_reader.json_object(result["renames"])
+        return {path: tuple(BindingRename(style_reader.json_integer(row["line"]), style_reader.json_text(row["text"]),
+                                          style_reader.json_text(row["old"]), style_reader.json_text(row["new"]))
+                            for row in map(style_reader.json_object, style_reader.json_list(groups[path])))
+                for path in paths}
+
     def _binding_renames(self, ticket: TicketRecord, path: str, commit: str) -> tuple[BindingRename, ...]:
         """The ticket's own renames plus recorded companions at this exact checkpoint."""
+        if self._ticket_snapshot_available():
+            return self._rust_binding_renames(ticket, (path,), commit)[path]
         membership = "t.id=?"
         parameters: tuple[str, ...] = (path, ticket["id"])
         if ticket["checkpoint"] == commit:
@@ -5173,12 +5200,44 @@ class Ledger:
         return tuple(pair for kind, before, after, line, text in rows
                      if isinstance(pair := binding_rename(kind, before, after, line, text), BindingRename))
 
+    def _rust_release(self, id: str, operation: str, **inputs: object) -> tuple[BulkRefusal, ...]:
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+
+        def release() -> tuple[BulkRefusal, ...]:
+            reply = self._ticket_read(operation, id=id, policy=str(policy), **inputs)
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                if reply["revision"] != self.revision():
+                    raise ChangedBeforeLock(f"{id}: the ticket changed before release")
+                ticket = self._ticket(id)
+                self._check_publication_mutation(id)
+                recorded = self.bulk_refusals(id)
+                if reply["recorded"] != [dict(finding_id=row.finding_id, ticket=row.ticket, reason=row.reason, at=row.at)
+                                         for row in recorded]:
+                    raise ChangedBeforeLock(f"{id}: the refusals changed before release")
+                if reply["status"] == "matching":
+                    return recorded
+                edit = style_reader.json_object(reply["edit"])
+                rules = edit["decision_rules"]
+                if rules is not None:
+                    for path, rule in style_reader.json_object(rules).items():
+                        issue = Path(path)
+                        if Issue(issue, frontmatter(issue)).value("style_rule") != rule:
+                            raise ChangedBeforeLock(f"{id}: the decision changed before release")
+                self._rust_ticket_edit(ticket, "refuse", _now(), edit)
+            self._binding_proofs = {key: proof for key, proof in self._binding_proofs.items() if key[0] != id}
+            return self.bulk_refusals(id)
+
+        return retry_on_change(release)
+
     def ticket_refuse(self, id: str, findings: Sequence[str], by: str, reason: str) -> tuple[BulkRefusal, ...]:
         """Release a person's named findings while keeping every contributing decision buildable."""
         if not by.strip() or not reason.strip():
             raise LedgerError("ticket refuse requires a non-empty --by and --reason")
         if not findings:
             raise LedgerError("ticket refuse requires at least one finding")
+        if self._ticket_snapshot_available():
+            return self._rust_release(id, "ticket_refuse", findings=findings, by=by, reason=reason)
         return self.bulk_release(id, dict.fromkeys(findings, reason), keep_decisions=True)
 
     def bulk_release(self, id: str, reasons: Mapping[str, str | OuterBindingBlocked | OuterBindingUnproved], *, keep_decisions: bool = False) -> tuple[BulkRefusal, ...]:
@@ -5194,6 +5253,12 @@ class Ledger:
                     for identity, cause in reasons.items()}
         if any(not reason.strip() for reason in messages.values()):
             raise LedgerError("bulk refusal requires a reason")
+        if self._ticket_snapshot_available() and not keep_decisions:
+            return self._rust_release(id, "bulk_release", entries=[
+                {"identity": identity, "reason": reason,
+                 "disposition": self._rust_disposition(supplied[identity]) if identity in supplied else None}
+                for identity, reason in messages.items()
+            ])
         # Reuse the syntax proof for released renames; a scope block has a structured disposition too.
         blocks: dict[str, OuterBindingBlocked | OuterBindingUnproved] = dict(supplied)
         for identity in messages:
@@ -6677,10 +6742,13 @@ class Ledger:
                            if isinstance(f.state, Unfiled | Filed) and base_rule(f.rule) in definitions)
         verdicts: list[CarriedVerdict] = []
         moves: list[CarriedTypesFinding] = []
+        groups = self._rust_binding_renames(ticket, tuple(renames), checkpoint) if self._ticket_snapshot_available() else None
         for path in ticket["files"]:
             if path not in base.blobs or path not in tip.blobs or base.blobs[path] == tip.blobs[path]:
                 continue
-            pairs = self._binding_renames(ticket, path, checkpoint) if path in renames else ()
+            if path not in renames:
+                continue
+            pairs = groups[path] if groups is not None else self._binding_renames(ticket, path, checkpoint)
             if not pairs:
                 continue
             key = (ticket["id"], path, checkpoint)
