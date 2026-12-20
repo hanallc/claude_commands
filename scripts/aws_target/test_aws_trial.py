@@ -85,6 +85,37 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 @final
+class HostRevisionTests(unittest.TestCase):
+    def revision(self, output: str, status: int = 0) -> str:
+        command = ['/run/current-system/sw/bin/nixos-version', '--json']
+        result = subprocess.CompletedProcess(command, status, stdout=output)
+        with mock.patch.object(subprocess, 'run', return_value=result) as run:
+            revision = trial.host_nixpkgs_revision()
+        run.assert_called_once_with(command, capture_output=True, text=True)
+        return revision
+
+    def test_running_system_revision(self) -> None:
+        revision = '0123456789abcdef0123456789abcdef01234567'
+        self.assertEqual(self.revision(json.dumps({'nixpkgsRevision': revision})), revision)
+
+    def test_failed_command(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('{"nixpkgsRevision":"unused"}', status=1)
+
+    def test_invalid_json(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('invalid JSON')
+
+    def test_missing_or_empty_revision(self) -> None:
+        for output in ('{}', '{"nixpkgsRevision":""}', '{"nixpkgsRevision":null}'):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                _ = self.revision(output)
+
+    def test_missing_program(self) -> None:
+        with mock.patch.object(subprocess, 'run', side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
+            _ = trial.host_nixpkgs_revision()
+
+
 class GuestTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
