@@ -2383,54 +2383,6 @@ def _read_admitted_claim_lease(path: Path) -> AdmittedMoveClaimLease:
     return AdmittedMoveClaimLease(path.stat().st_mtime + seconds)
 
 
-@dataclass(frozen=True)
-class ObservedAdmittedMoveClaim:
-    """Bind an admitted claim to the file version that proves it."""
-
-    path: Path
-    version: os.stat_result
-    lease: AdmittedMoveClaimLease
-
-    def still_held(self) -> bool:
-        try:
-            current = self.path.stat()
-        except OSError:
-            return False
-        return (os.path.samestat(current, self.version) and current.st_mtime_ns == self.version.st_mtime_ns
-                and current.st_ctime_ns == self.version.st_ctime_ns and self.lease.is_fresh())
-
-
-def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool], lease_seconds: float
-                            ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
-    try:
-        version = path.stat()
-        observed = ObservedAdmittedMoveClaim(path, version, AdmittedMoveClaimLease(version.st_mtime + lease_seconds))
-        claim = _read_member_move_claims(path).admitted
-        if isinstance(claim, MemberMoveClaim) and matches(claim.request) and observed.still_held():
-            return observed
-    except (OSError, ValueError):
-        pass
-    return NoAdmittedMemberMove.NONE
-
-
-def observe_member_move_claim(member: staff.StaffId, identity: str, lease_seconds: float
-                              ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
-    return _observe_admitted_claim(_member_move_claim_path(member),
-                                  lambda request: move_claim_matches_member(request, member, identity), lease_seconds)
-
-
-def observe_native_group_claim(identity: str, lease_seconds: float) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
-    """Read atomically replaced claim files without the move lock."""
-    def matches(request: MemberMoveRequest) -> bool:
-        return isinstance(request.driver, NativeGroupMove) and request.driver.identity == identity
-
-    for path in member_move_claim_folder().glob("native-*"):
-        observed = _observe_admitted_claim(path, matches, lease_seconds)
-        if isinstance(observed, ObservedAdmittedMoveClaim):
-            return observed
-    return NoAdmittedMemberMove.NONE
-
-
 def native_group_claim_lease(identity: str) -> AdmittedMoveClaimLease | NoAdmittedMemberMove:
     """Find an admitted native claim after its staff row is gone."""
     with claim_lock():

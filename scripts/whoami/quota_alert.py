@@ -2313,10 +2313,14 @@ class PreparedClaudeMoveRunner(Protocol):
                  source_readings: Mapping[str, refusals.FreshReading]) -> list[str]: ...
 
 
+def _is_quota_stop_host() -> bool:
+    return sys.platform != "darwin" and role_map.is_role_map_host()
+
+
 def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccountsInUse, *,
                               clock: Callable[[], datetime] = _utc_now) -> list[str]:
     """Stop verified Claude processes under natedev's group selection claims."""
-    if sys.platform == "darwin" or not role_map.is_role_map_host():
+    if not _is_quota_stop_host():
         return []
     off: dict[str, tuple[str, agent_accounts.CreditsOff]] = {}
     for note in notes:
@@ -2842,6 +2846,8 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
     with state_file(stop_on_mode_entry=False) as state:
         credit_accounts = agent_accounts.codex_credit_accounts()
         yield state, credit_accounts
+        if not _is_quota_stop_host():
+            return
         existing = set(state.get("weekly_zero_stop_cleanups", {}))
         exhausted = _exhausted_codex_accounts(state, readings, clock, credit_accounts)
 

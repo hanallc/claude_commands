@@ -745,7 +745,7 @@ A repeat stop whose faults did not change exits 0, so systemd records no failed 
 A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
 A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
-The quota pass checks every Codex account at weekly zero with credits off.
+Only natedev selects Codex accounts for a stop at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 The quota pass checks the current time and saved weekly reading under the state lock.
