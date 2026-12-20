@@ -2580,8 +2580,11 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     shared = isinstance(target, SharedRegistry) and path == DEFAULT_PATH.resolve()
     if (publish_conditionally and edit_latest is not None and shared and isinstance(target, SharedRegistry)
             and publish not in ("0", "later")):
-        return _save_conditional_registry(target, path, description, edit_latest, profile_operation=profile_operation,
-                                          confirm_revision=confirm_revision)
+        try:
+            return _save_conditional_registry(target, path, description, edit_latest,
+                                              profile_operation=profile_operation, confirm_revision=confirm_revision)
+        except _MergeRunning:
+            pass  # Save live below; the running merge publishes the rows.
     with ExitStack() as locks:
         lock = locks.enter_context(lock_path.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -2636,6 +2639,10 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     return SavedRegistry(result, changed, RegistryPublication.SHARED, receipt=publication.receipt)
 
 
+class _MergeRunning(Exception):
+    """A merge holds main: the edit is checked against the live registry and saved there."""
+
+
 def _save_conditional_registry(target: SharedRegistry, path: Path, description: str,
                                edit_latest: Callable[[str], str], *,
                                profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None,
@@ -2661,6 +2668,8 @@ def _save_conditional_registry(target: SharedRegistry, path: Path, description: 
             if main_push_lock.merge_running(target.repository):
                 if pilot is not None:
                     return merge_pending()
+                if not profile_operation:
+                    raise _MergeRunning
                 return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                                      "retry the same edit after the running merge")
             result = _publish(target.repository, path, description, registry_rows.replay_pending,

@@ -3256,7 +3256,7 @@ The filters follow the line, so the list needs no scroll past the requests.
 A click on the line opens the box. The line then says Hide; while closed it says Show.
 A page refresh keeps the box open or closed.
 It shows on every filter. It lists the requests oldest first. With no open request, the Studio shows no box.
-The note “oldest first · work stops until you answer” follows the heading.
+The note “oldest first” follows the heading.
 Each card shows:
 
 1. What, as the card title.

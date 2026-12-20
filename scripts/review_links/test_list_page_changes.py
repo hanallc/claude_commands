@@ -587,6 +587,67 @@ class ListPageTests(ListPageFixture):
  check(document.querySelectorAll('.studio-change-card').length===1,'Only the expanded change renders its card.');
 """)
 
+    def investigation_detail(self, *titles: str, closed: bool = True, other_link: str = "",
+                             missing: bool = False, answer: str = "") -> str:
+        reports = [investigation.write_record(OWNER.id, title, "What happened?", waiting_why="Work continues.")
+                   for title in titles]
+        if answer:
+            _ = investigation.answer(OWNER.id, reports[0].id, answer)
+        keys = [review_items.investigation_record_key(report) for report in reports]
+        if missing:
+            keys.append(f"investigation/{OWNER.id}/I999")
+        urls = ["/console/review.html?show=all#show=open&" + urlencode({"jump": key}) for key in keys]
+        item = self.add("Check the result", evidence=" ".join([*urls, other_link]).strip())
+        item = the_list.link(MORTY.id, item.id, keys, source="morty")
+        if closed:
+            item = the_list.close(MORTY.id, item.id, "The work is complete.", source="nate")
+        root = self.root / "reviews"
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root),
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        return detail
+
+    def test_closed_investigation_shows_saved_text_without_review_numbers(self) -> None:
+        detail = self.investigation_detail("Check the queue")
+        box = detail.split('<section class="list-investigations">', 1)[1].split('</section>', 1)[0]
+        self.assertIn("<h3>Investigation</h3>", box)
+        self.assertIn("<details><summary>", box)
+        self.assertIn("Check the queue", box)
+        self.assertIn(">Open</span>", box)
+        self.assertIn("What happened?", box)
+        self.assertNotIn("<form", box)
+        self.assertNotIn("<h3>Links</h3>", detail)
+        self.assertNotRegex(re.sub("<[^>]+>", "", detail), r"[ICPQE]\d+")
+        self.assertIn("This item is closed.", detail)
+
+    def test_two_closed_investigations_share_one_box(self) -> None:
+        detail = self.investigation_detail("First question", "Second question", answer="The queue stopped.")
+        self.assertIn("The queue stopped.", detail)
+        self.assertIn(">Answer ready</span>", detail)
+        self.assertIn(">Open</span>", detail)
+        self.assertEqual(detail.count("<h3>Investigation</h3>"), 1)
+        self.assertEqual(detail.count('class="investigation-state"'), 2)
+        self.assertLess(detail.index("First question"), detail.index("Second question"))
+
+    def test_closed_investigation_keeps_other_links(self) -> None:
+        detail = self.investigation_detail("Check the queue", other_link="https://example.invalid/report")
+        links = detail.split("<h3>Links</h3>", 1)[1].split("</section>", 1)[0]
+        self.assertIn("https://example.invalid/report", links)
+        self.assertNotIn("Review item", links)
+
+    def test_missing_investigation_keeps_the_plain_link(self) -> None:
+        detail = self.investigation_detail(missing=True)
+        self.assertNotIn("<h3>Investigation</h3>", detail)
+        self.assertIn("Review item", detail)
+        self.assertIn("%2FI999", detail)
+
+    def test_open_item_keeps_the_investigation_link(self) -> None:
+        detail = self.investigation_detail("Check the queue", closed=False)
+        self.assertNotIn("<h3>Investigation</h3>", detail)
+        self.assertIn("<h3>Links</h3>", detail)
+        self.assertIn("Review item", detail)
+
     def test_a_closed_item_shows_its_changes_with_the_verdict_buttons(self) -> None:
         # List 2929: nate checks the changes of his old finished items, and most of them are Closed.
         item, _, status = self.linked_change_records()

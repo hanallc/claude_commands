@@ -7061,6 +7061,46 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(passed["confirmed_delivery_ids"], [instance, second])
                 self.assertEqual(progress_history.dispatch_delivery(passed).completion_id, second)
 
+    def test_restore_sends_stage_two_to_a_reviewer_stopped_after_stage_one(self) -> None:
+        for ready_event in (True, False):
+            with self.subTest(ready_event=ready_event):
+                row = self.review_with_stage_one_reply(f"review-paused-{int(ready_event)}", confirmed=True)
+                instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+                second = worker_panes.stage_two_completion_id(instance)
+                _ = self.fixture.world.stop(row, self.fixture.world)
+                submitted = len(self.agent.submitted)
+                if ready_event:
+                    self.assertEqual(self.finish(row.name, turn_end.EventKind.STAGE_READY), turn_end.TurnOutcome.UNCERTAIN)
+                    self.assertIn("Run worker.py restore to send Stage 2.", self.agent.notices[-1])
+                self.assertEqual(len(self.agent.submitted), submitted)
+
+                code, output, errors = self.command("restore")
+
+                self.assertEqual((code, errors), (0, ""))
+                self.assertIn("workers restored", output)
+                self.assertEqual(len(self.agent.submitted), submitted + 1)
+                pane, line = self.agent.submitted[-1]
+                self.assertEqual(self.agent.row(pane).id, row.id)
+                self.assertIn("\nStage 2: the final diff is at ", line)
+                self.assertIn(f"DONE {second}", line)
+                passed = worker_panes.worker_pass(row, self.run_dir)
+                self.assertEqual(passed["confirmed_delivery_ids"], [instance, second])
+                stage_one = self.run_dir / f"{row.name}_reply_stage1_{instance}.md"
+                self.assertIn(f"DONE {instance}", stage_one.read_text())
+
+                self.assertEqual(self.command("restore")[0], 0)
+                self.assertEqual(len(self.agent.submitted), submitted + 1)
+                self.agent.complete(pane)
+                self.assertEqual(self.finish(row.name), turn_end.TurnOutcome.DONE)
+
+    def test_restore_waits_for_the_final_diff_of_a_stopped_reviewer(self) -> None:
+        row = self.review_with_stage_one_reply("review-not-ready", confirmed=True)
+        (self.run_dir / "review-not-ready.ready").unlink()
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        submitted = len(self.agent.submitted)
+        self.assertEqual(self.command("restore")[0], 0)
+        self.assertEqual(len(self.agent.submitted), submitted)
+
     def test_early_review_keeps_stage_one_when_confirmation_save_fails(self) -> None:
         row = self.review_with_stage_one_reply("review-recorder", confirmed=False)
         before = worker_panes.worker_pass(row, self.run_dir)
