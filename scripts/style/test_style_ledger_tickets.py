@@ -883,6 +883,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema_errors(self) -> None:
+        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
         for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
             path = self.root / f"error-{source.value}.sqlite"
             with mock.patch.object(style_config, "ticket_source", return_value=source):
@@ -918,6 +919,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_legacy_rows(self) -> None:
+        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
         snapshots: list[tuple[str, ...]] = []
         for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
             path = self.root / f"legacy-{source.value}.sqlite"
@@ -943,6 +945,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema(self) -> None:
+        _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
         for version in (0, 51, 53):
             snapshots: list[tuple[tuple[object, ...], ...]] = []
             for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):

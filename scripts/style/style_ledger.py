@@ -12542,7 +12542,7 @@ class Ledger:
                     _ = self._connection.execute("BEGIN IMMEDIATE")
                 self._apply_rust_ticket("lint", {
                     "tip": snapshot.commit, "tree": snapshot.tree, "tool": tool, "config": config,
-                    "passed": passed, "diagnostics": counts, "pins": pins,
+                    "passed": passed, "diagnostics": diagnostics, "pins": rule_blobs,
                 })
                 return
             _ = self._connection.execute(
