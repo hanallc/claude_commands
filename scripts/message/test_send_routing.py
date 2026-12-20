@@ -4153,6 +4153,36 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertFalse(send.read_queue(send.queue_path(director)))
         self.assertNotIn(worker.id, retries)
 
+    def test_resume_requests_delivery_during_the_last_retry_interval(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        owner = send.staff_queue_key(worker.id)
+        queue = send.queue_path(owner)
+        world = self.fixture.world
+        world.locations[pane]["agent_status"] = "unknown"
+        retries: dict[staff.StaffId, float] = {}
+        send.queue_run_result(worker.id, "last-interval", "Result: PASS")
+        original, = send.read_queue(queue)
+        deadline = datetime.fromtimestamp(original.get("kept_notice_at", 0), timezone.utc)
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery") as request,
+              mock.patch.object(send, "now", return_value=deadline - timedelta(seconds=2)) as clock,
+              redirect_stderr(io.StringIO())):
+            send.release_kept(worker.id, retries)
+            self.assertEqual(retries[worker.id], deadline.timestamp())
+            self.assertTrue(review_hold.kept_marker(worker.id).exists())
+            before = queue.read_bytes()
+            request.reset_mock()
+            clock.return_value += timedelta(seconds=1)
+            world.locations[pane]["agent_status"] = "idle"
+            send.resume_run_results(worker.id)
+            request.assert_called_once_with(worker.id)
+            self.assertEqual(queue.read_bytes(), before)
+            send.release_kept(worker.id, retries, ready=True)
+        self.assertFalse(send.read_queue(queue))
+        self.assertNotIn(worker.id, retries)
+        prompt, = [cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)]
+        self.assertIn("Result: PASS", prompt)
+
     def test_run_result_waits_if_status_becomes_unknown_before_submission(self) -> None:
         worker, pane, observed = self.live_codex_worker()
         self.fixture.world.locations[pane]["agent_status"] = "idle"
@@ -4170,6 +4200,32 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual(send.delivery_copies([send.kept_attempt_key(entry)], owner), 0)
         self.assertIn(worker.id, retries)
 
+    def test_closed_and_stopped_workers_keep_the_result_until_the_pane_opens(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        owner = send.staff_queue_key(worker.id)
+        director = send.staff_queue_key(self.fixture.parent.id)
+        retries: dict[staff.StaffId, float] = {}
+        send.queue_run_result(worker.id, "parked", "Result: PASS")
+        with (mock.patch.object(roster, "roster") as inventory,
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "now", return_value=send.now()) as clock,
+              redirect_stderr(io.StringIO())):
+            for status in ("closed", f"stopped; pane {pane}"):
+                unavailable = replace(observed.entries[0], status=status, reach=roster.CannotReceiveMessages(status))
+                inventory.return_value = roster.Roster([unavailable], [])
+                send.release_kept(worker.id, retries)
+                self.assertFalse(send.read_queue(send.queue_path(director)))
+                entry, = send.read_queue(send.queue_path(owner))
+                self.assertEqual(send.delivery_copies([send.kept_attempt_key(entry)], owner), 0)
+                self.assertGreater(retries[worker.id], clock.return_value.timestamp())
+                clock.return_value = datetime.fromtimestamp(retries[worker.id], timezone.utc)
+            inventory.return_value = observed
+            send.release_kept(worker.id, retries)
+        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        self.assertFalse(retries)
+        prompt, = [cmd[3] for cmd in self.fixture.world.commands if cmd[:3] == ("agent", "prompt", pane)]
+        self.assertIn("Result: PASS", prompt)
+
     def test_expired_run_result_logs_director_handoff_without_worker_delivery(self) -> None:
         worker, pane, observed = self.live_codex_worker()
         world = self.fixture.world
@@ -4186,7 +4242,10 @@ class PaneWorkerMessageTests(unittest.TestCase):
               redirect_stderr(io.StringIO())):
             send.release_kept(worker.id, retries)
             send.release_kept(worker.id, retries)
-        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        saved, = send.read_queue(send.queue_path(owner))
+        self.assertEqual(saved["text"], body)
+        self.assertFalse(send.active_kept(saved))
+        self.assertNotIn(worker.id, send.restore_kept_notices())
         self.assertNotIn(worker.id, retries)
         self.assertFalse(any(cmd[:3] == ("agent", "prompt", pane) for cmd in world.commands))
         retained = send.pending(send.staff_queue_key(self.fixture.parent.id))
@@ -4195,6 +4254,31 @@ class PaneWorkerMessageTests(unittest.TestCase):
         handoff, = [row for row in rows if row.get("kept_id") == entry.get("kept_id") and row.get("kept_event") == "handoff"]
         self.assertEqual((handoff["kept_event"], handoff["outcome"]), ("handoff", "kept"))
         self.assertIn("director", str(handoff["detail"]))
+
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "now", return_value=deadline) as clock,
+              mock.patch.object(send, "hand_off_kept") as notice,
+              redirect_stderr(io.StringIO())):
+            send.resume_run_results(worker.id)
+            send.release_kept(worker.id, retries)
+            resumed, = send.read_queue(send.queue_path(owner))
+            self.assertEqual(resumed.get("kept_receipt"), saved.get("kept_receipt"))
+            self.assertGreater(retries[worker.id], deadline.timestamp())
+            self.assertLessEqual(retries[worker.id], resumed.get("kept_notice_at", 0))
+            clock.return_value = datetime.fromtimestamp(resumed.get("kept_notice_at", 0), timezone.utc)
+            send.release_kept(worker.id, retries)
+            self.assertNotIn(worker.id, retries)
+            send.resume_run_results(worker.id)
+            send.release_kept(worker.id, retries)
+            world.locations[pane]["agent_status"] = "idle"
+            clock.return_value = datetime.fromtimestamp(retries[worker.id], timezone.utc)
+            send.release_kept(worker.id, retries)
+            notice.assert_not_called()
+        prompt, = [cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)]
+        self.assertIn("Detached run: expired-run", prompt)
+        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        self.assertNotIn(worker.id, retries)
 
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
         for state in ("blocked", "stopped", "closed", "unknown", "uncertain", "unknown-status"):

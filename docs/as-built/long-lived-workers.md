@@ -704,22 +704,24 @@ The shell starts the stop command, which sends TERM to the command group.
 The stop command checks the identity again before it sends KILL after the grace period.
 The waiter saves the exit status with an atomic rename.
 The launcher waits for the waiter to exit and starts `finish` from the saved source checkout.
-The command cleans the slice and marks the run finished under the record lock.
-The command sends the result once through `send.py`. The reaper does the same when it finishes a running orphan.
-A run that the worker canceled before receipt sends no result.
+The command cleans the slice and puts the result in the queue before it marks the run finished.
+The reaper uses the same queue when it finishes a running orphan.
 The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
 The sender restores the pane if the worker parked for this run.
-The sender does not wait for idle or a transcript receipt.
-If an open worker pane has unknown status, the queue keeps the result. This check uses no delivery copy.
-The release timer retries the worker until the existing deadline. An idle worker receives the result once.
-At the deadline, the director takes the result. The log records this handoff as `kept`.
-Ordinary messages still go directly to the holder when the worker status is unknown.
-If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
-For a stopped or closed worker, `send.py` routes the message to the holder.
-The run record saves only the outcome line from `send.py`.
-If `send.py` raises an exception, the command writes one line to stderr. It saves no delivery outcome.
-The reaper never sends a result again.
-A closed, absent or refusing recipient causes one log entry.
+A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
+The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
+At the deadline, the director receives a separate notice. The log records the handoff as `kept`.
+The timer stops. The worker queue keeps the result while its pass remains open.
+Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
+A failed handoff keeps the worker copy and the run record.
+A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
+Restore opens a parked pane when the queue contains a matching result for a finished run.
+After the worker lock opens, resume requests immediate delivery even if a retry marker exists.
+An active result keeps its deadline. An inactive result gets one bounded retry period.
+The timer uses the same interval and deadline rules. It sends no second director notice.
+The sender checks the staff ID, run ID and pass ID under the worker lock before delivery.
+After a folder move, the current dispatch link must identify the new folder. The message uses the current log path.
+Ordinary messages still go to the holder if the worker cannot receive them.
 Reap removes old queue links and logs each old `completion_pending` flag that it clears without sending.
 Old delivery commands exit successfully without sending.
 The worker can complete its pass without a run result.
