@@ -164,9 +164,7 @@ def merge_rows() -> MergeLine:
             return MergeLine(None, problem=f"{land_queue.line_path()}: merge line unavailable")
         if not isinstance(cast(object, items), list):
             raise ValueError("expected a list of merge rows")
-        rows = items
-        if (bump := land_queue.pending_bump()) is not None:
-            rows = [*rows, bump]
+        rows = [*items, *land_queue.pending_bumps()]
     except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
         rows = []
         problem = str(error)

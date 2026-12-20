@@ -6,6 +6,7 @@ import json
 import os
 import re
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast, final
 from unittest import mock
@@ -355,6 +356,25 @@ class CheckpointBumpTests(MergeCheckpointFixture):
             self.assertIn(tip, text)
             self.assertIn("slot", text)
             self.assertIn("fixture slot refused", self.notice_log(text).read_text())
+
+    def test_bump_gate_saves_the_destination_separately_from_the_staff_parent(self) -> None:
+        self.prepare_bump_gate()
+        checkpoint = self.checkpoint()
+        start = merge_checkpoint.start_gate
+
+        def start_with_parent(request: merge_checkpoint.MergeRequest, paths: tuple[str, ...],
+                              merge_head: str, tip: str) -> None:
+            parent = replace(request.parent_production, name="staff-parent")
+            with mock.patch.object(merge_checkpoint.MergeRequest, "parent_production", mock.PropertyMock(return_value=parent)):
+                start(request, paths, merge_head, tip)
+
+        with (self.refuse_bump_gate_launch(),
+              mock.patch.object(merge_checkpoint, "start_gate", side_effect=start_with_parent)):
+            result = self.run_checkpoint(checkpoint, "--bump")
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        record = self.bump_gate_record(self.assert_pushed(checkpoint))
+        self.assertEqual(record["name"], "staff-parent")
+        self.assertEqual(record.get("destination"), "example")
 
     def test_launcher_failure_is_red_and_does_not_stop_promotion(self) -> None:
         self.prepare_bump_gate()
