@@ -98,7 +98,7 @@ def run_and_finish(path: Path) -> int:
             record["supervisor_started"] = start.start
         if prefix:
             record["scope_attempted"] = True
-        write_text_atomic(path, json.dumps(record))
+        detached_runs.prepare_command_temp(path, record)
     command = detached_runs.command_to_exec(record, path, environment, prefix)
     status = finish(path, run_command(command, environment, log), first=True)
     if status == detached_runs.FINISH_WITHOUT_SCOPE:

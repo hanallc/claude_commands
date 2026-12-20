@@ -1594,6 +1594,25 @@ _LIST_PROJECTION_VERSION = 5
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
+@dataclass(frozen=True)
+class PendingListRevision:
+    path: Path
+    stamp: record_store.FileStamp
+    allowance_stamp: record_store.FileStamp
+    zone: str
+
+    def rejected(self) -> bool:
+        return _projection_rejections.get(self.path) == (self.stamp, self.allowance_stamp, self.zone)
+
+
+class ListProjectionSources(dict[Path, record_store.FileStamp]):
+    """Track file stamps and the revisions that still need validation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: list[PendingListRevision] = []
+
+
 def _projection_path(folder: Path, identity: str) -> Path:
     return _projection_folder(folder) / f"{identity}.json.z"
 
@@ -2003,9 +2022,9 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
                 row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
-            if pending and source_stamps is not None:
-                # Check the row again after the validator accepts or rejects this revision.
-                source_stamps[path] = record_store.MISSING_STAMP
+            if pending and isinstance(source_stamps, ListProjectionSources):
+                # Acceptance replaces the index file. Rejection changes only the in-memory record.
+                source_stamps.pending.append(PendingListRevision(path, source_stamps[path], allowance, zone))
             unindexed |= pending
         except (OSError, ValueError, RecursionError) as error:
             unreadable = True
@@ -11237,7 +11256,8 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
     changes = _cli_changes(args, record)
-    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity), changes)
+    # Each caller has its own refusal, so the save of another caller does not clear it (List 2474).
+    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity, caller.member.id), changes)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
     for key in review_keys:
@@ -11559,7 +11579,7 @@ def main(argv: list[str] | None = None) -> int:
             changes = _cli_changes(args, record)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
-            draft = console_text.draft_key("list-field", keeper, identity)
+            draft = console_text.draft_key("list-field", keeper, identity, caller.id)
             saved_title = list_records.load(keeper, identity).title if "title" in changes else None
             review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller

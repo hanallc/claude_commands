@@ -1010,11 +1010,13 @@ Use `cargo-berth sequence` for merge order.
 6. **A block on the user is still yours** (user, 2026-10-03, after a showrunner sat
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
-   unit blocked on the user, do all of this in that turn:
+   unit blocked on the user, unblock it in that turn so that it continues to work.
+   A refusal sends nate no push (nate, 2026-12-20, List 5663).
+   A unit sends its refusal block to you with `send.py --urgent`.
    Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
    Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
    Use `resumed --all` when all work continues.
-   File a For you question when a refusal stops work and you need Nate.
+   File a For you question only at step 3.
    Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
    Use `--question` for the decision Nate must make. End it with a question mark.
    Use `--action` for what the unit tried and `--why` for why it tried it.
@@ -1040,21 +1042,19 @@ Use `cargo-berth sequence` for merge order.
       If the safety check refused only the form, run the command again as
       plain, separate steps. On 2026-12-03, nate said to "do this, and then
       later, do that". Each step must pass the safety check.
-   3. **Otherwise, tell the user exactly what to do,** in one line they can act on from
-      a phone: the session, the exact words to type or the exact allow rule
-      to add, and why the check refused it, in a few words. Put it in
-      `needed:` and send it as a <Notify/> `blocked` alert. Record an auto-mode
-      refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
-      It sends no push. When the refusal stops work, ask for a Go as below.
+      Decide each question that <DecisionEconomy/> lets you decide, and tell the unit.
+   3. **Only when the action itself waits for nate and nothing else is left,
+      the ask waits in the Studio with no push.** Have the unit file the For you
+      question with `refused_actions file`. Put in it what nate must do: the
+      exact words to type or the allow rule to add, and why the check refused it.
+      Record an auto-mode refusal with `send.py --to user --text-id auto_mode.refused`
+      and its `--value`s. It sends no push.
       When the word must be typed in your own tab, also file the For you
       action of "A wait for a word only the user can type in your tab".
       For a Go request, have the item's producer open the ask with
       `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
-      Then send `send.py --to user --text-id session.needs_go
-      --value "session=<session>" --value "item=N"`.
-      Use the number in place of `N`.
-      If the item has several Go boxes, add `--value "ask=<ask id>"`.
-      Use `--need blocked --clears-when "<check>"` if a command can exit 0 when the unit stops waiting.
+      Send no `session.needs_go` and no <Notify/> `blocked` alert for a refusal.
+      nate sees the ask at his next Studio visit.
    4. **Rule 4's limit holds.** Each hour, run
       `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <showrunner name> <unit>`
       and repeat 1–3.

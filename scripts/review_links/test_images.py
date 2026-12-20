@@ -1647,6 +1647,39 @@ class ImagesTests(ImagesFixture):
                 self.assertIn("feedback_at", image_store.read_record(self.root / image_store.IMAGES_FOLDER / record["id"]))
                 self.assertNotIn(record["id"], images.render(self.status).decode())
 
+    def test_legacy_list_retry_needs_the_original_draft(self) -> None:
+        keeper, _, item = self.list_item()
+        record = images.register(self.shot, "Check the rows", self.owner_id(), "Phase check", list_item=item.id)
+        identity = record["id"]
+        directory = images.images_root(self.root)
+        folder = directory / identity
+        details = f"Image: http://127.0.0.1:8765/images/{identity}/image.png\nTitle: Check the rows"
+        record["subject"] = "Phase check\n" + details
+        image_store.write_record(folder, record)
+        draft = image_store.AnswerDraft("feedback", "Change the rows.\nKeep the title.", None)
+        key = draft.key(folder, record["registered_at"])
+        message = images.answer_message(record, draft.action, draft.words)
+        self.assertEqual(message.count(details), 2)
+        saved = image_store.new_answers(record)
+        saved["attempts"][key] = {"message": message, "answered": [], "recipients": [], "confirmed": []}
+        image_store.write_answers(directory, saved)
+
+        for missing in (None, image_store.AnswerDraft("feedback", details, None)):
+            result = images.send_answer(self.root, identity, "retry", "", retry_key=key, draft=missing)
+            self.assertTrue(result.pending)
+            self.assertEqual(list_records.load(keeper.id, item.id), item)
+            self.assertEqual(image_store.read_answers(directory, identity)["attempts"][key], saved["attempts"][key])
+            self.assertFalse(self.sent)
+
+        for _ in range(2):
+            result = images.send_answer(self.root, identity, "retry", "", retry_key=key, draft=draft)
+            self.assertTrue(result.draft_confirmed)
+        expected = f"Image {identity}: {image_store.ANSWERS['feedback']}\n{draft.words}"
+        events = list_records.load(keeper.id, item.id).log
+        self.assertEqual([event.what for event in events if isinstance(event, list_records.ImageAnswerChange)], [expected])
+        self.assertEqual(image_store.read_answers(directory, identity)["attempts"][key].get("words"), expected)
+        self.assertEqual([sent for _, _, sent in self.sent], [message, message])
+
     def test_linked_answers_save_before_delivery_and_survive_owner_delete(self) -> None:
         morty = self.configure_list()
         producer = fixture_member("producer", name="shot-producer")

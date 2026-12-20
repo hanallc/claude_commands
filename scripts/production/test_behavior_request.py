@@ -14,6 +14,7 @@ from scripts.lib import prompt_ledger
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import behavior_request, staff, the_list
 from scripts.production.nate_turns import NateWords
+from scripts.review_links import image_store
 
 
 class BehaviorRequestTests(TestCase):
@@ -93,3 +94,13 @@ class BehaviorRequestTests(TestCase):
             source = list_records.folder(keeper.id) / f"{item.id}.md"
             self.assertEqual(list(behavior_request.source_words(source)), [NateWords(words, moment)])
             self.assertEqual(behavior_request.verified_dates(source, {feedback}), {feedback: moment.date()})
+
+            details = "Image: https://example.org/image.png\nTitle: Keep the first row."
+            message = image_store.ANSWER_PREFIX + image_store.ANSWERS["feedback"] + "\nFeedback: Try again.\n" + details
+            _ = the_list.save_image_answer(keeper.id, item.id, "review:legacy", message,
+                                           image_id=image, approved=False)
+            self.assertEqual(behavior_request.verified_dates(source, {details}), {})
+            typed = f"Image {image}: {image_store.ANSWERS['feedback']}\n{details}"
+            _ = the_list.save_image_answer(keeper.id, item.id, "review:typed", typed,
+                                           image_id=image, approved=False)
+            self.assertIn(details, behavior_request.verified_dates(source, {details}))
