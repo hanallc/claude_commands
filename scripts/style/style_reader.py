@@ -735,7 +735,7 @@ TICKET_PROTOCOL = 1
 class TicketWriter:
     """Load the ticket extension once for the connection that owns the ledger transaction."""
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
+    def __init__(self, connection: sqlite3.Connection, *, migrate: bool = False) -> None:
         self.connection: sqlite3.Connection = connection
         binary = reader_binary().resolve(strict=True)
         suffix = ".dylib" if sys.platform == "darwin" else ".so"
@@ -752,7 +752,13 @@ class TicketWriter:
         if connection.execute("SELECT style_ticket_protocol()").fetchone() != (TICKET_PROTOCOL,):
             raise ReaderError(f"{extension} does not support ticket protocol {TICKET_PROTOCOL}")
 
+        if migrate and self._execute("schema", {}) != {"status": "applied"}:
+            raise ReaderError("the ticket extension did not open the ledger schema")
+
     def write(self, action: str, request: dict[str, object] | tuple[str, ...]) -> dict[str, object]:
+        return self._execute(action, request)
+
+    def _execute(self, action: str, request: dict[str, object] | tuple[str, ...]) -> dict[str, object]:
         row = cast(tuple[object] | None, self.connection.execute(
             "SELECT style_ticket_write(?, ?)", (action, json.dumps(request))).fetchone())
         if row is None:

@@ -72,6 +72,29 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_schema(self) -> None:
+        for version in (0, 51, 53):
+            snapshots: list[tuple[tuple[object, ...], ...]] = []
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                path = self.root / f"schema-{version}-{source.value}.sqlite"
+                if version:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        _ = db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+                        for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+                            if number <= version:
+                                _ = db.executescript(migration)
+                        _ = db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+                        _ = db.execute("INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,'saved','main','then')")
+                for _attempt in range(2):
+                    with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                          style_ledger.Ledger(self.repo, path), closing(sqlite3.connect(path)) as db):
+                        snapshots.append(tuple(db.execute("SELECT * FROM sqlite_master ORDER BY type,name")))
+                        self.assertEqual(db.execute("SELECT * FROM schema_version").fetchall(), [(max(style_ledger.MIGRATIONS),)])
+                        if version:
+                            self.assertEqual(db.execute("SELECT * FROM sync").fetchall(), [(1, "saved", "main", "then")])
+            self.assertEqual(snapshots, [snapshots[0]] * 4)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_list(self) -> None:
         _, _, ids = self.decision_findings()
         ledger = self.ledger()

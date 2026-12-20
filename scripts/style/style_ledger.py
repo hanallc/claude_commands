@@ -3504,40 +3504,13 @@ class Ledger:
         try:
             _ = self._connection.execute("PRAGMA foreign_keys=ON")
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            _ = self._connection.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
-            versions = cast(list[tuple[int]], self._connection.execute("SELECT version FROM schema_version").fetchall())
-            version = versions[0][0] if versions else 0
-            if version > max(MIGRATIONS):
-                raise CheckCouldNotRun(f"unsupported ledger schema version {version}")
-            for number, migration in sorted(MIGRATIONS.items()):
-                if number > version:
-                    statement = ""
-                    for fragment in migration.split(";"):
-                        statement += fragment + ";"
-                        if sqlite3.complete_statement(statement):
-                            existing_tip_reads = statement.strip() == ADD_CELL_TIP_READS and self._connection.execute(
-                                "SELECT 1 FROM pragma_table_info('refill_cells') WHERE name='tip_reads'").fetchone() is not None
-                            if statement.strip("; \n") and not existing_tip_reads:
-                                _ = self._connection.execute(statement)
-                            statement = ""
-                    _ = self._connection.execute("DELETE FROM schema_version")
-                    _ = self._connection.execute("INSERT INTO schema_version VALUES (?)", (number,))
-            # These indexes change query plans only. Schema 52 readers can use the same ledger.
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS withdrawal_open_findings ON held_findings(rule,rule_blob) "
-                + "WHERE state IN ('unfiled','filed')")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS withdrawal_open_tickets ON tickets(id) WHERE state IN ('queued','assigned')")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS withdrawal_recent_judgments ON judgments(rule,recorded_at) "
-                + "WHERE verdict!='removed'")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS judgments_ticket_cell ON judgments(ticket,rule,path,recorded_at DESC,id DESC)")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS proposal_completion ON held_findings(proposal,state) "
-                + "WHERE proposal<>'' AND state<>'withdrawn'")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id)")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                try:
+                    self._ticket_writer = style_reader.TicketWriter(self._connection, migrate=True)
+                except (OSError, sqlite3.Error, style_reader.ReaderError, ValueError) as error:
+                    raise LedgerError(str(error)) from error
+            else:
+                self._open_schema()
             self._connection.commit()
             if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
                 _ = self._connection.execute("PRAGMA query_only=ON")
@@ -3545,6 +3518,42 @@ class Ledger:
             # A locked or newer ledger fails here; close so the caller holds no connection.
             self.close()
             raise
+
+    def _open_schema(self) -> None:
+        _ = self._connection.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+        versions = cast(list[tuple[int]], self._connection.execute("SELECT version FROM schema_version").fetchall())
+        version = versions[0][0] if versions else 0
+        if version > max(MIGRATIONS):
+            raise CheckCouldNotRun(f"unsupported ledger schema version {version}")
+        for number, migration in sorted(MIGRATIONS.items()):
+            if number > version:
+                statement = ""
+                for fragment in migration.split(";"):
+                    statement += fragment + ";"
+                    if sqlite3.complete_statement(statement):
+                        existing_tip_reads = statement.strip() == ADD_CELL_TIP_READS and self._connection.execute(
+                            "SELECT 1 FROM pragma_table_info('refill_cells') WHERE name='tip_reads'").fetchone() is not None
+                        if statement.strip("; \n") and not existing_tip_reads:
+                            _ = self._connection.execute(statement)
+                        statement = ""
+                _ = self._connection.execute("DELETE FROM schema_version")
+                _ = self._connection.execute("INSERT INTO schema_version VALUES (?)", (number,))
+        # These indexes change query plans only. Schema 52 readers can use the same ledger.
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS withdrawal_open_findings ON held_findings(rule,rule_blob) "
+            + "WHERE state IN ('unfiled','filed')")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS withdrawal_open_tickets ON tickets(id) WHERE state IN ('queued','assigned')")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS withdrawal_recent_judgments ON judgments(rule,recorded_at) "
+            + "WHERE verdict!='removed'")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS judgments_ticket_cell ON judgments(ticket,rule,path,recorded_at DESC,id DESC)")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS proposal_completion ON held_findings(proposal,state) "
+            + "WHERE proposal<>'' AND state<>'withdrawn'")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id)")
 
     @contextmanager
     def selection_write(self) -> Generator[None]:
