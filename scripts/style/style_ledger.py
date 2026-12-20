@@ -11945,7 +11945,17 @@ def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO
     from scripts.lib import build_folders
 
     location = ledger_location(repo)
-    with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-ledger-preview-")) as directory:
+    repository = location.database.parent.name
+    capture = build_folders.unit_folder(repository, f"{repository}-style") / "ledger-capture"
+    tool = "style-ledger-preview"
+    with build_folders.tool_folder(tool, capture) as directory:
+        # The maker stops at the first free name. Later numbers can still hold stopped previews.
+        for candidate in capture.glob(f"{tool}-*"):
+            if candidate != directory and candidate.name.removeprefix(f"{tool}-").isdecimal():
+                _ = build_folders.remove_build_folder(
+                    candidate, wait=False,
+                    prepare_locked=lambda lease: lease.owner_state() is build_folders.LeaseOwnerState.ENDED,
+                )
         database = directory / "ledger.sqlite"
         if location.database.exists():
             backup_ledger(location.database, database)

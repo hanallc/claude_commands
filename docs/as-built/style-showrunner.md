@@ -579,7 +579,13 @@ The default limit is 90 minutes.
 `require_split_table(repo)` checks the stored ledger through a read-only connection.
 A missing table fails with `ledger has no refill_results (schema below 25)`.
 The scan reads a backup through `preview_ledger` and takes no refill lock.
-It writes no tickets, declaration follows, waives, closes, phases or issues.
+Each preview leases a folder under `<roots.build>/<repo>/<repo>-style/ledger-capture/`.
+The folder holds the preview database and the staging copy that SQLite reads.
+The preview removes the folder on success or exception.
+After an abrupt stop, the next preview checks the numbered preview folders too.
+It removes a folder only if the lock is free and the owner process has ended.
+The Rust reader uses separate `snapshot-*` folders.
+The scan writes no tickets, declaration follows, waives, closes, phases or issues.
 `GitReadCache` keeps one recursive tree listing per commit and reads blob bytes in batches.
 `style_proposals.judged_at_current_file` and `ranked_work` accept a keyword `reader`.
 Split passes its cache to the Python readers. Refill runs the Rust selector.
