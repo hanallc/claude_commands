@@ -159,3 +159,27 @@ class TicketWorkTests(StylePlanFixture):
                         style_plan.widen_live_dispatch(run, ticket, (destination,))
                         write.assert_not_called()
                     paths.unlink()
+
+    def test_gate_requires_a_proof_for_each_selected_rename(self) -> None:
+        ticket, _ = self.approved_binding_ticket("fn label(g: usize) { read(g); }\n", ((1, "g", "count"),), save_base=True)
+        self.write(self.sources[0], "fn label(count: usize) { read(count); }\n")
+        with self.ledger() as ledger:
+            revision = ledger.selection_revision()
+        reply = {"next": "rename_proofs", "revision": "absent" if revision is None else {"revision": revision},
+                 "findings": {}}
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_plan, "_ticket_work", return_value=reply)):
+            status, output = self.reference_gate(ticket)
+            self.assertEqual(status, 2, output)
+            self.assertIn("rename proofs do not match", output)
+
+    def test_gate_records_a_blocked_local_rename_from_the_snapshot(self) -> None:
+        require_installed_selector()
+        source = "fn label(count: usize) {\n    map(|g| g + 1);\n}\n"
+        ticket, ids = self.approved_binding_ticket(source, ((2, "g", "count"),), save_base=True)
+        self.write(self.sources[0], source.replace("|g| g", "|count| count"))
+        for reader in style_config.ReaderSource:
+            with self.subTest(reader=reader), mock.patch.object(style_config, "ticket_source", return_value=reader):
+                status, output = self.reference_gate(ticket)
+                self.assertEqual(status, 1, output)
+                self.assertIn(f"{ids[0]}: rename blocked by outer binding 'count' at line 1", output)
