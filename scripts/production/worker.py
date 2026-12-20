@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Select staff workers and dispatch work through their native conversations."""
+"""Select staff workers and dispatch work through their native conversations.
+
+The text list includes units that still wait for retirement, even with no worker rows.
+"""
 from __future__ import annotations
 
 try:
@@ -4457,7 +4460,8 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
     return listing
 
 
-def _print_workers(listing: list[dict[str, object]], as_json: bool, record: staff.StaffSnapshot) -> ExitCode:
+def _print_workers(listing: list[dict[str, object]], as_json: bool, record: staff.StaffSnapshot,
+                   owner: staff.StaffRow | None = None) -> ExitCode:
     if as_json:
         print(json.dumps(listing))
     else:
@@ -4487,6 +4491,11 @@ def _print_workers(listing: list[dict[str, object]], as_json: bool, record: staf
         for row in rows:
             print("  ".join(cell.rjust(widths[column]) if column == 0 else cell.ljust(widths[column])
                             for column, cell in enumerate(row)).rstrip())
+        for identity in record.pending_retire:
+            unit = record.by_id(identity)
+            if unit is not None and base_kind(unit.kind) == "unit" and (
+                    owner is None or unit.id == owner.id or unit.reports_to(owner.id)):
+                print(f"{unit.name} ({unit.id}) still waits for retirement.")
     return ExitCode.OK
 
 
@@ -4613,7 +4622,8 @@ def main(arguments: list[str] | None = None) -> int:
         if named is not None:
             args.name = named.name  # A staff id names the same worker as its name, under the same lock (List 354).
         if args.command == "list":
-            return _print_workers(list_workers(owner.id, record, as_json=args.json, selection=args.selection), args.json, record)
+            return _print_workers(list_workers(owner.id, record, as_json=args.json, selection=args.selection),
+                                  args.json, record, owner)
         if args.command == "check":
             observed = _read_workers(owner, record)
             with progress_history.dispatch_reads(record, observed.runs):
