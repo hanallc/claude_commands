@@ -3964,6 +3964,26 @@ class NightlyNoticePending:
     text: str
 
 
+@dataclass(frozen=True)
+class LegacyNightlyPushIneligible:
+    """The saved result has no service identity and cannot send a push."""
+
+
+@dataclass(frozen=True)
+class NightlyPushSuppressed:
+    suppressed: Literal[True] = True
+
+
+@dataclass(frozen=True)
+class NightlyPushWaitingForAssignment:
+    after: str
+
+
+@dataclass(frozen=True)
+class NightlyPushAccepted:
+    at: str
+
+
 class NightlyResultOrigin(StrEnum):
     UNRECORDED = "unrecorded"
     NIGHTLY = "nightly"
@@ -3980,6 +4000,9 @@ class NightlyRedResult:
     tests: str
     received: NightlyNoticeUnreceived | NightlyNoticePending | NightlyNoticeReceived = NightlyNoticeUnreceived()
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
+    delivery: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted = (
+        NightlyPushSuppressed())
+    alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
     origin: NightlyResultOrigin = NightlyResultOrigin.UNRECORDED
 
 
@@ -4061,19 +4084,28 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     failures = record.lines(saved, "failures")
     identity = record.identity(saved)
     # Only a saved notice needs a retry. Older receipts refer to the production owner.
-    received = record.table(saved.get("received"))
+    received, delivery = (record.table(saved.get(key, {})) for key in ("received", "delivery"))
+    push: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted
+    if "after" in delivery:
+        push = NightlyPushWaitingForAssignment(record.at(delivery, "after"))
+    elif delivery.get("suppressed") is True:
+        push = NightlyPushSuppressed()
+    elif delivery:
+        push = NightlyPushAccepted(record.at(delivery, "at"))
+    else:
+        push = LegacyNightlyPushIneligible()
     receipt = (NightlyNoticePending(record.text(received, "text")) if "text" in received else
                NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived())
     if "origin" not in saved:
-        # Old scheduled checks had a nonempty delivery table. Hand checks had none.
-        origin = NightlyResultOrigin.NIGHTLY if saved.get("delivery") else NightlyResultOrigin.UNRECORDED
+        origin = (NightlyResultOrigin.NIGHTLY if delivery and saved.get("tests") == _NIGHTLY_TESTS_NOT_DUE
+                  else NightlyResultOrigin.UNRECORDED)
     elif saved["origin"] == NightlyResultOrigin.NIGHTLY.value:
         origin = NightlyResultOrigin.NIGHTLY
     else:
         raise GateRefused(f"{path}: invalid nightly result origin")
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
         record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
-        receipt, record.assignment(saved), origin=origin)
+        receipt, record.assignment(saved), push, record.alert(saved.get("alerted", {})), origin=origin)
 
 
 def _read_main_nightly_red(path: Path) -> NightlyRedResult | None:
@@ -4084,6 +4116,27 @@ def _read_main_nightly_red(path: Path) -> NightlyRedResult | None:
     if result.origin is NightlyResultOrigin.UNRECORDED and result.tests == _NIGHTLY_TESTS_NOT_DUE:
         return None
     return result
+
+
+def push_nightly_result(result: NightlyRedResult, minutes: int) -> bool:
+    from scripts.production import nightly_run
+
+    return nightly_run.send_push(result.branch, "nightly.unassigned",
+        lambda: nightly_run.unassigned_values(result.types, result.tests, minutes), result_id=result.id)
+
+
+def send_nightly_red(directory: Path, result: NightlyRedResult) -> bool:
+    if (not isinstance(result.delivery, NightlyPushWaitingForAssignment)
+            or not isinstance(result.assignment, NightlyFixUnassigned)):
+        return False
+    after = datetime.fromisoformat(result.delivery.after)
+    if datetime.now(UTC) < after:
+        return False
+    minutes = (after - datetime.fromisoformat(result.finished)) // timedelta(minutes=1)
+    if not push_nightly_result(result, minutes):
+        return False
+    save_nightly_red(directory, replace(result, delivery=NightlyPushAccepted(datetime.now(UTC).isoformat())))
+    return True
 
 
 def _caller_production(record: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -4152,6 +4205,7 @@ def check_nightly_reds() -> tuple[bool, bool]:
     if not (gate_state_dir() / "nightly-red").is_dir():
         return False, False
     changed = failed = False
+    errors = (GateRefused, ImportError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError)
     with nightly_red_lock() as directory, cancellation.deferred_stops():
         for path in sorted(directory.glob("*.json")):
             cancellation.check()
@@ -4160,7 +4214,12 @@ def check_nightly_reds() -> tuple[bool, bool]:
                 if result is None or result.origin is not NightlyResultOrigin.NIGHTLY:
                     continue
                 if isinstance(result.assignment, NightlyFixUnassigned):
-                    delivered = _assign_nightly_fix(directory, result, _nightly_fix_unit(staff.snapshot()))
+                    try:
+                        delivered = _assign_nightly_fix(directory, result, _nightly_fix_unit(staff.snapshot()))
+                    except errors:
+                        # The assignment can survive a failure to save the notice receipt.
+                        changed = send_nightly_red(directory, read_nightly_red(path)) or changed
+                        raise
                 elif isinstance(result.received, NightlyNoticePending):
                     members = staff.snapshot()
                     unit = members.by_id(staff.StaffId(result.assignment.unit))
@@ -4172,7 +4231,7 @@ def check_nightly_reds() -> tuple[bool, bool]:
                     continue
                 changed = True
                 failed = failed or not delivered
-            except (GateRefused, ImportError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            except errors as error:
                 print(f"Nightly result check for {path.stem}: {error}", file=sys.stderr)
                 failed = True
     return changed, failed
@@ -4659,7 +4718,8 @@ def _assign_nightly_fix(directory: Path, result: NightlyRedResult, unit: staff.S
     text = (f"The gate assigned the fix for nightly result {result.id} to {unit.name}. Fix it in your next phase.\n"
             + _nightly_diagnostic_text(items, result.failures))
     result = replace(result, assignment=NightlyFixAssigned(unit.id, datetime.now(UTC).isoformat()),
-                     received=NightlyNoticePending(text))
+                     delivery=NightlyPushSuppressed() if isinstance(result.delivery, NightlyPushWaitingForAssignment)
+                     else result.delivery, received=NightlyNoticePending(text))
     save_nightly_red(directory, result)
     return _deliver_nightly_fix(directory, result, unit, text)
 
@@ -4774,9 +4834,14 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
                               nightly_type_summary(run), _NIGHTLY_TESTS_NOT_DUE, origin=NightlyResultOrigin.NIGHTLY)
     details: list[str] = []
     assigned = ""
-    with nightly_red_lock(wait=True) if daily else nullcontext() as directory:
-        if directory is not None:
-            save_nightly_red(directory, result)
+    with ExitStack() as locks:
+        directory = None
+        if daily:
+            with cancellation.deferred_stops():
+                window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
+                result = replace(result, delivery=NightlyPushWaitingForAssignment((now + window).isoformat()))
+                directory = locks.enter_context(nightly_red_lock(wait=True))
+                save_nightly_red(directory, result)
         try:
             items = _nightly_diagnostics([line for job in type_failures for line in job.output.splitlines()], repo)
             members = staff.snapshot()

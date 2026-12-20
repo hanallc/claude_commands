@@ -770,13 +770,15 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- The gate assigns failed scheduled type checks on `main` to a unit and sends no result push.
+- The gate assigns failed scheduled type checks on `main` to a unit.
+  It sends `nightly.unassigned` only if it cannot assign a unit within `nightly_assign_minutes`.
+  The key is `nightly-result:<result ID>`.
   Silence can deliver saved `nightly.result` pushes.
 - `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
   It uses the key `nightly-result`. Silence keeps the newest push for each key.
   The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
   This push uses sender `nightly` and need `note`.
-  Set `nightly_result_push` to `off` in `gate.conf` to disable this gate push.
+  Set `nightly_result_push` to `off` in `gate.conf` to disable both gate pushes.
 - The user approved `session.needs_go` on 2026-11-24. Its need is `decision`.
   The title is `{session} waits for your go`.
   The text shows `Session: {session}` and `Action: Press Go on List item {item}: {what}` above the standard footer.

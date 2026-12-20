@@ -6,6 +6,7 @@ This module imports neither copies.py nor gate.py, so each one can use it.
 import os
 import subprocess
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 
 from scripts.build_queue.scheduled_runs import NIGHTLY
@@ -39,7 +40,7 @@ def git(repo: Path, *arguments: str, strip_output: bool = True) -> str:
     return result.stdout.strip() if strip_output else result.stdout
 
 
-def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]]) -> bool:
+def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]], *, result_id: str = "") -> bool:
     """Send a push for the nightly branch when the push switch is on."""
     if branch != TYPE_CHECK_BRANCH:
         print(f"Nightly result push: not sent, because {branch} is not {TYPE_CHECK_BRANCH}", flush=True)
@@ -51,7 +52,11 @@ def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]]) -
     from scripts.message import send_budget, session_send
     from scripts.notify import push_texts, review
 
-    command = push_texts.user_send_argv(push_texts.render(text_id, **values()), key="nightly-result")
+    key = f"nightly-result:{result_id}" if result_id else "nightly-result"
+    command = push_texts.user_send_argv(push_texts.render(text_id, **values()), key=key)
+    if result_id:
+        # Keep the key valid if the sender accepts the push and the gate cannot save the receipt.
+        command.extend(["--repeat-minutes", str(timedelta.max.days * 1440)])
     sent = subprocess.run(command, capture_output=True, text=True, check=False, env=session_send.notice_environment(),
                           timeout=send_budget.user_seconds(review.user_send_seconds()))
     if sent.returncode:
@@ -63,6 +68,22 @@ def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]]) -
 def not_run_reason(error: BaseException) -> str:
     """Put the error on one line with no final period, or name its class when it has no text."""
     return " ".join(str(error).split()).rstrip(".") or type(error).__name__
+
+
+def unassigned_values(types: str, tests: str, minutes: int) -> dict[str, str]:
+    """Fit a legacy test summary in the phone push."""
+    values = {"types": types, "tests": tests, "minutes": str(minutes)}
+    if not tests.startswith("failed in "):
+        return values
+
+    from scripts.notify import push_texts
+    from scripts.notify.phone_footer import phone_message_limit
+
+    empty = push_texts.render("nightly.unassigned", **(values | {"tests": ""}))
+    room = phone_message_limit(empty.sender, empty.id) - len(empty.phone_message)
+    if len(tests) > room:
+        values["tests"] = "failed"
+    return values
 
 
 def not_run_values(reason: str) -> dict[str, str]:

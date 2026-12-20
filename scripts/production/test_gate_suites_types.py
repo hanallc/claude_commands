@@ -23,7 +23,7 @@ from scripts.agents import remote
 from scripts.build_queue import named_machines
 from scripts.copies import copies
 from scripts.direct import progress_history
-from scripts.lib import build_folders
+from scripts.lib import build_folders, cancellation
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, TYPE_CHECK_BRANCH
 from scripts.production.nightly_test_support import nightly_gate
 from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
@@ -248,11 +248,15 @@ class MergeGateTypesTests(GateSuitesFixture):
                           mock.patch.object(named_machines, "in_service", return_value=True),
                           mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as deliver,
                           mock.patch.object(showrunners, "tell", return_value=notice_result) as notice,
+                          mock.patch.object(gate, "datetime", NightlyClock),
                           mock.patch.object(nightly_run, "send_push") as push):
                         if case == "test red":
                             result = self.run_nightly(production=owner.name, branch=TYPE_CHECK_BRANCH)
                         else:
                             result = self.run_types_only(branch=TYPE_CHECK_BRANCH, production=owner.name, report=True)
+                        if case == "unknown":
+                            NightlyClock.current += timedelta(minutes=31)
+                            self.assertEqual(gate.main(["nightly-check"]), 0)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     first, second = deliver.call_args_list
                     self.assertEqual(first.args[0], f"session:{expected_author.current_session}")
@@ -629,6 +633,7 @@ class NightlyPushTests(unittest.TestCase):
     def test_failed_notices_do_not_prevent_assignment_and_the_check_retries_once(self) -> None:
         run, diagnostic = self.type_failure()
         with (self.execution(run), mock.patch.object(named_machines, "in_service", return_value=True),
+              mock.patch.object(gate, "datetime", NightlyClock),
               mock.patch.object(copies, "fallback_owner", side_effect=AssertionError("known author")),
               mock.patch.object(showrunners, "tell", side_effect=OSError("offline")),
               mock.patch.object(showrunners, "send_to_address", side_effect=OSError("Bad file descriptor")) as send,
@@ -640,6 +645,7 @@ class NightlyPushTests(unittest.TestCase):
             self.assertEqual(result.assignment.unit, self.fixer.id)
             self.assertIsInstance(result.received, gate.NightlyNoticePending)
             self.assertIn(diagnostic, cast(str, send.call_args.args[2]))
+            NightlyClock.current += timedelta(minutes=31)
             self.assertEqual(gate.main(["nightly-check"]), 1)
             send.side_effect = None
             send.return_value = showrunners.NoticeDelivery()
@@ -649,6 +655,23 @@ class NightlyPushTests(unittest.TestCase):
             self.assertEqual(send.call_count, 3)
             self.assertEqual(send.call_args_list, [send.call_args] * 3)
             push.assert_not_called()
+
+    def test_stop_before_lock_acquisition_keeps_the_result(self) -> None:
+        lock = gate.nightly_red_lock
+
+        @contextmanager
+        def interrupted(*, wait: bool) -> Generator[Path]:
+            self.assertTrue(wait)
+            cancellation.stop(KeyboardInterrupt())
+            with lock(wait=wait) as directory:
+                yield directory
+
+        with (self.execution(GateRefused("runner failed")) as sent,
+              mock.patch.object(gate, "nightly_red_lock", interrupted), self.assertRaises(KeyboardInterrupt)):
+            _ = self.daily()
+        path, = (self.root / "state/nightly-red").glob("*.json")
+        self.assertIsInstance(gate.read_nightly_red(path).assignment, gate.NightlyFixUnassigned)
+        sent.assert_not_called()
 
     def test_stop_during_blame_leaves_a_result_for_verify(self) -> None:
         run, _ = self.type_failure()
@@ -690,11 +713,58 @@ class NightlyPushTests(unittest.TestCase):
             self.assertIn("assigned the fix for nightly result pending to fixes", cast(str, send.call_args.args[2]))
             sent.assert_not_called()
 
+    def test_only_an_unassigned_result_pushes_once_at_the_deadline(self) -> None:
+        for missing in ("staff", "verify"):
+            with (self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory,
+                  mock.patch.dict(os.environ, {"GATE_STATE_DIR": directory}),
+                  self.execution(GateRefused("runner failed")) as sent,
+                  mock.patch.object(gate, "datetime", NightlyClock)):
+                with (mock.patch.object(staff, "snapshot", side_effect=OSError("staff offline")) if missing == "staff"
+                      else mock.patch.object(copies, "fallback_owner", return_value="missing")):
+                    self.assertEqual(self.daily(), 1)
+                    path, = (Path(directory) / "nightly-red").glob("*.json")
+                    NightlyClock.current += timedelta(minutes=29)
+                    self.assertEqual(gate.main(["nightly-check"]), 1)
+                    sent.assert_not_called()
+                    NightlyClock.current += timedelta(minutes=1)
+                    self.assertEqual(gate.main(["nightly-check"]), 1)
+                    accepted = gate.read_nightly_red(path)
+                    self.assertIsInstance(accepted.delivery, gate.NightlyPushAccepted)
+                    # Older results have a push receipt without an origin.
+                    with gate.nightly_red_lock() as locked:
+                        gate.save_nightly_red(locked, replace(accepted, origin=gate.NightlyResultOrigin.UNRECORDED))
+                    self.assertEqual(gate.main(["nightly-check"]), 1)
+                self.assertEqual(gate.main(["nightly-check"]), 0)
+                assignment = gate.read_nightly_red(path).assignment
+                assert isinstance(assignment, gate.NightlyFixAssigned)
+                self.assertEqual(assignment.unit, self.fixer.id)
+                sent.assert_called_once()
+                command = cast(list[str], sent.call_args.args[0])
+                self.assertEqual(command[command.index("--key") + 1], f"nightly-result:{path.stem}")
+                self.assertEqual(command[command.index("--text-id") + 1], "nightly.unassigned")
+
+    def test_check_retries_a_failed_push_with_the_same_key(self) -> None:
+        with (self.execution(GateRefused("runner failed")) as sent,
+              mock.patch.object(copies, "fallback_owner", return_value="missing"),
+              mock.patch.object(gate, "datetime", NightlyClock)):
+            self.assertEqual(self.daily(), 1)
+            path, = (self.root / "state/nightly-red").glob("*.json")
+            NightlyClock.current += timedelta(minutes=31)
+            sent.side_effect = [subprocess.CompletedProcess([], 3, "", "sender unavailable"),
+                                subprocess.CompletedProcess([], 0, "SENT: fixture", "")]
+            self.assertEqual(gate.main(["nightly-check"]), 1)
+            self.assertIsInstance(gate.read_nightly_red(path).delivery, gate.NightlyPushWaitingForAssignment)
+            self.assertEqual(gate.main(["nightly-check"]), 1)
+            self.assertIsInstance(gate.read_nightly_red(path).delivery, gate.NightlyPushAccepted)
+            first, retry = sent.call_args_list
+            self.assertEqual(first.args, retry.args)
+
     def test_runner_failure_goes_to_verify_even_if_staff_was_unreadable(self) -> None:
         for unavailable in (False, True):
             with (self.subTest(unavailable=unavailable), tempfile.TemporaryDirectory() as directory,
                   mock.patch.dict(os.environ, {"GATE_STATE_DIR": directory}),
                   self.execution(GateRefused("runner failed")) as sent,
+                  mock.patch.object(gate, "datetime", NightlyClock),
                   mock.patch.object(nightly_run, "send_push") as push,
                   mock.patch.object(copies, "fallback_owner", return_value=self.fixer.id) as fallback,
                   mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as send):
@@ -705,7 +775,8 @@ class NightlyPushTests(unittest.TestCase):
                     self.assertIsInstance(gate.read_nightly_red(path).assignment, gate.NightlyFixUnassigned)
                     with mock.patch.object(copies, "fallback_owner", return_value="missing"):
                         self.assertEqual(gate.main(["nightly-check"]), 1)
-                    self.assertEqual(gate.main(["nightly-check"]), 0)
+                NightlyClock.current += timedelta(minutes=31)
+                self.assertEqual(gate.main(["nightly-check"]), 0)
                 saved = gate.read_nightly_red(path)
                 assert isinstance(saved.assignment, gate.NightlyFixAssigned)
                 self.assertEqual(saved.assignment.unit, self.fixer.id)
@@ -725,7 +796,8 @@ class NightlyPushTests(unittest.TestCase):
                        "delivery": {"after": finished}, "assignment": {} if name == "unassigned" else
                        {"unit": self.fixer.id, "at": finished}}
                 _ = (directory / f"{name}.json").write_text(json.dumps(row))
-            full = gate.NightlyRedResult("full", "main", self.tree, finished, ("test failed",), "passed", "failed")
+            full = gate.NightlyRedResult("full", "main", self.tree, finished, ("test failed",), "passed", "failed",
+                                         delivery=gate.NightlyPushWaitingForAssignment(finished))
             gate.save_nightly_red(directory, full)
         old = directory / "assigned.json"
         original = old.read_bytes()
@@ -752,8 +824,11 @@ class NightlyPushTests(unittest.TestCase):
         for reference in ("builds/queue", str(queue.id)):
             with (self.subTest(reference=reference), tempfile.TemporaryDirectory() as directory,
                   mock.patch.dict(os.environ, {"GATE_STATE_DIR": directory}),
+                  mock.patch.object(gate, "datetime", NightlyClock),
                   self.execution(run) as sent, redirect_stdout(io.StringIO())):
                 self.assertEqual(self.daily(), 1)
+                NightlyClock.current += timedelta(minutes=31)
+                self.assertEqual(gate.main(["nightly-check"]), 0)
                 path, = (Path(directory) / "nightly-red").glob("*.json")
                 with redirect_stderr(io.StringIO()):
                     self.assertEqual(gate.main(["nightly-assigned", "--unit", reference]), 1)
@@ -769,13 +844,17 @@ class NightlyPushTests(unittest.TestCase):
             self.assertEqual(self.daily(), 1)
             self.assertNotEqual(gate.main(["nightly-assigned", "--unit", "builds"]), 0)
 
-    def test_off_disables_not_run_pushes(self) -> None:
+    def test_off_disables_unassigned_and_not_run_pushes(self) -> None:
         from scripts.notify import push_texts
 
         run = GateRefused("runner failed")
         with (self.execution(run) as sent, mock.patch.object(push_texts, "render") as render,
               mock.patch.object(gate, "datetime", NightlyClock), redirect_stdout(io.StringIO())):
-            _ = write_config_fixture(self.root / "config/gate.conf", "nightly_result_push=off\n")
+            _ = write_config_fixture(self.root / "config/gate.conf", "nightly_result_push=off\nnightly_assign_minutes=30\n")
+            with mock.patch.object(copies, "fallback_owner", return_value="missing"):
+                self.assertEqual(self.daily(), 1)
+                NightlyClock.current += timedelta(minutes=31)
+                self.assertEqual(gate.main(["nightly-check"]), 1)
             with mock.patch.object(gate, "nightly_git", side_effect=OSError("fetch failed")):
                 with self.assertRaisesRegex(OSError, "fetch failed"):
                     _ = self.launch_nightly()
@@ -1060,7 +1139,8 @@ class NightlyPushTests(unittest.TestCase):
     def test_check_skips_and_keeps_a_legacy_type_only_runner_failure(self) -> None:
         finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
         saved = gate.NightlyRedResult("legacy-runner", "main", self.tree, finished.isoformat(),
-            ("runner/suite-run", "fixture runner failure"), "did not run", "not part of this check")
+            ("runner/suite-run", "fixture runner failure"), "did not run", "not part of this check",
+            delivery=gate.LegacyNightlyPushIneligible())
         with gate.nightly_red_lock() as directory:
             gate.save_nightly_red(directory, saved)
         path = directory / f"{saved.id}.json"
@@ -1083,11 +1163,12 @@ class NightlyPushTests(unittest.TestCase):
                                      ("types/basedpyright",), "failed", "not part of this check",
                                      origin=gate.NightlyResultOrigin.NIGHTLY)
         hand = gate.NightlyRedResult("hand-red", TYPE_CHECK_BRANCH, self.tree, older,
-                                     main.failures, main.types, main.tests)
+                                     main.failures, main.types, main.tests, delivery=gate.LegacyNightlyPushIneligible())
         full = gate.NightlyRedResult("full-red", TYPE_CHECK_BRANCH, self.tree, older,
                                      main.failures, main.types, "passed",
                                      assignment=gate.NightlyFixAssigned(str(self.fixer.id), older))
         daily = replace(main, id="old-daily", origin=gate.NightlyResultOrigin.UNRECORDED,
+                        delivery=gate.LegacyNightlyPushIneligible(),
                         assignment=gate.NightlyFixAssigned(str(self.fixer.id), older))
         other = gate.NightlyRedResult("queue-tip-red", "aws-unit-fixture", self.tree, older,
                                       main.failures, main.types, main.tests)

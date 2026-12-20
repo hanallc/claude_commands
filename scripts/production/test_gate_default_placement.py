@@ -1099,6 +1099,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                       mock.patch.object(gate, '_sweep_nightly_build_folders'),
                       mock.patch.object(gate, 'gate_state_dir', return_value=repo),
+                      mock.patch.object(gate, 'push_nightly_result') as publish,
                       mock.patch.object(first_step, 'gate_targets',
                                         return_value=targets),
                       mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,
@@ -1113,6 +1114,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                         "natedev": "natedev",
                     }
                     self.assertEqual(run.call_args.kwargs['target'], expected[target])
+                    publish.assert_not_called()
                     self.assertFalse((repo / 'nightly-red').exists())
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:

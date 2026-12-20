@@ -896,8 +896,8 @@ The gate limits the reason so the next run time and footer fit in the push.
 `nightly.not_run` uses need `note` and the key `nightly-result`.
 Silence keeps the newest push on that key and delivers it when silence ends.
 The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
-The gate reads `nightly_result_push` from `config/gate.conf` before it sends `nightly.not_run`.
-The default is `on`. Use `off` to disable this push.
+The gate reads `nightly_result_push` from `config/gate.conf` before it sends `nightly.not_run` or `nightly.unassigned`.
+The default is `on`. Use `off` to disable both pushes.
 A failed push leaves the gate result, marker, and owner notice unchanged.
 The timer script handles failures before `gate.py` starts.
 The checkout retains its ignored build files and holds the copies busy lock during the run.
@@ -974,7 +974,8 @@ The assigned unit receives the result ID, its diagnostics and the diagnostics wi
 Other author units receive their own diagnostics.
 The production owner receives the name of the assigned unit.
 The gate saves the assignment notice until the unit accepts it. It then records the receipt time.
-A failed result sends no phone push.
+The gate saves the deadline for assignment before it reads staff data.
+The deadline is `nightly_assign_minutes` after the check ends.
 
 Herdr upkeep runs `gate.py nightly-check` every 120 seconds, even if a Herdr step fails.
 If staff data or the verify unit is unavailable, the gate saves the result without an assignment.
@@ -983,6 +984,9 @@ It retries pending notices for scheduled checks.
 If the assigned unit left staff before delivery, the check assigns the fix to the verify unit.
 If assignment or delivery fails, the check reports the error and returns 1.
 The next check tries again.
+At or after the deadline, the check sends `nightly.unassigned` only if the assignment attempt leaves the result without a unit.
+It retries a failed push with the same result ID until the sender accepts it or a unit takes the fix.
+A pending notice to an assigned unit never triggers a push.
 The check skips other branches, manual type checks and old full runs.
 The separate `main-red` alerts use the `nightly_assign_minutes` interval.
 

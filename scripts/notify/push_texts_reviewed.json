@@ -323,6 +323,20 @@
       "time": "2026-11-23T20:58:14.952403-05:00"
     }
   },
+  "nightly.unassigned": {
+    "tests_failed": {
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "0ec6efa84e728e378782cbc3362dc24c5e09274eaf4527a7342c046226eccf89",
+      "time": "2026-12-07T17:29:00-05:00"
+    },
+    "types_failed": {
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "0ec6efa84e728e378782cbc3362dc24c5e09274eaf4527a7342c046226eccf89",
+      "time": "2026-12-07T17:29:00-05:00"
+    }
+  },
   "nixos.disk_low": {
     "no_free_space": {
       "reviewer": "opus",
