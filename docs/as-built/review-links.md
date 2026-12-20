@@ -2967,8 +2967,9 @@ Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
 While a Description editor is suspended, the covering item keeps its pencil visible and disables it.
+An editor that is saving is not suspended, so an item that covers it during the save keeps its pencil enabled.
 The covering item names the item with the open editor and says that Close returns to it.
-A Console item link replaces a Studio Review card and retains its unsent feedback.
+A Console item link replaces a Studio Review card and retains its unsent feedback or its Later date.
 A link to the suspended item restores its editor directly.
 Switching tabs keeps a Studio Review card with unsent feedback.
 Closing the dialog returns focus to the Studio link that opened it.
