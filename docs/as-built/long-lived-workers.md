@@ -679,7 +679,9 @@ The cleanup process removes old records by age. It does not read the worker tran
 Only the command writes stdout and stderr to the run log. The result message uses this log.
 The run record names the `.supervisor` file in `supervisor_log`.
 The waiter, stop monitor, cleanup process and finish process write diagnostics there.
-They report each unknown pane and reason once per run. Each scan still checks the pane.
+The start process also sends output from orphan completion to the supervisor log.
+They report each unknown pane and reason once per evidence window.
+When a process action ends, the next scan checks the pane and can report the same failure again.
 The processes share a `.notices` file with up to 1024 message hashes.
 After 1024 different notices, they report one summary for further notices.
 The cleanup process removes all three files with the record.

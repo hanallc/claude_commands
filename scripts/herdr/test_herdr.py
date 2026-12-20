@@ -938,6 +938,7 @@ class NativePaneSessionTests(StaffTestCase):
             for name in ("first", "second"):
                 diagnostics = self.root / f"{name}.supervisor"
                 diagnostics.touch()
+                diagnostics.with_suffix(".notices").touch()
                 with patch.dict(os.environ, {"DETACHED_SUPERVISOR_LOG": str(diagnostics)}):
                     for _ in range(2):
                         _ = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
@@ -951,6 +952,43 @@ class NativePaneSessionTests(StaffTestCase):
                         _ = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
                 self.assertEqual(marker.stat().st_size, 1024 * 32 + 1)
                 self.assertEqual(diagnostics.read_text().count("additional unknown panes"), 1)
+
+    def test_action_expires_local_and_supervisor_notices(self) -> None:
+        client = herdr.Herdr("agents")
+        pane: dict[str, object] = {"pane_id": "w2:p2", "tab_id": "w2:t2"}
+        unknown = pane_reader.PaneSessionsUnknown("fixture registry unavailable")
+        path = self.root / "run.supervisor"
+        path.touch()
+        path.with_suffix(".notices").touch()
+        for log in ("", str(path)):
+            with (self.subTest(log=log), patch.dict(os.environ, {"DETACHED_SUPERVISOR_LOG": log}),
+                  patch.object(client, "_row_pane_sessions", return_value=unknown),
+                  redirect_stderr(io.StringIO()) as errors, herdr.pane_evidence_run()):
+                for _ in range(2):
+                    _ = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
+                with herdr.process_action():
+                    pass
+                for _ in range(2):
+                    _ = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
+                output = path.read_text() if log else errors.getvalue()
+                self.assertEqual(output.count("fixture registry unavailable"), 2)
+
+    def test_notice_cannot_restore_files_after_cleanup(self) -> None:
+        path = self.root / "run.supervisor"
+        marker = path.with_suffix(".notices")
+        path.touch()
+        marker.touch()
+
+        def prune(_path: Path) -> bool:
+            marker.unlink()
+            path.unlink()
+            return True
+
+        with (patch.dict(os.environ, {"DETACHED_SUPERVISOR_LOG": str(path)}),
+              patch.object(Path, "is_file", prune)):
+            herdr._report_pane_notice("fixture notice")  # pyright: ignore[reportPrivateUsage]
+        self.assertFalse(marker.exists())
+        self.assertFalse(path.exists())
 
     def test_unknown_codex_option_does_not_appear_in_the_pane_anomaly(self) -> None:
         arguments = ["codex", "--fixture-private-option=private-value"]

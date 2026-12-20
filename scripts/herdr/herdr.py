@@ -1611,8 +1611,16 @@ def _write_supervisor_notice(path: Path, message: str) -> None:
     except (OSError, ValueError):
         pass
     # A helper can redirect stderr while the supervisor still owns the notice.
-    with path.open("a", encoding="utf-8") as output:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND), "a", encoding="utf-8") as output:
         print(message, file=output)
+
+
+def _expire_supervisor_notices() -> None:
+    diagnostics = os.environ.get("DETACHED_SUPERVISOR_LOG")
+    if diagnostics and Path(diagnostics).suffix == ".supervisor":
+        with suppress(OSError), Path(diagnostics).with_suffix(".notices").open("r+b") as markers:
+            fcntl.flock(markers, fcntl.LOCK_EX)
+            _ = markers.truncate(0)
 
 
 def _report_pane_notice(message: str) -> None:
@@ -1628,7 +1636,7 @@ def _report_pane_notice(message: str) -> None:
     capacity = 1024 * len(digest)
     emitted = False
     try:
-        with path.with_suffix(".notices").open("a+b") as markers:
+        with path.with_suffix(".notices").open("r+b") as markers:
             fcntl.flock(markers, fcntl.LOCK_EX)
             _ = markers.seek(0)
             saved = markers.read(capacity + 1)
@@ -6062,6 +6070,8 @@ def process_action() -> Generator[None]:
             with outer_evidence.lock:
                 outer_evidence.sessions.clear()
                 outer_evidence.shell_processes.clear()
+                outer_evidence.reported.clear()
+        _expire_supervisor_notices()
         pane_reader.current_pane_evidence.reset(evidence)
         pane_reader.live_pane_reader.reset(panes)
         pane_reader.pane_observations.reset(observations)

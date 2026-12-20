@@ -2266,11 +2266,47 @@ def _launch_pinned_supervisor(record: Path, diagnostics: IO[bytes], cwd: str,
     return _launch_supervisor(record, diagnostics, cwd, pin=pin)
 
 
+def _send_start_results(runs: Path, reaped: OrphanReapResult, log: Path | None) -> None:
+    """Keep orphan delivery outside the admission lock and the caller's output."""
+    pending = [*reaped.pending_completions, *reaped.parked_stops]
+    if not pending:
+        return
+    # A failed start can still have results from older runs.
+    for path in ([log] if log is not None else []) + pending:
+        diagnostics = path.with_suffix(".supervisor")
+        try:
+            if path == log:
+                descriptor = os.open(diagnostics, os.O_WRONLY | os.O_APPEND)
+            else:
+                # Older records can predate the supervisor log.
+                with record_lock(path):
+                    if not path.is_file():
+                        continue
+                    descriptor = os.open(diagnostics, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        except OSError:
+            continue
+        with (os.fdopen(descriptor, "a", encoding="utf-8") as stream,
+              contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream)):
+            previous = os.environ.get("DETACHED_SUPERVISOR_LOG")
+            os.environ["DETACHED_SUPERVISOR_LOG"] = str(diagnostics)
+            try:
+                _complete_start_cleanup(runs, reaped, prune=False)
+            finally:
+                if previous is None:
+                    del os.environ["DETACHED_SUPERVISOR_LOG"]
+                else:
+                    os.environ["DETACHED_SUPERVISOR_LOG"] = previous
+        return
+    # Preserve delivery if cleanup removed the records or no diagnostic file opens.
+    with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+        _complete_start_cleanup(runs, reaped, prune=False)
+
+
 def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None, source: Path) -> None:
     """Send orphan results outside admission. Prune old records in a separate process."""
     from threading import Thread
 
-    _complete_start_cleanup(runs, reaped, prune=False)
+    _send_start_results(runs, reaped, log)
     if log is None or not any(path.stem != log.stem for path in runs.glob("*.json")):
         return
     script = source / "scripts/agents/detached_runs.py"
@@ -2281,11 +2317,13 @@ def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None
                        if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
         diagnostics = log.with_suffix(".supervisor")
         environment["DETACHED_SUPERVISOR_LOG"] = str(diagnostics)
-        with diagnostics.open("ab") as stream:
+        with os.fdopen(os.open(diagnostics, os.O_WRONLY | os.O_APPEND), "ab") as stream:
             cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                        start_new_session=True, env=environment)
         Thread(target=cleanup.wait, daemon=True).start()
     except OSError as error:
+        if not log.with_suffix(".supervisor").exists():
+            return
         print(f"detached_runs: could not launch old run cleanup in {runs}: {error}", file=sys.stderr)
 
 
@@ -2455,12 +2493,15 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
+                record_path.with_suffix(".notices").touch()
+                supervisor_log.touch()
             log_path.touch()
-            with supervisor_log.open("ab") as diagnostics:
+            with os.fdopen(os.open(supervisor_log, os.O_WRONLY | os.O_APPEND), "ab") as diagnostics:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
                         supervisor = _launch_pinned_supervisor(record_path, diagnostics, cwd, pin)
                     except (OSError, PinnedSupervisorStartFailed) as error:
+                        record_path.with_suffix(".notices").unlink(missing_ok=True)
                         record_path.unlink(missing_ok=True)
                         print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
                         return PINNED_SUPERVISOR_START_FAILED
@@ -2468,6 +2509,7 @@ def command_start(args: argparse.Namespace) -> int:
                     try:
                         supervisor = _launch_supervisor(record_path, diagnostics, cwd)
                     except OSError:
+                        record_path.with_suffix(".notices").unlink(missing_ok=True)
                         record_path.unlink(missing_ok=True)
                         raise
             record["pid"] = supervisor.pid

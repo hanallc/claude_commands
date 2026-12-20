@@ -2,7 +2,8 @@
 
 from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+import io
 import ctypes
 import json
 import os
@@ -467,6 +468,28 @@ wait
 
     def test_director_start_module_budget(self) -> None:
         self.check_director_start(check_notices=False)
+
+    def test_start_keeps_orphan_completion_out_of_caller_output(self) -> None:
+        with waiter_directory(prefix="waiter-") as directory:
+            root = Path(directory)
+            log = root / "new.log"
+            log.touch()
+            diagnostics = log.with_suffix(".supervisor")
+            diagnostics.touch()
+            reaped = detached_runs.OrphanReapResult(pending_completions=[root / "old.json"])
+
+            def complete() -> None:
+                print("orphan completion")
+                print("pane evidence is unknown", file=sys.stderr)
+
+            with (patch.object(reaped, "complete", side_effect=complete),
+                  redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+                detached_runs._launch_start_cleanup(root, reaped, log, root)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(errors.getvalue(), "")
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(log.read_text(), "")
+            self.assertIn("orphan completion", diagnostics.read_text())
+            self.assertIn("pane evidence is unknown", diagnostics.read_text())
 
     def test_only_command_output_reaches_the_log(self) -> None:
         self.check_director_start(check_notices=True)
