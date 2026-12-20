@@ -1272,6 +1272,11 @@ Pane labels do not identify a consultation.
   `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read with no saved rows can take over five seconds under load.
+  One background thread runs the renders, so a slow render never holds a reply (L5670).
+  A read waits `codex.reply_wait_ms` for a new footer, then gives the last good footer of its thread and folder.
+  The first read of a thread and folder waits `codex.first_wait_ms`, then shows "Status line unavailable".
+  A failed render keeps the last good footer. The next render starts after `codex.retry_delay` seconds.
+  The next read after a render shows its footer.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
