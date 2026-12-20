@@ -208,9 +208,7 @@ class ObservedGroupSelectionChanged(Exception):
 @contextmanager
 def _write_for_selection(group: accounts.ClaudeGroup, expected: GroupSelection, *,
                          completion: bool = False) -> Generator[accounts.GroupSelectionClaim]:
-    selection = expected.move_id
-    automatic = selection if isinstance(selection, str) and not completion else ""
-    with accounts.claim_group_selection(group, automatic_selection=automatic) as claim:
+    with accounts.claim_group_selection(group) as claim:
         if _read_group_selection(group) != expected or completion and accounts.group_completion_paused(group):
             raise ObservedGroupSelectionChanged()
         yield replace(claim, completion=True) if completion else claim

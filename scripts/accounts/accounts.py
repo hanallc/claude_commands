@@ -4214,9 +4214,9 @@ ACQUIRE_GROUP_SELECTION_CLAIM = AcquireGroupSelectionClaim()
 
 @contextmanager
 def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
-                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None, *,
-                          automatic_selection: str = "") -> Generator[GroupSelectionClaim]:
-    with moves.group_move_lock(group, holder, wait, automatic_selection=automatic_selection) as claim:
+                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None
+                          ) -> Generator[GroupSelectionClaim]:
+    with moves.group_move_lock(group, holder, wait) as claim:
         if claim is file_lock.LockResult.BUSY:
             raise GroupMoveBusy()
         yield GroupSelectionClaim(group)

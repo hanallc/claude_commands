@@ -3438,10 +3438,7 @@ class ForwardedHandMove:
     def begin(self, holder: str) -> None:
         raise QuotaCheckHolds(holder)
 
-def _group_move_running(group: role_map.ClaudeGroup, wait: HandMoveWait | ForwardedHandMove | None,
-                        automatic_selection: str = "") -> bool:
-    if automatic_selection and running_group_batch(group, automatic_selection) is not None:
-        return True
+def _group_move_running(group: role_map.ClaudeGroup, wait: HandMoveWait | ForwardedHandMove | None) -> bool:
     own = wait.batch_id if wait is not None else ""
     active = tuple(move for move in read_move_progress() if move.group == group and move.active)
     if isinstance(wait, ForwardedHandMove) and own and not any(move.batch_id == own for move in active):
@@ -3495,8 +3492,7 @@ def _take_for_hand_move(group: role_map.ClaudeGroup,
 
 @contextmanager
 def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = GroupLockHolder.MOVE,
-                    wait: HandMoveWait | ForwardedHandMove | None = None, *,
-                    automatic_selection: str = "") -> Generator[file_lock.LockResult]:
+                    wait: HandMoveWait | ForwardedHandMove | None = None) -> Generator[file_lock.LockResult]:
     """Keep the group selection stable while a move requests its members.
 
     With a wait, a move by hand waits for the quota check, then starts; another move holding the lock refuses it.
@@ -3511,8 +3507,7 @@ def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = Group
         try:
             os.ftruncate(lock.descriptor, 0)
             _ = os.pwrite(lock.descriptor, holder.value.encode(), 0)
-            busy = _group_move_running(group, wait, automatic_selection)
-            yield file_lock.LockResult.BUSY if busy else file_lock.LockResult.ACQUIRED
+            yield file_lock.LockResult.BUSY if _group_move_running(group, wait) else file_lock.LockResult.ACQUIRED
         finally:
             try:
                 os.ftruncate(lock.descriptor, 0)

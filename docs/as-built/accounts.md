@@ -541,7 +541,7 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-The watcher checks the local batch for the same group and selection before it starts another automatic move.
+The completion pass checks for a live local batch with the same group and selection.
 The process ID and start time identify the owner.
 The completion pass logs the live owner once and leaves the members to that batch.
 A later pass can complete remaining members after the owner exits, even without an end mark.

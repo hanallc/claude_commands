@@ -1539,20 +1539,6 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(accounts.main(["move", "units", "claude3"]), 0)
         self.assertEqual(self.moves.calls, [MoveCall("unit", "claude3", "units moved by hand")])
 
-    def test_due_automatic_selection_keeps_its_place_while_the_first_batch_runs(self) -> None:
-        batch = self.start_detached_units_move()
-        successor = self.low_rule("successor", target="claude3")
-        self.next_entries(successor)
-        self.reading("main@example.invalid", 1)
-        self.reading(TARGET_LOGIN, 80)
-        _ = refusal_watch.run_auto_moves(NOW)
-        self.assertEqual(next_moves.read_next_moves(), (successor,))
-        self.assertEqual(self.moves.batches, [])
-        moves.finish_move_progress(batch)
-        _ = refusal_watch.run_auto_moves(NOW)
-        self.assertEqual(next_moves.read_next_moves(), ())
-        self.assertEqual(self.moves.calls[0].target, "claude3")
-
     def test_completion_resumes_when_the_batch_pid_has_a_different_start_time(self) -> None:
         batch = self.start_detached_units_move()
         _ = refusal_watch.run(NOW + timedelta(seconds=40), recover_units=False)
