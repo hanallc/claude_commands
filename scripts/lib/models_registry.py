@@ -590,6 +590,10 @@ def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tup
     return _profile_keys(base_kind(row.kind), row.name, "", row.id, "", True)[:-1]
 
 
+class _RegistryChanged(Exception):
+    """The reservation checks apply to an earlier registry revision."""
+
+
 def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                                test_pins: frozenset[staff.StaffId], *,
                                pilot_reserved: Callable[[registry_rows.RoleKey, str, staff.StaffSnapshot], bool]) -> None:
@@ -598,20 +602,19 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
 
     path = registry_path()
     target = _publish_repository(path.resolve())
+    shared_registry = (isinstance(target, SharedRegistry) and path.resolve() == DEFAULT_PATH.resolve()
+                       and os.environ.get("MODELS_CONFIG_PUBLISH") != "0")
 
     def revision() -> tuple[int, int, str]:
         info = path.stat()
         head = _git(target.repository, "rev-parse", "HEAD") if isinstance(target, SharedRegistry) else ""
         return info.st_ino, info.st_ctime_ns, head
 
-    try:
-        original = revision()
-        before = conf_reads.read_text(path)
-    except FileNotFoundError:
-        return
+    # A new pilot can reuse a named unit key.
+    previous: dict[tuple[str, str], str] = {}
 
     def candidates(text: str, record: staff.StaffSnapshot,
-                   reserved: Callable[[registry_rows.RoleKey, str], bool]) -> dict[tuple[str, str], str]:
+                   reserved: Callable[[registry_rows.RoleKey, str], bool], *, base: str = "") -> dict[tuple[str, str], str]:
         if record.completeness is not staff.StaffCompleteness.COMPLETE:
             raise ValueError("the staff record is incomplete")
         enrolled = record.all_rows
@@ -629,7 +632,8 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                                  for name in row.current_and_former_names)
         worker_ids = (test_pins if members is None else {row.id for row in retired if row.kind == "test_worker"}) - enrolled_ids
         stale: dict[tuple[str, str], str] = {}
-        for location, row in registry_rows.rows(text).items():
+        rows = registry_rows.rows(base) | registry_rows.rows(text)
+        for location, row in rows.items():
             if row.section != "roles":
                 continue
             address = registry_rows.role_row_key(row)
@@ -667,13 +671,13 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                             and parent_name in parent.current_and_former_names
                             for member in retired):
                         continue
-                if not any(namesakes) and not (members is None and address.role == "unit"
-                                               and reserved(address, row.value)):
+                check_pilot = address.role == "unit" and (members is None or bool(attempted_heads))
+                if check_pilot and location in previous and previous[location] != row.value:
+                    continue
+                if not any(namesakes) and not (check_pilot and reserved(address, row.value)):
                     stale[location] = row.value
         return stale
 
-    authority = staff.authority_snapshot()
-    local_authority = staff.is_owner()
     checked_absent: set[tuple[registry_rows.RoleKey, str]] = set()
 
     def check_reservation(address: registry_rows.RoleKey, value: str) -> bool:
@@ -689,16 +693,16 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
     def keep_unchecked(address: registry_rows.RoleKey, value: str) -> bool:
         return (address, value) not in checked_absent
 
-    selected = candidates(before, authority, check_reservation)
-
     def remove(text: str, rows: Mapping[tuple[str, str], str]) -> str:
+        if not rows:
+            return text
         changes = [registry_rows.RowChange(section, key, "") for section, key in rows]
         return registry_rows.replay(text, changes, False)
 
     def edit_latest(latest: str) -> str:
-        # A new pilot can reuse the same key and value. Leave it for a fresh reservation check.
+        # Release the publication locks before checking peer reservations again.
         if revision() != original:
-            return latest
+            raise _RegistryChanged
         record = staff.local_snapshot() if local_authority else authority
         confirmed = candidates(latest, record, keep_unchecked)
         targets = selected.keys() & confirmed.keys()
@@ -706,13 +710,75 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             raise ValueError("a retired test model row changed before cleanup")
         return remove(latest, {location: selected[location] for location in targets})
 
-    latest = before
-    if selected:
-        saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
-                              edit_latest=edit_latest, publish_conditionally=True)
-        if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
-            raise OSError(saved.detail)
+    def committed_text(commit: str) -> str:
+        assert isinstance(target, SharedRegistry)
+        return _git(target.repository, "show", f"{commit}:{REGISTRY_PATH}", strip_output=False)
+
+    def confirm(commit: str) -> None:
+        nonlocal confirmed_commit
+        confirmed_commit = commit
+
+    def check_publication(saved: SavedRegistry) -> None:
+        if saved.publication == RegistryPublication.UNCONFIRMED:
+            raise OSError(saved.detail or "The registry could not confirm publication")
+        if saved.publication == RegistryPublication.DEFERRED:
+            if not saved.merge_will_publish:
+                raise OSError(saved.detail or "No merge will publish the registry changes")
+            if selected.keys() & registry_rows.rows(saved.text).keys():
+                raise OSError("The live registry still contains a selected profile")
+        if not shared_registry:
+            return
+        assert isinstance(target, SharedRegistry)
+        remote = committed_text(confirmed_commit or _fetch(target.repository, "main"))
+        # Check peer reservations only after the publication locks close.
+        outstanding = selected.keys() & registry_rows.rows(remote).keys()
+        outstanding.update(candidates(remote, authority, check_reservation))
+        if saved.publication == RegistryPublication.DEFERRED:
+            pending = {(row.section, row.key) for row in registry_rows.changes(committed_text("HEAD"), saved.text)
+                       if not row.replacement}
+            if outstanding - pending:
+                raise OSError("The merge cannot publish the removal. Retry after the merge")
+        elif outstanding:
+            raise _RegistryChanged
+        remaining_keys.update(key for section, key in registry_rows.role_values(remote) if section == "roles")
+
+    remaining_keys: set[str] = set()
+    attempted_heads: set[str] = set()
+    while True:
+        try:
+            original = revision()
+            before = conf_reads.read_text(path)
+        except FileNotFoundError:
+            if attempted_heads:
+                raise OSError("The model registry disappeared. Run agents prune-test-state.") from None
+            return
+        authority = staff.authority_snapshot()
+        local_authority = staff.is_owner()
+        checked_absent.clear()
+        confirmed_commit = ""
+        # Include pending deletions from a previous cleanup.
+        base = committed_text(original[2]) if shared_registry else ""
+        selected = candidates(before, authority, check_reservation, base=base)
+        # A conditional save fetches main and retries selection after a fast-forward.
+        if not selected and not shared_registry:
+            latest = before
+            break
+        # A local replacement can cancel cleanup. Only a new commit permits another save.
+        if original[2] in attempted_heads:
+            raise OSError("The model registry kept changing. Run agents prune-test-state.")
+        # Keep the rows available for a retry if no publisher takes the change.
+        if shared_registry and os.environ.get("MODELS_CONFIG_PUBLISH") == "later":
+            raise OSError("Set MODELS_CONFIG_PUBLISH=1 before you retry the cleanup")
+        try:
+            saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
+                                  edit_latest=edit_latest, publish_conditionally=True, confirm_revision=confirm)
+            check_publication(saved)
+        except _RegistryChanged:
+            attempted_heads.add(original[2])
+            previous.update(selected)
+            continue
         latest = saved.text
+        break
     if local_authority and authority.retired_test_model_keys:
         old_roles = registry_rows.role_values(before)
         roles = registry_rows.role_values(latest) if selected else old_roles
@@ -724,7 +790,7 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             if ("roles", key) in roles:
                 continue
             if key not in removed:
-                if ("roles", key) in old_roles:
+                if key in remaining_keys or ("roles", key) in old_roles:
                     continue
                 try:
                     address = registry_rows.parse_role_key(key)
@@ -2568,6 +2634,7 @@ class SavedRegistry(NamedTuple):
     publication: RegistryPublication
     detail: str = ""
     receipt: PendingRegistryCommit | ConfirmedRegistryCommit = PendingRegistryCommit()
+    merge_will_publish: bool = False
 
     @property
     def commit_id(self) -> str | None:
@@ -2665,7 +2732,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     try:
         if main_push_lock.merge_running(target.repository):
             # Main must not move under a merge; its push publishes the rows.
-            return SavedRegistry(result, changed, RegistryPublication.DEFERRED, "the running merge adds the rows to main")
+            return SavedRegistry(result, changed, RegistryPublication.DEFERRED,
+                                 "the running merge adds the rows to main", merge_will_publish=True)
         with ExitStack() as locks:
             if _on_main(target):
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
