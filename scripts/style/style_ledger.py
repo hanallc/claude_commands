@@ -4155,6 +4155,18 @@ class Ledger:
             facts.publish(publish)
         return answer
 
+    def _write_row(self, action: str, sql: str, values: tuple[str, ...]) -> None:
+        """Keep SQLite errors visible to the caller. Only Python uses the SQL argument."""
+        if self._ticket_source is style_config.ReaderSource.PYTHON:
+            _ = self._connection.execute(sql, values)
+            return
+        if not self._connection.in_transaction:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+        if self._ticket_writer is None:
+            raise LedgerError("the ticket writer requires a writable ledger")
+        if self._ticket_writer.write(action, values) != {"status": "applied"}:
+            raise LedgerError(f"cargo style ticket {action} did not apply the checked change")
+
     def set_tip(self, tip: str, style_branch: str | None = None) -> None:
         commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
         if style_branch is not None:
@@ -4165,9 +4177,11 @@ class Ledger:
         self._refresh_sites(self._tip(commit))
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            _ = self._connection.execute(
-                "INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET tip=excluded.tip,style_branch=COALESCE(?,sync.style_branch),synced_at=excluded.synced_at",
-                (commit, style_branch or "", _now(), style_branch),
+            self._write_row(
+                "set-tip", "INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,?,?,?) "
+                + "ON CONFLICT(id) DO UPDATE SET tip=excluded.tip,"
+                + "style_branch=COALESCE(NULLIF(excluded.style_branch,''),sync.style_branch),synced_at=excluded.synced_at",
+                (commit, style_branch or "", _now()),
             )
             for ticket in self.open_tickets():
                 previous = self.open_ticket_reservation(ticket)
@@ -7001,19 +7015,19 @@ class Ledger:
     def wait_for_sync(self, unit: str) -> None:
         unit = str(self.unit_row(unit).id)
         with self._write_transaction():
-            _ = self._connection.execute(
-                "INSERT INTO sync_waits VALUES (?,?,?) ON CONFLICT(unit) DO NOTHING", (unit, _now(), uuid.uuid4().hex),
+            self._write_row(
+                "wait-sync", "INSERT INTO sync_waits VALUES (?,?,?) ON CONFLICT(unit) DO NOTHING", (unit, _now(), uuid.uuid4().hex),
             )
 
     def clear_sync_wait(self, unit: str) -> None:
         unit = str(self.unit_row(unit).id)
         with self._write_transaction():
-            _ = self._connection.execute("DELETE FROM sync_waits WHERE unit=?", (unit,))
+            self._write_row("clear-sync", "DELETE FROM sync_waits WHERE unit=?", (unit,))
 
     def acknowledge_sync_wait(self, wait: SyncWait) -> None:
         with self._connection:
-            _ = self._connection.execute(
-                "DELETE FROM sync_waits WHERE unit=? AND token=?", (wait.unit, wait.token),
+            self._write_row(
+                "ack-sync", "DELETE FROM sync_waits WHERE unit=? AND token=?", (wait.unit, wait.token),
             )
 
     def sync_waits(self) -> tuple[SyncWait, ...]:

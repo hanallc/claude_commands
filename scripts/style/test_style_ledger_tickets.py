@@ -81,6 +81,35 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.execute("DROP TRIGGER fail_write")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_sync(self) -> None:
+        first, _second = self.fixed_style_units()
+        unit = str(first.id)
+        ledger = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.set_tip(self.initial_tip, "main")
+            before = copy.revision()
+            copy.ensure_synced_tip(self.initial_tip, "main")
+            self.assertEqual(copy.revision(), before)
+            with mock.patch.object(style_ledger, "_now", return_value="2099-01-01T00:00:00+00:00"):
+                copy.set_tip(self.initial_tip)
+            self.assertEqual(copy.synced_at().year, 2099)
+            self.assertNotEqual(copy.revision(), before)
+            copy.wait_for_sync(unit)
+            wait, = copy.sync_waits()
+            copy.wait_for_sync(unit)
+            copy.acknowledge_sync_wait(replace(wait, token="stale"))
+            self.assertEqual(copy.sync_waits(), (wait,))
+            copy.acknowledge_sync_wait(wait)
+            self.assertEqual(copy.sync_waits(), ())
+            copy.wait_for_sync(unit)
+            copy.clear_sync_wait(unit)
+            self.assertEqual(copy.sync_waits(), ())
+
+        self.compare_ticket_writers(ledger, ("set-tip", "set-tip", "wait-sync", "wait-sync",
+                                             "ack-sync", "ack-sync", "wait-sync", "clear-sync"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_candidates(self) -> None:
         ledger, _, _ = self.removed_ticket()
         idea = "Check the name."
@@ -111,7 +140,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.set_tip(self.initial_tip, "main")
                 self.assertIn(self.sources[0], {site.path for site in copy.listed_sites(rule)})
 
-        self.compare_ticket_writers(ledger, ("listed-sites",) * 2, exercise)
+        self.compare_ticket_writers(ledger, ("listed-sites",) * 2 + ("set-tip",) * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_lint(self) -> None:
@@ -733,13 +762,14 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.withdraw_superseded(definitions))
             plan = copy.withdraw_superseded(definitions)
             self.assertEqual([item.finding.finding_id for item in plan.withdrawn], [finding.finding_id])
             self.assertEqual(copy.withdraw_superseded(definitions).withdrawn, ())
             for identity in ("19001", "20001"):
                 self.assertEqual(copy.ticket_get(identity)["state"], "dropped")
 
-        self.compare_ticket_writers(ledger, ("withdraw-superseded",), exercise)
+        self.compare_ticket_writers(ledger, ("withdraw-superseded",) * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_share(self) -> None:
