@@ -86,6 +86,8 @@ class Missing:
 
 
 BUILT = Built()
+DISKS_REPORT_ALERT = 80
+DISKS_REPORT_CLEARS = "A fresh, valid size report arrives."
 
 
 @dataclass(frozen=True)
@@ -285,6 +287,9 @@ SECTIONS: tuple[Section, ...] = (
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
     )),
     Section("Disk", (
+        Alert(DISKS_REPORT_ALERT, "Disks size report missing", "The configured report is missing or unreadable",
+              NONE, "Alerts", _fixed("Once per outage"),
+              DISKS_REPORT_CLEARS, "scripts/disks/report_health.py", switch=Switch.ALWAYS),
         Alert(10, "Disk floor", "Free space is below the phone line at a buildlog disk check or after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
               "Check: machine-outage-alerts duty · Sweep: disk-floor-alerts duty · Phone", _fixed("Once per crossing"),

@@ -46,7 +46,7 @@ from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
-from scripts.disks import disks_page, sessions
+from scripts.disks import capacity, disks_page, measure, report_health, sessions
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
@@ -1884,6 +1884,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == AWS_IMAGE_READ_PATH and route.query == "status=1":
             self.json_response(200, asdict(server.image_read_status()))
             return None
+        if self.is_disks_endpoint(disks_page.SIZES_NAME):
+            self.disks_sizes()
+            return None
+        if self.is_disks_endpoint(capacity.DATA_FILE):
+            return self.disks_capacity()
         if route.path == pause_actions.PATH:
             self.pause_action_status(route.query)
             return None
@@ -2633,7 +2638,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == CONSOLE_NEWS_PATH:
             self.news_post()
             return
-        if self.is_disks_measure():
+        if self.is_disks_endpoint(disks_page.MEASURE_NAME):
             self.disks_measure_post()
             return
         try:
@@ -5755,26 +5760,60 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.json_response(200, {"new": list(fresh)})
 
-    def is_disks_measure(self) -> bool:
-        """Whether the request posts to the measure name beside the Disks page."""
-        path = urlsplit(self.path).path
-        if not path.endswith("/" + disks_page.MEASURE_NAME):
+    def is_disks_endpoint(self, name: str) -> bool:
+        """Match an endpoint beside the Disks page."""
+        path = unquote(urlsplit(self.path).path)
+        if not path.endswith("/" + name):
             return False
         try:
-            return path == disks_page.measure_path(cast(ReviewLinksServer, self.server).root)
+            return path == disks_page.data_path(cast(ReviewLinksServer, self.server).root, name)
         except (OSError, ValueError) as error:
             print(f"review-links disks: {error}", file=sys.stderr)
             return False
 
     def disks_measure_post(self) -> None:
-        """Start a measure and return its state, the current sessions and the staff names."""
-        now = time.time()
+        """Request a new walk of each reported root."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
             fields = parse_qs(self.rfile.read(length).decode("utf-8"))
-            started = disks_page.start_measure(now, force=fields.get("force") == ["1"])
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            settings = conf.read("disks")
+            report = cast(ReviewLinksServer, self.server).disks_report.read(settings)
+            if isinstance(report, report_health.UnavailableSizeReport):
+                self.json_response(503, {"reason": "The measure could not start."})
+                return
+            request: measure.RewalkRequest
+            if fields.get("force") == ["1"] or time.time() - report["updated_at"] >= settings.whole("cache_seconds"):
+                request = measure.rewalk(report, settings.whole("measure.timeout_seconds"))
+            else:
+                request = {"updated_at": report["updated_at"], "roots": [], "failures": []}
+        except (OSError, ValueError) as error:
             self.browser_failure(503, "The measure could not start.", error)
+            return
+        self.json_response(200, request)
+
+    def disks_capacity(self) -> BinaryIO | None:
+        """Serve the current drive capacity."""
+        try:
+            body = capacity.publish(conf.read("disks"))
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "Drive capacity is not available.", error)
+            return None
+        return self.attachment_response(body, "application/json; charset=utf-8")
+
+    def disks_sizes(self) -> None:
+        """Return one size report and the session rows that use its samples."""
+        started = time.perf_counter()
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            settings = conf.read("disks")
+            report = server.disks_report.read(settings)
+            if isinstance(report, report_health.UnavailableSizeReport):
+                saved = server.disks_samples.last_complete(settings) if report.fault else None
+                self.json_response(report.status, {"reason": report.reason, "size_report_fault": report.fault,
+                                                   "last_report": saved if isinstance(saved, dict) else None})
+                return
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The size report could not be read.", error)
             return
         found: list[session_folder.SessionFolder] = []
         folders: sessions.SessionReport | None = None
@@ -5782,7 +5821,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             root = session_folder.session_root()
             if root is not None:
                 found = session_folder.session_folders(root)
-                folders = sessions.session_report(root, found)
+                folders = sessions.session_report(root, found, report)
         except (OSError, ValueError) as error:
             print(f"review-links disks sessions: {error}", file=sys.stderr)
         try:
@@ -5790,8 +5829,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links disks staff names: {error}", file=sys.stderr)
             names = None
-        self.json_response(200, {"state": started.state.value, "target": started.target, "sessions": folders,
-                                 "staff_names": names})
+        self.json_response(200, {**report, "sessions": folders, "staff_names": names,
+                                 "render_seconds": time.perf_counter() - started})
 
     def browser_failure(self, status: int, reason: str, error: Exception) -> None:
         print(f"review-links browser answer: {error}", file=sys.stderr)
@@ -6400,6 +6439,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links refusal answer index: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self.disks_samples: measure.ReportSamples = measure.ReportSamples(self.root / measure.COMPLETE_SAMPLES_FILE)
+        self.disks_report: report_health.SizeReportWatch = report_health.SizeReportWatch(self.disks_samples)
+        self.watch_disks: bool = initialize_review and mode is ServerMode.LIVE
+        self.next_disks_check: float = time.monotonic()
         self.pause_actions: pause_actions.PauseActions = pause_actions.PauseActions()
         self.source_watcher: studio_cache.SourceWatcher | studio_cache.StampPolling = studio_cache.StampPolling.ACTIVE
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
@@ -7134,6 +7177,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if not present:
                 raise FixtureStoreRemoved()
             return
+        if self.watch_disks and now >= self.next_disks_check:
+            self.next_disks_check = now + PAGE_ATTACHMENT_RETRY_SECONDS
+            try:
+                disks_settings = conf.read("disks")
+                self.next_disks_check = now + disks_settings.whole("page.poll_seconds")
+                _ = self.disks_report.read(disks_settings)
+            except (OSError, ValueError) as error:
+                print(f"review-links Disks check: {error}", file=sys.stderr)
         if now >= self.next_list_projection_check:
             self.next_list_projection_check = now + 5
             self.refresh_list_projections()
