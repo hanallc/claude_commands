@@ -1292,6 +1292,10 @@ class StateRefused(ValueError):
     """A state change the phase's current state does not allow."""
 
 
+class _AmbiguousLegacyMapping(StateRefused):
+    """Several ledger keys identify the same reservation."""
+
+
 class RepairTargetMappedWithoutConfirmation(RuntimeError):
     """The target mapping is visible. Berth did not confirm it."""
 
@@ -2877,7 +2881,10 @@ def _open_legacy_session(phase: OpenPhase, unit: staff.StaffRow, instances: dict
         checkout = phase_worktree_override(sibling) or home
         if checkout is None or checkout.resolve() != root:
             continue
-        name = read_phase_work_name(sibling, base, root=root)
+        try:
+            name = read_phase_work_name(sibling, base, root=root)
+        except _AmbiguousLegacyMapping:
+            continue
         if not (session := work_name.legacy_session_id(name)):
             continue
         if holds_reservation or (state and work_name.read_work_name(sibling)) or session_reservation(root, name) is not None:
@@ -3295,7 +3302,7 @@ def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str, *,
     if base in matches:
         return base
     if matches:
-        raise StateRefused(f"{mapping}: several keys name reservation {pair[0]}")
+        raise _AmbiguousLegacyMapping(f"{mapping}: several keys name reservation {pair[0]}")
     return preferred
 
 
