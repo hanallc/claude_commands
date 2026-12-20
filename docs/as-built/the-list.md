@@ -34,6 +34,7 @@ The update logs the producer's name or Morty's `--source`.
 Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
 A List CLI `add` or `update` draft gets one refusal in total, over all fields of the item.
+Each caller has its own draft, so the save of another caller does not clear the refusal.
 A refusal by a length limit, a fixed text rule or the model counts as that refusal.
 That refusal names the findings of all sent fields. Each finding starts with its field name.
 After the refusal, later calls skip model review for all fields of the item.
