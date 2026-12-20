@@ -6,11 +6,10 @@ import hashlib
 import inspect
 import json
 import os
-import runpy
 import select
 import shlex
 import shutil
-import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,14 +20,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO, TypedDict, cast, final, override
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from scripts.berth import work_name
-from scripts.lib.fork_test_support import GroupStreams, forked_main
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign, pass_record, phase_reservation, progress_history, recorder_state, remove_run_scratch
@@ -47,7 +45,7 @@ from scripts.production import hold_registry, staff, test_holds, test_worker as 
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture, use_test_tree, fixture_member
 from scripts.message import send, sessions
-from scripts.agents import pane_record, stop_resume
+from scripts.agents import stop_resume
 from scripts.usage import agents_log
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.whoami import quota_state
@@ -461,6 +459,41 @@ with worker_id_lock(StaffId(sys.argv[1])):
                          [str(self.session_dir), str(self.session_dir)])
 
 
+# Load the product in the private test environment without the parent patches.
+# Each child installs the worker exchange and reads the current assignment.
+RESTORED_SERVER = r"""
+import json, os, runpy, signal, socket
+from pathlib import Path
+from scripts.direct import assign, pass_record, progress_history
+from scripts.herdr import worker_panes
+from scripts.lib.fork_test_support import GroupStreams, forked_main
+
+def main():
+    runpy.run_path(str(Path(os.environ["PYTHONPATH"]) / "sitecustomize.py"))
+    return assign.main()
+
+with socket.socket(fileno=0) as server:
+    while descriptors := socket.recv_fds(server, 1, 4)[1]:
+        control, source, output, errors = descriptors
+        with (socket.socket(fileno=control) as channel, channel.makefile("r") as request,
+              os.fdopen(source) as stdin, os.fdopen(output, "w") as stdout, os.fdopen(errors, "w") as stderr):
+            argv, environment = json.loads(request.readline())
+            leader = forked_main(main, argv, environment, Path.cwd(),
+                                 group=GroupStreams(stdin, stdout, stderr, ()))
+            try:
+                stdin.close()
+                stdout.close()
+                stderr.close()
+                # The exit limit starts after the parent answers the worker request.
+                if request.readline():
+                    channel.sendall(str(leader.wait(15)).encode())
+            finally:
+                if leader.returncode is None:
+                    os.kill(leader.pid, signal.SIGKILL)
+                    leader.wait(15)
+"""
+
+
 @final
 class PaneReviewLauncherTests(unittest.TestCase):
     """The assignment launcher uses the real dispatch and its transcript receipts."""
@@ -492,6 +525,15 @@ class PaneReviewLauncherTests(unittest.TestCase):
                      "--phase", "8", "--session-dir", str(self.fixture.run_dir),
                      "--prompt", str(self.fixture.prompt), "--early-ready", str(self.ready)]
         return invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
+
+    @cached_property
+    def restored_server(self) -> socket.socket:
+        client, server = socket.socketpair()
+        with server:
+            process = subprocess.Popen([str(ROOT / "scripts/lib/py"), "-c", RESTORED_SERVER],
+                                       stdin=server.fileno(), cwd=ROOT, env=dict(os.environ, CLAUDE_PYTHON=sys.executable))
+        _ = self.enterContext(process)
+        return self.enterContext(client)
 
     def launch_restored(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         directory = self.fixture.fixture.root / "restore-launcher"
@@ -532,16 +574,6 @@ sys.setprofile(enter)
                 output, errors = child.communicate(timeout=15)
             return subprocess.CompletedProcess(command, child.returncode, first + output, errors)
 
-        def main() -> int:
-            # These modules read the paths before the test creates its private folders.
-            unit_runs.RUN_ROOT = Path(os.environ["SCRATCH_ROOT"]).parent / "unit"
-            unit_runs.FORMER_RUN_ROOT = unit_runs.RUN_ROOT.parent / "delegate"
-            unit_runs.ASTRA_RUN_ROOT = Path(os.environ["ASTRA_REVIEW_DIR"])
-            pane_record.PROC = Path(os.environ.get("HERDR_PROC", "/proc"))
-            # Install the same worker and director replacements as the shell launch.
-            _ = runpy.run_path(str(startup))
-            return assign.main()
-
         argv = [str(ASSIGN.with_suffix(".py")), *arguments]
         with ExitStack() as stack:
             def pipe() -> tuple[TextIO, TextIO]:
@@ -551,24 +583,21 @@ sys.setprofile(enter)
             stdin, reply = pipe()
             stdout, output_pipe = pipe()
             stderr, error_pipe = pipe()
-            streams = GroupStreams(stdin, output_pipe, error_pipe, ())
-            leader = forked_main(main, argv, environment, ROOT, group=streams)
-            try:
-                stdin.close()
-                output_pipe.close()
-                error_pipe.close()
+            readers = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+            channel, remote = socket.socketpair()
+            with channel:
+                with remote, stdin, output_pipe, error_pipe:
+                    _ = socket.send_fds(self.restored_server, [b"R"],
+                        [remote.fileno(), stdin.fileno(), output_pipe.fileno(), error_pipe.fileno()])
+                channel.sendall((json.dumps([argv, environment]) + "\n").encode())
                 first = self.exchange_worker_request(stdout, reply)
                 reply.close()
-                # Drain both pipes before either can block the launcher.
-                readers = stack.enter_context(ThreadPoolExecutor(max_workers=2))
                 output_text = readers.submit(stdout.read)
                 error_text = readers.submit(stderr.read)
-                status = leader.wait(15)
-                return subprocess.CompletedProcess(command, status, first + output_text.result(), error_text.result())
-            finally:
-                if leader.returncode is None:
-                    os.kill(leader.pid, signal.SIGKILL)
-                    _ = leader.wait(15)
+                channel.sendall(b"done\n")
+                with channel.makefile("r") as status:
+                    code = int(status.readline())
+            return subprocess.CompletedProcess(command, code, first + output_text.result(), error_text.result())
 
     def exchange_worker_request(self, stdout: TextIO, reply: TextIO) -> str:
         ready, _, _ = select.select([stdout], [], [], 15)
@@ -683,7 +712,6 @@ import fcntl
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -692,7 +720,6 @@ from scripts.direct.test_assign_launcher import PaneReviewLauncherTests
 from scripts.direct import progress_history
 from scripts.herdr import pane_reader, herdr, turn_end
 from scripts.lib import conf
-from scripts.lib.fork_test_support import GroupStreams, forked_main
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 
