@@ -26,6 +26,12 @@ class Target:
     home: Path
     account: str
 
+    def account_report(self, destination: str) -> str:
+        if destination == self.account:
+            return self.account
+        role = "workers" if self.settings.kind == "codex" else "producer"
+        return f"{self.account} -> {destination} ({role} account); same conversation {self.identity}"
+
     def model_row(self, name: str) -> registry_rows.RowChange:
         key = "producer." + registry_rows.encode_component(name)
         settings = self.settings
@@ -141,15 +147,21 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
             target = observe(client, pane, identity, tab)
         if target.settings.kind == "claude":
             destination = accounts.role_account("producer")
+            label = destination.label
             if (destination.dir.resolve() != target.home.resolve()
                     and not transcript_paths(destination.dir / "projects", f"*/{identity}.jsonl")):
                 raise ValueError(f"{destination.label} has no Claude transcript for {identity}. "
                                  + f"Run agents move {identity} {destination.label}.")
-        print(f"Session {identity}, tab {tab}, pane {pane}, account {target.account} ({target.home})")
+        elif dry_run:
+            label = accounts.role_account("workers").label
+        else:
+            label = target.account
+        print(f"Session {identity}, tab {tab}, pane {pane}, home {target.home}")
         print(f"Producer {name}, README {folder / 'README.md'}, job {job}")
         change = target.model_row(name)
         print(change.replacement)
         if dry_run:
+            print(target.account_report(label))
             return 0
 
         configuration = save_profile(change)
@@ -177,11 +189,8 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
             raise ValueError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else f"{name}: resume failed")
         if resumed.session_id != identity:
             raise ValueError(f"{name}: expected conversation {identity}, resumed {resumed.session_id}. Run agents status.")
-        account = resumed.account
-        if account != target.account:
-            role = "workers" if target.settings.kind == "codex" else "producer"
-            account = f"{target.account} -> {account} ({role} account)"
-        print(f"Producer {name}, staff {own.id}, account {account}, tab {name}, pane {resumed.pane_id}")
+        print(f"Producer {name}, staff {own.id}, tab {name}, pane {resumed.pane_id}")
+        print(target.account_report(resumed.account))
         print(f"Conversation before {identity}, after {resumed.session_id}")
         journal.unlink()
         producer_lifecycle.tell_list_producer(own, job)

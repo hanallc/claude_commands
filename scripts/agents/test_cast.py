@@ -4,13 +4,15 @@ from __future__ import annotations
 import io
 import os
 import unittest
+from collections.abc import Callable
+from typing import cast as typed
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from unittest.mock import patch
 
 from scripts.accounts import accounts
-from scripts.agents import cast, pane_record, producer_creation, producer_lifecycle, restart, shutdown, stop_resume
-from scripts.agents.test_stop_resume import producer_first_fixture
+from scripts.agents import cast, pane_record, producer_creation, producer_lifecycle, remote, restart, shutdown, stop_resume
+from scripts.agents.test_stop_resume import producer_first_fixture, set_producer_profile
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry, session_footer
 from scripts.message import roster
@@ -73,6 +75,7 @@ class CastTests(unittest.TestCase):
             self.assertEqual(status, 0, text)
             self.assertIn("producer.dwight=claude:claude-opus-4-6:high", text)
             self.assertIn(str(world.home), text)
+            self.assertIn("claude3", text.splitlines())
             self.assertIn(str(world.folder / "README.md"), text)
             self.assertEqual(before, staff.initial_snapshot().rows)
             self.assertFalse(producer_creation.cast_path("dwight").exists())
@@ -100,6 +103,17 @@ class CastTests(unittest.TestCase):
                 _ = (project / f"{world.identity}.jsonl").write_text("{}")
                 status, text = self.invoke("dwight", "producer", "--dry-run")
                 self.assertEqual(status, 0, text)
+
+    def test_preview_shows_the_workers_account_and_thread(self) -> None:
+        with producer_first_fixture("codex") as world:
+            target = cast.Target(world.pane, "dwight", world.identity,
+                                 models_registry.LaunchSettings("codex", "gpt-test", "high", ""), world.home, "codex2")
+            with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  patch.object(cast, "resolve", return_value=(world.pane, world.identity, "dwight")),
+                  patch.object(cast, "observe", return_value=target)):
+                status, text = self.invoke("dwight", "producer", "--dry-run")
+                self.assertEqual(status, 0, text)
+                self.assertIn(f"codex2 -> codex1 (workers account); same conversation {world.identity}", text.splitlines())
 
     def test_id_adopts_the_live_thread_and_retries_after_stop(self) -> None:
         with producer_first_fixture("codex") as world:
@@ -161,3 +175,16 @@ class CastTests(unittest.TestCase):
                 self.assertFalse(producer_creation.cast_path("dwight").exists())
                 self.assertIn("codex1 -> codex2 (workers account)", text)
                 save.assert_called_once()
+
+                record = staff.initial_snapshot()
+                workers = typed(Callable[[staff.StaffSnapshot, str], tuple[staff.StaffRow, ...]],
+                                getattr(accounts, "_workers_move_rows"))
+                for default in ("codex:gpt-test:high", "claude:opus:high"):
+                    with self.subTest(default=default), patch.object(accounts, "_session_counts_machine", return_value=remote.local_machine()):
+                        set_producer_profile(default)
+                        rows = workers(record, "codex")
+                        self.assertIn(world.identity, [row.current_session for row in rows])
+                        producer = next(row for row in rows if row.current_session == world.identity)
+                        entry = pane_launch.launch(world.pane, producer.current_session, str(world.folder),
+                                                   world.environment, ["codex"], kind="codex")
+                        self.assertEqual(stop_resume.resume_arguments(entry)[:2], ["resume", world.identity])

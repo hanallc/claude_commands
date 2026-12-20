@@ -3815,16 +3815,17 @@ def settings_report_scope() -> Generator[None]:
         yield
 
 
-def producer_settings() -> models_registry.LaunchSettings | InvalidProducerSettings:
-    """Read the settings of all producers; invalid settings exclude each producer."""
-    resolved = _scoped_producer_settings.get([])
+def producer_settings(row: staff.StaffRow | None = None) -> models_registry.LaunchSettings | InvalidProducerSettings:
+    """Cache only the default profile. Resolve each named producer separately."""
+    resolved = _scoped_producer_settings.get([]) if row is None else []
     if resolved:
         return resolved[0]
     try:
         settings: models_registry.LaunchSettings | InvalidProducerSettings = (
-            models_registry.producer_launch_settings())
+            models_registry.producer_launch_settings() if row is None else
+            models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind))
     except ValueError as error:
-        account_anomaly(f"producers: {error}")
+        account_anomaly(f"producers: {error}" if row is None else f"producer {row.name}: {error}")
         settings = InvalidProducerSettings()
     resolved.append(settings)
     return settings
@@ -3847,7 +3848,7 @@ def eligible_producers(membership: staff.StaffSnapshot, family: str) -> tuple[st
         elif (isinstance(owner, staff.LegacyOwner)
                 and (not isinstance(row.doc, staff.LiveDoc) or row.doc.machine == machine)
                 and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)
-                and isinstance(settings := producer_settings(), models_registry.LaunchSettings)
+                and isinstance(settings := producer_settings(row), models_registry.LaunchSettings)
                 and settings.kind == family):
             result.append(row)
     return tuple(result)
