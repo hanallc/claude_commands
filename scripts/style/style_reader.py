@@ -729,15 +729,28 @@ def reader_binary() -> Path:
         return _require_reader(_reader_installation(_reader_location())).binary
 
 
+_command_binary: ContextVar[Path | None] = ContextVar("command_binary", default=None)
+
+
 TICKET_PROTOCOL = 1
 
 
 class TicketWriter:
     """Load the ticket extension once for the connection that owns the ledger transaction."""
 
+    @staticmethod
+    @contextmanager
+    def command_reader() -> Iterator[Path]:
+        binary = reader_binary()
+        token = _command_binary.set(binary)
+        try:
+            yield binary
+        finally:
+            _command_binary.reset(token)
+
     def __init__(self, connection: sqlite3.Connection, *, migrate: bool = False) -> None:
         self.connection: sqlite3.Connection = connection
-        binary = reader_binary().resolve(strict=True)
+        binary = (_command_binary.get() or reader_binary()).resolve(strict=True)
         suffix = ".dylib" if sys.platform == "darwin" else ".so"
         extension = binary.with_name("libcargo_style_ticket" + suffix)
         check = subprocess.run([str(binary), "ticket", "--protocol"], stdin=subprocess.DEVNULL,

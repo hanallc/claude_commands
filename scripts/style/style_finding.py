@@ -111,8 +111,8 @@ def _rule_snapshot(catalog: Sequence[rules.Rule], pins: Mapping[str, set[str]]) 
     return {"rules": {rule.rule_id: {
         "tier": rule.tier, "family": rule.family, "blob": rule.blob,
         "surface": rule.candidates.surface if rule.candidates else None,
-        "identities": {pin: rules.historical_judgment_identity(pin, rule) or None
-                       for pin in pins.get(rule.rule_id, set()) | {rule.blob}},
+        "identities": {pin: identity or None for pin, identity in rules.historical_identities(
+            pins.get(rule.rule_id, set()) | {rule.blob}, rule).items()},
     } for rule in catalog}}
 
 

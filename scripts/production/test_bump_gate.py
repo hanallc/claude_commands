@@ -48,7 +48,7 @@ class BumpGateTests(unittest.TestCase):
             self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], ["unit", "showrunner"])
             self.assertEqual(send.call_count, 2)
             for call in send.call_args_list:
-                self.assertNotIn("HERDR_BIN", call.kwargs["env"])
+                self.assertNotIn("HERDR_BIN", cast(dict[str, str], call.kwargs["env"]))
 
     def test_only_the_first_verify_command_receives_the_copy_assignment(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -142,16 +142,20 @@ class BumpGateTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             record_path = root / "bump-gate.json"
-            for saved in (True, False):
-                with (self.subTest(saved=saved),
+            for saved, destination in ((True, "different"), (True, ""), (False, "different")):
+                with (self.subTest(saved=saved, destination=destination),
                       mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                       mock.patch.object(copies, "command_tree", return_value=nullcontext(root)),
                       mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed"),
                       mock.patch.object(bump_gate, "complete_gate", return_value=saved),
                       mock.patch.object(land_queue, "release_red_fix_holds", return_value="L7") as release):
-                    checkpoint_gate.save_record(record_path, bump_record(root))
+                    record = bump_record(root)
+                    if destination:
+                        record["destination"] = destination
+                    checkpoint_gate.save_record(record_path, record)
                     self.assertEqual(bump_gate.run_gate(record_path), 0)
-                    self.assertEqual(release.call_args_list, [mock.call("checkpoint")] if saved else [])
+                    expected = mock.call(destination or "production", "checkpoint")
+                    self.assertEqual(release.call_args_list, [expected] if saved else [])
 
     def test_bump_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
         with TemporaryDirectory() as temporary:

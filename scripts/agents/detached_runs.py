@@ -215,6 +215,8 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     scope_attempted: Literal[True]
     copies_source_released: Literal[True]
     item: ItemPayload
+    temp_owner: str
+    temp_folder: str
 
 
 def _recorded_item(raw: object) -> ItemRecord:
@@ -230,7 +232,9 @@ def _recorded_item(raw: object) -> ItemRecord:
 def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
     return (all(key not in fields or fields[key] is True
                 for key in ("worker_park_confirmed", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
-            and isinstance(fields.get("finish_source_root", ""), str))
+            and isinstance(fields.get("finish_source_root", ""), str)
+            and isinstance(fields.get("temp_owner", ""), str)
+            and isinstance(fields.get("temp_folder", ""), str))
 
 
 def _is_run_record(fields: dict[str, object]) -> TypeGuard[RunRecord]:
@@ -517,6 +521,8 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
             _ = fields.pop(key, None)
     if fields["status"] == "finished":
         _ = fields.pop("slice_cleanup_pending", None)
+        _ = fields.pop("temp_owner", None)
+        _ = fields.pop("temp_folder", None)
         if fields.get("scope_error"):
             _ = fields.pop("finished_at", None)
         elif current["status"] == "running":
@@ -1264,7 +1270,7 @@ def _orphaned(path: Path, raw: Mapping[str, object], now: float) -> bool:
     pid = _integer(raw.get("pid"))
     if pid > 0:
         return not _supervisor_alive(path, raw) and _command_has_ended(raw, pid)
-    if _has_saved_cgroup(raw):
+    if _has_saved_cgroup(raw) or "temp_owner" in raw:
         return _command_has_ended(raw, pid)
     started = _number(raw.get("started_at"), now)
     return now - started >= DETACHED_RUN_START_GRACE_SECS
@@ -1397,10 +1403,82 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     return result.run_ids
 
 
+@contextlib.contextmanager
+def _directory(name: str, parent: int | None = None) -> Generator[int]:
+    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _directory_identity(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: bool) -> None:
+    import shutil
+
+    with _directory(name, parent) as directory:
+        if _directory_identity(os.fstat(directory)) != identity:
+            raise OSError(f"temporary directory identity changed: {name}")
+        if contents:
+            for entry in os.listdir(directory):
+                if stat.S_ISDIR(os.stat(entry, dir_fd=directory, follow_symlinks=False).st_mode):
+                    shutil.rmtree(entry, dir_fd=directory)
+                else:
+                    os.unlink(entry, dir_fd=directory)
+        if _directory_identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity:
+            raise OSError(f"temporary directory moved: {name}")
+        os.rmdir(name, dir_fd=parent)
+
+
+def _remove_command_temp(path: Path, record: RunRecord) -> None:
+    """Use only the two directories that the launcher reserved under the record lock."""
+    if "temp_owner" not in record:
+        return
+    if path.stem in (".", "..") or path.name != record["run_id"] + ".json":
+        raise OSError("invalid temporary directory owner")
+    with _directory(str(path.parent)) as runs:
+        try:
+            with _directory(path.stem, runs) as owner:
+                if _directory_identity(os.fstat(owner)) != record["temp_owner"]:
+                    raise OSError(f"temporary directory owner changed: {path.stem}")
+                if "temp_folder" in record:
+                    with contextlib.suppress(FileNotFoundError):
+                        _remove_owned_directory(owner, "tmp", record["temp_folder"], contents=True)
+            _remove_owned_directory(runs, path.stem, record["temp_owner"], contents=False)
+        except FileNotFoundError:
+            if os.path.lexists(path.with_suffix("")):
+                raise
+
+
+def prepare_command_temp(path: Path, record: RunRecord) -> None:
+    """Reserve the command folder before admission. The caller holds the record lock."""
+    if path.stem in (".", "..") or path.name != record["run_id"] + ".json":
+        raise ValueError("invalid temporary directory owner")
+    if "temp_owner" in record:
+        raise FileExistsError(f"{path.stem} already owns a temporary directory")
+    with _directory(str(path.parent)) as runs:
+        os.mkdir(path.stem, 0o700, dir_fd=runs)
+        try:
+            with _directory(path.stem, runs) as owner:
+                record["temp_owner"] = _directory_identity(os.fstat(owner))
+                os.mkdir("tmp", 0o700, dir_fd=owner)
+                with _directory("tmp", owner) as folder:
+                    record["temp_folder"] = _directory_identity(os.fstat(folder))
+                    os.fchmod(folder, 0o700)
+            atomic_file.write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+        except BaseException:
+            _remove_command_temp(path, record)
+            raise
+
+
 def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord:
     """The queue must own the result before the run can finish."""
     from scripts.message import send
 
+    _remove_command_temp(path, record)
     send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
     record["status"] = "finished"
     return _write_record_locked(path, record)
@@ -1575,7 +1653,8 @@ def _prune_finished_locked(runs: Path) -> list[str]:
             if (current.get("run_id") != run_id or current.get("status") != "finished"
                     or current.get("stop_notice_id") or _finished_within(path, current)):
                 continue
-            if _has_saved_cgroup(current) and not _command_has_ended(current, _integer(current.get("pid"))):
+            if (_has_saved_cgroup(current) or "temp_owner" in current) and not _command_has_ended(
+                    current, _integer(current.get("pid"))):
                 continue
             if _is_run_record(current):
                 record = cast(RunRecord, with_confirmed_detached_stop(path, current))
@@ -1586,6 +1665,13 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                         print(f"detached_runs: kept {path}: could not copy hold stop confirmations: {error}",
                               file=sys.stderr)
                         continue
+                try:
+                    _remove_command_temp(path, record)
+                except OSError as error:
+                    print(f"detached_runs: kept {path}: {error}", file=sys.stderr)
+                    continue
+            elif "temp_owner" in current:
+                continue
             # Remove the record first so each holder can detect pruning and remove its lock.
             for name in _RUN_FILES:
                 (runs / name.format(run_id)).unlink(missing_ok=True)
@@ -2160,6 +2246,8 @@ case $DETACHED_WAIT_LOCALE in
 esac
 unset DETACHED_WAIT_LOCALE
 log=$3
+export TMPDIR="${UNIT_DETACHED_RECORD%.json}/tmp"
+export TEMP="$TMPDIR" TMP="$TMPDIR"
 shift 3
 exec "$@" </dev/null >>"$log" 2>&1
 """
@@ -2203,7 +2291,14 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
                  "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
                 cwd="/", env=_run_environment(), start_new_session=True)
             Thread(target=monitor.wait, daemon=True).start()
-            _ = writer.write(b"go\n")
+            with record_lock(record):
+                current = _read_record(record)
+                prepare_command_temp(record, current)
+                try:
+                    _ = writer.write(b"go\n")
+                except OSError:
+                    _remove_command_temp(record, current)
+                    raise
             return process
         if pin:
             raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
@@ -2867,7 +2962,10 @@ def command_launch(args: argparse.Namespace) -> int:
             record.update(pid=waiter, supervisor_started=owner.start, completion_after_slice_cleanup=True,
                           command_pid=os.getpid(), command_group=os.getpgrp(), command_started=started.start)
             _ = atomic_file.create_text_atomic(path.with_suffix(COMMAND_ACTIVE_SUFFIX), "")
-            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+            if "temp_owner" not in record:
+                prepare_command_temp(path, record)
+            else:
+                write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
     command = command_to_exec(record, path, environment, prefix)
     for number in (*CANCELLATION_SIGNALS, signal.SIGPIPE):
@@ -2929,6 +3027,9 @@ def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], 
         "UNIT_DETACHED_RECORD": str(path.resolve()),
         "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
     })
+    if "temp_owner" in record:
+        folder = str(path.resolve().with_suffix("") / "tmp")
+        environment.update(TMPDIR=folder, TEMP=folder, TMP=folder)
     if "item" in record:
         from scripts.copies.copies import item_environment
 
@@ -2988,9 +3089,13 @@ def _finish_command_slice(path: Path, run_slice: process_stop.RunSliceIdentity) 
         _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=not committed)
 
 
-def _finish_stopped_group(record: RunRecord) -> bool:
-    """Give a stopped group time to end after its leader exits."""
-    if not record.get("stop_reason") or not record.get("command_group") or _stopped_group_has_ended(record):
+def _finish_command_group(record: RunRecord) -> bool:
+    """Give the command group time to end after its leader exits."""
+    if not record.get("stop_reason") and "temp_owner" not in record:
+        return True
+    if not record.get("command_group"):
+        return "temp_owner" not in record or "command_pid" not in record
+    if _stopped_group_has_ended(record):
         return True
     grace, kill_grace = _scope_stop_graces()
     deadline = time.monotonic() + grace + kill_grace
@@ -3037,7 +3142,7 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
             except (OSError, ValueError) as error:
                 print(f"detached_runs: {record['run_id']}: slice cleanup failed: {error}", file=sys.stderr)
                 return FINISH_RETRY
-        elif not _finish_stopped_group(record):
+        elif not _finish_command_group(record):
             return FINISH_RETRY
         _ = _save_finish_time(path)
     with record_lock(path):

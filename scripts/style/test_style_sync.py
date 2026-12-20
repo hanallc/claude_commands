@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import shutil
+import select
 import signal
 import sqlite3
 import subprocess
@@ -19,7 +20,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
 
@@ -28,7 +29,8 @@ from unittest import mock
 
 from scripts.lib.process_group import fixture_process_cleanup, signal_descendant
 from scripts.style import style_sync
-from scripts.style import lint_dir, style_plan
+from scripts.style import _rule_request, lint_dir, lint_keeper, style_config, style_plan, style_reader
+from scripts.style.worker_group import StyleWorkerGroup
 from scripts.style.style_child_test_support import unqueued_style_children
 from scripts.style.add_style import NoStyleProduction, standing_style_production
 from scripts.copies import copies
@@ -36,7 +38,7 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.lib import scratch, folder_publication
 from scripts.style import style_ledger
 from scripts.style import style_rules
-from scripts.lib import build_folders, git_files, removal_guard
+from scripts.lib import build_folders, git_files, process_group, removal_guard
 from scripts.lib.process_group import send_process_group
 from scripts.production import showrunners, staff
 from scripts.production.cli_fixture import invoke_cli
@@ -941,6 +943,126 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertFalse(records["rustfmt"].passed)
         self.assertTrue(records["clippy"].passed)
 
+    def compare_lint(self, read: Callable[[], object]) -> None:
+        binary = Path(os.environ["STYLE_TEST_FINDING_BINARY"])
+        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
+            expected = read()
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "reader_binary", return_value=binary)):
+            self.assertEqual(read(), expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_workspace_lint_results_match(self) -> None:
+        def run() -> object:
+            records = style_sync.lint_records(output, self.repo)
+            reply = json.dumps(dict(output=output, checkout=str(self.repo), rewritten=rewritten, status=status))
+            start = mock.Mock()
+            session = style_sync.LintSession(start, iter(["ready\n", reply]).__next__)
+            out = io.StringIO()
+            database = self.root / "state/sample/ledger.sqlite"
+            if database.exists():
+                with closing(sqlite3.connect(database)) as connection:
+                    _ = connection.execute("DELETE FROM lint_runs")
+                    connection.commit()
+            with (mock.patch.object(style_sync, "lint_session", return_value=nullcontext(session)),
+                  mock.patch.object(style_reader, "reader_binary", wraps=style_reader.reader_binary) as starts,
+                  redirect_stdout(out)):
+                code = style_sync.lint(self.repo, self.repo, self.tip)
+            start.assert_called_once_with()
+            if lint_dir.use_supervisor():
+                self.assertEqual(starts.call_count, 1)
+            with closing(sqlite3.connect(database)) as connection:
+                rows = cast(list[tuple[object, ...]], connection.execute(
+                    "SELECT tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json "
+                    "FROM lint_runs ORDER BY tool").fetchall())
+            self.assertEqual(len(rows), 3)
+            return records, rows, out.getvalue(), code
+
+        for output, rewritten, status in (
+            (CLEAN_LINT, False, 0), (RECORDED_LINT, False, 1),
+            (CLEAN_LINT.removesuffix("style-lint: clippy passed\n"), False, 0),
+            ("invalid output", False, 0), (CLEAN_LINT, True, 0), (CLEAN_LINT, False, 1),
+        ):
+            with self.subTest(output=output, rewritten=rewritten, status=status):
+                self.compare_lint(run)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_lint_start_failures_match(self) -> None:
+        def run() -> object:
+            start = mock.Mock()
+            session = style_sync.LintSession(start, iter(lines).__next__)
+            err = io.StringIO()
+            with mock.patch.object(style_sync, "lint_session", return_value=nullcontext(session)), redirect_stderr(err):
+                code = style_sync.main(["lint", "--repo", str(self.repo), "--checkout", str(self.repo), "--tip", self.tip])
+            self.assertEqual(code, 2)
+            return code, err.getvalue(), start.call_count
+
+        for lines in (['{"error":"failed start"}'], ["ready\n", ""], ["ready\n", "{invalid"]):
+            with self.subTest(lines=lines):
+                self.compare_lint(run)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_lint_owner_and_verifier_liveness_match(self) -> None:
+        owner = lint_dir.OwnerRecord(321, self.repo)
+        owner.write(self.root)
+        group = self.root / lint_dir.VERIFIER_FILE
+
+        def read() -> object:
+            record = lint_dir.OwnerRecord.read(self.root)
+            self.assertEqual(record, owner)
+            with (mock.patch.object(os, "kill", side_effect=owner_error) as probe,
+                  mock.patch.object(process_group, "send_process_group", side_effect=group_error) as send):
+                running = style_sync.lint_run_running(self.root, record)
+            probe.assert_called_once_with(owner.owner, 0)
+            if send.called:
+                send.assert_called_once_with(456, 0)
+            return running, send.call_count
+
+        for case, owner_error, group_error in (
+            ("live", None, None), ("ended", ProcessLookupError, ProcessLookupError),
+            ("reused by another user", PermissionError, None), ("overflow", OverflowError, None),
+            ("reused group", ProcessLookupError, None), ("no group", ProcessLookupError, None),
+        ):
+            with self.subTest(case=case):
+                if case == "no group":
+                    group.unlink()
+                else:
+                    _ = group.write_text("456")
+                self.compare_lint(read)
+
+    def test_lint_stop_with_a_broken_reader(self) -> None:
+        _ = (self.root / lint_dir.VERIFIER_FILE).write_text("456")
+        worker = StyleWorkerGroup(321, io.BytesIO())
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "reader_binary", side_effect=OSError("reader failed")) as reader,
+              mock.patch.object(select, "select", return_value=([], [], [])),
+              mock.patch.object(os, "waitid"),
+              mock.patch.object(StyleWorkerGroup, "send") as send,
+              mock.patch.object(lint_keeper, "stop_verifier_group") as stop):
+            lint_keeper.stop_lint_worker(worker, self.root, 1.0)
+        reader.assert_not_called()
+        self.assertEqual(send.call_args_list, [mock.call(signal.SIGTERM), mock.call(signal.SIGKILL)])
+        stop.assert_called_once_with(456, 1.0)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_lint_stop_deadline_matches(self) -> None:
+        _ = (self.root / lint_dir.VERIFIER_FILE).write_text("456")
+
+        def stop() -> object:
+            worker = StyleWorkerGroup(321, io.BytesIO())
+            with (mock.patch.object(lint_keeper, "time") as clock,
+                  mock.patch.object(select, "select", return_value=([], [], [])) as select_call,
+                  mock.patch.object(os, "waitid") as wait_call,
+                  mock.patch.object(StyleWorkerGroup, "send") as send,
+                  mock.patch.object(lint_keeper, "stop_verifier_group") as stop_group):
+                clock.monotonic.side_effect = [10.0, 12.0]
+                lint_keeper.stop_lint_worker(worker, self.root, 1.0)
+            stop_group.assert_called_once_with(456, 1.0)
+            self.assertEqual(send.call_args_list, [mock.call(signal.SIGTERM), mock.call(signal.SIGKILL)])
+            return send.call_args_list, wait_call.call_args_list, select_call.call_count
+
+        self.compare_lint(stop)
+
     def test_lint_runs_workspace_gate_on_requested_tip_and_records_each_tool(self) -> None:
         verify = self.root / "verify.sh"
         _ = verify.write_text(
@@ -1042,6 +1164,121 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
     def worktrees_with_copy(self, original: str) -> str:
         copy = self.standing_target().parent
         return original + f"\n\nworktree {copy}\nHEAD {self.tip}\ndetached"
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_cleanup_reader_failures_keep_the_folder_and_continue(self) -> None:
+        binary = Path(os.environ["STYLE_TEST_FINDING_BINARY"])
+        for case in ("missing", "early", "failed"):
+            with self.subTest(case=case):
+                directory = self.stale_dir("first", 321, registered=False)
+                other = self.stale_dir("second", 322, registered=False)
+                reader = self.root / case
+                if case != "missing":
+                    payload = json.dumps({"owner": 321, "repo": str(self.repo)})
+                    _ = reader.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nsys.stdin.readline()\n"
+                                          + (f"print({payload!r}, flush=True)\n" if case == "early" else "sys.exit(1)\n"))
+                    reader.chmod(0o700)
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_reader, "reader_binary", side_effect=[reader, binary]),
+                      mock.patch.object(style_sync, "probe", return_value=False),
+                      redirect_stdout(io.StringIO()) as report):
+                    style_sync.sweep_stale_lint_dirs()
+                self.assertTrue(directory.exists())
+                self.assertFalse(other.exists(), report.getvalue())
+                self.assertEqual(len(report.getvalue().splitlines()), 2, report.getvalue())
+                self.assertIn(str(directory), report.getvalue().splitlines()[0])
+                self.assertIn(f"removed stale lint checkout {other}", report.getvalue())
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_reader, "reader_binary", return_value=reader),
+                      redirect_stdout(io.StringIO()) as report):
+                    self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+                self.assertEqual(len(report.getvalue().splitlines()), 1)
+                self.assertTrue(directory.exists())
+                self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+
+    def test_cleanup_retains_the_folder_when_the_open_reader_ends(self) -> None:
+        directory = self.stale_dir("open", 321, registered=False)
+        reader = self.root / "closed"
+        _ = reader.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nsys.stdin.readline()\n")
+        reader.chmod(0o700)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "reader_binary", return_value=reader),
+              _rule_request.session(), redirect_stdout(io.StringIO()) as report):
+            self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+        self.assertTrue(directory.exists())
+        self.assertEqual(len(report.getvalue().splitlines()), 1)
+        self.assertIn("ticket-work closed the rule stream", report.getvalue())
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_cleanup_decisions_match(self) -> None:
+        def run() -> object:
+            directory = self.stale_dir("trial", 321, registered=True)
+            checkout = directory / "checkout"
+            marker = checkout / ".git"
+            original = marker.read_bytes()
+            registration = Path(marker.read_text().removeprefix("gitdir:").strip())
+            extra = registration.with_name("extra")
+            if case == "modified":
+                _ = (checkout / "src/lib.rs").write_text("keep this work")
+            elif case == "wrong marker":
+                _ = marker.write_text("gitdir: wrong")
+            elif case == "duplicate":
+                extra.mkdir()
+                _ = (extra / "gitdir").write_text(str(marker))
+            elif case == "missing":
+                (registration / "gitdir").rename(registration / "saved")
+            link = registration / "gitdir"
+            saved_link = link.read_bytes() if case == "moved" else b""
+            if case == "moved":
+                with (mock.patch.object(style_sync, "_remove_lint_registration", side_effect=Refusal("interrupt")),
+                      redirect_stdout(io.StringIO())):
+                    self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+            delete = build_folders.CheckedRemovalTree.remove
+
+            def interrupt(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+                delete(tree, repair_access=repair_access)
+                if case == "interrupted" and tree.source == checkout:
+                    raise OSError("interrupted")
+
+            out = io.StringIO()
+            remove = style_sync._remove_lint_registration  # pyright: ignore[reportPrivateUsage]
+
+            def move_before_remove(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                                   entry: style_sync.LintRegistration, *, saved_identity: object) -> None:
+                if case == "moved":
+                    _ = link.write_text("elsewhere")
+                remove(path, parent, entry, saved_identity=saved_identity)
+
+            with (redirect_stdout(out), mock.patch.object(build_folders.CheckedRemovalTree, "remove", interrupt),
+                  mock.patch.object(style_sync, "_remove_lint_registration", move_before_remove)):
+                removed = style_sync.remove_lint_dir(self.repo, directory)
+            self.assertEqual(removed, case == "normal", out.getvalue())
+            files = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*")
+                     if path.is_file() and not path.name.endswith(".lock") and path.parent == checkout}
+            first = removed, out.getvalue(), files, registration.exists(), scratch.removal_mark(checkout).exists()
+            if case == "moved":
+                self.assertIn("Git registration could not be removed", out.getvalue())
+                _ = link.write_bytes(saved_link)
+            if case == "duplicate":
+                (extra / "gitdir").unlink()
+                extra.rmdir()
+            elif case == "missing":
+                (registration / "saved").rename(registration / "gitdir")
+            elif case == "wrong marker":
+                _ = marker.write_bytes(original)
+            elif case == "modified":
+                _ = (checkout / "src/lib.rs").write_text(INITIAL_FILES["src/lib.rs"])
+            with redirect_stdout(out):
+                if removed:
+                    style_sync.remove_if_stale(directory)
+                else:
+                    self.assertTrue(style_sync.remove_lint_dir(self.repo, directory), out.getvalue())
+            self.assertFalse(directory.exists())
+            return first, out.getvalue(), registration.exists()
+
+        for case in ("normal", "modified", "duplicate", "missing", "wrong marker", "interrupted", "moved"):
+            with self.subTest(case=case):
+                self.compare_lint(run)
 
     def test_lint_removal_clears_git_registration_and_keeps_a_held_child(self) -> None:
         directory = self.stale_dir("held-child", 0, registered=True)
