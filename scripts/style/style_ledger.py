@@ -11697,10 +11697,13 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             _ = self._check_pin(ticket, rule, rule_blob)
-            if self._connection.execute(
-                "SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?", (ticket, path),
-            ).fetchone():
-                raise LedgerError(f"{ticket}: {path} was yielded")
+            if self._ticket_writer is not None:
+                _ = _decision(self._ticket_writer, "record-lock", ticket, rule, path)
+            else:
+                if self._connection.execute(
+                    "SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?", (ticket, path),
+                ).fetchone():
+                    raise LedgerError(f"{ticket}: {path} was yielded")
             if self._ticket_source is style_config.ReaderSource.RUST:
                 self._ensure_rust_ticket("generation", (base_rule(rule), rule_blob))
             else:
@@ -11726,7 +11729,9 @@ class Ledger:
         definition = self._component_rule(rule)
         rule_blob = self._check_pin(ticket, rule, rule_blob)
         path = self._path(path)
-        if ticket and self._connection.execute("SELECT 1 FROM tickets WHERE id=?", (ticket,)).fetchone():
+        if ticket and self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "record-cell", ticket, rule, path)
+        elif ticket and self._connection.execute("SELECT 1 FROM tickets WHERE id=?", (ticket,)).fetchone():
             owned = self._ticket(ticket)["cells"]
             if owned and [rule, path] not in owned:
                 raise LedgerError(f"{ticket}: {rule} {path} is outside ticket cells")
@@ -11807,22 +11812,29 @@ class Ledger:
         path = self._path(path)
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE" if mode == HeldCellCorrectionMode.APPLY else "BEGIN")
-            if self._ticket(ticket)["state"] != "merged":
-                raise LedgerError(f"{ticket}: clean-to-held correction requires a merged ticket")
-            rows = cast(list[tuple[int, Verdict]], self._connection.execute(
-                "SELECT id,verdict FROM judgments WHERE ticket=? AND rule=? AND path=? "
-                + "ORDER BY recorded_at DESC,id DESC LIMIT 1", (ticket, rule, path)).fetchall())
-            if not rows:
-                raise LedgerError(f"{ticket}: no recorded cell for {rule} {path}")
-            judgment_id, verdict = rows[0]
-            if verdict == "held":
-                event = cast(list[tuple[str]], self._connection.execute(
-                    "SELECT finding_ids FROM held_cell_corrections WHERE judgment_id=?", (judgment_id,)).fetchall())
-                if event:
-                    return CleanCellHeldCorrection(ticket, rule, path, judgment_id,
-                                                   tuple(_json_strings(event[0][0])), HeldCellCorrectionState.ALREADY_CORRECTED)
-            if verdict != "clean":
-                raise LedgerError(f"{ticket}: {rule} {path}: correction requires clean, found {verdict}")
+            if self._ticket_writer is not None:
+                judgment_id, previous = cast(tuple[int, str | None], _decision(
+                    self._ticket_writer, "record-correction", ticket, rule, path))
+                if previous is not None:
+                    return CleanCellHeldCorrection(ticket, rule, path, judgment_id, tuple(_json_strings(previous)),
+                                                   HeldCellCorrectionState.ALREADY_CORRECTED)
+            else:
+                if self._ticket(ticket)["state"] != "merged":
+                    raise LedgerError(f"{ticket}: clean-to-held correction requires a merged ticket")
+                rows = cast(list[tuple[int, Verdict]], self._connection.execute(
+                    "SELECT id,verdict FROM judgments WHERE ticket=? AND rule=? AND path=? "
+                    + "ORDER BY recorded_at DESC,id DESC LIMIT 1", (ticket, rule, path)).fetchall())
+                if not rows:
+                    raise LedgerError(f"{ticket}: no recorded cell for {rule} {path}")
+                judgment_id, verdict = rows[0]
+                if verdict == "held":
+                    event = cast(list[tuple[str]], self._connection.execute(
+                        "SELECT finding_ids FROM held_cell_corrections WHERE judgment_id=?", (judgment_id,)).fetchall())
+                    if event:
+                        return CleanCellHeldCorrection(ticket, rule, path, judgment_id,
+                                                       tuple(_json_strings(event[0][0])), HeldCellCorrectionState.ALREADY_CORRECTED)
+                if verdict != "clean":
+                    raise LedgerError(f"{ticket}: {rule} {path}: correction requires clean, found {verdict}")
             identities = self._open_cell_finding_ids(rule, path, self.synced_commit())
             if not identities:
                 raise LedgerError(f"{ticket}: {rule} {path}: cannot correct clean to held without open held rows")
@@ -11869,12 +11881,15 @@ class Ledger:
         definition = self._component_rule(rule)
         rule_blob = self._check_pin(ticket_id, rule, rule_blob)
         path = self._path(path)
-        ticket = self._ticket(ticket_id)
-        if (rule, path) not in self._ticket_cells(ticket):
-            raise LedgerError(f"{ticket_id}: {rule} {path} is outside ticket cells")
-        base = ticket["base"]
-        if not base:
-            raise LedgerError(f"{ticket_id}: no start commit, so its own commits are not known")
+        if self._ticket_writer is not None:
+            base = style_reader.json_text(_decision(self._ticket_writer, "record-removed", ticket_id, rule, path))
+        else:
+            ticket = self._ticket(ticket_id)
+            if (rule, path) not in self._ticket_cells(ticket):
+                raise LedgerError(f"{ticket_id}: {rule} {path} is outside ticket cells")
+            base = ticket["base"]
+            if not base:
+                raise LedgerError(f"{ticket_id}: no start commit, so its own commits are not known")
         commit = _git(self.repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
         if not self._is_ancestor(base, commit):
             raise LedgerError(f"{ticket_id}: {commit[:7]} is not under the ticket's start {base[:7]}")

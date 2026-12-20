@@ -647,6 +647,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.record(rule, kept, self.initial_tip, blob, "clean", ticket="1", worker="judge",
                             input_scope=style_ledger.DeclaredInputScope.RULE)
 
+            with self.assertRaisesRegex(style_ledger.LedgerError, "outside ticket cells"):
+                self.record_removed(copy, rule, "elsewhere.rs", deleting)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "requires a merged ticket"):
+                _ = copy.correct_clean_to_held("1", rule, kept)
             self._check_writer_rollback(copy, "INSERT ON judgments", record)
             for _ in range(2):
                 record()
@@ -673,6 +677,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = ledger.ticket_merge("1")
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            with self.assertRaisesRegex(style_ledger.LedgerError, "no recorded cell"):
+                _ = copy.correct_clean_to_held("1", rule, "missing.rs")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket"):
+                _ = copy.correct_clean_to_held("missing", rule, path)
+            preview = copy.correct_clean_to_held("1", rule, path, mode=style_ledger.HeldCellCorrectionMode.PREVIEW)
+            self.assertEqual(preview.state, style_ledger.HeldCellCorrectionState.WOULD_CORRECT)
             self._check_writer_rollback(copy, "INSERT ON held_cell_corrections",
                                         lambda: copy.correct_clean_to_held("1", rule, path))
             self.assertEqual(copy.correct_clean_to_held("1", rule, path).state, style_ledger.HeldCellCorrectionState.CORRECTED)
