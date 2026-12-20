@@ -161,6 +161,8 @@ A link to a closed item in an open item still opens it.
 An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
 The card lists each machine as unlocked until a time with the days left, locked, or unknown.
+The card shows how many days before a lock the Accounts page warns you.
+Both pages use `github_unlock_notice_days` in `config/accounts.conf`.
 A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
 The Settings page refreshes the dates as soon as the save succeeds.
 It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
