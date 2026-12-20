@@ -963,8 +963,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir(expected)))
                         self.assertEqual(environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
                         self.assertNotIn("CLAUDE_CODE_SESSION_ID", environment)
-                        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
-                        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
+                        self.assertEqual(Path(environment["TMPDIR"]),
+                                         session_folder.temp_folder(session_root / environment["CLAUDE_SESSION_FOLDER"]))
                         command = cast(list[str], launch.call_args.args[0])
                         identity = command[command.index("--session-id") + 1]
                         self.assertEqual(os.readlink(session_root / ".id" / identity), environment["CLAUDE_SESSION_FOLDER"])

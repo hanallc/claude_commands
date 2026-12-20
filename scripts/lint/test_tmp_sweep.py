@@ -1745,6 +1745,25 @@ class TempParentTests(TmpSweepCase):
         self.assert_reviewed(run_idle)
         self.assertIn(str(live_root), result.kept[tmp_sweep.SESSION_RUNS])
 
+    def test_a_session_temp_folder_lists_idle_entries_and_keeps_held_work_and_the_scratch_tree(self) -> None:
+        unit = self.tmp.parent / "session-parent" / "natest" / "unit"
+        temporary = unit / "tmp"
+        idle = write(temporary / "tmp.abcdefgh" / "a").parent
+        fresh = write(temporary / "pymp-x" / "a").parent
+        self.recent(fresh / "a")
+        held = write(temporary / "clone-x" / copy_record.RECORD, json.dumps({"task": "until:2999-01-01T0000Z"})).parent
+        scratch_tree = temporary / "claude-1000"
+        project = write(scratch_tree / PROJECT / LIVE_SESSION / "scratchpad" / "a").parents[2]
+        roots = replace(self.roots(), projects=(str(project),), units=(str(unit),))
+        plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc), plan=plan)
+        self.assertIn(idle, plan.rows)
+        self.assertEqual(result.failed, [])
+        self.assertIn(str(fresh), result.kept[tmp_sweep.RECENT])
+        self.assertIn(str(scratch_tree), result.kept[tmp_sweep.ROOT])
+        for path in (unit, temporary, held, scratch_tree):
+            self.assertNotIn(path, plan.rows)
+
     def test_a_folders_ctime_is_no_change_in_a_temp_folder(self) -> None:
         top = self.tmp / "old"
         deeper = top / "inner" / "deeper"
@@ -2078,7 +2097,9 @@ class OwnerTests(TmpSweepCase):
 
     def test_session_scratch_roots_read_session_and_tmp_roots_of_this_user(self) -> None:
         session_root, system_root = self.session_parent_roots()
-        self.assertEqual(sorted(tmp_sweep.session_scratch_roots()), sorted([str(system_root), str(session_root)]))
+        temp_root = session_root.parents[1] / "devtools" / "unit" / "tmp" / session_root.name
+        temp_root.mkdir(parents=True)
+        self.assertEqual(sorted(tmp_sweep.session_scratch_roots()), sorted(map(str, (system_root, session_root, temp_root))))
         with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
             self.assertEqual(tmp_sweep.session_scratch_roots(), ())
         with mock.patch.object(tmp_sweep, "SESSION_ROOT", str(self.tmp.parent / "no-session-parent")):

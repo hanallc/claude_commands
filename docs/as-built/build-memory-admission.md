@@ -2537,7 +2537,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   There it judges only an entry this user owns that is no link and has no `MEMORY_SYSTEM_PREFIXES` name (`lttng-ust-wait-`, `sem.`).
   Such an entry takes the 4-hour rule and the process-use and git checks. The sweep only lists it; removal is by hand.
   It checks legacy `-`-prefixed project folders in each `/tmp/claude-<uid>` folder the user owns.
-  It also checks them in each `/session/<name>/claude-<uid>` folder the user owns, where natedev keeps most session scratch. A missing or unreadable parent holds none.
+  It also checks them in each `/session/<name>/unit/tmp/claude-<uid>` folder the user owns, where natedev keeps most session scratch. A session that started before List 5699 keeps its tree in `/session/<name>/claude-<uid>`, which the sweep also reads. A missing or unreadable parent holds none.
   This leaves Claude Code's `bash-edit-diff/` folder in place.
   It checks the direct children of `roots.scratch` from `build_folders.conf` and the former `/tmp/claude/scratch` root.
   The sweep uses `lint.conf` `tmp_sweep.task_idle_seconds` for open scratch tasks. The default is 604,800 seconds.
@@ -2620,9 +2620,12 @@ Before its checks, the scratch guard uses the session-start path helper to resto
 
 ### Claude session folders
 
-The launchers set `TMPDIR` to `/session/<folder>` on natedev and `~/session/<folder>` on the Mac.
+The launchers set `TMPDIR` to `/session/<folder>/unit/tmp` on natedev and `~/session/<folder>/unit/tmp` on the Mac.
 They set `CLAUDE_SESSION_FOLDER` to the folder name.
-Claude Code puts its `claude-<uid>` scratch tree in that folder.
+Claude Code puts its `claude-<uid>` scratch tree in the `TMPDIR` folder, so a session folder holds only `unit`, work folders and scratch task folders.
+A running session keeps the `TMPDIR` of its start. A session that started before List 5699 uses `/session/<folder>` itself.
+A `unit` folder that holds only `tmp` is no unit run: `unit_runs.unit_folders` skips it.
+The sweep judges the entries of each `unit/tmp` folder, and it keeps an entry that holds a scratch task record until that task ends.
 
 Each launcher takes an exclusive lock on `<session root>/.holds/<folder name>.lock` before it starts Claude.
 The lock file stays in place if the session folder is deleted or restored.
