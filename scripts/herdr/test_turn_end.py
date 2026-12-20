@@ -708,6 +708,7 @@ class TurnEndTests(unittest.TestCase):
         _ = write_config_fixture(self.case.fixture.root / "conf/staff.conf", "operation_lock_seconds=0.1\n")
         orphan = case.startswith("orphan-")
         attempts = 2 if case == "finish-deadline" else 1
+        guard = LauncherHangGuard(f"worker lock timeout during {case}")
         queue = send.queue_path(send.staff_queue_key(row.id))
         world = self.case.fixture.world
         # Hold the private inbox so the test controls the release timer.
@@ -719,10 +720,10 @@ class TurnEndTests(unittest.TestCase):
             self.assertIsInstance(hold, worker_panes.WorkerLockHold)
             for attempt in range(attempts):
                 if orphan:
-                    pool.submit(detached_runs.reap_orphan, path).result(timeout=5)
+                    pool.submit(detached_runs.reap_orphan, path).result(timeout=guard.remaining())
                 else:
                     result = pool.submit(detached_runs.main, ["finish", str(path)])
-                    self.assertEqual(result.result(timeout=5), detached_runs.FINISH_RETRY)
+                    self.assertEqual(result.result(timeout=guard.remaining()), detached_runs.FINISH_RETRY)
                 for lock in (path.with_name(f".{path.stem}.transport.lock"), path.with_suffix(".finish-record.lock")):
                     with run_file_lock(path, lock, blocking=False) as free:
                         self.assertTrue(free)

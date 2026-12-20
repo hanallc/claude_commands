@@ -24,6 +24,7 @@ from scripts.agents.detached_wait_test_support import private_run_roots, private
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf, module_budget, process_group, process_start, process_stop, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.message import darwin_test_processes, send
@@ -165,7 +166,8 @@ sleep() { exit 2; }
                     descriptors.append(stream.fileno())
                     environment["DETACHED_WAIT_" + name] = str(stream.fileno())
                 result = subprocess.run([str(SCRIPT.with_name("detached_wait.sh")), str(record), "0.05"],
-                                        env=environment, pass_fds=descriptors, text=True, capture_output=True, timeout=10)
+                                        env=environment, pass_fds=descriptors, text=True, capture_output=True,
+                                        timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected, result.stderr)
 
