@@ -4,6 +4,7 @@ A conversation file is a .jsonl file under a ~/.claude*/projects folder. Every a
 folder links its projects folder to one real folder; the check knows each path form.
 Memory files and other files in the projects folders stay writable, and reads stay allowed.
 List 3192: memory_refusal also refuses a memory file write by a unit director or a worker.
+List 5689: it refuses one by a showrunner too. Only producers keep memory.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import os
 import re
 from collections.abc import Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
@@ -72,8 +74,22 @@ WRITE_CODE = re.compile("|".join((
 # A memory folder: projects/<project>/memory. While MEMORY_CLOSED is set, a memory path counts as a conversation file.
 MEMORY_TEXT = re.compile(r"/projects/[^/]+/memory(?:/|$)")
 MEMORY_CLOSED: ContextVar[bool] = ContextVar("memory_closed", default=False)
-# Staff kinds that do not write memory files (List 3192).
-NO_MEMORY_KINDS = frozenset({"unit", "worker"})
+# Staff kinds that do not write memory files (List 3192, List 5689), with where each puts its note.
+UNIT_ADVICE = ("A unit director or a worker does not write a memory file. "
+               + "Put the note in your List item, or send it to your showrunner.")
+NO_MEMORY_KINDS = {
+    "unit": UNIT_ADVICE,
+    "worker": UNIT_ADVICE,
+    "showrunner": ("A showrunner does not write a memory file. "
+                   + "Put the note in the List item, or send it to your producer."),
+}
+
+
+@dataclass(frozen=True)
+class MemoryRefusal:
+    """A refused memory file write: the refused form, and where the session puts its note."""
+    form: str
+    advice: str
 
 
 # The switch: config/transcript_guard.conf enabled=on|off. The record: one line for each refusal.
@@ -536,33 +552,35 @@ def refusal(raw: str) -> str:
     return ""
 
 
-def memory_refusal(raw: str) -> str:
-    """The refusal for a call by a unit director or a worker that writes a memory file, or "" to allow it.
+def memory_refusal(raw: str) -> MemoryRefusal | None:
+    """The refusal for a call by a unit director, a worker or a showrunner that writes a memory file, or None.
 
     The staff file is read only when the payload text names a memory folder.
     """
     if "/memory" not in raw:
-        return ""
+        return None
     try:
         session = cast(object, cast(HookInput, json.loads(raw)).get("session_id"))
     except (ValueError, AttributeError, TypeError):
-        return ""
+        return None
     if not isinstance(session, str) or not session:
-        return ""
+        return None
     from scripts.production import staff
     from scripts.production.development_roles import base_kind
 
     try:
         row = staff.local_by_current_session(session)
     except (OSError, ValueError, staff.StaffUnreadable):
-        return ""
-    if row is None or base_kind(row.kind) not in NO_MEMORY_KINDS:
-        return ""
+        return None
+    advice = None if row is None else NO_MEMORY_KINDS.get(base_kind(row.kind))
+    if advice is None:
+        return None
     token = MEMORY_CLOSED.set(True)
     try:
-        return refusal(raw)
+        form = refusal(raw)
     finally:
         MEMORY_CLOSED.reset(token)
+    return MemoryRefusal(form, advice) if form else None
 
 
 def closed_file() -> str:
