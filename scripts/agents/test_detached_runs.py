@@ -43,7 +43,7 @@ from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, process_supervisor
-from scripts.lib import session_call, testing_marker, unit_runs
+from scripts.lib import session_call, testing_marker, unit_runs, verify_script_pin
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -491,13 +491,27 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertIn(f"{pin} (verify, cleanup interrupted by SIGTERM)", errors.getvalue())
 
     def test_monitor_failure_stops_the_admitted_command_and_removes_its_files(self) -> None:
+        self.check_monitor_failure(scoped=False)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_scoped_monitor_failure_removes_the_stop_lock(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        saved = worker_lifecycle.read_json_object(path)["command_slice"]
+        path.unlink()
+        _ = events.write_text("populated 0\n")
+        with (patch.object(detached_runs, "scope_prefix", return_value=["/bin/sh", "-c", 'exec "$@"', "--"]),
+              patch.object(process_stop, "command_slice", return_value=saved),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups)):
+            self.check_monitor_failure(scoped=True)
+
+    def check_monitor_failure(self, *, scoped: bool) -> None:
         spawn = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
 
         def fail_monitor(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
             if arguments[3:4] == ["stop-watch"]:
                 record = Path(arguments[-1])
                 self.assertTrue(record.with_suffix(".command-active").exists())
-                record.with_suffix(".run-slice").touch()
+                self.assertEqual(record.with_suffix(".run-slice").exists(), scoped)
                 raise OSError("monitor failed")
             return spawn(arguments, **options)
 
@@ -511,6 +525,18 @@ class DetachedRunsTests(unittest.TestCase):
         log, = runs.glob("*.supervisor")
         self.assertEqual(list(runs.glob(f"{log.stem}.*")), [log])
         stop.assert_called_once_with(log.with_suffix(".json"), ANY, stop_pass=False)
+
+    def test_pinned_waiter_timeout_reports_the_supervisor_log(self) -> None:
+        pin = verify_script_pin.VerifyScriptPin(self.root, self.root, "a" * 40)
+        timeout = subprocess.TimeoutExpired("waiter", 60)
+        with (patch.object(detached_runs, "_verify_command_pin", return_value=pin),
+              patch.object(detached_runs, "_launch_pinned_supervisor", side_effect=timeout),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "fixture"])
+        self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_START_FAILED)
+        log, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.supervisor")
+        self.assertIn(f"see {log}", errors.getvalue())
+        self.assertFalse(log.with_suffix(".json").exists())
 
     def test_prune_removes_old_logs_from_a_failed_start(self) -> None:
         runs = self.session / detached_runs.DETACHED_RUNS_DIR

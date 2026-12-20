@@ -2470,12 +2470,14 @@ def command_start(args: argparse.Namespace) -> int:
                     supervisor = _launch_pinned_supervisor(record_path, cleanup_log, cwd, pin)
                 else:
                     supervisor = _launch_supervisor(record_path, cleanup_log, cwd)
-            except (OSError, PinnedSupervisorStartFailed) as error:
+            except (OSError, PinnedSupervisorStartFailed, subprocess.TimeoutExpired) as error:
                 with record_lock(record_path):
                     for pattern in _RUN_FILES:
                         path = runs / pattern.format(run_id)
                         if path != supervisor_log:
                             path.unlink(missing_ok=True)
+                    for pattern in _RUN_LOCKS:
+                        process_stop.remove_idle_run_lock(runs / pattern.format(run_id))
                 print(error, file=cleanup_log)
                 print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
