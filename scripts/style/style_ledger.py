@@ -5371,16 +5371,19 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             ticket = self._ticket(id)
-            self._check_publication_mutation(id)
-            if ticket["kind"] != "proposal":
-                raise LedgerError(f"{id}: only a proposal ticket widens; this is a {ticket['kind']} ticket")
-            if ticket["state"] in FINAL_TICKET_STATES:
-                raise LedgerError(f"{id}: cannot widen a {ticket['state']} ticket")
-            previous = {widened["path"]: widened["reason"] for widened in ticket["widened"]}
-            for path in normalized:
-                if path in previous and previous[path] != reason:
-                    raise LedgerError(f"{id}: {path} is already widened for another reason: {previous[path]}")
-            added = tuple(path for path in normalized if path not in previous)
+            if self._ticket_writer is not None:
+                added = tuple(cast(list[str], _decision(self._ticket_writer, "reservation-widen", id, normalized, reason)))
+            else:
+                self._check_publication_mutation(id)
+                if ticket["kind"] != "proposal":
+                    raise LedgerError(f"{id}: only a proposal ticket widens; this is a {ticket['kind']} ticket")
+                if ticket["state"] in FINAL_TICKET_STATES:
+                    raise LedgerError(f"{id}: cannot widen a {ticket['state']} ticket")
+                previous = {widened["path"]: widened["reason"] for widened in ticket["widened"]}
+                for path in normalized:
+                    if path in previous and previous[path] != reason:
+                        raise LedgerError(f"{id}: {path} is already widened for another reason: {previous[path]}")
+                added = tuple(path for path in normalized if path not in previous)
             allowed = approved() if added else frozenset[str]()
             for path in added:
                 if path in allowed:
@@ -5411,6 +5414,21 @@ class Ledger:
     def _check_widen_overlap(self, id: str, paths: frozenset[str]) -> None:
         """Refuse a path that another queued, assigned or checkpointed ticket holds."""
         added = TicketReservation(frozenset(ReservedPath(path, ReservationRole.WIDENED) for path in paths))
+        if self._ticket_writer is not None:
+            checks = cast(list[tuple[str, list[str] | None]],
+                          _decision(self._ticket_writer, "reservation-holders", id, sorted(paths)))
+            for holder, common in checks:
+                if common is None:
+                    plan = self.open_ticket_reservation(self._ticket(holder))
+                    held = replace(plan, entries=frozenset(entry for entry in plan.entries if entry.role != ReservationRole.NEED))
+                    overlap = added.overlap(held)
+                    if overlap:
+                        raise TicketPathOverlap(overlap, holder)
+                elif common:
+                    raise TicketPathOverlap(frozenset(common), holder)
+                else:
+                    raise LedgerError(f"{holder}: missing saved reservation")
+            return
         self._check_reservation_overlap(self._ticket(id), added, include_queued=True)
 
     def _check_reservation_overlap(self, ticket: TicketRecord | NoBuildTicket, plan: TicketReservation, *,

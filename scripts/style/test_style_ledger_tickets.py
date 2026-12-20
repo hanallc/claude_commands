@@ -1596,7 +1596,12 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         def exercise(copy: style_ledger.Ledger) -> None:
             extra = ("crates/alpha/src/new.rs",)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "already allowed"):
+                _ = copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset(extra))
             _ = copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset[str]())
+            _ = copy.ticket_widen("2", extra, "move", "holder", lambda: self.fail("repeat approval"))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "already widened for another reason: move"):
+                _ = copy.ticket_widen("2", extra, "new reason", "holder", lambda: frozenset[str]())
             _ = copy.ticket_refuse("2", (ids[0],), "holder", "unrelated")
             block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
             _ = copy.bulk_release("2", {ids[1]: block})
@@ -1605,6 +1610,13 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
             _ = copy.bulk_release("2", dict.fromkeys(sorted(ids, reverse=True), block))
 
+        def retry(copy: style_ledger.Ledger) -> None:
+            extra = ("crates/alpha/src/retry.rs",)
+            self._check_writer_rollback(copy, "INSERT ON ticket_widened_paths",
+                                        lambda: copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset[str]()))
+            _ = copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset[str]())
+
+        self.compare_ticket_writers(ledger, ("widen", "widen"), retry)
         self.compare_ticket_writers(ledger, ("widen", "refuse", "refuse"), exercise)
         self.compare_ticket_writers(ledger, ("refuse",), release_in_reverse_order)
 
