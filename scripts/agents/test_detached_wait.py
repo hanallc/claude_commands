@@ -362,8 +362,11 @@ finally:
                 self.assertFalse((root / "cleanup").exists())
                 child = Path((root / "folder").read_text())
                 self.assertFalse(child.exists(), child)
-                self.assertEqual(child.parent, path.with_suffix("") / "tmp")
+                expected = detached_runs.command_temp_folder(
+                    path, cast(detached_runs.RunRecord, json.loads(path.read_text())))
+                self.assertEqual(child.parent, expected)
                 self.assertFalse(child.parent.exists())
+                self.assertFalse(expected.parent.exists())
                 self.assertFalse(path.with_suffix("").exists())
                 self.assertEqual(list(shared.iterdir()), [])
 
