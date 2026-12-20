@@ -3355,6 +3355,11 @@ def relay_recovery_receipt(message: Message, options: Options, result: Result, s
     return None
 
 
+def receipt_scan_expired(started: str) -> bool:
+    limit = conf.read("send").value("receipt_scan_max_seconds", conf.positive_whole, default=300)
+    return now().timestamp() >= datetime.fromisoformat(started).timestamp() + limit
+
+
 def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float, *,
                        retry_kept: bool = False, batch_key: str | None = None) -> bool | None:
     """Return None when an incomplete receipt check prevents a retry."""
@@ -3388,9 +3393,11 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
                 continue
             received = relay_transcript_received(receipt)
             if received is None:
-                if retry_kept:
+                if not retry_kept:
+                    continue
+                if not receipt_scan_expired(attempt["started"]):
                     return None
-                continue
+                # After the deadline, prefer another copy to an indefinite wait.
             if not received and not (retry_kept and (_owns_attempt(reservation) or _owner_released(reservation))):
                 continue
             with locked():
@@ -11788,14 +11795,12 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         # Leave time for the retry and its notice even on a large transcript.
         with operation_deadline.within(shared_deadline(math.inf, 3)):
             status = relay_transcript_received(initial)
-            if status is None and keys[0].startswith("producer-batch:"):
+            if status is None and keys[0].startswith("producer-batch:") and not receipt_scan_expired(entry["time"]):
                 return EXIT["failed"]
             confirmed = bool(status)
     if confirmed:
         result = Result("sent", "The recipient transcript confirms the original relay message.")
-    elif initial is not None and initial.get("wait_for_resume") and copies == 1 and now().timestamp() < (
-            datetime.fromisoformat(entry["time"]).timestamp()
-            + conf.read("send").value("receipt_scan_max_seconds", conf.positive_whole, default=300)):
+    elif initial is not None and initial.get("wait_for_resume") and copies == 1 and not receipt_scan_expired(entry["time"]):
         # The release timer checks again. A large session can take minutes to resume.
         return EXIT["failed"]
     elif owner == staff_queue_key(PENDING_READER) and (entry["key"] or "").startswith(BROADCAST_RECOVERY):

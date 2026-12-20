@@ -319,7 +319,10 @@ Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
 Send retries a kept message when the conversation lock opens or the recipient ends a turn.
 If Send misses the event, the timer normally retries after one minute.
 For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
-Send checks the saved receipts before it submits another copy. If a receipt check is incomplete, Send keeps the pending claim and defers the retry.
+Send checks the saved receipts before it submits another copy.
+If a batch receipt check is incomplete, Send waits up to `receipt_scan_max_seconds` before it permits another submission.
+The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
+After the deadline, Send permits another copy if the receipt remains unreadable. The copy limit still applies.
 Each delay doubles up to four minutes or the batch interval, whichever is shorter.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
