@@ -51,7 +51,6 @@ if TYPE_CHECKING:
 
 DEFAULT_PATH = Path("~/.claude/config/models.conf").expanduser()
 REGISTRY_PATH = "config/models.conf"
-REGISTRY_PUBLICATION_ATTEMPTS = 3
 CLI_PATH = "config/cli.conf"
 
 
@@ -672,7 +671,7 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                             and parent_name in parent.current_and_former_names
                             for member in retired):
                         continue
-                check_pilot = address.role == "unit" and (members is None or attempt > 0)
+                check_pilot = address.role == "unit" and (members is None or bool(attempted_heads))
                 if check_pilot and location in previous and previous[location] != row.value:
                     continue
                 if not any(namesakes) and not (check_pilot and reserved(address, row.value)):
@@ -744,12 +743,13 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         remaining_keys.update(key for section, key in registry_rows.role_values(remote) if section == "roles")
 
     remaining_keys: set[str] = set()
-    for attempt in range(REGISTRY_PUBLICATION_ATTEMPTS):
+    attempted_heads: set[str] = set()
+    while True:
         try:
             original = revision()
             before = conf_reads.read_text(path)
         except FileNotFoundError:
-            if attempt:
+            if attempted_heads:
                 raise OSError("The model registry disappeared. Run agents prune-test-state.") from None
             return
         authority = staff.authority_snapshot()
@@ -763,6 +763,9 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         if not selected and not shared_registry:
             latest = before
             break
+        # A local replacement can cancel cleanup. Only a new commit permits another save.
+        if original[2] in attempted_heads:
+            raise OSError("The model registry kept changing. Run agents prune-test-state.")
         # Keep the rows available for a retry if no publisher takes the change.
         if shared_registry and os.environ.get("MODELS_CONFIG_PUBLISH") == "later":
             raise OSError("Set MODELS_CONFIG_PUBLISH=1 before you retry the cleanup")
@@ -771,12 +774,11 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                                   edit_latest=edit_latest, publish_conditionally=True, confirm_revision=confirm)
             check_publication(saved)
         except _RegistryChanged:
+            attempted_heads.add(original[2])
             previous.update(selected)
             continue
         latest = saved.text
         break
-    else:
-        raise OSError("The model registry kept changing. Run agents prune-test-state.")
     if local_authority and authority.retired_test_model_keys:
         old_roles = registry_rows.role_values(before)
         roles = registry_rows.role_values(latest) if selected else old_roles
@@ -2501,7 +2503,7 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
         return PublishedRegistry(changed, confirmed, receipt)
 
     last_error = ""
-    for attempt in range(REGISTRY_PUBLICATION_ATTEMPTS):
+    for attempt in range(3):
         with local_edit(), ExitStack() as journal_lock:
             journal = journal_lock.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(repo, "HEAD")
@@ -2556,7 +2558,7 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
                 receipt = ConfirmedRegistryCommit(commit if ancestor == commit else remote)
                 return reconcile(remote, base, receipt)
             try:
-                if attempt + 1 < REGISTRY_PUBLICATION_ATTEMPTS:
+                if attempt < 2:
                     with local_edit():
                         _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
             except OSError as retry_error:
@@ -2579,7 +2581,7 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
                 raise ValueError("the shared configuration changed after publication")
         return reconcile(confirmed, base, ConfirmedRegistryCommit(confirmed))
     state = "is edited but not shared; " if edit_after_fetch is None else ""
-    raise OSError(f"{path}: {state}publish failed after at most {REGISTRY_PUBLICATION_ATTEMPTS} tries: {last_error}")
+    raise OSError(f"{path}: {state}publish failed after at most 3 tries: {last_error}")
 
 
 def _publish_lock_path(target: SharedRegistry | UnpublishedRegistry, path: Path) -> Path:

@@ -386,6 +386,34 @@ mac.hosts=mac-fixture.local
         self.assertNotIn(worker_key, roles)
         self.assertNotIn(owner_key, roles)
 
+    def test_prune_retries_each_new_main_commit_until_main_stops_moving(self) -> None:
+        key = "unit.parent/desk.model"
+        record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"unit.parent/desk": "claude:opus:high"}})
+        self.seed()
+        commits = [self.git("rev-parse", "HEAD").stdout.strip()]
+        for index in range(4):
+            _ = self.git("commit", "--allow-empty", "-qm", f"Advance main {index}")
+            commits.append(self.git("rev-parse", "HEAD").stdout.strip())
+        _ = self.git("reset", "--hard", commits[0])
+        checked: list[str] = []
+
+        def advance_main(_address: registry_rows.RoleKey, _value: str, _record: staff.StaffSnapshot) -> bool:
+            checked.append(self.git("rev-parse", "HEAD").stdout.strip())
+            if len(checked) < len(commits):
+                _ = self.git("push", "-q", "origin", f"{commits[len(checked)]}:refs/heads/main")
+            return False
+
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=False)):
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=advance_main)
+        self.assertEqual(checked, commits)
+        shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+        self.assertNotIn(("roles", key), registry_rows.role_values(shared))
+
     def test_prune_rechecks_reservations_after_a_fast_forward(self) -> None:
         key = "unit.parent/desk.model"
         value = "claude:opus:high"
@@ -1297,7 +1325,7 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual((live_owner.staff_id, test_owner.staff_id), (east.id, test.id))
         self.assertNotEqual(live_owner.key, test_owner.key)
 
-    def test_prune_reports_the_retry_command_when_the_registry_keeps_changing(self) -> None:
+    def test_prune_refuses_a_second_save_without_a_new_commit(self) -> None:
         key = "unit.parent/desk.model"
         value = "claude:opus:high"
         record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
@@ -1311,8 +1339,10 @@ class LaunchSettingsTests(unittest.TestCase):
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(staff, "authority_snapshot", return_value=record),
               patch.object(staff, "is_owner", return_value=False),
+              patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save,
               self.assertRaisesRegex(OSError, "agents prune-test-state")):
             models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=replace_registry)
+        save.assert_called_once()
         self.assertEqual(registry.read_text(), before)
 
     def test_prune_keeps_an_identical_pilot_replacement(self) -> None:

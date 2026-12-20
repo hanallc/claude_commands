@@ -81,6 +81,7 @@ from scripts.lib import (
     process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
 )
+from scripts.lib import names as display_names
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
@@ -3922,10 +3923,15 @@ def retirement_journal_problem(identity: staff.StaffId, record: staff.StaffSnaps
         return f"cannot read the retirement journal for {identity}: {error}"
     if row.id != identity:
         return f"the retirement journal for {identity} has a different staff ID ({row.id})"
-    expected = "showrunner" if isinstance(record.retirement_cleanup.get(identity), staff.ShowrunnerRetirementReceipt) else "unit"
-    if base_kind(row.kind) != expected:
+    owner_claim = isinstance(record.retirement_cleanup.get(identity), staff.ShowrunnerRetirementReceipt)
+    kind = base_kind(row.kind)
+    if (owner_claim and kind != "showrunner") or (not owner_claim and kind != "unit"):
+        loaded = display_names.runtime_names()
+        expected = "the role in the staff claim"
+        if isinstance(loaded, display_names.Names):
+            expected = loaded.job("showrunner") if owner_claim else loaded.job("unit_director")
         return f"the retirement journal for {identity} contains {row.kind}, expected {expected}"
-    if expected == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
+    if kind == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
         return f"the retirement journal for {identity} has no unit worktree"
     if record.by_id(identity) is not None:
         return f"the staff row for {identity} still exists"
