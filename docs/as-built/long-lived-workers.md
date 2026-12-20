@@ -718,7 +718,9 @@ A late handoff checks the pass again. The next prune can remove the finished run
 Restore opens a parked pane when the queue contains a matching result for a finished run.
 After the worker lock opens, resume requests immediate delivery even if a retry marker exists.
 An active result keeps its deadline. An inactive result gets one bounded retry period.
-The timer uses the same interval and deadline rules. It sends no second director notice.
+The timer uses the same interval and deadline rules.
+If cancellation precedes submission, the sender keeps the result until the worker or director accepts it (L5787).
+At the deadline, the sender retries a failed handoff with the same receipt. It skips a handoff that the director already accepted.
 The sender checks the staff ID, run ID and pass ID under the worker lock before delivery.
 After a folder move, the current dispatch link must identify the new folder. The message uses the current log path.
 Ordinary messages still go to the holder if the worker cannot receive them.
