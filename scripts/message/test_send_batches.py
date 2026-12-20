@@ -28,7 +28,7 @@ from typing import final, TextIO, cast
 from unittest import mock
 from scripts.adhoc_review import migrate_legacy
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import file_lock, operation_deadline
+from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.stop_injection_test_support import stop_in_child
 from scripts.message import review_hold, send
@@ -1795,6 +1795,35 @@ class SendTests(SendFixture):
             self.assertEqual(len(self.relayed), 1)
             self.assertEqual(result, send.EXIT["failed"])
             self.assertEqual(send.pending_deliveries(send.read_key_states()[receipt]), pending)
+
+            with (mock.patch.object(sessions, "transcript_locations", side_effect=OSError("unreadable")),
+                  mock.patch.object(send, "now", return_value=self.after_receipt_deadline(send.now()))):
+                self.assertEqual(send.deliver_kept(owner), 0)
+                self.assertEqual(len(self.relayed), 2)
+                self.assertFalse(send.read_queue(send.queue_for(owner)))
+
+    def after_receipt_deadline(self, at: datetime) -> datetime:
+        limit = conf.read("send").value("receipt_scan_max_seconds", conf.positive_whole, default=300)
+        return at + timedelta(seconds=limit + 1)
+
+    def test_unreadable_initial_receipt_allows_delivery_after_the_deadline(self) -> None:
+        self.session("recipient", "Recipient")
+        owner = staff.StaffId("session:recipient")
+        at = send.now()
+        message = send.Message(owner, "send.py", "Group", "Report.", "producer-batch:initial",
+                               review_batch=True, once_per_key=True)
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(sessions, "transcript_locations", side_effect=OSError("unreadable")),
+              mock.patch.object(send, "report_late_kept", return_value=None),
+              mock.patch.object(send, "now", return_value=at) as clock):
+            send.enqueue(message, "timeout", at, recipient=send.StableRecipient(owner), kept_after_busy=True,
+                         attempted=True, initial_receipt=send.relay_body_receipt(message, "recipient", at.isoformat()))
+            self.assertEqual(send.deliver_kept(owner), send.EXIT["failed"])
+            self.assertFalse(self.relayed)
+            clock.return_value = self.after_receipt_deadline(at)
+            self.assertEqual(send.deliver_kept(owner), 0)
+            self.assertEqual(len(self.relayed), 1)
+            self.assertFalse(send.read_queue(send.queue_for(owner)))
 
     def test_kept_batch_retries_before_one_minute_after_transport_timeout(self) -> None:
         self.check_batch_timeout(late_receipt=False)
