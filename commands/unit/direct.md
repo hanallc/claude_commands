@@ -323,9 +323,11 @@ under that directory. This avoids half-applied durable-state writes.
   Run more tests through the queue with `copies.py run`.
   `sitecustomize.py` refuses a second direct test in the same command or session.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
-- Saved run output (traces, captures, logs) stays under a few GB: read each run
-  and delete it before the next. No job frees disk space automatically;
-  build trial merges in your own worktree as usual.
+- Put saved run output (traces, captures, logs) in the phase folder `<run>/phases/<phase>/bulk/`.
+  Keep the output under a few GB. The sweep lists it when the phase ends.
+  To keep the output, write a reason in `bulk/KEEP`.
+  Keep prompts, replies and small notes beside `bulk/`. Use the run's `tmp/` for TMPDIR.
+  Build trial merges in your own worktree as usual.
   Ask natedev for room before a run that
   must keep more. Put this rule in every worker and helper prompt that saves
   output. User, 2026-10-04: 300 GB of traces cost 235 GiB of caches.
