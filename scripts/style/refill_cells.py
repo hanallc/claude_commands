@@ -33,25 +33,27 @@ class JudgmentCells:
         self.connection: sqlite3.Connection = facts.connection
         self.view: str = view
         self.used: set[tuple[str, str]] = set()
-        self._revision: tuple[int, int] = (-1, -1)
+        self._revision: tuple[int, int, bool] = (-1, -1, False)
         self._rule: str = ""
         self._crate: str | None = crate
         self._rows: dict[str, tuple[str, CellState, str, str, str]] = {}
 
-    def _changes(self) -> tuple[int, int]:
+    def _changes(self) -> tuple[int, int, bool]:
         version = cast(tuple[int], self.connection.execute("PRAGMA data_version").fetchone())
-        return self.connection.total_changes, version[0]
+        return self.connection.total_changes, version[0], self.connection.in_transaction
 
     def result(self, rule: str, path: str, identity: Callable[[str], str | None], available: Callable[[tuple[str, ...]], bool],
                calculate: Callable[[], tuple[CellState, str]],
                dependencies: Callable[[], CellDependencies], *, crate: str, family: str | None,
                tier: str) -> tuple[CellState, str]:
+        repeated = (rule, path) in self.used
         self.used.add((rule, path))
         key = json.dumps((self.facts.catalog, rule, path, self.view), separators=(",", ":"))
         if self.facts.rust:
             # A caller can change the source rows between two yields.
             revision = self._changes()
-            if self._rule != rule or self._revision != revision:
+            # SQLite does not count a rollback. Check a repeated path after a possible savepoint rollback.
+            if self._rule != rule or self._revision != revision or repeated:
                 self._rows = cast(dict[str, tuple[str, CellState, str, str, str]], self.facts.rust(
                     "lookup-cells", self.facts.catalog, self.view, rule, self._crate))
                 self._rule = rule
@@ -92,7 +94,7 @@ class JudgmentCells:
                 # Only this key can change during our save. A rollback can undo it.
                 if self._rule == rule and self._revision[0] == before:
                     _ = self._rows.pop(key, None)
-                    self._revision = self.connection.total_changes, self._revision[1]
+                    self._revision = self.connection.total_changes, self._revision[1], self._revision[2]
             elif versions == self.facts.source_versions():
                 self.facts.replace_row("refill_cells", values)
                 self.facts.dependencies("refill_cells", key, edges)
