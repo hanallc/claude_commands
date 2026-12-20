@@ -2504,7 +2504,7 @@ class ImageQuestionTests(ImagesFixture):
         with redirect_stdout(StringIO()) as output:
             code = images.main(['answer', '--id', record['id'], '--question', 'Q1', '--text', '<Passed> & checked'])
         self.assertEqual(code, 0)
-        self.assertIn('answered '+record['id']+' Q1', output.getvalue())
+        self.assertEqual(output.getvalue(), 'answered Check <the> table\n')
         stored = image_store.read_record(folder)
         self.assertNotIn('feedback_at', stored)
         card = images.render(self.status).decode()
@@ -2814,7 +2814,7 @@ class ImageQuestionTests(ImagesFixture):
         self.ask(record)
         with redirect_stderr(StringIO()) as error:
             self.assertEqual(images.main(['answer', '--id', record['id'], '--question', 'Q9', '--text', 'Wrong']), 1)
-        self.assertIn('Unknown question id Q9. Open question: Q1.', error.getvalue())
+        self.assertIn('Unknown question. Use --question Q1.', error.getvalue())
         images.answer_question(self.root, record['id'], 'Q1', 'First answer')
         before = images.records(self.root)
         with self.assertRaisesRegex(question_record.AnswerRefused, 'already has an answer'):

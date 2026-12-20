@@ -1759,7 +1759,7 @@ def investigation_item(record: investigation.Investigation, members: staff.Staff
         ReviewTimes(filed, logs[-1].time), tuple(logs),
         ('read', 'feedback', 'question') if state != ReviewState.DONE else (), InvestigationSource(record, path),
         queue='investigation-'+owner, queue_key=key,
-        text=identity_text+' '+record.title+'\n'+record.question+'\n\nAnswer\n'+record.answer,
+        text=record.display_title+'\n'+record.question+'\n\nAnswer\n'+record.answer,
         waiting_why=review_events.waiting_why(record.waiting_why),
         answer_time=question_path.answer_time(answered_at, tuple(logs)))
 
@@ -2748,6 +2748,16 @@ def ready_investigations(owner: staff.StaffId, *, sources: list[Path] | None = N
                        datetime.now(zone))
 
 
+def next_item_text(item: ReviewItem) -> str:
+    """Keep the agent's reply argument on its own line, apart from the title nate reads."""
+    if item.type == ReviewType.CHANGE:
+        return change_review.with_reply_row(item.text, item.id)
+    if isinstance(item.source, InvestigationSource):
+        record = item.source.record
+        return f"{item.text}\n  investigation.py read --owner {record.owner} --id {record.id}"
+    return item.text
+
+
 def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: staff.StaffSnapshot) -> tuple[str,list[urgency.Entry[str]]]:
     zone = user_zone()
     items = read_kind(ReviewType(kind),scope,members,below=below,show='open',zone=zone)
@@ -2770,9 +2780,8 @@ def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: st
     else:
         owner = scope if isinstance(scope,staff.StaffRow) else unit_lookup.doc_owner(scope,members)
         queue = urgency.scope_queue('investigation-'+owner.id,below)
-    return queue, [urgency.Entry(item.queue_key,
-        change_review.with_reply_row(item.text, item.id) if item.type == ReviewType.CHANGE else item.text,
-        item.urgency, item.times.filed.replace(tzinfo=None), item.value, item.queue_after) for item in selected]
+    return queue,[urgency.Entry(item.queue_key,next_item_text(item),item.urgency,item.times.filed.replace(tzinfo=None),
+        item.value,item.queue_after) for item in selected]
 
 
 def count_items(items: list[ReviewItem], now: datetime, source: str = '') -> int:
