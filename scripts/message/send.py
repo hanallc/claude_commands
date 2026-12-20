@@ -1986,7 +1986,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 suffix = ":recovery:" if window_states is None else ":"
                 notice_key = message.key + suffix + entry["kept_id"]
                 message = replace(message, key=notice_key)
-                entry["key"] = notice_key
+                cast(KeyedMessage, entry)["key"] = notice_key
             elif _once_accepted_locked(message.key):
                 return
         queues = [(path, _read_queue_rows(path))]
@@ -3210,14 +3210,14 @@ def relay_scan_offset(offsets: dict[str, int] | None, stream: BinaryIO) -> int:
     return offset if 0 <= offset <= status.st_size else 0
 
 
-def unique_old_receipt(receipt: RelayTranscriptReceipt, timestamp: datetime) -> bool:
+def unique_old_receipt(receipt: RelayTranscriptReceipt, timestamp: datetime, body_sha256: str) -> bool:
     """Keep the ambiguity on each receipt after the first retry leaves the queue."""
     if receipt.get("ambiguous"):
         return False
 
     def matches(other: RelayTranscriptReceipt | None) -> bool:
         return (other is not None and not other.get("delivery_id") and other["session"] == receipt["session"]
-                and other.get("body_sha256") == receipt["body_sha256"]
+                and other.get("body_sha256") == body_sha256
                 and ("sent_at" not in other or datetime.fromisoformat(other["sent_at"]) < timestamp))
 
     with locked():
@@ -3254,11 +3254,11 @@ def unique_old_receipt(receipt: RelayTranscriptReceipt, timestamp: datetime) -> 
         return False
 
 
-def relay_body_received(receipt: RelayTranscriptReceipt, sources: Iterable[Path]) -> bool:
+def relay_body_received(receipt: RelayTranscriptReceipt, sources: Iterable[Path], sent_at: str, body_sha256: str) -> bool:
     from scripts.herdr.worker_panes import reverse_transcript_lines
     from scripts.production import worker_admission
 
-    start = datetime.fromisoformat(receipt["sent_at"])
+    start = datetime.fromisoformat(sent_at)
     for source in sources:
         if source.suffix == ".zst":
             continue
@@ -3282,8 +3282,8 @@ def relay_body_received(receipt: RelayTranscriptReceipt, sources: Iterable[Path]
                     continue
                 if "delivery_id" in receipt and " · Delivery ID: " + receipt["delivery_id"] not in envelope[1]:
                     continue
-                if hashlib.sha256(envelope[1].encode()).hexdigest() == receipt["body_sha256"]:
-                    return bool(receipt.get("delivery_id")) or unique_old_receipt(receipt, timestamp)
+                if hashlib.sha256(envelope[1].encode()).hexdigest() == body_sha256:
+                    return bool(receipt.get("delivery_id")) or unique_old_receipt(receipt, timestamp, body_sha256)
     return False
 
 
@@ -3295,7 +3295,8 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt, *, producer: bool
         complete = True
         sources = sessions.transcript_locations(receipt["session"])
         if "body_sha256" in receipt:
-            return relay_body_received(receipt, sources) if "sent_at" in receipt else False
+            return (relay_body_received(receipt, sources, receipt["sent_at"], receipt["body_sha256"])
+                    if "sent_at" in receipt else False)
         for source in sources:
             operation_deadline.check()
             timeout = operation_deadline.remaining()
@@ -7232,12 +7233,7 @@ def relay(message: Message, timeout: float) -> Result:
         _save_transport_proof(message.acceptance, "accepted")
     if isinstance(result, CheckedRelayAcceptance) and isinstance(message.direct_relay_claim, DirectRelayClaim):
         record_once(message.direct_relay_claim.key)
-    if isinstance(token_made, datetime):
-        try:
-            mac_fallback_token.record_relay(token_made, login, datetime.now(timezone.utc))
-        except (OSError, ValueError):
-            print("message relay: could not save the Mac token result", file=sys.stderr)
-    else:
+    if not mac_token_relay:
         try:
             raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
             raw.parent.mkdir(parents=True, exist_ok=True)
@@ -9764,9 +9760,11 @@ def recover_broadcast_notice(entry: QueuedMessage) -> Result:
                                          lambda args: run(args, "", delivery_timeout()))
         if code != 0:
             raise OSError("The peer report is unavailable.")
-        lines = cast(list[str], json.loads(output))
-        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        report = cast(object, json.loads(output))
+        items = as_list(report)
+        if not isinstance(report, list) or not all(isinstance(line, str) for line in items):
             raise ValueError("Invalid peer report.")
+        lines = cast(list[str], items)
         prefix = f"{broadcast.PEER_NOTICE}{digest} "
         targets.extend(f"{host} {line.removeprefix(prefix)}" for line in lines if line.startswith(prefix))
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -10190,7 +10188,7 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
     at = now()
     if deadline is not None and deadline <= at.timestamp():
         deadline = None
-    entry = {
+    entry: dict[str, object] = {
         "time": at.isoformat(), "machine": machine(), "from": "send.py", "to": recipient,
         "key": None, "summary": summary or ("Deferred batch" if receipt else "Release worker past lifetime"),
         "text": "", "outcome": "pending", "batch_receipt": receipt, "detail": reason, "worker_pid": os.getpid(),
@@ -11445,7 +11443,7 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
         recovery = not recovery
         states = read(recovery)
     if recovery:
-        delivery.callback(_notice_keys.reset, _notice_keys.set(directory))
+        _ = delivery.callback(_notice_keys.reset, _notice_keys.set(directory))
         if mixed:
             turn.touch()
     else:
@@ -11775,7 +11773,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             due["kept_notice_at"] = now().timestamp()
             succeeded = result.outcome == "sent" or (result.outcome == "skipped" and is_once_accepted_skip(result.detail))
             if report_late_kept(member, [due], succeeded=succeeded) is not None:
-                key = "group-delay:" + entry["kept_id"]
+                key = "group-delay:" + cast(str, cast(Mapping[str, object], entry)["kept_id"])
                 _ = archive_failed_message(entry["to"], entry["from"], entry["text"],
                                            "The delay notice needs a reader.", key)
                 record_once(key)
@@ -11882,8 +11880,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             _ = sustained_absence(item, RecipientPresence.UNRESOLVED)
     if not accepted and not notice:
         print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
-        if entry.get("prior_copies", 0) > copies and initial is not None:
-            copies = entry["prior_copies"]
+        if (prior_copies := entry.get("prior_copies", 0)) > copies and initial is not None:
+            copies = prior_copies
         elif isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
         if isinstance(result, DeliveryLimitReached):
@@ -14062,7 +14060,7 @@ def hand_over_release_worker(descriptor: int, *, startup: tuple[str, ...] = ()) 
         parent, child = socket.socketpair()
         with parent, child:
             _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command, "confirm", *startup], stdin=descriptor,
-                                 stdout=child, stderr=subprocess.DEVNULL, start_new_session=True)
+                                 stdout=child.fileno(), stderr=subprocess.DEVNULL, start_new_session=True)
             child.close()
             parent.settimeout(5)
             if parent.recv(1) != b"R":
@@ -14072,7 +14070,7 @@ def hand_over_release_worker(descriptor: int, *, startup: tuple[str, ...] = ()) 
     except OSError as error:
         # Replace this worker in place if the host cannot create another process.
         log_release_wait("release worker", None, str(error), None)
-        os.dup2(descriptor, 0)
+        _ = os.dup2(descriptor, 0)
         os.execv(sys.executable, [*command[:2], *startup] if startup else command)
 
 

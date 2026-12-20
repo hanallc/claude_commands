@@ -13,10 +13,10 @@ from unittest.mock import patch
 
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_reference, push_texts, pushover, review, silence
-from scripts.whoami.token_expiry import ALERT_IDS, LEGACY_MAC_EXPIRY_ID
+from scripts.whoami.token_expiry import ALERT_IDS
 
 
-class MacTokenDeliveryTests(unittest.TestCase):
+class TokenDeliveryTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.approvals: Path = Path()
@@ -60,7 +60,7 @@ class MacTokenDeliveryTests(unittest.TestCase):
 
     def test_direct_cli_requires_approval_when_live_review_is_off(self) -> None:
         entries = [entry for entry in push_texts.catalog() if entry.id in ALERT_IDS]
-        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(entries), 1)
         with redirect_stderr(io.StringIO()) as errors:
             for entry in entries:
                 with self.subTest(text_id=entry.id):
@@ -70,7 +70,7 @@ class MacTokenDeliveryTests(unittest.TestCase):
         self.fixture_approval()
         for entry in entries:
             self.assertEqual(self.direct(entry), 0)
-        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(len(self.posts), 1)
 
     def test_forwarded_delivery_requires_current_local_approval(self) -> None:
         push: silence.KeptPush = {
@@ -78,22 +78,17 @@ class MacTokenDeliveryTests(unittest.TestCase):
             "message": "Action: Read the Accounts page.", "detail": "registered text, approved 2026-11-21",
             "key": "", "text_id": "quota.token_expiry", "due": "", "reference": push_reference.NO_REFERENCE,
         }
-        for text_id in (push["text_id"], LEGACY_MAC_EXPIRY_ID):
-            with self.subTest(text_id=text_id):
-                push["text_id"] = text_id
-                with (patch("sys.stdin", io.StringIO(json.dumps(push))), redirect_stderr(io.StringIO()) as errors):
-                    code = pushover.main(["deliver"], self.keys, self.post)
-                self.assertEqual(code, 2)
-                self.assertIn("needs current approval", errors.getvalue())
+        with patch("sys.stdin", io.StringIO(json.dumps(push))), redirect_stderr(io.StringIO()) as errors:
+            code = pushover.main(["deliver"], self.keys, self.post)
+        self.assertEqual(code, 2)
+        self.assertIn("needs current approval", errors.getvalue())
         self.assertEqual(self.posts, [])
 
     def test_queued_release_drops_alert_after_approval_disappears(self) -> None:
         self.fixture_approval()
         self.assertEqual(silence.on(None, lambda _argv: 0), 0)
         titles = {
-            "quota.mac_token_login": "Mac token login failed Sat 11-21 10:07 EST",
             "quota.token_expiry": "hana-linux-runners expires 2027-11-22",
-            LEGACY_MAC_EXPIRY_ID: "Mac fallback token expires 2027-11-22",
         }
         for text_id, title in titles.items():
             push: silence.KeptPush = {
@@ -108,15 +103,15 @@ class MacTokenDeliveryTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as output:
             code = silence.off(lambda _argv: 0, lambda push: pushover.post_kept(push, self.keys, self.post))
         self.assertEqual(code, 0)
-        self.assertIn("0 kept pushes delivered; 3 dropped", output.getvalue())
+        self.assertIn("0 kept pushes delivered; 1 dropped", output.getvalue())
         self.assertEqual(self.posts, [])
         self.assertEqual(silence.read_kept(), [])
 
-    def test_mac_token_alerts_refuse_instead_of_queueing_during_silence(self) -> None:
+    def test_token_alerts_refuse_instead_of_queueing_during_silence(self) -> None:
         self.fixture_approval()
         self.assertEqual(silence.on(None, lambda _argv: 0), 0)
         entries = [entry for entry in push_texts.catalog() if entry.id in ALERT_IDS]
-        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(entries), 1)
         with redirect_stderr(io.StringIO()) as errors:
             for entry in entries:
                 with self.subTest(text_id=entry.id):
@@ -127,4 +122,4 @@ class MacTokenDeliveryTests(unittest.TestCase):
         self.assertEqual(self.posts, [])
         for entry in entries:
             self.assertEqual(self.direct(entry), 0)
-        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(len(self.posts), 1)

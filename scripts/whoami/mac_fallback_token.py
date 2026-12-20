@@ -1,4 +1,4 @@
-"""Renew the Mac relay token and publish its observation dates."""
+"""Prepare and renew the Mac relay token."""
 from __future__ import annotations
 
 import os
@@ -8,18 +8,15 @@ import sys
 import tempfile
 import termios
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import BinaryIO
 
-from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.lib.agent_program import CLAUDE_OAUTH_TOKEN_ENV as ENV_NAME, CLAUDE_PROVIDER_OVERRIDES
 from scripts.whoami import note_file
-
-NOTE_NAME = "Mac fallback token.md"
 
 
 class Unknown(Enum):
@@ -30,36 +27,14 @@ class TokenUnavailable(Enum):
     ABSENT = "no encrypted token"
 
 
+class RelayLogin(Enum):
+    GOOD = "good"
+    FAILED = "failed"
+    UNCONFIRMED = "unconfirmed"
+
+
 class TokenDecryptFailed(OSError):
     """GPG returned a nonzero exit status."""
-
-
-@dataclass(frozen=True)
-class MacFallbackToken:
-    made: datetime
-    checked_at: datetime | Unknown = Unknown.VALUE
-    last_good_use: datetime | Unknown = Unknown.VALUE
-    last_login_failure: datetime | Unknown = Unknown.VALUE
-
-    @property
-    def expires(self) -> datetime:
-        return self.made + timedelta(days=365)
-
-    def recently_checked(self, now: datetime,
-                         max_age: timedelta | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> bool:
-        if not isinstance(self.checked_at, datetime):
-            return False
-        try:
-            limit = note_file.observation_max_age() if isinstance(max_age, conf.UseConfiguredValue) else max_age
-        except conf.Unusable:
-            return False
-        return timedelta(0) <= now - self.checked_at <= limit
-
-    def active_login_failure(self, now: datetime) -> datetime | Unknown:
-        failure, good = self.last_login_failure, self.last_good_use
-        if isinstance(failure, datetime) and failure <= now and (not isinstance(good, datetime) or good < failure):
-            return failure
-        return Unknown.VALUE
 
 
 def configured_account(value: str) -> note_file.NumberedAccountLabel | Unknown:
@@ -105,95 +80,6 @@ def prepare_child(environment: dict[str, str]) -> datetime | TokenUnavailable:
     environment["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] = "1"
     environment[ENV_NAME] = value
     return made
-
-
-def _timestamp(value: str) -> datetime | Unknown:
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return Unknown.VALUE
-    return parsed if parsed.utcoffset() is not None else Unknown.VALUE
-
-
-def _read(path: Path) -> MacFallbackToken | TokenUnavailable:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return TokenUnavailable.ABSENT
-    if not text.startswith("---\n") or (end := text.find("\n---\n", 4)) < 0:
-        return TokenUnavailable.ABSENT
-    fields = {match[1]: match[2] for line in text[4:end].splitlines() if (match := note_file.FIELD.fullmatch(line))}
-    made = _timestamp(fields.get("made", ""))
-    if not isinstance(made, datetime):
-        return TokenUnavailable.ABSENT
-    return MacFallbackToken(made, _timestamp(fields.get("checked_at", "")),
-                            _timestamp(fields.get("last_good_use", "")), _timestamp(fields.get("last_login_failure", "")))
-
-
-def read() -> MacFallbackToken | TokenUnavailable:
-    try:
-        return _read(note_file.notes_dir() / NOTE_NAME)
-    except (OSError, ValueError):
-        return TokenUnavailable.ABSENT
-
-
-def _write(path: Path, token: MacFallbackToken) -> None:
-    fields = {"made": token.made.isoformat(), "checked_at": _time_value(token.checked_at),
-              "last_good_use": _time_value(token.last_good_use), "last_login_failure": _time_value(token.last_login_failure)}
-    content = "---\n" + "".join(f"{key}: {value}\n" for key, value in fields.items()) + "---\n"
-    atomic_file.write_text_atomic(path, content)
-
-
-def _time_value(at: datetime | Unknown) -> str:
-    return at.isoformat() if isinstance(at, datetime) else "unknown"
-
-
-class RelayLogin(Enum):
-    GOOD = "good"
-    FAILED = "failed"
-    UNCONFIRMED = "unconfirmed"
-
-
-def _lock_path() -> Path:
-    return Path.home() / ".local/state/agent-notes/mac-fallback-token.lock"
-
-
-def publish_metadata(*, now: datetime | None = None) -> None:
-    """Publish an observation of the token file from the Mac notes timer."""
-    if not on_mac():
-        return
-    path = note_file.notes_dir() / NOTE_NAME
-    lock = _lock_path()
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(lock):
-        made = made_at(encrypted_path())
-        if isinstance(made, TokenUnavailable):
-            path.unlink(missing_ok=True)
-            return
-        previous = _read(path)
-        token = previous if isinstance(previous, MacFallbackToken) and previous.made == made else MacFallbackToken(made)
-        at = now if now is not None else datetime.now(timezone.utc)
-        if not token.recently_checked(at, note_file.observation_max_age() / 2):
-            _write(path, replace(token, checked_at=at))
-
-
-def record_relay(made: datetime, login: RelayLogin, now: datetime) -> None:
-    """Record a confirmed result for the same token file."""
-    if not on_mac() or login is RelayLogin.UNCONFIRMED:
-        return
-    path = note_file.notes_dir() / NOTE_NAME
-    lock = _lock_path()
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(lock):
-        if made_at(encrypted_path()) != made:
-            return
-        previous = _read(path)
-        token = previous if isinstance(previous, MacFallbackToken) and previous.made == made else MacFallbackToken(made)
-        if login is RelayLogin.GOOD and (not isinstance(token.last_good_use, datetime) or token.last_good_use < now):
-            _write(path, replace(token, last_good_use=now))
-        if login is RelayLogin.FAILED and (not isinstance(token.last_login_failure, datetime) or token.last_login_failure < now):
-            _write(path, replace(token, last_login_failure=now))
-
 
 
 class RenewalRefused(Exception):
@@ -323,21 +209,12 @@ def renew() -> int:
         print("Cannot read or store the new Mac fallback token.", file=sys.stderr)
         return 1
 
-    metadata_failed = False
-    if made is not None:
-        try:
-            publish_metadata()
-        except (OSError, ValueError):
-            metadata_failed = True
     if clipboard_failed:
         file_status = "Replaced the encrypted file." if made is not None else "The encrypted file did not change."
         print(f"Could not clear the Mac clipboard. {file_status}", file=sys.stderr)
         return 1
     assert made is not None
-    expires = MacFallbackToken(made).expires.astimezone(zone).date()
-    if metadata_failed:
-        print(f"{account.label} expires {expires}. The Accounts page update failed.", file=sys.stderr)
-        return 1
+    expires = (made + timedelta(days=365)).astimezone(zone).date()
     print(f"{account.label} expires {expires}.")
     return 0
 

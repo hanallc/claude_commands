@@ -40,7 +40,6 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.whoami import agent_accounts, five_hour
 from scripts.whoami import github_unlock
-from scripts.whoami import mac_fallback_token
 from scripts.whoami import note_file
 from scripts.whoami import session_table
 from scripts.whoami.session_table import SessionsSection, KeepSections, KEEP_SECTIONS
@@ -379,14 +378,6 @@ def refresh_usage(selection: ClaudeAccountsInUse, homes: list[Path],
     return RefreshedUsage(reports, observed_at, tuple(messages))
 
 
-def _publish_mac_token() -> list[str]:
-    try:
-        mac_fallback_token.publish_metadata()
-    except (OSError, ValueError):
-        return ["Mac fallback token: could not publish metadata"]
-    return []
-
-
 def _publish_github_unlock() -> list[str]:
     try:
         result = github_unlock.publish()
@@ -506,7 +497,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     from scripts.accounts import accounts
 
     accounts.sweep_claude_temp_files(datetime.now(timezone.utc))
-    messages = _publish_mac_token()
+    messages: list[str] = []
     if isinstance(workers_home, NoWorkersHome):
         messages.append(workers_home.reason)
     notes = note_file.read_notes()
@@ -611,7 +602,7 @@ def usage_only(*, poll_seconds: float = 0) -> None:
     """Read due accounts, start renewal, and complete local group moves."""
     from scripts.accounts import accounts, refusal_watch
 
-    for line in _publish_mac_token() + _publish_github_unlock():
+    for line in _publish_github_unlock():
         print(line)
 
     intervals = usage_only_intervals()

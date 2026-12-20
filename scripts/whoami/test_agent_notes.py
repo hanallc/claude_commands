@@ -174,7 +174,6 @@ class AgentNotesTests(unittest.TestCase):
 
         with (patch.object(agent_notes, "sys", SimpleNamespace(platform="darwin")),
               patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(agent_notes, "_publish_mac_token", return_value=[]),
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
               patch.object(agent_notes, "live_reports", return_value=[report]),
