@@ -10,8 +10,8 @@ except FileNotFoundError:
 import argparse
 import base64
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, redirect_stdout
 from itertools import chain
 from threading import Event
 import fcntl
@@ -2309,12 +2309,28 @@ def buffer_mac(output: Iterable[str], spool: TextIO, local_complete: Event) -> N
             break
 
 
-def collect_mac(db: sqlite3.Connection, args: CommandLine, test_sessions: set[Agent]) -> None:
+@dataclass(frozen=True)
+class MacReadInProgress:
+    directory: Path
+    process: subprocess.Popen[str]
+    output: Iterable[str]
+    errors: TextIO
+    spool: TextIO
+    local_complete: Event
+    buffered: Future[None]
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            _ = self.process.wait()
+
+
+def collect_mac(db: sqlite3.Connection, test_sessions: set[Agent], resources: ExitStack) -> MacReadInProgress | RemoteReadFailed:
+    """Start the Mac read. The pass owns the resources until both reads finish."""
     from scripts.lib import build_folders
 
     machine = "mac"
     test_ids = test_ids_by_family(machine, test_sessions.union(producer_starts(db, machine)))
-    progress = MacReadProgress()
     cursors = cast(Iterable[sqlite3.Row], db.execute("SELECT path, offset, context FROM cursors WHERE machine = ?",
                                                    (machine,)))
     offsets: dict[str, int] = {}
@@ -2328,55 +2344,54 @@ def collect_mac(db: sqlite3.Connection, args: CommandLine, test_sessions: set[Ag
         contexts[DIRECTOR_CURSOR + name] = json.dumps((run.identity, [
             (identity_columns(agent)[1], agent.agent_id, at.isoformat()) for agent, at in run.starts.items()]))
     command = shlex.join(("python3", "-c", REMOTE_BOOTSTRAP)) + '; printf "\\nrc=%s\\n" "$?"'
-    detail = ""
-    ssh_detail = ""
-    local_started = False
-    local_complete = Event()
     try:
         payload = reader_payload(offsets, contexts, test_ids)
-        with (
-            build_folders.tool_folder("usage-mac") as directory,
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errors,
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as request,
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as spool,
-        ):
+        directory = resources.enter_context(build_folders.tool_folder("usage-mac"))
+        errors = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
+        spool = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as request:
             _ = request.write(payload)
             _ = request.seek(0)
-            process: subprocess.Popen[str] = subprocess.Popen(
+            process = resources.enter_context(subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", MAC_HOST, command],
                 stdin=request, stdout=subprocess.PIPE, stderr=errors,
-                text=True, encoding="utf-8", errors="strict")
-            try:
-                output = process.stdout
-                if output is None:
-                    raise RemoteReadFailed("ssh produced no stream")
-                with output:
-                    with ThreadPoolExecutor(max_workers=1) as pool:
-                        buffered = pool.submit(buffer_mac, output, spool, local_complete)
-                        local_started = True
-                        try:
-                            collect_local(db, args, test_sessions)
-                        except BaseException:
-                            process.terminate()
-                            raise
-                        local_complete.set()
-                        buffered.result()
-                    _ = spool.seek(0)
-                    consume_remote(db, chain(spool, output), machine, Path(directory), progress)
-                status = process.wait()
-                if status != 0:
-                    raise RemoteReadFailed(f"ssh exited {status}")
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    _ = process.wait()
-                _ = errors.seek(0)
-                ssh_detail = next((line.strip() for line in errors if line.strip()), "")
+                text=True, encoding="utf-8", errors="strict"))
+        output = process.stdout
+        if output is None:
+            process.terminate()
+            raise RemoteReadFailed("ssh produced no stream")
+        local_complete = Event()
+        pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+        started = MacReadInProgress(directory, process, output, errors, spool, local_complete,
+                                    pool.submit(buffer_mac, output, spool, local_complete))
+        # Stop ssh before the pool joins the reader if local collection fails.
+        _ = resources.callback(started.stop)
+        return started
     except (OSError, UnicodeError, RemoteReadFailed) as error:
-        if not local_started:
-            collect_local(db, args, test_sessions)
-        elif not local_complete.is_set():
-            raise
+        return RemoteReadFailed(str(error))
+
+
+def finish_mac(db: sqlite3.Connection, started: MacReadInProgress | RemoteReadFailed) -> None:
+    machine = "mac"
+    progress = MacReadProgress()
+    detail = ""
+    ssh_detail = ""
+    try:
+        if isinstance(started, RemoteReadFailed):
+            raise started
+        try:
+            started.local_complete.set()
+            started.buffered.result()
+            _ = started.spool.seek(0)
+            consume_remote(db, chain(started.spool, started.output), machine, started.directory, progress)
+            status = started.process.wait()
+            if status != 0:
+                raise RemoteReadFailed(f"ssh exited {status}")
+        finally:
+            started.stop()
+            _ = started.errors.seek(0)
+            ssh_detail = next((line.strip() for line in started.errors if line.strip()), "")
+    except (OSError, UnicodeError, RemoteReadFailed) as error:
         state = SourceState.PARTIAL if progress.completed_files else SourceState.UNREACHABLE
         progress.states = {family: state for family in LOG_FAMILIES}
         if progress.job_state is not SourceState.MISSING:
@@ -2523,15 +2538,17 @@ def collect_pass(args: CommandLine) -> int:
         _ = db.executescript(SCHEMA)
         migrate_store(db)
         test_sessions = import_test_usage_sessions(db)
-        if args.no_mac:
+        with ExitStack() as resources:
+            started = None if args.no_mac else collect_mac(db, test_sessions, resources)
             collect_local(db, args, test_sessions)
-            with db:
-                for family in LOG_FAMILIES:
-                    save_turn_source(db, "mac", family, SourceState.SKIPPED)
-            for source in (*LOG_FAMILIES, "agents"):
-                source_line("mac", source, 0, SourceState.SKIPPED)
-        else:
-            collect_mac(db, args, test_sessions)
+            if started is not None:
+                finish_mac(db, started)
+            else:
+                with db:
+                    for family in LOG_FAMILIES:
+                        save_turn_source(db, "mac", family, SourceState.SKIPPED)
+                for source in (*LOG_FAMILIES, "agents"):
+                    source_line("mac", source, 0, SourceState.SKIPPED)
         reader = outcomes.IncrementalLogReader(complete_lines, json_fields, cursor_at,
                                               lambda ledger, machine, path, offset:
                                               save_cursor(ledger, machine, path, FileCursor(offset)))
