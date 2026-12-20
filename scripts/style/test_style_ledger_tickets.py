@@ -380,6 +380,34 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                              "ack-sync", "ack-sync", "wait-sync", "clear-sync"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_candidate_cli(self) -> None:
+        seed, _, _ = self.removed_ticket()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            self._check_writer_rollback(copy, "INSERT ON rule_candidates",
+                                        lambda: copy.record_candidate("1", self.sources[0], 1, "idea"))
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for ticket, site, idea, code in (
+                    ("missing", "src/a.rs:1", "idea", 2), ("1", "../a.rs:1", "idea", 2),
+                    ("1", "/a.rs:1", "idea", 2), ("1", "src/a.rs:0", "idea", 2),
+                    ("1", "src/a.rs:1", " ", 2), ("1", "src/a.rs:1", "two\nlines", 2),
+                    ("1", "./src//a.rs:1", "idea", 0), ("1", "src/a.rs:1", "idea", 0),
+                ):
+                    before = self.ledger_contents(copy)
+                    result = self.cli("candidate", "--ticket", ticket, "--site", site, "--idea", idea, success=not code)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    replies[-1].append((code, result.stdout, result.stderr))
+                    if code:
+                        self.assertEqual(self.ledger_contents(copy), before)
+            self.assertEqual(len(copy.rule_candidates()), 1)
+
+        self.compare_ticket_writers(seed, ("candidate",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_candidates(self) -> None:
         ledger, _, _ = self.removed_ticket()
         idea = "Check the name."
@@ -551,6 +579,24 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise)
         self.assertEqual(results[:2], results[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_refresh(self) -> None:
+        rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
+        seed = self.ledger()
+        sites: list[tuple[style_ledger.ListedSite, ...]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "INSERT ON listed_sites", lambda: copy.set_tip(self.initial_tip))
+            copy.set_tip(self.initial_tip)
+            first = copy.listed_sites(rule)
+            self.assertIn(self.sources[0], {site.path for site in first})
+            self.assertEqual(copy.listed_sites(rule), first)
+            sites.append(first)
+
+        with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
+            self.compare_ticket_writers(seed, ("listed-sites", "listed-sites", "set-tip"), exercise)
+        self.assertEqual(sites[0], sites[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_membership(self) -> None:
@@ -1095,14 +1141,18 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             missing = approved_renames.RenameNotApplied(PARENT_FILE)
             for cause in (unchecked, block, missing):
                 evidence = style_ledger.BuiltEntryEvidence(cause, allowed)
-                results, _ = copy._rust_build_checks(tuple((identity, evidence) for identity in sorted(ids)))
+                outcome: object
                 raw: dict[str, object]
                 if cause == unchecked:
+                    outcome = "unchecked"
                     raw = {"status": "no_applied_check", "kind": "rename"}
                 elif cause == block:
+                    outcome = {"blocked": {"kind": "blocked", "reason": "conflict", "name": "new", "line": 2, "text": "let new = 1;"}}
                     raw = {"status": "blocked", "reason": "conflict", "name": "new", "line": 2, "text": "let new = 1;"}
                 else:
+                    outcome = "not_applied"
                     raw = {"status": "not_applied", "path": PARENT_FILE}
+                results = [{"identity": identity, "outcome": outcome} for identity in sorted(ids)]
                 reply = {"revision": {"revision": copy.revision()}, "effect": {"recheck": results},
                          "failures": [{"identity": identity, "cause": raw} for identity in sorted(ids)]}
                 with (mock.patch.object(copy, "_built_check", return_value=evidence),

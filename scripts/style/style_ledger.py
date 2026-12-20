@@ -4919,7 +4919,7 @@ class Ledger:
                                     text=True, capture_output=True, check=False)
             if result.returncode:
                 message = result.stderr.strip()
-                if operation in ("share_checkpoint", "binding_renames", "bulk_release", "ticket_refuse", "recheck_merged", "build"):
+                if operation in ("share_checkpoint", "binding_renames", "bulk_release", "ticket_refuse", "recheck_merged", "build", "candidates"):
                     message = message.removeprefix("cargo-style: ")
                 if message in ("ledger changed during build checks", "ledger changed during bulk release"):
                     raise ChangedBeforeLock(message)
@@ -5209,7 +5209,7 @@ class Ledger:
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
 
         def release() -> tuple[BulkRefusal, ...]:
-            reply = self._ticket_read(operation, id=id, policy=str(policy), **inputs)
+            reply = self._ticket_read(operation, locked=False, id=id, policy=str(policy), **inputs)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 if reply["revision"] != self.revision():
@@ -8283,6 +8283,20 @@ class Ledger:
                     )
 
     def record_candidate(self, ticket: str, path: str, line: int, idea: str) -> None:
+        if self._ticket_snapshot_available():
+            def record() -> None:
+                reply = self._ticket_read("candidates", decision={"record_candidate": {
+                    "ticket": ticket, "path": path, "line": line, "idea": idea,
+                }})
+                candidate = json_object(reply["candidate"])
+                with self._connection:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if (reply["revision"] != {"revision": self.revision()}
+                            or self._ticket(ticket)["unit"] != candidate["unit"]):
+                        raise ChangedBeforeLock("the candidate owner changed before the write")
+                    self._apply_rust_ticket("candidate", {**candidate, "now": _now()})
+
+            return retry_on_change(record)
         path = self._path(path)
         if line < 1 or not idea.strip() or len(idea.splitlines()) != 1:
             raise LedgerError("candidate requires a positive line and one line of text")
@@ -11973,7 +11987,7 @@ class Ledger:
     def _refresh_sites(self, tip: RepositoryTip) -> None:
         before = self._connection.total_changes
         try:
-            self._refresh_candidate_sites(tip)
+            retry_on_change(lambda: self._refresh_candidate_sites(tip))
         finally:
             self._refill_changes += self._connection.total_changes - before
 
@@ -12005,9 +12019,17 @@ class Ledger:
                 return
         if self._membership_source == style_config.ReaderSource.RUST:
             started = time.monotonic()
-            listed = self._rust_listed_sites(tip, checkout, pins)
+            revision = self.revision() if self._ticket_snapshot_available() else None
+            listed = self._rust_listed_sites(tip, checkout, observation)
             rust_seconds = time.monotonic() - started
             with self._connection:
+                if revision is not None:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if revision != self.revision():
+                        raise ChangedBeforeLock("the listed rules changed during refresh")
+                if listed is None:
+                    self._listed_site_observation = observation
+                    return
                 self._store_listed_sites(tip, definitions, listed)
             self._listed_site_observation = observation
             self._compare_listed_sites(tip, definitions, catalog, listed, rust_seconds)
@@ -12101,8 +12123,26 @@ class Ledger:
             _ = log.write(line)
 
     def _rust_listed_sites(self, tip: RepositoryTip, checkout: Path,
-                           pins: tuple[tuple[str, str], ...]) -> set[ListedSite]:
-        """Take every listing rule's sites from `cargo style sites --all` at the tip that Python resolved."""
+                           observation: ListedSiteObservation) -> set[ListedSite] | None:
+        """Read the sites at the given tip. Keep the previous listing if the inputs match."""
+        pins = observation.pins
+        if self._ticket_snapshot_available():
+            previous = self._listed_site_observation
+            reply = self._ticket_read("candidates", decision={"refresh_candidate_sites": {
+                "checkout": str(checkout), "current": asdict(observation),
+                "previous": asdict(previous) if isinstance(previous, ListedSiteObservation) else None,
+            }})
+            if reply["revision"] != {"revision": self.revision()}:
+                raise ChangedBeforeLock("the listed rules changed during refresh")
+            if reply["status"] in ("matching", "legacy", "empty"):
+                return None
+            listing = json_object(reply["listing"])
+            if listing["tip"] != tip.commit or listing["pins"] != [list(pin) for pin in pins]:
+                raise ChangedBeforeLock("the listed rules changed during refresh")
+            sites: set[ListedSite] = set()
+            for rule, _, path, line, source in map(json_list, json_list(listing["sites"])):
+                sites.add(ListedSite(text(rule), text(path), tip.crate(text(path)), number(line), text(source)))
+            return sites
         try:
             listed = style_reader.read_listed_rules(self.repo, self.database, checkout, tip.commit)
         except style_reader.ReaderError as error:
@@ -12138,7 +12178,21 @@ class Ledger:
              for site in ordered],
         )
 
+    def _rust_site_groups(self, rules: Sequence[str], tip: RepositoryTip) -> dict[str, list[ListedSite]]:
+        def read() -> dict[str, list[ListedSite]]:
+            reply = self._ticket_read("candidates", decision={"listed_sites": {"tip": tip.commit, "rules": rules}})
+            if reply["revision"] != {"revision": self.revision()}:
+                raise ChangedBeforeLock("the listed sites changed during the read")
+            groups: dict[str, list[ListedSite]] = {rule: [] for rule in rules}
+            for rule, path, crate, line, source in map(json_list, json_list(reply["sites"])):
+                groups[text(rule)].append(ListedSite(text(rule), text(path), text(crate), number(line), text(source)))
+            return groups
+
+        return retry_on_change(read)
+
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
+        if self._ticket_snapshot_available():
+            return tuple(self._rust_site_groups((rule,), tip)[rule])
         rows = cast(list[tuple[str, int, str]], self._connection.execute(
             "SELECT path,line,text FROM listed_sites WHERE rule=? AND tip=? ORDER BY path,line,text",
             (rule, tip.commit),
@@ -12800,6 +12854,9 @@ class Ledger:
                 _ = self._component_rule(rule_id)
             elif not any(rule.rule_id == rule_id for rule in self._catalog):
                 raise LedgerError(f"unknown rule {rule_id}")
+        listed_rules = [item.rule_id for item in self._catalog if item.tier in ("B", "D")
+                        and (rule_id is None or item.rule_id == base_rule(rule_id))]
+        groups = self._rust_site_groups(listed_rules, tip) if listed_rules and self._ticket_snapshot_available() else None
         for definition in self._catalog:
             if rule_id is not None and definition.rule_id != base_rule(rule_id):
                 continue
@@ -12807,7 +12864,10 @@ class Ledger:
                 continue
             files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
                      or _under(path, definition.reach.crate_dir.as_posix())]
-            sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
+            if groups is not None:
+                sites = tuple(groups.get(definition.rule_id, ()))
+            else:
+                sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
             if definition.tier == "B":
                 paths = sorted({site.path for site in sites})
             elif definition.tier == "D":
