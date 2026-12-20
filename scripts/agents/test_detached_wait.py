@@ -491,6 +491,23 @@ wait
             self.assertIn("orphan completion", diagnostics.read_text())
             self.assertIn("pane evidence is unknown", diagnostics.read_text())
 
+    def test_legacy_orphan_recovery_reports_a_pane_once(self) -> None:
+        from scripts.herdr import herdr
+
+        with waiter_directory(prefix="waiter-") as directory:
+            root = Path(directory)
+            record = root / "old.json"
+            record.touch()
+            reaped = detached_runs.OrphanReapResult(pending_completions=[record])
+
+            def complete() -> None:
+                herdr._report_pane_notice("fixture notice")  # pyright: ignore[reportPrivateUsage]
+
+            with patch.object(reaped, "complete", side_effect=complete):
+                for _ in range(2):
+                    detached_runs._launch_start_cleanup(root, reaped, None, root)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(record.with_suffix(".supervisor").read_text(), "fixture notice\n")
+
     def test_only_command_output_reaches_the_log(self) -> None:
         self.check_director_start(check_notices=True)
 

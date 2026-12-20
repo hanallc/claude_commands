@@ -278,7 +278,7 @@ class PaneEvidenceRun:
 
     sessions: dict[tuple[str, str, str], PaneSessions] = field(default_factory=dict)
     shell_processes: dict[tuple[str, str, str], int] = field(default_factory=dict)
-    reported: set[tuple[str, str, str]] = field(default_factory=set)
+    reported: set[tuple[str, str, str, str]] = field(default_factory=set)
     lock: RLock = field(default_factory=RLock)
 
 

@@ -973,6 +973,22 @@ class NativePaneSessionTests(StaffTestCase):
                 output = path.read_text() if log else errors.getvalue()
                 self.assertEqual(output.count("fixture registry unavailable"), 2)
 
+    def test_new_terminal_reports_the_same_failure_again(self) -> None:
+        client = herdr.Herdr("agents")
+        path = self.root / "run.supervisor"
+        path.touch()
+        path.with_suffix(".notices").touch()
+        for log in ("", str(path)):
+            with (self.subTest(log=log), patch.dict(os.environ, {"DETACHED_SUPERVISOR_LOG": log}),
+                  patch.object(client, "result", side_effect=OSError("fixture read failed")) as read,
+                  redirect_stderr(io.StringIO()) as errors, herdr.pane_evidence_run()):
+                for terminal in ("first", "first", "second", "second"):
+                    pane: dict[str, object] = {"pane_id": "p1", "tab_id": "t1", "terminal_id": terminal}
+                    _ = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
+                self.assertEqual(read.call_count, 2)
+                output = path.read_text() if log else errors.getvalue()
+                self.assertEqual(output.count("fixture read failed"), 2)
+
     def test_notice_cannot_restore_files_after_cleanup(self) -> None:
         path = self.root / "run.supervisor"
         marker = path.with_suffix(".notices")

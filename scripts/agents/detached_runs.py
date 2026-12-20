@@ -2282,6 +2282,7 @@ def _send_start_results(runs: Path, reaped: OrphanReapResult, log: Path | None) 
                 with record_lock(path):
                     if not path.is_file():
                         continue
+                    path.with_suffix(".notices").touch(mode=0o600)
                     descriptor = os.open(diagnostics, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         except OSError:
             continue

@@ -1623,7 +1623,7 @@ def _expire_supervisor_notices() -> None:
             _ = markers.truncate(0)
 
 
-def _report_pane_notice(message: str) -> None:
+def _report_pane_notice(message: str, *, terminal_id: str = "") -> None:
     """The pane evidence run handles local repeats. Supervisors also share a marker."""
     diagnostics = os.environ.get("DETACHED_SUPERVISOR_LOG")
     if not diagnostics:
@@ -1632,7 +1632,7 @@ def _report_pane_notice(message: str) -> None:
     path = Path(diagnostics)
     if path.suffix != ".supervisor" or not path.is_file():
         return
-    digest = hashlib.sha256(message.encode()).digest()
+    digest = hashlib.sha256(f"{terminal_id}\0{message}".encode()).digest()
     capacity = 1024 * len(digest)
     emitted = False
     try:
@@ -2646,13 +2646,14 @@ class Herdr(pane_reader.HerdrReader):
                 member = launch.get("staff_id", "") if launch is not None else ""
                 if member and member not in record.rows_by_id:
                     continue
-                notice = (self.session, unread.pane, unread.reason)
+                key = self._pane_evidence_key(pane)
+                notice = (*key, unread.reason)
                 with run.lock:
                     if notice in run.reported:
                         continue
                     _report_pane_notice(
                         f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
-                        + f"{' '.join(unread.reason.splitlines())}; row placement retained")
+                        + f"{' '.join(unread.reason.splitlines())}; row placement retained", terminal_id=key[2])
                     run.reported.add(notice)
             else:
                 for identity in sessions:
