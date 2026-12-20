@@ -207,6 +207,9 @@ The navigation link keeps the saved locations of other pages.
 The For you page shows each open card.
 Copy writes the command to the clipboard and leaves the action open.
 The page names unavailable sources and shows Retry.
+When the List item of a refusal question cannot be read, the page names the item and the damage.
+The readable cards stay on the page, and the count is partial.
+All cards fill the page column.
 The shell keeps the For you frame until a pending Clear resolves.
 
 The shell uses `page_refresh_seconds` for timed reads.
