@@ -53,7 +53,8 @@ class JudgmentCells:
             # A caller can change the source rows between two yields.
             revision = self._changes()
             # SQLite does not count a rollback. Check a repeated path after a possible savepoint rollback.
-            if self._rule != rule or self._revision != revision or repeated:
+            revisit = repeated and (self.connection.in_transaction or key not in self._rows)
+            if self._rule != rule or self._revision != revision or revisit:
                 self._rows = cast(dict[str, tuple[str, CellState, str, str, str]], self.facts.rust(
                     "lookup-cells", self.facts.catalog, self.view, rule, self._crate))
                 self._rule = rule
