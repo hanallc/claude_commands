@@ -3130,7 +3130,7 @@ class EditedFiles:
             computed = (finding.path, *owners, *self._split_edit_paths(finding))
         else:
             computed = (finding.path,)
-        self.edited[finding.finding_id] = tuple(dict.fromkeys((*computed, *self.ledger.finding_needs(finding.finding_id))))
+        self.edited[finding.finding_id] = self.ledger.finding_needs(finding.finding_id, _computed=computed)
         return self.edited[finding.finding_id]
 
     def declaration_text(self, blob: str) -> ModuleDeclarations | UnreadableDeclarationText:

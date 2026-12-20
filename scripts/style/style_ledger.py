@@ -3504,40 +3504,17 @@ class Ledger:
         try:
             _ = self._connection.execute("PRAGMA foreign_keys=ON")
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            _ = self._connection.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
-            versions = cast(list[tuple[int]], self._connection.execute("SELECT version FROM schema_version").fetchall())
-            version = versions[0][0] if versions else 0
-            if version > max(MIGRATIONS):
-                raise CheckCouldNotRun(f"unsupported ledger schema version {version}")
-            for number, migration in sorted(MIGRATIONS.items()):
-                if number > version:
-                    statement = ""
-                    for fragment in migration.split(";"):
-                        statement += fragment + ";"
-                        if sqlite3.complete_statement(statement):
-                            existing_tip_reads = statement.strip() == ADD_CELL_TIP_READS and self._connection.execute(
-                                "SELECT 1 FROM pragma_table_info('refill_cells') WHERE name='tip_reads'").fetchone() is not None
-                            if statement.strip("; \n") and not existing_tip_reads:
-                                _ = self._connection.execute(statement)
-                            statement = ""
-                    _ = self._connection.execute("DELETE FROM schema_version")
-                    _ = self._connection.execute("INSERT INTO schema_version VALUES (?)", (number,))
-            # These indexes change query plans only. Schema 52 readers can use the same ledger.
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS withdrawal_open_findings ON held_findings(rule,rule_blob) "
-                + "WHERE state IN ('unfiled','filed')")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS withdrawal_open_tickets ON tickets(id) WHERE state IN ('queued','assigned')")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS withdrawal_recent_judgments ON judgments(rule,recorded_at) "
-                + "WHERE verdict!='removed'")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS judgments_ticket_cell ON judgments(ticket,rule,path,recorded_at DESC,id DESC)")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS proposal_completion ON held_findings(proposal,state) "
-                + "WHERE proposal<>'' AND state<>'withdrawn'")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id)")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                try:
+                    self._ticket_writer = style_reader.TicketWriter(self._connection, migrate=True)
+                except sqlite3.OperationalError as error:
+                    if re.fullmatch(r"unsupported ledger schema version [0-9]+", str(error)):
+                        raise CheckCouldNotRun(str(error)) from error
+                    raise
+                except (OSError, style_reader.ReaderError, ValueError) as error:
+                    raise LedgerError(str(error)) from error
+            else:
+                self._open_schema()
             self._connection.commit()
             if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
                 _ = self._connection.execute("PRAGMA query_only=ON")
@@ -3545,6 +3522,42 @@ class Ledger:
             # A locked or newer ledger fails here; close so the caller holds no connection.
             self.close()
             raise
+
+    def _open_schema(self) -> None:
+        _ = self._connection.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+        versions = cast(list[tuple[int]], self._connection.execute("SELECT version FROM schema_version").fetchall())
+        version = versions[0][0] if versions else 0
+        if version > max(MIGRATIONS):
+            raise CheckCouldNotRun(f"unsupported ledger schema version {version}")
+        for number, migration in sorted(MIGRATIONS.items()):
+            if number > version:
+                statement = ""
+                for fragment in migration.split(";"):
+                    statement += fragment + ";"
+                    if sqlite3.complete_statement(statement):
+                        existing_tip_reads = statement.strip() == ADD_CELL_TIP_READS and self._connection.execute(
+                            "SELECT 1 FROM pragma_table_info('refill_cells') WHERE name='tip_reads'").fetchone() is not None
+                        if statement.strip("; \n") and not existing_tip_reads:
+                            _ = self._connection.execute(statement)
+                        statement = ""
+                _ = self._connection.execute("DELETE FROM schema_version")
+                _ = self._connection.execute("INSERT INTO schema_version VALUES (?)", (number,))
+        # These indexes change query plans only. Schema 52 readers can use the same ledger.
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS withdrawal_open_findings ON held_findings(rule,rule_blob) "
+            + "WHERE state IN ('unfiled','filed')")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS withdrawal_open_tickets ON tickets(id) WHERE state IN ('queued','assigned')")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS withdrawal_recent_judgments ON judgments(rule,recorded_at) "
+            + "WHERE verdict!='removed'")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS judgments_ticket_cell ON judgments(ticket,rule,path,recorded_at DESC,id DESC)")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS proposal_completion ON held_findings(proposal,state) "
+            + "WHERE proposal<>'' AND state<>'withdrawn'")
+        _ = self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id)")
 
     @contextmanager
     def selection_write(self) -> Generator[None]:
@@ -3791,7 +3804,8 @@ class Ledger:
         status = objects.stat()
         store = input_identity((str(common), status.st_dev, status.st_ino))
         writes = self._refill_write_batches[-1] if self._refill_write_batches else ImmediateRefillWrites()
-        return RefillFacts(self._connection, store, "", on_derived_write=self._note_refill_changes, writes=writes)
+        return RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None,
+                           on_derived_write=self._note_refill_changes, writes=writes)
 
     def _note_refill_changes(self, changes: int) -> None:
         self._refill_changes += changes
@@ -3856,6 +3870,11 @@ class Ledger:
         return self._finding_results().source_fact(kind, blob, calculate, decode)
 
     def _finding_edges(self, finding: HeldFinding, *, built: bool = False) -> tuple[tuple[str, str, str], ...]:
+        if self._ticket_writer is not None:
+            return self._search_edges([{
+                "finding": finding.finding_id, "ticket": finding.ticket, "rule_blob": finding.rule_blob,
+                "build_tickets": [finding.build_ticket.ticket] if isinstance(finding.build_ticket, BuildTicket) else [],
+                "built": built, "rule": finding.rule}])
         edges = [("held_findings", finding.finding_id, ""), ("tickets", finding.ticket, ""),
                  ("rule_texts", finding.rule_blob, "")]
         if isinstance(finding.build_ticket, BuildTicket):
@@ -3866,8 +3885,13 @@ class Ledger:
         edges.extend(self._search_edges())
         return tuple(dict.fromkeys(edges))
 
-    def _search_edges(self) -> tuple[tuple[str, str, str], ...]:
+    def _search_edges(self, sources: Sequence[dict[str, object]] = ()) -> tuple[tuple[str, str, str], ...]:
         """One reference to each search domain that the current finding read."""
+        if self._ticket_writer is not None:
+            request = self._finding_results().facts.rust
+            assert request is not None
+            rows = cast(list[tuple[str, str, str]], request("lookup-footprint-edges", sources, tuple(self._finding_searches)))
+            return tuple((kind, key, version) for kind, key, version in rows)
         return tuple(("search_domain", group, commit) for group, commit in sorted(self._finding_searches))
 
     @contextmanager
@@ -3930,7 +3954,7 @@ class Ledger:
                 objects = tuple(sorted(self._finding_objects))
                 searches = self._search_edges()
             if self._judgment_objects_available(objects):
-                edges = (("finding_needs_membership", finding.finding_id, ""), *searches)
+                edges = searches if results.facts.rust else (("finding_needs_membership", finding.finding_id, ""), *searches)
                 results.store(finding.finding_id, "footprint:" + view, identity, result, versions,
                               edges, objects, (), footprint=result.files)
                 # A calculated footprint commits its queued writes now; the selection does not hold them in memory.
@@ -4116,8 +4140,12 @@ class Ledger:
         if commit in self._synced_cell_ancestors:
             return self._synced_cell_ancestors[commit]
         key = (facts.object_store, commit)
-        stored = cast(tuple[str] | None, self._connection.execute(
-            "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
+        if facts.rust:
+            witness = cast(str | None, facts.rust("lookup-ancestor", *key))
+            stored = (witness,) if witness is not None else None
+        else:
+            stored = cast(tuple[str] | None, self._connection.execute(
+                "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
         if stored is not None and self._judgment_objects_available((commit, stored[0])):
             try:
                 if self._read_ancestry(stored[0], tip):
@@ -4129,6 +4157,12 @@ class Ledger:
         self._synced_cell_ancestors[commit] = answer
 
         def publish() -> None:
+            if facts.rust:
+                if answer:
+                    _ = facts.rust("save-ancestor", *key, tip)
+                elif stored is not None:
+                    _ = facts.rust("save-removal", *key, stored[0])
+                return
             if answer:
                 _ = self._connection.execute(
                     "INSERT INTO refill_cell_ancestors VALUES (?,?,?) "
@@ -4142,6 +4176,18 @@ class Ledger:
             facts.publish(publish)
         return answer
 
+    def _write_row(self, action: str, sql: str, values: tuple[str, ...]) -> None:
+        """Keep SQLite errors visible to the caller. Only Python uses the SQL argument."""
+        if self._ticket_source is style_config.ReaderSource.PYTHON:
+            _ = self._connection.execute(sql, values)
+            return
+        if not self._connection.in_transaction:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+        if self._ticket_writer is None:
+            raise LedgerError("the ticket writer requires a writable ledger")
+        if self._ticket_writer.write(action, values) != {"status": "applied"}:
+            raise LedgerError(f"cargo style ticket {action} did not apply the checked change")
+
     def set_tip(self, tip: str, style_branch: str | None = None) -> None:
         commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
         if style_branch is not None:
@@ -4152,9 +4198,11 @@ class Ledger:
         self._refresh_sites(self._tip(commit))
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            _ = self._connection.execute(
-                "INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET tip=excluded.tip,style_branch=COALESCE(?,sync.style_branch),synced_at=excluded.synced_at",
-                (commit, style_branch or "", _now(), style_branch),
+            self._write_row(
+                "set-tip", "INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,?,?,?) "
+                + "ON CONFLICT(id) DO UPDATE SET tip=excluded.tip,"
+                + "style_branch=COALESCE(NULLIF(excluded.style_branch,''),sync.style_branch),synced_at=excluded.synced_at",
+                (commit, style_branch or "", _now()),
             )
             for ticket in self.open_tickets():
                 previous = self.open_ticket_reservation(ticket)
@@ -4230,13 +4278,21 @@ class Ledger:
             raise LedgerError(f"{ticket}: rule body changed for {rule}; ordinary refill must judge it again")
         return rule_blob
 
-    def _write_rust_ticket(self, action: str, request: dict[str, object]) -> dict[str, object]:
+    def _write_rust_ticket(self, action: str, request: dict[str, object] | tuple[str, ...]) -> dict[str, object]:
         try:
             if self._ticket_writer is None:
                 self._ticket_writer = style_reader.TicketWriter(self._connection)
             return self._ticket_writer.write(action, request)
         except (OSError, sqlite3.Error, style_reader.ReaderError, ValueError) as error:
             raise LedgerError(str(error)) from error
+
+    def _apply_rust_ticket(self, action: str, request: dict[str, object]) -> None:
+        if self._write_rust_ticket(action, request) != {"status": "applied"}:
+            raise LedgerError(f"cargo style ticket {action} did not apply the checked change")
+
+    def _ensure_rust_ticket(self, action: str, request: dict[str, object] | tuple[str, ...]) -> None:
+        if self._write_rust_ticket(action, request) not in ({"status": "applied"}, {"status": "matching"}):
+            raise LedgerError(f"cargo style ticket {action} did not confirm the change")
 
     @_ticket_operation("add")
     def ticket_add(
@@ -4578,6 +4634,14 @@ class Ledger:
             if cast(list[tuple[str, str]], self._connection.execute(
                     "SELECT id,unit FROM tickets ORDER BY created_at,id").fetchall()) != tickets:
                 raise LedgerError("tickets changed; rerun the migration")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("migrate-staff", {
+                    "revision": self.revision(), "owners": list(owners.items()), "identities": list(identities.items()),
+                    "batches": [(identities.get(ticket, ticket), batches[batch])
+                                for batch, members in groups.items() for ticket in members],
+                    "highest": highest,
+                })
+                return (*changes, str(self.database))
             tables = cast(list[tuple[str]], self._connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'",
             ).fetchall())
@@ -4661,13 +4725,18 @@ class Ledger:
                 unjudged.append(UnjudgedTicketCell(rule, path))
         return tuple(unjudged)
 
-    def finding_needs(self, finding_id: str, *, acquired_only: bool = False) -> tuple[str, ...]:
+    def finding_needs(self, finding_id: str, *, acquired_only: bool = False, _computed: tuple[str, ...] = ()) -> tuple[str, ...]:
         """Return paths the finding needs for selection and yield, or the paths it holds for edits."""
+        if self._ticket_writer is not None and not acquired_only and self._maintaining_findings:
+            request = self._finding_results().facts.rust
+            assert request is not None
+            return tuple(cast(list[str], request("lookup-footprint-paths", finding_id, _computed)))
         query = "SELECT path FROM finding_needs WHERE finding_id=:id"
         if not acquired_only:
             query += " UNION SELECT path FROM blocked_finding_needs WHERE finding_id=:id"
         rows = cast(list[tuple[str]], self._connection.execute(query + " ORDER BY path", {"id": finding_id}).fetchall())
-        return tuple(path for path, in rows)
+        needs = tuple(path for path, in rows)
+        return tuple(dict.fromkeys((*_computed, *needs))) if _computed else needs
 
     def finding_need(self, finding_id: str, path: str) -> None:
         """Record an edit path and acquire it if the finding's assigned ticket can hold it."""
@@ -4682,19 +4751,34 @@ class Ledger:
             try:
                 self._check_reservation_overlap(ticket, TicketReservation(frozenset({entry})), include_same_unit=True)
             except TicketPathOverlap:
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("finding-need", {
+                        "revision": self.revision(), "identity": finding_id, "path": path,
+                        "blocked": True, "recorded_at": _now(),
+                    })
+                    return
                 _ = self._connection.execute("DELETE FROM finding_needs WHERE finding_id=? AND path=?", (finding_id, path))
                 _ = self._connection.execute("INSERT OR IGNORE INTO blocked_finding_needs VALUES (?,?)", (finding_id, path))
                 return
             if path in self.finding_needs(finding_id, acquired_only=True):
                 return
+            updated = None
             if not isinstance(ticket, NoBuildTicket) and ticket["state"] in ("assigned", "checkpointed"):
                 plan = self.open_ticket_reservation(ticket)
-                self._save_reservation(ticket["id"], replace(plan, entries=plan.entries | {entry}))
-            _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE finding_id=? AND path=?",
-                                         (finding_id, path))
-            _ = self._connection.execute(
-                "INSERT OR IGNORE INTO finding_needs VALUES (?,?,?)", (finding_id, path, _now()),
-            )
+                updated = replace(plan, entries=plan.entries | {entry})
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("finding-need", {
+                    "revision": self.revision(), "identity": finding_id, "path": path, "blocked": False,
+                    "recorded_at": _now(), "plan": self._reservation_json(updated) if updated else None,
+                })
+            else:
+                if updated and not isinstance(ticket, NoBuildTicket):
+                    self._save_reservation(ticket["id"], updated)
+                _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE finding_id=? AND path=?",
+                                             (finding_id, path))
+                _ = self._connection.execute(
+                    "INSERT OR IGNORE INTO finding_needs VALUES (?,?,?)", (finding_id, path, _now()),
+                )
             if not isinstance(ticket, NoBuildTicket):
                 self._check_ticket_pipelines(ticket["unit"])
 
@@ -4712,6 +4796,13 @@ class Ledger:
         _ = self._connection.execute("INSERT INTO finding_needs SELECT finding_id,path,? FROM blocked_finding_needs WHERE "
                                      + members, (_now(), ids))
         _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE " + members, (ids,))
+
+    def _rust_ticket_edit(self, ticket: TicketRecord, action: str, now: str, edit: dict[str, object],
+                          plan: TicketReservation | None = None) -> None:
+        self._apply_rust_ticket(action, {
+            "id": ticket["id"], "revision": self.revision(), "recorded_at": now,
+            "edit": {"action": action, **edit}, "plan": self._reservation_json(plan) if plan else None,
+        })
 
     @_ticket_operation("yield")
     def ticket_yield(self, id: str, path: str) -> tuple[str, ...]:
@@ -4753,13 +4844,16 @@ class Ledger:
                 if isinstance(read, FindingYield) and (current["base"] or self.synced_commit()) != read.read_commit:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
                 now = _now()
-                _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
-                _ = self._connection.execute(
-                    "DELETE FROM held_findings WHERE ticket=? AND path=? AND state='unfiled'", (id, path),
-                )
-                if freed:
-                    self._release_yielded_findings(ticket, frozenset(freed), now)
-                _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._rust_ticket_edit(ticket, "yield-path", now, {"path": path}, self.open_ticket_reservation(ticket))
+                else:
+                    _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
+                    _ = self._connection.execute(
+                        "DELETE FROM held_findings WHERE ticket=? AND path=? AND state='unfiled'", (id, path),
+                    )
+                    if freed:
+                        self._release_yielded_findings(ticket, frozenset(freed), now)
+                    _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
                 self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
             return freed
 
@@ -4795,7 +4889,7 @@ class Ledger:
             _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
             findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
             needs = tuple(self.finding_needs(finding.finding_id) for finding in findings)
-            yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
+            paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 current = self._ticket(id)
@@ -4809,21 +4903,25 @@ class Ledger:
                 if len(yielded) == len(findings):
                     raise LedgerError(f"{id}: the yield frees every finding; drop the ticket with style_ledger.py ticket drop")
                 now = _now()
-                freed = frozenset(item.finding_id for item in yielded)
-                self._release_yielded_findings(ticket, freed, now)
-                kept = tuple(finding for finding in findings if finding.finding_id not in freed)
-                kept_issues = {str(finding.state.proposal) for finding in kept if isinstance(finding.state, Filed)}
-                self._keep_yield_decisions(ticket, kept_issues)
-                kept_rules = {finding.rule for finding in kept}
-                _ = self._connection.execute(
-                    "UPDATE tickets SET rules=?,rule_blobs=? WHERE id=?",
-                    (json.dumps([rule for rule in ticket["rules"] if rule in kept_rules]),
-                     json.dumps({rule: blob for rule, blob in ticket["rule_blobs"].items() if rule in kept_rules}), id),
-                )
-                _ = self._connection.executemany(
-                    "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
-                    [(id, item.finding_id, item.reason, now) for item in yielded],
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._rust_ticket_edit(ticket, "yield-findings", now, {"named": named, "paths": paths},
+                                           self.open_ticket_reservation(ticket))
+                else:
+                    freed = frozenset(item.finding_id for item in yielded)
+                    self._release_yielded_findings(ticket, freed, now)
+                    kept = tuple(finding for finding in findings if finding.finding_id not in freed)
+                    kept_issues = {str(finding.state.proposal) for finding in kept if isinstance(finding.state, Filed)}
+                    self._keep_yield_decisions(ticket, kept_issues)
+                    kept_rules = {finding.rule for finding in kept}
+                    _ = self._connection.execute(
+                        "UPDATE tickets SET rules=?,rule_blobs=? WHERE id=?",
+                        (json.dumps([rule for rule in ticket["rules"] if rule in kept_rules]),
+                         json.dumps({rule: blob for rule, blob in ticket["rule_blobs"].items() if rule in kept_rules}), id),
+                    )
+                    _ = self._connection.executemany(
+                        "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
+                        [(id, item.finding_id, item.reason, now) for item in yielded],
+                    )
                 self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
             return yielded
 
@@ -4851,7 +4949,7 @@ class Ledger:
             _ = self._connection.execute("UPDATE tickets SET proposal=? WHERE id=?", (min(kept), ticket["id"]))
 
     def _finding_yield_closure(self, base: str, tip: str, named: tuple[str, ...],
-                               findings: tuple[HeldFinding, ...]) -> tuple[YieldedFinding, ...]:
+                               findings: tuple[HeldFinding, ...]) -> tuple[dict[str, tuple[str, ...]], tuple[YieldedFinding, ...]]:
         # Load the planner here because its footprint reader depends on the ledger.
         planner = import_module("scripts.style.style_plan")
         edit_paths = cast(Callable[[Ledger, str, str, tuple[HeldFinding, ...]], dict[str, tuple[str, ...]]],
@@ -4869,7 +4967,7 @@ class Ledger:
                     if identity not in reasons:
                         reasons[identity] = f"coupled through {path}"
                         pending.append(identity)
-        return tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
+        return paths, tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
 
     def bulk_refusals(self, ticket: str) -> tuple[BulkRefusal, ...]:
         rows = cast(list[tuple[str, str, str, str]], self._connection.execute(
@@ -4905,9 +5003,12 @@ class Ledger:
             if existing and (set(id for id, _ in existing) != set(members)
                              or any(batch != members[0] for _, batch in existing)):
                 raise LedgerError("workspace ticket already belongs to another proof group")
-            _ = self._connection.executemany(
-                "INSERT OR IGNORE INTO bulk_workspace_tickets VALUES (?,?)", [(id, members[0]) for id in members],
-            )
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._ensure_rust_ticket("share-checkpoint", members)
+            else:
+                _ = self._connection.executemany(
+                    "INSERT OR IGNORE INTO bulk_workspace_tickets VALUES (?,?)", [(id, members[0]) for id in members],
+                )
         self._binding_proofs.clear()
 
     def _binding_renames(self, ticket: TicketRecord, path: str, commit: str) -> tuple[BindingRename, ...]:
@@ -4959,8 +5060,13 @@ class Ledger:
             if not isinstance(approved_renames.refactor_rename(finding.kind, finding.before, finding.after,
                                              finding.line, finding.text), BindingRename):
                 continue
-            source = self._file_at(_git(self.repo, "rev-parse", "HEAD"), finding.path)
-            check = self.local_rename_admission(finding, finding.path, source.decode(errors="replace") if isinstance(source, bytes) else approved_renames.CurrentRenameSourceUnavailable())
+            head = _git(self.repo, "rev-parse", "HEAD")
+            if self._use_finding_reader():
+                check = self._held_built_check(finding, head).admission
+            else:
+                source = self._file_at(head, finding.path)
+                check = self.local_rename_admission(finding, finding.path, source.decode(errors="replace")
+                                                    if isinstance(source, bytes) else approved_renames.CurrentRenameSourceUnavailable())
             if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
                 blocks[identity] = check
         with self._connection:
@@ -4979,23 +5085,35 @@ class Ledger:
                 if (identity not in ticket["finding_ids"] or finding.build_ticket != BuildTicket(id)
                         or not isinstance(finding.state, Filed | Waived)):
                     raise LedgerError(f"{identity}: finding does not belong to ticket {id}")
+            decision_rules: dict[str, str] = {}
             if keep_decisions:
                 remaining = self.named_held(tuple(identity for identity in ticket["finding_ids"] if identity not in pending))
                 for issue in self.ticket_proposals(id):
                     rule = Issue(issue, frontmatter(issue)).value("style_rule")
+                    decision_rules[str(issue)] = rule
                     if not any(isinstance(finding.state, Filed) and finding.state.proposal == issue
                                and base_rule(finding.rule) == rule for finding in remaining):
                         raise LedgerError(f"{id}: refusal leaves issue {issue} without a finding of its rule {rule}")
             now = _now()
-            for identity, reason in pending.items():
-                if identity in blocks:
-                    self._record_rename_block(identity, blocks[identity])
-                _ = self._connection.execute("INSERT INTO bulk_refusals VALUES (?,?,?,?)", (identity, id, reason, now))
-                _ = self._connection.execute(
-                    "UPDATE held_findings SET build_ticket='',updated_at=? WHERE finding_id=?", (now, identity),
-                )
-            _ = self._connection.execute("UPDATE tickets SET finding_ids=?,updated_at=? WHERE id=?",
-                                         (json.dumps([identity for identity in ticket["finding_ids"] if identity not in pending]), now, id))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                entries: list[dict[str, object]] = []
+                for identity, reason in pending.items():
+                    block = blocks.get(identity)
+                    entries.append({"identity": identity, "reason": reason,
+                                    "disposition": None if block is None else self._rust_disposition(block)})
+                self._rust_ticket_edit(ticket, "refuse", now, {
+                    "entries": entries, "decision_rules": decision_rules if keep_decisions else None,
+                })
+            else:
+                for identity, reason in pending.items():
+                    if identity in blocks:
+                        self._record_rename_block(identity, blocks[identity])
+                    _ = self._connection.execute("INSERT INTO bulk_refusals VALUES (?,?,?,?)", (identity, id, reason, now))
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET build_ticket='',updated_at=? WHERE finding_id=?", (now, identity),
+                    )
+                _ = self._connection.execute("UPDATE tickets SET finding_ids=?,updated_at=? WHERE id=?",
+                                             (json.dumps([identity for identity in ticket["finding_ids"] if identity not in pending]), now, id))
         self._binding_proofs = {key: proof for key, proof in self._binding_proofs.items() if key[0] != id}
         return self.bulk_refusals(id)
 
@@ -5191,13 +5309,22 @@ class Ledger:
                 return ticket["widened"]
             self._check_widen_overlap(id, frozenset(added))
             now = _now()
-            _ = self._connection.executemany(
-                "INSERT INTO ticket_widened_paths VALUES (?,?,?,?,?)",
-                [(id, path, reason, by, now) for path in added],
-            )
+            plan = None
             if ticket["state"] in ("assigned", "checkpointed"):
-                plan = self.open_ticket_reservation(ticket)
-                self._save_reservation(id, replace(plan, entries=plan.entries | self._widened_entries(self._ticket(id))))
+                previous_plan = self.open_ticket_reservation(ticket)
+                extra = frozenset(ReservedPath(path, ReservationRole.WIDENED) for path in added)
+                plan = replace(previous_plan, entries=previous_plan.entries | self._widened_entries(ticket) | extra)
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._rust_ticket_edit(ticket, "widen", now, {
+                    "paths": added, "reason": reason, "by": by, "approved": True, "allowed": sorted(allowed),
+                }, plan)
+            else:
+                _ = self._connection.executemany(
+                    "INSERT INTO ticket_widened_paths VALUES (?,?,?,?,?)",
+                    [(id, path, reason, by, now) for path in added],
+                )
+                if plan is not None:
+                    self._save_reservation(id, plan)
             self._check_ticket_pipelines(ticket["unit"])
             return self._ticket(id)["widened"]
 
@@ -5249,8 +5376,9 @@ class Ledger:
             raise TicketReservationRefused(plan.reason)
         return plan
 
-    def _save_reservation(self, ticket: str, plan: TicketReservation) -> None:
-        data = json.dumps({
+    @staticmethod
+    def _reservation_json(plan: TicketReservation) -> str:
+        return json.dumps({
             "base": plan.base,
             "paths": sorted((entry.path, entry.role) for entry in plan.entries),
             "moves": [(move.old, move.new) for move in plan.moves],
@@ -5258,6 +5386,12 @@ class Ledger:
             "attributes": plan.scan_path_attributes,
             "roots": sorted(plan.crate_roots),
         })
+
+    def _save_reservation(self, ticket: str, plan: TicketReservation) -> None:
+        data = self._reservation_json(plan)
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("reservation", {"id": ticket, "plan": data})
+            return
         _ = self._connection.execute(
             "INSERT INTO ticket_reservations VALUES (?,?) ON CONFLICT(ticket) DO UPDATE SET plan=excluded.plan",
             (ticket, data),
@@ -5265,13 +5399,22 @@ class Ledger:
 
     def _store_reservation_update(self, ticket: TicketRecord, previous: TicketReservation,
                                   updated: TicketReservation) -> None:
+        self._check_reservation_update(ticket, previous, updated)
+        self._save_reservation(ticket["id"], updated)
+
+    def _check_reservation_update(self, ticket: TicketRecord, previous: TicketReservation,
+                                  updated: TicketReservation) -> None:
         added = frozenset(entry for entry in updated.entries if not previous.blocks(entry.path))
         if added:
             self._check_reservation_overlap(ticket, TicketReservation(added))
-        self._save_reservation(ticket["id"], updated)
 
     def _refresh_reservation(self, ticket: TicketRecord, previous: TicketReservation, *,
                              release: bool = False, actual: frozenset[str] = _NO_CHECKPOINT_EDITS) -> None:
+        updated = self._updated_reservation(ticket, previous, release=release, actual=actual)
+        self._store_reservation_update(ticket, previous, updated)
+
+    def _updated_reservation(self, ticket: TicketRecord, previous: TicketReservation, *,
+                             release: bool = False, actual: frozenset[str] = _NO_CHECKPOINT_EDITS) -> TicketReservation:
         base = ticket["base"] or previous.base
         commits = self._reservation_commits(ticket, base)
         plan = self.reservation_plan(ticket, base, commits, extra_paths=actual)
@@ -5281,7 +5424,7 @@ class Ledger:
             retained = frozenset(entry for entry in previous.entries
                                  if entry.role in (ReservationRole.REFERENCE_UPDATE, ReservationRole.CHECKPOINT_EDIT))
             plan = replace(plan, entries=plan.entries | retained)
-        self._store_reservation_update(ticket, previous, plan)
+        return plan
 
     def open_ticket_reservation(self, ticket: TicketRecord, *, base: str = "") -> TicketReservation:
         """Plan queued work and require a saved plan for work that reached assignment."""
@@ -5624,6 +5767,12 @@ class Ledger:
         except (KeyError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
 
+    @staticmethod
+    def _rust_disposition(block: OuterBindingBlocked | OuterBindingUnproved) -> dict[str, object]:
+        return {"name": block.name if isinstance(block, OuterBindingBlocked) else "",
+                "line": block.line, "text": block.text, "reason": block.reason,
+                "kind": "blocked" if isinstance(block, OuterBindingBlocked) else "unproved"}
+
     def _record_rename_block(self, finding_id: str, block: OuterBindingBlocked | OuterBindingUnproved) -> None:
         """Idempotent structured evidence; the finding remains filed, never built or waived."""
         _ = self._connection.execute(
@@ -5636,9 +5785,33 @@ class Ledger:
              "blocked" if isinstance(block, OuterBindingBlocked) else "unproved", block.reason),
         )
 
+    def _rust_build_checks(self, checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[list[dict[str, object]], tuple[FindingNotBuilt, ...]]:
+        results: list[dict[str, object]] = []
+        failures: list[FindingNotBuilt] = []
+        for identity, evidence in checks:
+            check = evidence.outcome
+            outcome: str | dict[str, object]
+            if isinstance(check, AppliedInCode):
+                outcome = "applied"
+            else:
+                failures.append(FindingNotBuilt(identity, check))
+                if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
+                    outcome = {"blocked": self._rust_disposition(check)}
+                else:
+                    outcome = "not_applied" if isinstance(check, RenameNotApplied) else "unchecked"
+            results.append({"identity": identity, "outcome": outcome})
+        return results, tuple(failures)
+
+    def _write_build_change(self, now: str, effect: dict[str, object]) -> None:
+        self._apply_rust_ticket("build-change", {"revision": self.revision(), "recorded_at": now, "effect": effect})
+
     def _record_build_checks(self, checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[FindingNotBuilt, ...]:
         """Record the build evidence inside the caller's transaction."""
         now = _now()
+        if checks and self._ticket_source is style_config.ReaderSource.RUST:
+            results, failures = self._rust_build_checks(checks)
+            self._write_build_change(now, {"recheck": results})
+            return failures
         not_built: list[FindingNotBuilt] = []
         for finding_id, evidence in checks:
             check = evidence.outcome
@@ -5662,11 +5835,21 @@ class Ledger:
     def record_rename_block(self, finding_id: str, block: OuterBindingBlocked | OuterBindingUnproved) -> None:
         """Record the shared proof's blocker without changing ticket membership or finding state."""
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._write_build_change(_now(), {"block": {"identity": finding_id, "disposition": self._rust_disposition(block)}})
+                return
             self._record_rename_block(finding_id, block)
 
     def record_gate_rename_refusals(self, ticket: str, refusals: Sequence[tuple[str, str]]) -> None:
         """Keep applied proof failures for the gate without changing binding admission."""
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._write_build_change(_now(), {"gate": {"ticket": ticket, "refusals": refusals}})
+                return
             _ = self._connection.execute(
                 "DELETE FROM rename_gate_refusals WHERE ticket=? AND finding_id NOT IN (SELECT value FROM json_each(?))",
                 (ticket, json.dumps([finding for finding, _ in refusals])),
@@ -5856,7 +6039,21 @@ class Ledger:
                         if pending is not None:
                             self._connection.rollback()
                             return pending
-                for verdict in (*(restamps.carried if isinstance(restamps, CheckpointRestamps) else ()), *carry.verdicts):
+                verdicts = (restamps.carried if isinstance(restamps, CheckpointRestamps) else ()) + carry.verdicts
+                if target == "checkpointed" and self._ticket_source is style_config.ReaderSource.RUST:
+                    request = self._checkpoint_request(ticket, checkpoint, reservation, self.open_ticket_reservation(ticket), actual)
+                    request.update(recorded_at=_now(), restamps=[asdict(row) for row in verdicts])
+                    self._apply_rust_ticket("checkpoint", request)
+                    self._check_ticket_pipelines(ticket["unit"])
+                    return ()
+                if target == "merged" and self._ticket_source is style_config.ReaderSource.RUST:
+                    self._check_ticket_pipelines(ticket["unit"])
+                    failures = self._merge_rust_ticket(ticket, verdicts, carry, checks)
+                    self._check_ticket_pipelines(ticket["unit"])
+                    if holder_release_pending:
+                        return MergedWithPendingHolderRelease(failures, holder_release_pending)
+                    return failures
+                for verdict in verdicts:
                     _ = self._connection.execute(
                         'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
                         + 'SELECT rule,rule_blob,?,?,path,?,verdict,verdict_detail,ticket,worker,?,declared_scope,read_files,generation FROM active_judgments WHERE id=? '
@@ -5864,7 +6061,7 @@ class Ledger:
                         + 'DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,'
                         + 'recorded_at=excluded.recorded_at,declared_scope=excluded.declared_scope,read_files=excluded.read_files,generation=excluded.generation '
                         + 'WHERE judgments.generation!=excluded.generation',
-                        (verdict.scope, verdict.fingerprint, checkpoint, datetime.now(timezone.utc).isoformat(), verdict.judgment_id),
+                        (verdict.scope, verdict.fingerprint, checkpoint, _now(), verdict.judgment_id),
                     )
                 for moved in carry.findings:
                     _ = self._connection.execute(
@@ -5875,36 +6072,30 @@ class Ledger:
                     )
                 if building:
                     not_built.extend(self._record_build_checks(checks))
-                if target == "dropped" and ticket["kind"] == "proposal":
-                    _ = self._connection.execute(
-                        "UPDATE held_findings SET build_ticket='',updated_at=? WHERE build_ticket=? AND state='filed'",
-                        (_now(), id),
-                    )
-                if target == "assigned":
-                    self._remember_assigned_worktree(ticket, branch)
-                    plan = self.check_assignment_paths(ticket, branch)
-                    self._save_reservation(id, plan)
-                    self._acquire_blocked_needs(ticket)
-                    active = self._assignment_predecessors(ticket)
-                    if active:
-                        _ = self._connection.executemany("INSERT INTO ticket_predecessors VALUES (?,?)",
-                                                         [(id, peer["id"]) for peer in active])
-                        _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (assignment_tip, id))
-                        for peer in active:
-                            if peer["state"] == "assigned" and not peer["base"]:
-                                base = (assignment_tip if peer["branch"] == branch else
-                                        _git(self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}"))
-                                _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (base, peer["id"]))
-                # Check before merge removes the successor from the open set, after any carried finding moves.
-                if target == "merged":
-                    self._check_ticket_pipelines(ticket["unit"])
-                _ = self._connection.execute(
-                    "UPDATE tickets SET state=?,branch=?,checkpoint=?,updated_at=? WHERE id=?",
-                    (target, branch if target == "assigned" else ticket["branch"],
-                     commit if target == "checkpointed" else ticket["checkpoint"], _now(), id),
-                )
                 if target == "dropped":
+                    if self._ticket_source is style_config.ReaderSource.RUST:
+                        batch = required_owner.batch if isinstance(required_owner, BatchOwner) else None
+                        self._apply_rust_ticket("recover" if batch is not None else "drop", {
+                            "id": id, "state": ticket["state"], "batch": batch, "recorded_at": _now(),
+                        })
+                    else:
+                        if ticket["kind"] == "proposal":
+                            _ = self._connection.execute(
+                                "UPDATE held_findings SET build_ticket='',updated_at=? WHERE build_ticket=? AND state='filed'",
+                                (_now(), id),
+                            )
+                        _ = self._connection.execute("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?", (_now(), id))
                     self._queue_ticket_drop(ticket)
+                elif target == "assigned":
+                    self._assign_ticket(ticket, branch, assignment_tip)
+                else:
+                    # Check the pipeline before merge removes the successor from the open set.
+                    if target == "merged":
+                        self._check_ticket_pipelines(ticket["unit"])
+                    _ = self._connection.execute(
+                        "UPDATE tickets SET state=?,branch=?,checkpoint=?,updated_at=? WHERE id=?",
+                        (target, ticket["branch"], checkpoint, _now(), id),
+                    )
                 if target == "checkpointed":
                     self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), actual=actual)
                 self._check_ticket_pipelines(ticket["unit"])
@@ -5922,17 +6113,74 @@ class Ledger:
                 self._drop_ticket_phases(ticket)
         return result
 
+    def _merge_rust_ticket(self, ticket: TicketRecord, verdicts: tuple[CarriedVerdict, ...], carry: BindingCarryForward,
+                           checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[FindingNotBuilt, ...]:
+        results, failures = self._rust_build_checks(checks)
+        self._apply_rust_ticket("merge", {
+            "id": ticket["id"], "checkpoint": ticket["checkpoint"], "revision": self.revision(),
+            "recorded_at": _now(), "restamps": [asdict(row) for row in verdicts], "checks": results,
+            "moves": [{"identity": item.finding.finding_id, "path": item.finding.path, "old_line": item.finding.line,
+                       "from_commit": self._coordinate_commit(item.finding), "line": item.line, "text": item.text}
+                      for item in carry.findings],
+        })
+        return failures
+
+    def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
+                            previous: TicketReservation, actual: frozenset[str]) -> dict[str, object]:
+        candidate: TicketRecord = {**ticket, "state": "checkpointed", "checkpoint": checkpoint}
+        plan = self._updated_reservation(candidate, previous, actual=actual)
+        self._check_reservation_update(candidate, previous, plan)
+        return {"id": ticket["id"], "branch": ticket["branch"], "candidate": checkpoint,
+                "session_dir": reservation[0], "phase": reservation[1], "revision": self.revision(),
+                "plan": self._reservation_json(plan)}
+
+    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str) -> None:
+        id = ticket["id"]
+        self._remember_assigned_worktree(ticket, branch)
+        plan = self.check_assignment_paths(ticket, branch)
+        predecessors: dict[str, str | None] = {}
+        for peer in self._assignment_predecessors(ticket):
+            base = None
+            if peer["state"] == "assigned" and not peer["base"]:
+                base = tip if peer["branch"] == branch else _git(
+                    self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}")
+            predecessors[peer["id"]] = base
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("assign", {
+                "id": id, "branch": branch, "tip": tip, "predecessors": predecessors,
+                "plan": self._reservation_json(plan), "recorded_at": _now(),
+            })
+            return
+        self._save_reservation(id, plan)
+        self._acquire_blocked_needs(ticket)
+        if predecessors:
+            _ = self._connection.executemany("INSERT INTO ticket_predecessors VALUES (?,?)",
+                                             [(id, peer_id) for peer_id in predecessors])
+            _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (tip, id))
+            for peer_id, base in predecessors.items():
+                if base is not None:
+                    _ = self._connection.execute("UPDATE tickets SET base=? WHERE id=?", (base, peer_id))
+        _ = self._connection.execute("UPDATE tickets SET state='assigned',branch=?,updated_at=? WHERE id=?",
+                                     (branch, _now(), id))
+
     def _queue_ticket_drop(self, ticket: TicketRecord) -> None:
         """Save the owner's run in the transaction that drops the ticket."""
         if not ticket["branch"]:
             return
         owner = self.staff_resolver().record.by_id(staff.StaffId(ticket["unit"]))
         run = str(owner.run.path) if owner is not None and isinstance(owner.run, staff.OpenRun) else ""
-        _ = self._connection.execute(
-            "CREATE TABLE IF NOT EXISTS pending_ticket_drops (ticket TEXT PRIMARY KEY REFERENCES tickets(id), "
-            + "run TEXT NOT NULL, phase_run TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL DEFAULT '')")
-        _ = self._connection.execute("INSERT OR IGNORE INTO pending_ticket_drops(ticket,run) VALUES (?,?)",
-                                     (ticket["id"], run))
+        self._write_row(
+            "berth-drops-table",
+            "CREATE TABLE IF NOT EXISTS pending_ticket_drops (ticket TEXT PRIMARY KEY REFERENCES "
+            + "tickets(id), run TEXT NOT NULL, phase_run TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL "
+            + "DEFAULT '')",
+            (),
+        )
+        self._write_row(
+            "berth-queue-drop",
+            "INSERT OR IGNORE INTO pending_ticket_drops(ticket,run) VALUES (?,?)",
+            (ticket["id"], run),
+        )
 
     def _drop_ticket_phases(self, ticket: TicketRecord) -> None:
         """Only one retry can change the pending phase at a time."""
@@ -5988,8 +6236,11 @@ class Ledger:
                     claims = [row for row in claims if row[0] != claim]
                     claims.append((claim, str(root), str(folder), name))
                 with self._connection:
-                    _ = self._connection.execute(
-                        "UPDATE pending_ticket_drops SET phase_run=?,phase=? WHERE ticket=?", (str(run), phase_id, id))
+                    self._write_row(
+                        "berth-pending-phase",
+                        "UPDATE pending_ticket_drops SET phase_run=?,phase=? WHERE ticket=?",
+                        (str(run), phase_id, id),
+                    )
                 self._record_phase_drop(ticket, run, phase_id)
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
@@ -6003,16 +6254,26 @@ class Ledger:
             if folder is not None:
                 _ = phase_reservation.clear(folder, repo=Path(worktree), dropped_claim=(id, reservation))
             with self._connection:
-                _ = self._connection.execute("UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
-                                             (reservation, id))
+                self._write_row(
+                    "berth-drop-claim",
+                    "UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
+                    (reservation, id),
+                )
 
         # A retry can reach this transaction after clear() removed the phase record.
         with self._write_transaction(immediate=True):
             if session or checkpoint:
-                _ = self._connection.execute(
-                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? "
-                    + "AND reservation_session_dir=? AND reservation_phase=?", (id, session, checkpoint))
-            _ = self._connection.execute("DELETE FROM pending_ticket_drops WHERE ticket=?", (id,))
+                self._write_row(
+                    "berth-clear-phase",
+                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? AND "
+                    + "reservation_session_dir=? AND reservation_phase=?",
+                    (id, session, checkpoint),
+                )
+            self._write_row(
+                "berth-finish-drop",
+                "DELETE FROM pending_ticket_drops WHERE ticket=?",
+                (id,),
+            )
 
     def _record_phase_drop(self, ticket: TicketRecord, run: Path, phase_id: str) -> None:
         from scripts.direct import recorder_state
@@ -6030,7 +6291,11 @@ class Ledger:
         if result.returncode:
             raise LedgerError(f"ticket {id}: cannot drop phase {phase_id}: {result.stderr.strip()}")
         with self._connection:
-            _ = self._connection.execute("UPDATE pending_ticket_drops SET phase_run='',phase='' WHERE ticket=?", (id,))
+            self._write_row(
+                "berth-finish-phase",
+                "UPDATE pending_ticket_drops SET phase_run='',phase='' WHERE ticket=?",
+                (id,),
+            )
 
     @_ticket_operation("assign")
     def ticket_assign(self, id: str, branch: str) -> None:
@@ -6069,7 +6334,14 @@ class Ledger:
             if ticket["state"] != "assigned":
                 raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
             self._check_publication_mutation(id)
-            _ = self._connection.execute("UPDATE tickets SET base=?,updated_at=? WHERE id=?", (base, _now(), id))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                reply = self._write_rust_ticket("base", {
+                    "id": id, "branch": ticket["branch"], "base": base, "recorded_at": _now(),
+                })
+                if reply != {"status": "base", "base": base}:
+                    raise LedgerError(f"{id}: cargo style ticket base returned a different commit")
+            else:
+                _ = self._connection.execute("UPDATE tickets SET base=?,updated_at=? WHERE id=?", (base, _now(), id))
             self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket))
             self._check_ticket_pipelines(ticket["unit"])
             return base
@@ -6293,6 +6565,10 @@ class Ledger:
                 raise LedgerError(f"{id}: cannot restore while its unit has open tickets")
             self._check_reservation_overlap(ticket, self.open_ticket_reservation(ticket))
             now = _now()
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("restore-checkpoint", {"id": id, "revision": self.revision(), "recorded_at": now})
+                self._check_ticket_pipelines(ticket["unit"])
+                return
             _ = self._connection.executemany(
                 "UPDATE held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
                 [(id, now, finding_id) for finding_id in ticket["finding_ids"]])
@@ -6371,6 +6647,13 @@ class Ledger:
                 raise LedgerError(f"{id}: ticket changed during verification; repeat checkpoint")
             self._check_checkpoint_cells(id, publication.commit)
             actual = self.ticket_changed_paths({**ticket, "base": ticket["base"] or checked_plan.base}, publication.commit)
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                request = self._checkpoint_request(ticket, publication.commit, (publication.session_dir, publication.phase),
+                                                   checked_plan, actual)
+                request.update(parent=publication.parent, index_paths=json.dumps(publication.paths))
+                self._apply_rust_ticket("prepare-publication", request)
+                self._check_ticket_pipelines(ticket["unit"])
+                return
             self._refresh_reservation({**ticket, "checkpoint": publication.commit}, checked_plan, actual=actual)
             self._check_ticket_pipelines(ticket["unit"])
             _ = self._connection.execute("INSERT INTO ticket_publications VALUES (?,?,?,?,?,?,?)",
@@ -6380,6 +6663,10 @@ class Ledger:
     def finish_publication(self, publication: PendingPublication) -> None:
         """Remove the publication record once the caller releases its reservation."""
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._ensure_rust_ticket("finish-publication", {"id": publication.ticket, "candidate": publication.commit})
+                return
             _ = self._connection.execute("DELETE FROM ticket_publications WHERE ticket=? AND candidate=?",
                                          (publication.ticket, publication.commit))
 
@@ -6414,7 +6701,11 @@ class Ledger:
         answer = " ".join((result.stdout if result.returncode == 0 else result.stderr).split())
         if result.returncode == 0:
             with self._connection:
-                _ = self._connection.execute("UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=?", (id,))
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    self._ensure_rust_ticket("release-berth", {"id": id, "session_dir": session_dir, "phase": phase})
+                else:
+                    _ = self._connection.execute("UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=?", (id,))
         return HeldReservationRelease(f"ticket {id}: {answer or f'phase_reservation.py exited {result.returncode}'}",
                                       result.returncode != 0)
 
@@ -6438,12 +6729,19 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             ticket = self._ticket(id)
             # This table is optional at schema 52. The Rust readers do not use it.
-            _ = self._connection.execute(
-                "CREATE TABLE IF NOT EXISTS ticket_berth_claims ("
-                + "reservation TEXT PRIMARY KEY, ticket TEXT NOT NULL REFERENCES tickets(id), "
-                + "worktree TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1)))")
-            _ = self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS pending_ticket_berth_claims ON ticket_berth_claims(ticket) WHERE released=0")
+            self._write_row(
+                "berth-claims-table",
+                "CREATE TABLE IF NOT EXISTS ticket_berth_claims (reservation TEXT PRIMARY KEY, ticket TEXT "
+                + "NOT NULL REFERENCES tickets(id), worktree TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0 "
+                + "CHECK(released IN (0,1)))",
+                (),
+            )
+            self._write_row(
+                "berth-claims-index",
+                "CREATE INDEX IF NOT EXISTS pending_ticket_berth_claims ON ticket_berth_claims(ticket) WHERE "
+                + "released=0",
+                (),
+            )
             previous = cast(tuple[str, str] | None, self._connection.execute(
                 "SELECT ticket,worktree FROM ticket_berth_claims WHERE reservation=?", (reservation,)).fetchone())
             if previous is not None and previous != (id, str(root)):
@@ -6451,17 +6749,24 @@ class Ledger:
             if previous is None:
                 if ticket["state"] != expected:
                     raise LedgerError(f"ticket {id}: cannot record a berth claim in state {ticket['state']}")
-                _ = self._connection.execute(
+                self._write_row(
+                    "berth-save-claim",
                     "INSERT INTO ticket_berth_claims(reservation,ticket,worktree) VALUES (?,?,?)",
-                    (reservation, id, str(root)))
+                    (reservation, id, str(root)),
+                )
             if phase_directory is not None:
-                _ = self._connection.execute(
-                    "CREATE TABLE IF NOT EXISTS ticket_berth_claim_work ("
-                    + "reservation TEXT PRIMARY KEY REFERENCES ticket_berth_claims(reservation), "
-                    + "directory TEXT NOT NULL, work_name TEXT NOT NULL)")
+                self._write_row(
+                    "berth-work-table",
+                    "CREATE TABLE IF NOT EXISTS ticket_berth_claim_work (reservation TEXT PRIMARY KEY REFERENCES "
+                    + "ticket_berth_claims(reservation), directory TEXT NOT NULL, work_name TEXT NOT NULL)",
+                    (),
+                )
                 identity = (str(phase_directory), name)
-                _ = self._connection.execute(
-                    "INSERT OR IGNORE INTO ticket_berth_claim_work VALUES (?,?,?)", (reservation, *identity))
+                self._write_row(
+                    "berth-save-work",
+                    "INSERT OR IGNORE INTO ticket_berth_claim_work VALUES (?,?,?)",
+                    (reservation, *identity),
+                )
                 saved = cast(tuple[str, str], self._connection.execute(
                     "SELECT directory,work_name FROM ticket_berth_claim_work WHERE reservation=?", (reservation,)).fetchone())
                 if saved != identity:
@@ -6485,12 +6790,17 @@ class Ledger:
 
     def _save_ticket_berth_worktree(self, ticket: str, worktree: Path) -> None:
         # These tables are optional at schema 52. The Rust readers do not use them.
-        _ = self._connection.execute(
-            "CREATE TABLE IF NOT EXISTS ticket_berth_worktrees ("
-            + "ticket TEXT PRIMARY KEY REFERENCES tickets(id), worktree TEXT NOT NULL)")
-        _ = self._connection.execute(
+        self._write_row(
+            "berth-worktrees-table",
+            "CREATE TABLE IF NOT EXISTS ticket_berth_worktrees (ticket TEXT PRIMARY KEY REFERENCES "
+            + "tickets(id), worktree TEXT NOT NULL)",
+            (),
+        )
+        self._write_row(
+            "berth-save-worktree",
             "INSERT INTO ticket_berth_worktrees VALUES (?,?) ON CONFLICT(ticket) DO NOTHING",
-            (ticket, str(worktree)))
+            (ticket, str(worktree)),
+        )
 
     def _legacy_berth_worktree(self, unit: str) -> Path | None:
         """Get the worktree from the staff record for a ticket that predates worktree recording."""
@@ -6633,12 +6943,18 @@ class Ledger:
 
     def _save_holder_releases(self, id: str, worktree: Path, claims: list[str]) -> None:
         self._save_ticket_berth_worktree(id, worktree)
-        _ = self._connection.execute(
-            "CREATE TABLE IF NOT EXISTS ticket_berth_releases ("
-            + "reservation TEXT PRIMARY KEY, ticket TEXT NOT NULL REFERENCES tickets(id), worktree TEXT NOT NULL)")
-        _ = self._connection.executemany(
-            "INSERT OR IGNORE INTO ticket_berth_releases VALUES (?,?,?)",
-            [(reservation, id, str(worktree)) for reservation in claims])
+        self._write_row(
+            "berth-releases-table",
+            "CREATE TABLE IF NOT EXISTS ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT "
+            + "NOT NULL REFERENCES tickets(id), worktree TEXT NOT NULL)",
+            (),
+        )
+        for reservation in claims:
+            self._write_row(
+                "berth-save-release",
+                "INSERT OR IGNORE INTO ticket_berth_releases VALUES (?,?,?)",
+                (reservation, id, str(worktree)),
+            )
 
     def release_merged_reservations(self, id: str = "") -> tuple[HeldReservationRelease, ...]:
         """Release saved phase and holder claims. Keep failures for retry."""
@@ -6681,12 +6997,18 @@ class Ledger:
                         release = HeldReservationRelease(f"{release.line}; could not clear the phase record: {error}", True)
                     else:
                         with self._connection:
-                            _ = self._connection.execute(
-                                "UPDATE ticket_berth_claims SET released=1 WHERE reservation=?", (reservation,))
+                            self._write_row(
+                                "berth-release-claim",
+                                "UPDATE ticket_berth_claims SET released=1 WHERE reservation=?",
+                                (reservation,),
+                            )
                             if cleared and session and directory == phase_reservation.phase_directory(Path(session), phase):
-                                _ = self._connection.execute(
-                                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? "
-                                    + "AND reservation_session_dir=? AND reservation_phase=?", (ticket, session, phase))
+                                self._write_row(
+                                    "berth-clear-phase",
+                                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? AND "
+                                    + "reservation_session_dir=? AND reservation_phase=?",
+                                    (ticket, session, phase),
+                                )
                 releases.append(release)
 
         saved = cast(list[tuple[str]], self._connection.execute(
@@ -6735,14 +7057,22 @@ class Ledger:
                                                                True, holder_claim=True))
                         continue
                     if needed:
-                        _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
+                        self._write_row(
+                            "berth-finish-release",
+                            "DELETE FROM ticket_berth_releases WHERE reservation=?",
+                            (reservation,),
+                        )
                         if not live:
                             releases.append(HeldReservationRelease(
                                 f"ticket {ticket}: only a phase can release reservation {reservation}", False, holder_claim=True))
                         continue
                     release = self._release_berth_claim(f"ticket {ticket}, holder {worktree}", reservation, Path(worktree))
                     if not release.still_held:
-                        _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
+                        self._write_row(
+                            "berth-finish-release",
+                            "DELETE FROM ticket_berth_releases WHERE reservation=?",
+                            (reservation,),
+                        )
                     releases.append(replace(release, holder_claim=True))
         return tuple(releases)
 
@@ -6774,19 +7104,19 @@ class Ledger:
     def wait_for_sync(self, unit: str) -> None:
         unit = str(self.unit_row(unit).id)
         with self._write_transaction():
-            _ = self._connection.execute(
-                "INSERT INTO sync_waits VALUES (?,?,?) ON CONFLICT(unit) DO NOTHING", (unit, _now(), uuid.uuid4().hex),
+            self._write_row(
+                "wait-sync", "INSERT INTO sync_waits VALUES (?,?,?) ON CONFLICT(unit) DO NOTHING", (unit, _now(), uuid.uuid4().hex),
             )
 
     def clear_sync_wait(self, unit: str) -> None:
         unit = str(self.unit_row(unit).id)
         with self._write_transaction():
-            _ = self._connection.execute("DELETE FROM sync_waits WHERE unit=?", (unit,))
+            self._write_row("clear-sync", "DELETE FROM sync_waits WHERE unit=?", (unit,))
 
     def acknowledge_sync_wait(self, wait: SyncWait) -> None:
         with self._connection:
-            _ = self._connection.execute(
-                "DELETE FROM sync_waits WHERE unit=? AND token=?", (wait.unit, wait.token),
+            self._write_row(
+                "ack-sync", "DELETE FROM sync_waits WHERE unit=? AND token=?", (wait.unit, wait.token),
             )
 
     def sync_waits(self) -> tuple[SyncWait, ...]:
@@ -6887,10 +7217,25 @@ class Ledger:
         ).fetchall())
         return frozenset(path for (files,) in rows for path in cast(list[str], json.loads(files)))
 
+    def _write_handoff(self, change: dict[str, object]) -> None:
+        if not self._connection.in_transaction:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+        self._apply_rust_ticket("handoff", {"revision": self.revision(), "recorded_at": _now(), "change": change})
+
+    def _merge_handoff(self, checkpoint: str, commit: str) -> None:
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._write_handoff({"merge": (checkpoint, commit)})
+        else:
+            _ = self._connection.execute("UPDATE handoffs SET state='merged',merge_commit=?,updated_at=? WHERE checkpoint=?",
+                                         (commit, _now(), checkpoint))
+
     def handoff_add(self, checkpoint: str) -> None:
         checkpoint = _git(self.repo, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
-        now = _now()
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._write_handoff({"add": checkpoint})
+                return
+            now = _now()
             _ = self._connection.execute("INSERT INTO handoffs VALUES (?,'pending','','',?,?) ON CONFLICT(checkpoint) DO NOTHING", (checkpoint, now, now))
 
     def handoff_send(self, checkpoint: str, to: str) -> None:
@@ -6907,6 +7252,9 @@ class Ledger:
                 raise LedgerError(f"{checkpoint}: cannot send hand-off in state {state}")
             if not to:
                 raise LedgerError("hand-off send requires --to")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._write_handoff({"send": (checkpoint, to)})
+                return
             _ = self._connection.execute("UPDATE handoffs SET state='sent',sent_to=?,updated_at=? WHERE checkpoint=?", (to, _now(), checkpoint))
 
     def handoff_reroute(self, checkpoint: str, to: str) -> None:
@@ -6925,6 +7273,9 @@ class Ledger:
                 hint = "; use handoff send" if state == "pending" else ""
                 raise LedgerError(f"{checkpoint}: cannot reroute hand-off in state {state}{hint}")
             if sent_to != to:
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._write_handoff({"reroute": (checkpoint, to)})
+                    return
                 _ = self._connection.execute(
                     "UPDATE handoffs SET sent_to=?,updated_at=? WHERE checkpoint=?", (to, _now(), checkpoint),
                 )
@@ -6967,7 +7318,7 @@ class Ledger:
             # A pending row merges too: ancestry on the pushed branch point is the evidence, not the notice.
             if state not in ("pending", "sent"):
                 raise LedgerError(f"{checkpoint}: cannot become merged from {state}")
-            _ = self._connection.execute("UPDATE handoffs SET state='merged',merge_commit=?,updated_at=? WHERE checkpoint=?", (actual_merge, _now(), checkpoint))
+            self._merge_handoff(checkpoint, actual_merge)
 
     def pending_handoffs(self) -> tuple[dict[str, str], ...]:
         rows = cast(list[tuple[str, str, str, str, str, str]], self._connection.execute(
@@ -6984,8 +7335,8 @@ class Ledger:
     def tip_done(self, tip: str, reason: ProcessedTipReason = "linted") -> None:
         tip = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
         with self._connection:
-            _ = self._connection.execute("INSERT INTO processed_tips(tip,processed_at,reason) VALUES (?,?,?) ON CONFLICT(tip) DO NOTHING",
-                                         (tip, _now(), reason))
+            self._write_row("tip-done", "INSERT INTO processed_tips(tip,processed_at,reason) VALUES (?,?,?) "
+                            + "ON CONFLICT(tip) DO NOTHING", (tip, _now(), reason))
 
     def hold(
         self, rule: str, path: str, line: int, text: str, kind: FindingKind, before: str,
@@ -7023,17 +7374,38 @@ class Ledger:
             judging = self._judging_ticket(ticket)
             # A new judgment reads its ticket's base, including when it takes over an existing finding.
             anchor = judging[0][1] if judging else ""
-            judgment_values: tuple[str | int, ...]
-            if anchor:
-                take_over = ("UPDATE held_findings SET ticket=?,anchor_commit=?,path=?,line=?,text=?,"
-                             + "followed_from='',followed_from_line=0,followed_at='',followed_from_commit='',updated_at=? "
-                             + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?")
-                judgment_values = (ticket, anchor, path, line, text)
-            else:
-                # An untracked hold supplies no source revision; keep the proved followed coordinate.
-                take_over = ("UPDATE held_findings SET ticket=?,updated_at=? "
-                             + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?")
-                judgment_values = (ticket,)
+
+            def write_hold(identity: str, *, new: bool = False) -> HeldFinding:
+                now = _now()
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("hold", {
+                        "identity": identity, "revision": self.revision(), "ticket": ticket, "anchor": anchor,
+                        "path": path, "line": line, "text": text, "recorded_at": now,
+                        "change": {"new": {"rule": rule, "rule_blob": rule_blob, "kind": kind,
+                                           "before": before, "after": after}} if new else "take_over",
+                    })
+                elif new:
+                    _ = self._connection.execute(
+                        "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
+                        + "proposal,created_at,updated_at,anchor_commit) VALUES (?,?,?,?,?,?,?,?,?,?,'unfiled','',?,?,?)",
+                        (identity, rule, path, line, text, kind, before, after, rule_blob, ticket, now, now, anchor),
+                    )
+                elif anchor:
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET ticket=?,anchor_commit=?,path=?,line=?,text=?,"
+                        + "followed_from='',followed_from_line=0,followed_at='',followed_from_commit='',updated_at=? "
+                        + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?",
+                        (ticket, anchor, path, line, text, now, identity, ticket),
+                    )
+                else:
+                    # Keep the proved coordinate when the ticket has no source revision.
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET ticket=?,updated_at=? "
+                        + "WHERE finding_id=? AND state IN ('unfiled','filed') AND ticket!=?",
+                        (ticket, now, identity, ticket),
+                    )
+                return held_site(identity)
+
             while True:
                 rows = cast(list[tuple[str, str, str, str, int]], self._connection.execute(
                     "SELECT h.finding_id,h.kind,h.before,h.after,EXISTS "
@@ -7049,8 +7421,7 @@ class Ledger:
                     finding_ids = (_finding_id((*site, *change, same[0])),
                                    _finding_id((*site, *change, same[0], "replacement")))
                     continue
-                _ = self._connection.execute(take_over, (*judgment_values, _now(), same[0], ticket))
-                return held_site(same[0])
+                return write_hold(same[0])
             # A followed finding keeps the id of its first site. A ticket that reads its new file holds the same change
             # again, so that change returns the followed finding, the one with the nearest line.
             followed = cast(list[tuple[str, int]], self._connection.execute(
@@ -7059,20 +7430,11 @@ class Ledger:
             ).fetchall())
             if followed:
                 nearest = min(followed, key=lambda row: (abs(row[1] - line), row[0]))[0]
-                _ = self._connection.execute(take_over, (*judgment_values, _now(), nearest, ticket))
-                return held_site(nearest)
+                return write_hold(nearest)
             free = [finding_id for finding_id in finding_ids if finding_id not in changes]
             if not free:
                 raise LedgerError(f"{rule}: other changes hold both finding ids of {path}:{line}")
-            now = _now()
-            _ = self._connection.execute(
-                "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
-                + "proposal,created_at,updated_at,anchor_commit) VALUES (?,?,?,?,?,?,?,?,?,?,'unfiled','',?,?,?)",
-                (free[0], rule, path, line, text, kind, before, after, rule_blob, ticket, now, now,
-                 anchor),
-            )
-            # Every return reads its row before the commit, so a write after the commit cannot change what it returns.
-            return held_site(free[0])
+            return write_hold(free[0], new=True)
 
     def selection_version(self) -> tuple[int, int, bool]:
         """Identify local writes, external commits, and transaction boundaries."""
@@ -7286,26 +7648,42 @@ class Ledger:
         store = str(self.git_common_directory(self.repo))
         counts: dict[str, int] = {}
         unread: dict[str, str] = {}
-        for blob in dict.fromkeys(blobs.values()):
-            row = cast(tuple[int] | None, self._connection.execute(
-                "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=? "
-                + "AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
-                (store, blob)).fetchone())
-            if row is None:
-                unread[blob] = blob
-            else:
-                counts[blob] = row[0]
+        facts = RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None)
+        if facts.rust:
+            objects = tuple(dict.fromkeys(blobs.values()))
+            counts = cast(dict[str, int], facts.rust("lookup-counts", store, objects))
+            unread = {blob: blob for blob in objects if blob not in counts}
+        else:
+            for blob in dict.fromkeys(blobs.values()):
+                row = cast(tuple[int] | None, self._connection.execute(
+                    "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=? "
+                    + "AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
+                    (store, blob)).fetchone())
+                if row is None:
+                    unread[blob] = blob
+                else:
+                    counts[blob] = row[0]
         required = {blob: blob for blob in blobs.values() if blob not in self._refill_available_blobs or blob in unread}
+        texts: dict[str, str] = {}
         for blob, content in blob_contents(self.repo, required) if required else ():
             if blob in unread:
-                counts[blob] = len(content.decode().replace("\r\n", "\n").replace("\r", "\n").splitlines())
+                if facts.rust:
+                    texts[blob] = content.decode()
+                else:
+                    counts[blob] = len(content.decode().replace("\r\n", "\n").replace("\r", "\n").splitlines())
             self._refill_available_blobs.add(blob)
         if unread:
+            if facts.rust:
+                lengths = cast(list[int], facts.rust("lookup-lengths", tuple(texts.values())))
+                counts.update(zip(texts, lengths, strict=True))
             transaction = self._connection.in_transaction
             before = self._connection.total_changes
-            _ = self._connection.executemany(
-                "INSERT OR IGNORE INTO refill_objects (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)",
-                ((store, blob, counts[blob]) for blob in unread))
+            if facts.rust:
+                _ = facts.rust("save-counts", store, [(blob, counts[blob]) for blob in unread])
+            else:
+                _ = self._connection.executemany(
+                    "INSERT OR IGNORE INTO refill_objects (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)",
+                    ((store, blob, counts[blob]) for blob in unread))
             self._refill_changes += self._connection.total_changes - before
             if not transaction:
                 self._connection.commit()
@@ -7410,10 +7788,16 @@ class Ledger:
                     ticket = self._ticket(finding.build_ticket.ticket)
                     if ticket["state"] not in FINAL_TICKET_STATES:
                         raise LedgerError(f"{finding_id}: live build ticket {ticket['id']}")
-                _ = self._connection.execute(
-                    "UPDATE held_findings SET proposal=?,moved_from=?,updated_at=? WHERE finding_id=?",
-                    (str(decision), str(source), now, finding_id),
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("move-issue", {
+                        "revision": self.revision(), "recorded_at": now, "identity": finding_id,
+                        "source": str(source), "proposal": str(decision),
+                    })
+                else:
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET proposal=?,moved_from=?,updated_at=? WHERE finding_id=?",
+                        (str(decision), str(source), now, finding_id),
+                    )
 
     def withdraw_duplicates(self, duplicates: Iterable[BareDuplicate]) -> None:
         """Withdraw each bare duplicate into its decision in one transaction, and record the finding it duplicates.
@@ -7435,11 +7819,17 @@ class Ledger:
                     if ticket["state"] not in FINAL_TICKET_STATES:
                         raise LedgerError(f"{duplicate.finding_id}: build ticket {ticket['id']} still holds the finding")
                 source = finding.state.proposal
-                _ = self._connection.execute(
-                    "UPDATE held_findings SET state='withdrawn',built_at='',duplicate_of=?,withdrawn_by=0,proposal=?,"
-                    + "moved_from=CASE WHEN ?=proposal THEN moved_from ELSE ? END,updated_at=? WHERE finding_id=?",
-                    (duplicate.qualified, str(duplicate.decision), str(duplicate.decision), str(source), now, duplicate.finding_id),
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("duplicate", {
+                        "revision": self.revision(), "recorded_at": now, "identity": duplicate.finding_id,
+                        "source": str(source), "proposal": str(duplicate.decision), "qualified": duplicate.qualified,
+                    })
+                else:
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET state='withdrawn',built_at='',duplicate_of=?,withdrawn_by=0,proposal=?,"
+                        + "moved_from=CASE WHEN ?=proposal THEN moved_from ELSE ? END,updated_at=? WHERE finding_id=?",
+                        (duplicate.qualified, str(duplicate.decision), str(duplicate.decision), str(source), now, duplicate.finding_id),
+                    )
 
     def record_candidate(self, ticket: str, path: str, line: int, idea: str) -> None:
         path = self._path(path)
@@ -7448,6 +7838,11 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             owner = self._ticket(ticket)
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("candidate", {
+                    "ticket": ticket, "unit": owner["unit"], "path": path, "line": line, "idea": idea, "now": _now(),
+                })
+                return
             _ = self._connection.execute(
                 "INSERT INTO rule_candidates VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (ticket, owner["unit"], path, line, idea, _now()),
@@ -7456,7 +7851,15 @@ class Ledger:
     def drop_candidates(self, idea: str) -> int:
         """Remove every candidate with exactly this idea text. Returns how many it removed."""
         with self._connection:
-            removed = self._connection.execute("DELETE FROM rule_candidates WHERE idea=?", (idea,)).rowcount
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                reply = self._write_rust_ticket("drop-candidates", (idea,))
+                removed = reply.get("count")
+                if reply.get("status") != "removed" or type(removed) is not int or removed < 0:
+                    raise LedgerError("invalid candidate removal count")
+            else:
+                removed = self._connection.execute("DELETE FROM rule_candidates WHERE idea=?", (idea,)).rowcount
         if not removed:
             raise LedgerError(f"no rule candidate has the idea {idea!r}")
         return removed
@@ -7526,14 +7929,22 @@ class Ledger:
                         or any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())):
                     raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
                 now = _now()
-                _ = self._connection.executemany("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
-                                                 [(provenance, by, now, finding.finding_id) for finding in findings])
-                for cell, read in reads.items():
-                    if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived):
-                        _ = self._connection.execute(
-                            "UPDATE judgments SET verdict='waived',verdict_detail=?,recorded_at=? WHERE id=?",
-                            (words, _now(), read.judgment_id),
-                        )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("waive-held", {
+                        "revision": self.revision(), "identities": ids, "recorded_at": now,
+                        "provenance": provenance, "actor": by, "detail": words,
+                        "judgments": [(read.judgment_id, _now()) for cell, read in reads.items()
+                                      if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived)],
+                    })
+                else:
+                    _ = self._connection.executemany("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
+                                                     [(provenance, by, now, finding.finding_id) for finding in findings])
+                    for cell, read in reads.items():
+                        if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived):
+                            _ = self._connection.execute(
+                                "UPDATE judgments SET verdict='waived',verdict_detail=?,recorded_at=? WHERE id=?",
+                                (words, _now(), read.judgment_id),
+                            )
             for cell, (_, members) in cells.items():
                 for finding in members:
                     outcomes[finding.finding_id] = decisions[cell]
@@ -7618,18 +8029,25 @@ class Ledger:
         if len(findings) == 1 and first.finding_id == identity:
             return ()
         now = _now()
-        proposal = str(first.state.proposal) if isinstance(first.state, Filed) else ""
-        _ = self._connection.execute(
-            "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
-            + "proposal,created_at,updated_at,anchor_commit) "
-            + "SELECT ?,rule,path,1,?,'restructure',?,?,rule_blob,ticket,?,?,?, ?,? "
-            + "FROM held_findings WHERE finding_id=? ON CONFLICT(finding_id) DO NOTHING",
-            (identity, text, before, after, held_state_name(first.state), proposal, now, now, anchor, first.finding_id),
-        )
-        _ = self._connection.executemany(
-            "UPDATE held_findings SET state='withdrawn',duplicate_of=?,built_at='',updated_at=? WHERE finding_id=?",
-            [(identity, now, finding.finding_id) for finding in findings if finding.finding_id != identity],
-        )
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("fold", {
+                "revision": self.revision(), "recorded_at": now, "identity": identity, "first": first.finding_id,
+                "text": text, "before": before, "after": after, "anchor": anchor,
+                "members": [item.finding_id for item in findings],
+            })
+        else:
+            proposal = str(first.state.proposal) if isinstance(first.state, Filed) else ""
+            _ = self._connection.execute(
+                "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
+                + "proposal,created_at,updated_at,anchor_commit) "
+                + "SELECT ?,rule,path,1,?,'restructure',?,?,rule_blob,ticket,?,?,?, ?,? "
+                + "FROM held_findings WHERE finding_id=? ON CONFLICT(finding_id) DO NOTHING",
+                (identity, text, before, after, held_state_name(first.state), proposal, now, now, anchor, first.finding_id),
+            )
+            _ = self._connection.executemany(
+                "UPDATE held_findings SET state='withdrawn',duplicate_of=?,built_at='',updated_at=? WHERE finding_id=?",
+                [(identity, now, finding.finding_id) for finding in findings if finding.finding_id != identity],
+            )
         return (FoldedTestFile(first.rule, first.path, identity, len(findings), destination.path),)
 
     def _unfold_plan(self) -> UnfoldPlan:
@@ -7677,14 +8095,20 @@ class Ledger:
                 source.backup(copy)
             now = _now()
             # The row keeps its proposal, so a finding filed before the fold returns to the same decision.
-            _ = self._connection.executemany(
-                "UPDATE held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,"
-                + "duplicate_of='',updated_at=? WHERE finding_id=?",
-                [(now, finding.finding_id) for finding in plan.restored])
-            _ = self._connection.executemany("UPDATE held_findings SET state='withdrawn',updated_at=? WHERE finding_id=?",
-                                             [(now, fold_id) for fold_id in plan.withdrawn])
-            _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
-                                             [(fold_id, now) for fold_id in plan.withdrawn])
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("unfold", {
+                    "revision": self.revision(), "recorded_at": now, "withdrawn": plan.withdrawn,
+                    "restored": [item.finding_id for item in plan.restored],
+                })
+            else:
+                _ = self._connection.executemany(
+                    "UPDATE held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,"
+                    + "duplicate_of='',updated_at=? WHERE finding_id=?",
+                    [(now, finding.finding_id) for finding in plan.restored])
+                _ = self._connection.executemany("UPDATE held_findings SET state='withdrawn',updated_at=? WHERE finding_id=?",
+                                                 [(now, fold_id) for fold_id in plan.withdrawn])
+                _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
+                                                 [(fold_id, now) for fold_id in plan.withdrawn])
         after = self._unfold_plan()
         returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
         if (after.restored or after.withdrawn
@@ -7742,6 +8166,11 @@ class Ledger:
                 return
             if not isinstance(finding.state, Unfiled):
                 raise LedgerError(f"{finding_id}: cannot file finding in state {held_state_name(finding.state)}")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("file-held", {
+                    "identity": finding_id, "proposal": str(proposal), "recorded_at": _now(), "revision": self.revision(),
+                })
+                return
             _ = self._connection.execute("UPDATE held_findings SET state='filed',proposal=?,updated_at=? WHERE finding_id=?", (str(proposal), _now(), finding_id))
 
     def _withdrawal_candidates(self, definitions: Mapping[str, Rule]) -> tuple[tuple[HeldFinding, Rule], ...]:
@@ -7917,6 +8346,19 @@ class Ledger:
                 for ticket in cancelled:
                     self._check_publication_mutation(ticket["id"])
                     self._queue_ticket_drop(ticket)
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("withdraw-superseded", {
+                        "revision": self.revision(), "recorded_at": now, "cancelled": [ticket["id"] for ticket in cancelled],
+                        "generations": [{"rule": change.rule, "generation": change.generation,
+                                         "current_blob": change.current_blob, "fresh_judgments": change.fresh_judgments}
+                                        for change in generations],
+                        "withdrawn": [{"identity": item.finding.finding_id,
+                                       "reason": ({"superseding_judgment": item.verdict.judgment_id}
+                                                  if isinstance(item.verdict, SupersedingJudgment)
+                                                  else {"rule_body_changed": item.verdict.rule_blob})}
+                                      for item in plan.withdrawn],
+                    })
+                    return plan
                 # Drop obsolete tickets before withdrawing their findings in the same transaction.
                 _ = self._connection.executemany("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?",
                                                  [(now, ticket["id"]) for ticket in cancelled])
@@ -10417,24 +10859,37 @@ class Ledger:
                         return anchors[finding.finding_id]
                     return self._coordinate_commit(finding)
 
-                _ = self._connection.executemany(
-                    "UPDATE held_findings SET path=?,line=?,followed_from=?,followed_from_line=?,followed_from_commit=?,followed_at=?,updated_at=? WHERE finding_id=?",
-                    [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, item.finding.finding_id)
-                     for item in moves] + [(site.path, site.line, finding.path, finding.line, coordinate_commit(finding), at, now, finding.finding_id)
-                                         for finding, site in follows],
-                )
-                # A person's reading was of an old build, so the new build clears it. A rename follows to its new
-                # declaration, in its own file too, so reopen checks that site and its line reads at the tip.
-                _ = self._connection.executemany(
-                    "UPDATE held_findings SET state='built',person_read_by='',path=?,line=?,followed_from=?,followed_from_line=?,"
-                    + "followed_from_commit=?,followed_at=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
-                    [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, now, item.finding.finding_id)
-                     for item in renames],
-                )
-                _ = self._connection.executemany(
-                    "UPDATE held_findings SET state='withdrawn',declaration_gone_at=?,updated_at=? WHERE finding_id=?",
-                    [(at, now, item.finding.finding_id) for item in removals],
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    def relocation(original: HeldFinding, path: str, line: int) -> dict[str, object]:
+                        return {"identity": original.finding_id, "path": path, "line": line, "from_path": original.path,
+                                "from_line": original.line, "from_commit": coordinate_commit(original)}
+
+                    self._apply_rust_ticket("follow", {
+                        "revision": self.revision(), "recorded_at": now, "tip": at,
+                        "moves": [relocation(item.finding, item.path, item.line) for item in moves]
+                        + [relocation(finding, site.path, site.line) for finding, site in follows],
+                        "renames": [relocation(item.finding, item.path, item.line) for item in renames],
+                        "removals": [item.finding.finding_id for item in removals],
+                    })
+                else:
+                    _ = self._connection.executemany(
+                        "UPDATE held_findings SET path=?,line=?,followed_from=?,followed_from_line=?,followed_from_commit=?,followed_at=?,updated_at=? WHERE finding_id=?",
+                        [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, item.finding.finding_id)
+                         for item in moves] + [(site.path, site.line, finding.path, finding.line, coordinate_commit(finding), at, now, finding.finding_id)
+                                             for finding, site in follows],
+                    )
+                    # A person's reading was of an old build, so the new build clears it. A rename follows to its new
+                    # declaration, in its own file too, so reopen checks that site and its line reads at the tip.
+                    _ = self._connection.executemany(
+                        "UPDATE held_findings SET state='built',person_read_by='',path=?,line=?,followed_from=?,followed_from_line=?,"
+                        + "followed_from_commit=?,followed_at=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
+                        [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, now, item.finding.finding_id)
+                         for item in renames],
+                    )
+                    _ = self._connection.executemany(
+                        "UPDATE held_findings SET state='withdrawn',declaration_gone_at=?,updated_at=? WHERE finding_id=?",
+                        [(at, now, item.finding.finding_id) for item in removals],
+                    )
                 for id, previous in reservations.items():
                     self._check_publication_mutation(id)
                     self._refresh_reservation(self._ticket(id), previous)
@@ -10485,6 +10940,9 @@ class Ledger:
                     raise ChangedBeforeLock(f"{finding_id}: the finding changed while it was marked built; rerun")
                 # A person's reading was of the old build, so a new build clears it.
                 now = _now()
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._write_build_change(now, {"built": {"identity": finding_id, "person": ""}})
+                    return
                 _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (finding_id,))
                 _ = self._connection.execute("UPDATE held_findings SET state='built',person_read_by='',built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
                                              (now, now, finding_id))
@@ -10507,6 +10965,10 @@ class Ledger:
                 if ticket["state"] != "merged" or ticket["kind"] != "proposal":
                     raise LedgerError(f"{finding.finding_id}: no merged build ticket")
             now = _now()
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                identities = tuple(item.finding_id for item in findings)
+                self._write_build_change(now, {"unbuilt": {"identities": identities, "person": reading.by}})
+                return identities
             _ = self._connection.executemany(
                 "UPDATE held_findings SET build_ticket='',person_read_by=?,updated_at=? WHERE finding_id=?",
                 [(reading.by, now, finding.finding_id) for finding in findings],
@@ -10575,8 +11037,11 @@ class Ledger:
                                             + "while it was marked built; rerun")
                 now = _now()
                 for item in built:
-                    _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (item.finding_id,))
                     by = item.reading.by if isinstance(item.reading, ReadByPerson) else ""
+                    if self._ticket_source is style_config.ReaderSource.RUST:
+                        self._write_build_change(now, {"built": {"identity": item.finding_id, "person": by}})
+                        continue
+                    _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (item.finding_id,))
                     _ = self._connection.execute(
                         "UPDATE held_findings SET state='built',person_read_by=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
                         (by, now, now, item.finding_id),
@@ -10632,16 +11097,19 @@ class Ledger:
         findings = {finding.finding_id: finding for finding in (self._named_finding(name, identities) for name in names)}
         return tuple(findings[finding_id] for finding_id in sorted(findings))
 
+    def _restore_cells(self, findings: tuple[HeldFinding, ...]) -> list[tuple[str, str]]:
+        tip = self._synced_tip()
+        return sorted({(item.rule, _finding_cell(self._component_rule(item.rule), item.path, tip)) for item in findings})
+
     def _restore_held_findings(self, findings: tuple[HeldFinding, ...], detail: str) -> None:
         """Restore findings and newest waived cell judgments under the caller's write lock."""
-        tip = self._synced_tip()
-        cells = {(finding.rule, _finding_cell(self._component_rule(finding.rule), finding.path, tip)) for finding in findings}
+        cells = self._restore_cells(findings)
         now = _now()
         _ = self._connection.executemany(
             "UPDATE held_findings SET state='unfiled',proposal='',build_ticket='',moved_from='',built_at='',updated_at=? WHERE finding_id=?",
             [(now, finding.finding_id) for finding in findings],
         )
-        for rule, path in sorted(cells):
+        for rule, path in cells:
             newest = cast(list[tuple[int, Verdict]], self._connection.execute(
                 "SELECT id,verdict FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1", (rule, path),
             ).fetchall())
@@ -10667,10 +11135,17 @@ class Ledger:
             detail = f"replaced waived finding {finding_id}"
             if isinstance(person, WaiveUndoneBy):
                 detail += f"; unwaived by {person.by}"
-            self._restore_held_findings((finding,), detail)
-            _ = self._connection.execute("UPDATE held_findings SET after=?,person_read_by='' WHERE finding_id=?", (after, finding_id))
-            if isinstance(person, WaiveUndoneBy):
-                _ = self._connection.execute("UPDATE held_findings SET unwaived_by=? WHERE finding_id=?", (person.by, finding_id))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("replace-held", {
+                    "identity": finding_id, "after": after, "person": person.by if isinstance(person, WaiveUndoneBy) else "",
+                    "restore": {"cells": self._restore_cells((finding,)), "revision": self.revision(),
+                                "recorded_at": _now(), "detail": detail},
+                })
+            else:
+                self._restore_held_findings((finding,), detail)
+                _ = self._connection.execute("UPDATE held_findings SET after=?,person_read_by='' WHERE finding_id=?", (after, finding_id))
+                if isinstance(person, WaiveUndoneBy):
+                    _ = self._connection.execute("UPDATE held_findings SET unwaived_by=? WHERE finding_id=?", (person.by, finding_id))
             self._check_ticket_pipelines()
         return self._held(finding_id)
 
@@ -10700,12 +11175,21 @@ class Ledger:
                 ).fetchall())
                 if judging:
                     raise LedgerError(f"{finding.finding_id}: {judging[0][0]} ticket {finding.ticket} still holds the finding")
-            self._restore_held_findings(findings, f"unwaived by {person.by}")
-            _ = self._connection.executemany(
-                "UPDATE held_findings SET unwaived_by=? WHERE finding_id=?",
-                [(person.by, finding.finding_id) for finding in findings],
-            )
-        return tuple(finding.finding_id for finding in findings)
+            identities = tuple(finding.finding_id for finding in findings)
+            detail = f"unwaived by {person.by}"
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("unwaive-held", {
+                    "identities": identities, "person": person.by,
+                    "restore": {"cells": self._restore_cells(findings), "revision": self.revision(),
+                                "recorded_at": _now(), "detail": detail},
+                })
+            else:
+                self._restore_held_findings(findings, detail)
+                _ = self._connection.executemany(
+                    "UPDATE held_findings SET unwaived_by=? WHERE finding_id=?",
+                    [(person.by, identity) for identity in identities],
+                )
+        return identities
 
     def return_to_filed(self, refilings: Mapping[str, PersonReading]) -> None:
         """Set built findings whose change is not in the code back to filed, with no build ticket.
@@ -10719,10 +11203,14 @@ class Ledger:
             for finding_id in sorted(refilings):
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
+                reading = refilings[finding_id]
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    person = {"by": reading.by} if isinstance(reading, ReadByPerson) else "preserve"
+                    self._write_build_change(now, {"refile": {"identity": finding_id, "person": person}})
+                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET state='filed',build_ticket='',built_at='',updated_at=? WHERE finding_id=?", (now, finding_id),
                 )
-                reading = refilings[finding_id]
                 if isinstance(reading, ReadByPerson):
                     _ = self._connection.execute(
                         "UPDATE held_findings SET person_read_by=? WHERE finding_id=?", (reading.by, finding_id),
@@ -10736,6 +11224,9 @@ class Ledger:
             for finding_id in sorted(readings):
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._write_build_change(now, {"confirm": {"identity": finding_id, "person": readings[finding_id].by}})
+                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET person_read_by=?,updated_at=? WHERE finding_id=?",
                     (readings[finding_id].by, now, finding_id),
@@ -10750,6 +11241,12 @@ class Ledger:
                 raise LedgerError(f"{finding_id}: ticket {actor.ticket} did not judge this finding; expected {finding.ticket}")
             # A unit cannot relabel an existing waive. A person's explicit waive protects it from replacement.
             if isinstance(finding.state, Withdrawn) or isinstance(finding.state, Waived) and isinstance(actor, WaiveByUnit):
+                return
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("waive-held", {
+                    "revision": self.revision(), "identities": (finding_id,), "recorded_at": _now(),
+                    "provenance": provenance, "actor": by, "detail": "", "judgments": [],
+                })
                 return
             _ = self._connection.execute("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
                                          (provenance, by, _now(), finding_id))
@@ -10767,14 +11264,16 @@ class Ledger:
                 self.set_tip(style_tip, style_branch)
             changes.append(f"style branch {style_branch}")
         with self._connection:
-            _ = self._connection.execute("INSERT INTO reconciliation VALUES (1,?) ON CONFLICT(id) DO UPDATE SET branch_point=excluded.branch_point", (branch_point,))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._write_handoff({"branch_point": branch_point})
+            else:
+                _ = self._connection.execute("INSERT INTO reconciliation VALUES (1,?) ON CONFLICT(id) DO UPDATE SET branch_point=excluded.branch_point", (branch_point,))
         with self.git_operation(f"reconcile {style_branch}"):
             for handoff in self.pending_handoffs():
                 checkpoint = handoff["checkpoint"]
                 if self._is_ancestor(checkpoint, branch_tip):
                     with self._connection:
-                        _ = self._connection.execute("UPDATE handoffs SET state='merged',merge_commit=?,updated_at=? WHERE checkpoint=?",
-                                                     (self._first_merge(checkpoint, branch_point), _now(), checkpoint))
+                        self._merge_handoff(checkpoint, self._first_merge(checkpoint, branch_point))
                     changes.append(f"hand-off {checkpoint}: {handoff['state']} -> merged")
         tickets = cast(list[tuple[str, str, str, str]], self._connection.execute(
             "SELECT id,branch,state,checkpoint FROM tickets WHERE state IN ('assigned','checkpointed') "
@@ -10883,7 +11382,8 @@ class Ledger:
         """Enumerate every listing rule's sites at `tip` in Python; the fact cache it fills is committed."""
         # Pre-filter rules share the Rust and generator path universe.
         sites: set[ListedSite] = set()
-        facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog)
+        facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog,
+                            rust=self._ticket_writer is not None)
         with self._connection:
             inputs = RefillInputs(self.repo, tip.tree, facts, reader_source=self.reader_source)
             ignored: list[str] = []
@@ -10934,7 +11434,18 @@ class Ledger:
             outcome = f"python failed: {error}"
             python_part = "python failed"
         else:
-            python_only, rust_only = python - listed, listed - python
+            if self._ticket_writer is None:
+                python_only, rust_only = python - listed, listed - python
+            else:
+                def rows(sites: set[ListedSite]) -> list[tuple[str, str, str, int, str]]:
+                    return [(site.rule, site.path, site.crate, site.line, site.text) for site in sites]
+
+                request = RefillFacts(self._connection, "", catalog, rust=True).rust
+                assert request is not None
+                left, right = cast(list[list[tuple[str, str, str, int, str]]],
+                                   request("lookup-membership", rows(python), rows(listed)))
+                python_only = {ListedSite(*row) for row in left}
+                rust_only = {ListedSite(*row) for row in right}
             outcome = ("same" if not python_only and not rust_only
                        else f"differ: {len(python_only)} only in python, {len(rust_only)} only in rust")
             python_part = f"python {len(python)} sites"
@@ -10968,6 +11479,15 @@ class Ledger:
     def _store_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], sites: set[ListedSite]) -> None:
         """Replace the listed markers and sites of `tip`; the caller holds the transaction."""
         blobs = {rule.rule_id: rule.blob for rule in definitions}
+        ordered = sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            if not self._connection.in_transaction:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+            self._apply_rust_ticket("listed-sites", {
+                "tip": tip.commit, "pins": [(rule.rule_id, rule.blob) for rule in definitions],
+                "sites": [(site.rule, blobs[site.rule], site.path, site.line, site.text) for site in ordered],
+            })
+            return
         _ = self._connection.execute("DELETE FROM listed_rules WHERE tip=?", (tip.commit,))
         _ = self._connection.executemany(
             "INSERT INTO listed_rules(rule,rule_blob,tip) VALUES (?,?,?)",
@@ -10976,7 +11496,7 @@ class Ledger:
         _ = self._connection.executemany(
             "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES (?,?,?,?,?,?)",
             [(site.rule, blobs[site.rule], tip.commit, site.path, site.line, site.text)
-             for site in sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))],
+             for site in ordered],
         )
 
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
@@ -11100,9 +11620,12 @@ class Ledger:
                 "SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?", (ticket, path),
             ).fetchone():
                 raise LedgerError(f"{ticket}: {path} was yielded")
-            _ = self._connection.execute(
-                f"INSERT INTO rule_generations VALUES ({base_rule_sql(':rule')},:blob,0) ON CONFLICT(rule) DO NOTHING",
-                {"rule": rule, "blob": rule_blob})
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._ensure_rust_ticket("generation", (base_rule(rule), rule_blob))
+            else:
+                _ = self._connection.execute(
+                    f"INSERT INTO rule_generations VALUES ({base_rule_sql(':rule')},:blob,0) ON CONFLICT(rule) DO NOTHING",
+                    {"rule": rule, "blob": rule_blob})
             generation = cast(tuple[int], self._connection.execute(
                 f"SELECT generation FROM rule_generations WHERE rule={base_rule_sql(':rule')}", {"rule": rule}).fetchone())[0]
             yield generation
@@ -11172,14 +11695,29 @@ class Ledger:
                         f"{rule}: {path}: cannot record held without a live held finding.{inactive}\n"
                         + "A waived finding is the user's decision and does not make a cell held; "
                         + "hold a new finding with held add first, or record waived when only waived findings remain.")
-            _ = self._connection.execute(
-                'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
-                + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker) '
-                + 'DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,recorded_at=excluded.recorded_at,declared_scope=excluded.declared_scope,read_files=excluded.read_files,generation=excluded.generation',
-                (rule, rule_blob, scope, fingerprint, path, tip.commit, verdict, detail, ticket, worker,
-                 datetime.now(timezone.utc).isoformat(), input_scope,
-                 json.dumps(read_files.paths if isinstance(read_files, ReadFiles) else None), generation),
-            )
+            self._save_judgment(rule, rule_blob, scope, fingerprint, path, tip.commit, verdict, detail, ticket, worker,
+                                input_scope, json.dumps(read_files.paths if isinstance(read_files, ReadFiles) else None), generation)
+
+    def _save_judgment(self, rule: str, blob: str, scope: CellInputScope, fingerprint: str, path: str, commit: str,
+                       verdict: Verdict, detail: str, ticket: str, worker: str, declared: DeclaredInputScope,
+                       reads: str, generation: int) -> None:
+        now = _now()
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            self._apply_rust_ticket("record", {
+                "rule": rule, "blob": blob, "scope": scope, "fingerprint": fingerprint, "path": path, "commit": commit,
+                "verdict": verdict, "detail": detail, "ticket": ticket, "worker": worker, "recorded_at": now,
+                "declared": declared, "reads": reads, "generation": generation,
+            })
+            return
+        update = "verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,recorded_at=excluded.recorded_at,"
+        if verdict != "removed":
+            update += "declared_scope=excluded.declared_scope,read_files=excluded.read_files,"
+        _ = self._connection.execute(
+            'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
+            + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker) '
+            + "DO UPDATE SET " + update + "generation=excluded.generation",
+            (rule, blob, scope, fingerprint, path, commit, verdict, detail, ticket, worker, now, declared, reads, generation),
+        )
 
     def correct_clean_to_held(
         self, ticket: str, rule: str, path: str, *, mode: HeldCellCorrectionMode = HeldCellCorrectionMode.APPLY,
@@ -11209,12 +11747,18 @@ class Ledger:
                 raise LedgerError(f"{ticket}: {rule} {path}: cannot correct clean to held without open held rows")
             state = HeldCellCorrectionState.WOULD_CORRECT
             if mode == HeldCellCorrectionMode.APPLY:
-                _ = self._connection.execute("UPDATE judgments SET verdict='held' WHERE id=?", (judgment_id,))
-                _ = self._connection.execute(
-                    "INSERT INTO held_cell_corrections "
-                    + "(judgment_id,ticket,rule,path,old_outcome,new_outcome,finding_ids,corrected_at) "
-                    + "VALUES (?,?,?,?,'clean','held',?,?)",
-                    (judgment_id, ticket, rule, path, json.dumps(identities), _now()))
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._apply_rust_ticket("correct", {
+                        "judgment": judgment_id, "ticket": ticket, "rule": rule, "path": path,
+                        "identities": json.dumps(identities), "now": _now(),
+                    })
+                else:
+                    _ = self._connection.execute("UPDATE judgments SET verdict='held' WHERE id=?", (judgment_id,))
+                    _ = self._connection.execute(
+                        "INSERT INTO held_cell_corrections "
+                        + "(judgment_id,ticket,rule,path,old_outcome,new_outcome,finding_ids,corrected_at) "
+                        + "VALUES (?,?,?,?,'clean','held',?,?)",
+                        (judgment_id, ticket, rule, path, json.dumps(identities), _now()))
                 state = HeldCellCorrectionState.CORRECTED
             return CleanCellHeldCorrection(ticket, rule, path, judgment_id, identities, state)
 
@@ -11275,14 +11819,9 @@ class Ledger:
             raise LedgerError(f"{path}: no commit of {ticket_id}'s own deletes it")
         scope = _cell_scope(definition, path, self._tip(deleting))
         with self._record_write(ticket_id, rule, path, rule_blob) as generation:
-            _ = self._connection.execute(
-                'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation) '
-                + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker) '
-                + "DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,recorded_at=excluded.recorded_at,generation=excluded.generation",
-                # A removed row has no inputs, so its fingerprint is empty and no tip matches it.
-                (rule, rule_blob, scope, "", path, deleting, "removed", detail, ticket_id, worker,
-                 datetime.now(timezone.utc).isoformat(), DeclaredInputScope.RULE, json.dumps(None), generation),
-            )
+            # A removed row has no inputs. No tip matches its empty fingerprint.
+            self._save_judgment(rule, rule_blob, scope, "", path, deleting, "removed", detail, ticket_id, worker,
+                                DeclaredInputScope.RULE, json.dumps(None), generation)
         return removed_cell(ticket_id, rule, path, deleting)
 
     def latest_held_judgments(self) -> dict[tuple[str, str], str]:
@@ -11303,12 +11842,22 @@ class Ledger:
             rule.rule_id: rule.blob for rule in self._catalog
             if rule.tier == "A" and style_rules.parse_frontmatter(rule.path)["mechanism"][0] == tool
         }
+        config = _config_hash(self.repo, snapshot, tool)
+        counts = json.dumps(diagnostics, sort_keys=True)
+        pins = json.dumps(rule_blobs, sort_keys=True)
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._apply_rust_ticket("lint", {
+                    "tip": snapshot.commit, "tree": snapshot.tree, "tool": tool, "config": config,
+                    "passed": passed, "diagnostics": counts, "pins": pins,
+                })
+                return
             _ = self._connection.execute(
                 "INSERT INTO lint_runs(tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json) VALUES (?,?,?,'workspace',?,?,?,?) "
                 + "ON CONFLICT(tree,tool,scope,config_hash) DO UPDATE SET tip=excluded.tip,passed=excluded.passed,diagnostics_json=excluded.diagnostics_json,rule_blobs_json=excluded.rule_blobs_json",
-                (snapshot.commit, snapshot.tree, tool, _config_hash(self.repo, snapshot, tool), int(passed),
-                 json.dumps(diagnostics, sort_keys=True), json.dumps(rule_blobs, sort_keys=True)),
+                (snapshot.commit, snapshot.tree, tool, config, int(passed), counts, pins),
             )
 
     def _judgments(self, rule: str, path: str) -> tuple[Judgment, ...]:
@@ -11593,7 +12142,7 @@ class Ledger:
                 rule_stores.append((str(identity.common_dir), *identity.object_store_identity))
         facts = self._judgment_facts()
         facts.catalog = input_identity((str(self.repo), tuple(map(str, self._rule_checkouts)), roots, rule_stores))
-        maintained = JudgmentCells(facts, "synced")
+        maintained = JudgmentCells(facts, "synced", crate)
         if self._maintain_judgments:
             facts.observe_sources()
             objects = cast(list[tuple[str]], self._connection.execute(SYNCED_CELL_OBJECTS, (facts.catalog,)).fetchall())
@@ -11759,6 +12308,12 @@ def record_refill(repo: Path, unit: str, outcome: str) -> None:
         if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
             return
         now = _now()
+        writer = _split_writer(connection)
+        if writer is not None:
+            _ = connection.execute("BEGIN IMMEDIATE")
+            if writer.write("save-result", (unit, now, outcome)) != {"result": None}:
+                raise LedgerError("cargo style did not save the refill result")
+            return
         _ = connection.execute(
             "INSERT INTO refill_results(unit,at,outcome) VALUES (?,?,?) "
             + "ON CONFLICT(unit) DO UPDATE SET at=excluded.at,outcome=excluded.outcome",
@@ -11813,13 +12368,14 @@ def record_split(repo: Path, unit: str, split: RecordedSplit) -> None:
     database = ledger_location(repo).database.resolve()
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True,
                                 timeout=BUSY_TIMEOUT_SECONDS)) as connection, connection:
-        _upsert_split(connection, unit, split)
+        _upsert_split(connection, unit, split, _split_writer(connection))
 
 
 def record_split_at(database: Path, unit: str, split: RecordedSplit, *, deadline: SplitDeadline) -> None:
     """Use the deadline until commit starts, then report the commit result."""
     _ = deadline.remaining_seconds()
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0)) as connection:
+        writer = _split_writer(connection)
         remaining = deadline.remaining_seconds()
         busy_ms = int(1000 * min(BUSY_TIMEOUT_SECONDS, remaining))
         _ = connection.execute(f"PRAGMA busy_timeout = {busy_ms}")
@@ -11833,12 +12389,29 @@ def record_split_at(database: Path, unit: str, split: RecordedSplit, *, deadline
             raise
         _ = deadline.remaining_seconds()
         _ = connection.execute("PRAGMA busy_timeout = 0")
-        _upsert_split(connection, unit, split)
+        _upsert_split(connection, unit, split, writer)
         _ = deadline.remaining_seconds()
         connection.commit()
 
 
-def _upsert_split(connection: sqlite3.Connection, unit: str, split: RecordedSplit) -> None:
+def _split_writer(connection: sqlite3.Connection) -> style_reader.TicketWriter | None:
+    # Check the installation before the exclusive lock and its timeout calculation.
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return style_reader.TicketWriter(connection)
+    return None
+
+
+def _upsert_split(connection: sqlite3.Connection, unit: str, split: RecordedSplit,
+                  writer: style_reader.TicketWriter | None) -> None:
+    if writer is not None:
+        if not connection.in_transaction:
+            _ = connection.execute("BEGIN IMMEDIATE")
+        if writer.write("split", {
+            "unit": unit, "measured_at": split.measured_at, "ready": split.ready,
+            "changed": split.changed, "structure": split.structure, "other": split.other,
+        }) != {"status": "applied"}:
+            raise LedgerError("cargo style ticket split did not apply the checked change")
+        return
     _ = connection.execute(
         "INSERT INTO refill_results(unit,at,outcome,split_at,ready,changed,structure,other) "
         + "VALUES (?,'','',?,?,?,?,?) ON CONFLICT(unit) DO UPDATE SET "
