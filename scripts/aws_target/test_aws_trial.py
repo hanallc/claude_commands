@@ -116,6 +116,7 @@ class HostRevisionTests(unittest.TestCase):
             _ = trial.host_nixpkgs_revision()
 
 
+@final
 class GuestTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
