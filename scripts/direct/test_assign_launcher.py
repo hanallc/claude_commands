@@ -6,15 +6,18 @@ import hashlib
 import inspect
 import json
 import os
+import runpy
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -25,6 +28,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from scripts.berth import work_name
+from scripts.lib.fork_test_support import GroupStreams, forked_main
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign, pass_record, phase_reservation, progress_history, recorder_state, remove_run_scratch
@@ -43,7 +47,7 @@ from scripts.production import hold_registry, staff, test_holds, test_worker as 
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture, use_test_tree, fixture_member
 from scripts.message import send, sessions
-from scripts.agents import stop_resume
+from scripts.agents import pane_record, stop_resume
 from scripts.usage import agents_log
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.whoami import quota_state
@@ -493,6 +497,7 @@ class PaneReviewLauncherTests(unittest.TestCase):
         directory = self.fixture.fixture.root / "restore-launcher"
         directory.mkdir(exist_ok=True)
         startup = directory / "sitecustomize.py"
+        first_launch = not startup.exists()
         write_text_atomic(startup, """
 import json, subprocess, sys
 
@@ -519,22 +524,63 @@ sys.setprofile(enter)
         command = ["bash", str(ASSIGN), *arguments]
         environment = {**os.environ, "PYTHONPATH": str(directory),
                        "CLAUDE_PYTHON": sys.executable}
-        process: subprocess.Popen[str] = subprocess.Popen(command, cwd=ROOT, env=environment, text=True,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        with process as child:
-            assert child.stdout is not None and child.stdin is not None
-            stdout = cast(TextIO, child.stdout)
-            ready, _, _ = select.select([stdout], [], [], 15)
-            self.assertTrue(ready, "The launcher did not return a result or a worker command.")
-            first = stdout.readline()
-            if first.startswith("["):
-                worker_command, worker_env = cast(tuple[list[str], dict[str, str]], json.loads(first))
-                result = self.router.run(worker_command, env=worker_env, capture_output=True)
-                _ = child.stdin.write(json.dumps([result.returncode, result.stdout, result.stderr]) + "\n")
-                child.stdin.flush()
-                first = ""
-            output, errors = child.communicate(timeout=15)
-        return subprocess.CompletedProcess(command, child.returncode, first + output, errors)
+        if first_launch:
+            with subprocess.Popen(command, cwd=ROOT, env=environment, text=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                assert child.stdout is not None and child.stdin is not None
+                first = self.exchange_worker_request(cast(TextIO, child.stdout), cast(TextIO, child.stdin))
+                output, errors = child.communicate(timeout=15)
+            return subprocess.CompletedProcess(command, child.returncode, first + output, errors)
+
+        def main() -> int:
+            # These modules read the paths before the test creates its private folders.
+            unit_runs.RUN_ROOT = Path(os.environ["SCRATCH_ROOT"]).parent / "unit"
+            unit_runs.FORMER_RUN_ROOT = unit_runs.RUN_ROOT.parent / "delegate"
+            unit_runs.ASTRA_RUN_ROOT = Path(os.environ["ASTRA_REVIEW_DIR"])
+            pane_record.PROC = Path(os.environ.get("HERDR_PROC", "/proc"))
+            # Install the same worker and director replacements as the shell launch.
+            _ = runpy.run_path(str(startup))
+            return assign.main()
+
+        argv = [str(ASSIGN.with_suffix(".py")), *arguments]
+        with ExitStack() as stack:
+            def pipe() -> tuple[TextIO, TextIO]:
+                reader, writer = os.pipe()
+                return stack.enter_context(os.fdopen(reader)), stack.enter_context(os.fdopen(writer, "w"))
+
+            stdin, reply = pipe()
+            stdout, output_pipe = pipe()
+            stderr, error_pipe = pipe()
+            streams = GroupStreams(stdin, output_pipe, error_pipe, ())
+            leader = forked_main(main, argv, environment, ROOT, group=streams)
+            try:
+                stdin.close()
+                output_pipe.close()
+                error_pipe.close()
+                first = self.exchange_worker_request(stdout, reply)
+                reply.close()
+                # Drain both pipes before either can block the launcher.
+                readers = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+                output_text = readers.submit(stdout.read)
+                error_text = readers.submit(stderr.read)
+                status = leader.wait(15)
+                return subprocess.CompletedProcess(command, status, first + output_text.result(), error_text.result())
+            finally:
+                if leader.returncode is None:
+                    os.kill(leader.pid, signal.SIGKILL)
+                    _ = leader.wait(15)
+
+    def exchange_worker_request(self, stdout: TextIO, reply: TextIO) -> str:
+        ready, _, _ = select.select([stdout], [], [], 15)
+        self.assertTrue(ready, "The launcher did not return a result or a worker command.")
+        first = stdout.readline()
+        if first.startswith("["):
+            worker_command, worker_env = cast(tuple[list[str], dict[str, str]], json.loads(first))
+            result = self.router.run(worker_command, env=worker_env, capture_output=True)
+            _ = reply.write(json.dumps([result.returncode, result.stdout, result.stderr]) + "\n")
+            reply.flush()
+            first = ""
+        return first
 
     def launch_astra_review(self, name: str) -> subprocess.CompletedProcess[str]:
         run = self.fixture.fixture.root / name
@@ -637,6 +683,7 @@ import fcntl
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -645,6 +692,7 @@ from scripts.direct.test_assign_launcher import PaneReviewLauncherTests
 from scripts.direct import progress_history
 from scripts.herdr import pane_reader, herdr, turn_end
 from scripts.lib import conf
+from scripts.lib.fork_test_support import GroupStreams, forked_main
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 
