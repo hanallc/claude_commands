@@ -8138,6 +8138,41 @@ class Ledger:
         ).fetchall())
         return tuple(RuleCandidate(*row) for row in rows)
 
+    def _rust_decline(self, writer: style_reader.TicketWriter, ids: tuple[str, ...], words: str,
+                      provenance: WaiveProvenance, by: str) -> dict[str, DeclineOutcome]:
+        revision = self.revision()
+        findings = tuple(self._held(identity) for identity in ids)
+        _ = _decision(writer, "finding-decline", ids)
+        if not findings:
+            return {}
+        commit = self.synced_commit()
+        result = self._ticket_coverage(decline={"ids": ids})
+        groups = cast(list[tuple[str, str, list[str], str]], result["decisions"])
+        cells = [(rule, path) for rule, path, _, _ in groups]
+        outcomes: dict[str, DeclineOutcome] = {identity: InputChangedSinceJudged()
+                                              for identity in cast(list[str], result["unknown"])}
+        with self._write_transaction(immediate=True):
+            if (self.revision() != revision or self.synced_commit() != commit
+                    or tuple(self._held(identity) for identity in ids) != findings):
+                raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
+            rows = cast(list[object], _decision(writer, "finding-decline-cells", cells))
+            judgments: list[tuple[int, str]] = []
+            now = _now()
+            for (_, _, members, answer), row in zip(groups, rows, strict=True):
+                read = self._held_row(row)
+                outcome = self._decline_result(read, answer)
+                if isinstance(read, NewestHeldJudgment) and isinstance(outcome, CellWaived):
+                    judgments.append((read.judgment_id, _now()))
+                for identity in members:
+                    outcomes[identity] = outcome
+            if outcomes.keys() != set(ids):
+                raise ChangedBeforeLock("the findings changed during decline")
+            self._apply_rust_ticket("waive-held", {
+                "revision": revision, "identities": ids, "recorded_at": now,
+                "provenance": provenance, "actor": by, "detail": words, "judgments": judgments,
+            })
+        return {identity: outcomes[identity] for identity in ids}
+
     def decline_findings(self, finding_ids: Iterable[str], words: str, actor: DeclineActor) -> dict[str, DeclineOutcome]:
         """Waive the findings, and with the words each judgment cell that no other finding holds.
 
@@ -8152,15 +8187,13 @@ class Ledger:
                 raise LedgerError("decline requires a person or the ledger")
 
         def attempt() -> dict[str, DeclineOutcome]:
-            revision = self.revision() if self._ticket_writer is not None else None
+            if self._ticket_writer is not None:
+                return self._rust_decline(self._ticket_writer, ids, words, provenance, by)
             findings = tuple(self._held(finding_id) for finding_id in ids)
             # A newer verdict withdrew a withdrawn finding, so a decline does not make it waived.
-            if self._ticket_writer is not None:
-                _ = _decision(self._ticket_writer, "finding-decline", ids)
-            else:
-                resolved = next((finding for finding in findings if isinstance(finding.state, (Built, Withdrawn))), None)
-                if resolved is not None:
-                    raise LedgerError(f"{resolved.finding_id}: finding already {held_state_name(resolved.state)}")
+            resolved = next((finding for finding in findings if isinstance(finding.state, (Built, Withdrawn))), None)
+            if resolved is not None:
+                raise LedgerError(f"{resolved.finding_id}: finding already {held_state_name(resolved.state)}")
             if not findings:
                 return {}
             commit = self.synced_commit()
@@ -8177,10 +8210,6 @@ class Ledger:
 
             def still_held() -> set[tuple[str, str]]:
                 """The cells that a finding outside this decline still holds."""
-                if self._ticket_writer is not None:
-                    sites = cast(list[tuple[str, str]], _decision(self._ticket_writer, "finding-remaining", ids))
-                    return {(rule, _finding_cell(definition, path, tip)) for rule, path in sites
-                            if rule in definitions and isinstance(definition := definitions[rule], Rule)}
                 remaining = cast(list[tuple[str, str, str]], self._connection.execute(
                     "SELECT finding_id,rule,path FROM held_findings WHERE state NOT IN ('waived','built','withdrawn')",
                 ).fetchall())
@@ -8196,59 +8225,23 @@ class Ledger:
                 else:
                     cells.setdefault((finding.rule, _finding_cell(definition, finding.path, tip)), (definition, []))[1].append(finding)
             held_by_others = still_held() & cells.keys()
-            writer = self._ticket_writer
-            if writer is not None and cells:
-                requests = [{"rule": rule, "path": path, "scope": _cell_scope(definition, path, tip),
-                             "pin": definition.blob if definition.judgment_identity else "", "blob": tip.blobs.get(path, ""),
-                             "members": [finding.rule_blob for finding in members], "shared": (rule, path) in held_by_others}
-                            for (rule, path), (definition, members) in cells.items()]
-
-                def select_cells() -> list[tuple[object, str]]:
-                    return cast(list[tuple[object, str]], _decision(writer, "finding-decline-cells", commit, requests))
-
-                answers = select_cells()
-
-                def judgments_changed() -> bool:
-                    return select_cells() != answers
-
-                reads = {cell: self._held_row(row) for cell, (row, _) in zip(cells, answers, strict=True)}
-                if any(answer == "compare" for _, answer in answers):
-                    result = self._ticket_coverage(decline={"cells": requests})
-                    choices = cast(list[str], result["decisions"])
-                else:
-                    choices = [answer for _, answer in answers]
-                decisions = {cell: self._decline_result(reads[cell], answer)
-                             for cell, answer in zip(cells, choices, strict=True)}
-            else:
-                def judgments_changed() -> bool:
-                    return any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())
-
-                reads = {cell: self.newest_held_judgment(*cell) for cell in cells}
-                decisions = {cell: self.decline_outcome(reads[cell], cell[1], definition, tip, members, cell in held_by_others)
-                             for cell, (definition, members) in cells.items()}
+            reads = {cell: self.newest_held_judgment(*cell) for cell in cells}
+            decisions = {cell: self.decline_outcome(reads[cell], cell[1], definition, tip, members, cell in held_by_others)
+                         for cell, (definition, members) in cells.items()}
             with self._write_transaction(immediate=True):
-                if ((revision is not None and self.revision() != revision)
-                        or tuple(self._held(finding_id) for finding_id in ids) != findings or self.synced_commit() != commit
+                if (tuple(self._held(finding_id) for finding_id in ids) != findings or self.synced_commit() != commit
                         or still_held() & cells.keys() != held_by_others
-                        or judgments_changed()):
+                        or any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())):
                     raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
                 now = _now()
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    self._apply_rust_ticket("waive-held", {
-                        "revision": revision if revision is not None else self.revision(), "identities": ids, "recorded_at": now,
-                        "provenance": provenance, "actor": by, "detail": words,
-                        "judgments": [(read.judgment_id, _now()) for cell, read in reads.items()
-                                      if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived)],
-                    })
-                else:
-                    _ = self._connection.executemany("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
-                                                     [(provenance, by, now, finding.finding_id) for finding in findings])
-                    for cell, read in reads.items():
-                        if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived):
-                            _ = self._connection.execute(
-                                "UPDATE judgments SET verdict='waived',verdict_detail=?,recorded_at=? WHERE id=?",
-                                (words, _now(), read.judgment_id),
-                            )
+                _ = self._connection.executemany("UPDATE held_findings SET state='waived',built_at='',waive_provenance=?,waived_by=?,updated_at=? WHERE finding_id=?",
+                                                 [(provenance, by, now, finding.finding_id) for finding in findings])
+                for cell, read in reads.items():
+                    if isinstance(read, NewestHeldJudgment) and isinstance(decisions[cell], CellWaived):
+                        _ = self._connection.execute(
+                            "UPDATE judgments SET verdict='waived',verdict_detail=?,recorded_at=? WHERE id=?",
+                            (words, _now(), read.judgment_id),
+                        )
             for cell, (_, members) in cells.items():
                 for finding in members:
                     outcomes[finding.finding_id] = decisions[cell]
