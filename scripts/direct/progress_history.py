@@ -8368,19 +8368,53 @@ def old_phases(session_dir: Path, before: float) -> list[OldPhase]:
     return _old_phases(session_dir, state, _run_events(state, record=staff.StaffSnapshot(())), before)
 
 
-def _old_phases(session_dir: Path, state: dict[str, object], events: list[dict[str, object]],
-                before: float) -> list[OldPhase]:
+def _last_events(events: list[dict[str, object]]) -> dict[str, float]:
+    """The time of the last event of each phase instance."""
     last: dict[str, float] = {}
-    commits: dict[str, dict[str, object]] = {}
     for event in events:
         instance = pass_recorder.string(event.get("phase_instance_id"))
         last[instance] = max(last.get(instance, 0), pass_recorder.number(event.get("timestamp_epoch")))
-        if event.get("event_type") == "checkpoint":
-            commits[instance] = event
+    return last
+
+
+def _open_waits(state: dict[str, object], events: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The open waits of the run, its own and external."""
     waits = [*_waits_by_id(events).values(), *(wait for wait in _waits_by_id(_external_wait_events()).values()
                                                if wait.get("run_id") == state.get("run_id"))]
-    waiting = {wait.get(key) for wait in waits if wait.get("event_type") == "wait_started"
-               for key in ("phase_instance_id", "target_work")} - {None, ""}
+    return [wait for wait in waits if wait.get("event_type") == "wait_started"]
+
+
+def _waiting_work(state: dict[str, object], events: list[dict[str, object]]) -> set[object]:
+    """The phase instances and the work that an open wait names."""
+    return {wait.get(key) for wait in _open_waits(state, events)
+            for key in ("phase_instance_id", "target_work")} - {None, ""}
+
+
+def phases_at_work(state: dict[str, object], since: float) -> list[str]:
+    """List the open phases that had an event since `since` and that no open wait names. Change nothing.
+
+    An open wait that names no open phase holds the run: a phase with no event after its start is not at work.
+    """
+    events = _run_events(state, record=staff.StaffSnapshot(()))
+    opened = recorder_state.open_phases(state)
+    names = {pass_recorder.string(phase.get(key)) for phase in opened for key in ("id", "instance_id")} - {""}
+    waits = _open_waits(state, events)
+    held = max((pass_recorder.number(wait.get("timestamp_epoch")) for wait in waits
+                if not wait.get("phase_instance_id") and pass_recorder.string(wait.get("target_work")) not in names),
+               default=0)
+    last, waiting = _last_events(events), _waiting_work(state, events)
+    return [phase_id for phase in opened
+            if (phase_id := pass_recorder.string(phase.get("id")))
+            and (instance := pass_recorder.string(phase.get("instance_id"))) not in waiting and phase_id not in waiting
+            and max(last.get(instance, 0), pass_recorder.number(phase.get("started_at"))) >= max(since, held)]
+
+
+def _old_phases(session_dir: Path, state: dict[str, object], events: list[dict[str, object]],
+                before: float) -> list[OldPhase]:
+    last = _last_events(events)
+    commits = {pass_recorder.string(event.get("phase_instance_id")): event
+               for event in events if event.get("event_type") == "checkpoint"}
+    waiting = _waiting_work(state, events)
     opened = recorder_state.open_phases(state)
     newest = max((pass_recorder.number(phase.get("started_at")) for phase in opened), default=0)
     found: list[OldPhase] = []
