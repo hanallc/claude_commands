@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -217,6 +218,8 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     item: ItemPayload
     temp_owner: str
     temp_folder: str
+    temp_root: str
+    temp_name: str
 
 
 def _recorded_item(raw: object) -> ItemRecord:
@@ -234,7 +237,9 @@ def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
                 for key in ("worker_park_confirmed", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
-            and isinstance(fields.get("temp_folder", ""), str))
+            and isinstance(fields.get("temp_folder", ""), str)
+            and isinstance(fields.get("temp_root", ""), str)
+            and isinstance(fields.get("temp_name", ""), str))
 
 
 def _is_run_record(fields: dict[str, object]) -> TypeGuard[RunRecord]:
@@ -523,6 +528,8 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
         _ = fields.pop("slice_cleanup_pending", None)
         _ = fields.pop("temp_owner", None)
         _ = fields.pop("temp_folder", None)
+        _ = fields.pop("temp_root", None)
+        _ = fields.pop("temp_name", None)
         if fields.get("scope_error"):
             _ = fields.pop("finished_at", None)
         elif current["status"] == "running":
@@ -1344,6 +1351,8 @@ class OrphanReapResult:
                 if record:
                     _send_result(path, record)
             except (Exception, SystemExit) as error:
+                if isinstance(error, WorkerLockTimeout):
+                    _request_result_delivery(path, error.worker)
                 print(f"detached_runs: {path.stem}: cannot send the result: {error}", file=sys.stderr)
         for path in self.parked_stops:
             try:
@@ -1433,23 +1442,50 @@ def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: 
         os.rmdir(name, dir_fd=parent)
 
 
+SHORT_TEMP_ROOT = "t"
+
+
+def _command_temp_place(path: Path, record: RunRecord) -> tuple[Path, str]:
+    """The parent and name of the command's temporary folder owner.
+
+    A Unix socket path has a limit of 108 bytes. So the owner is a short name in the session folder,
+    not the run record path. A record from before this rule keeps the owner beside the record.
+    """
+    from scripts.lib.session_folder import RUN
+
+    if "temp_root" in record:
+        return Path(record["temp_root"]), record.get("temp_name", "")
+    if "temp_owner" in record:
+        return path.parent, path.stem
+    session = Path(record["session_dir"]).absolute()
+    base = session.parent.parent if session.parent.name == RUN else session
+    return base / SHORT_TEMP_ROOT, hashlib.sha256(record["run_id"].encode()).hexdigest()[:12]
+
+
+def command_temp_folder(path: Path, record: RunRecord) -> Path:
+    """The TMPDIR of the detached command."""
+    root, name = _command_temp_place(path, record)
+    return root / name / "tmp"
+
+
 def _remove_command_temp(path: Path, record: RunRecord) -> None:
     """Use only the two directories that the launcher reserved under the record lock."""
     if "temp_owner" not in record:
         return
-    if path.stem in (".", "..") or path.name != record["run_id"] + ".json":
+    root, name = _command_temp_place(path, record)
+    if name in ("", ".", "..") or "/" in name or path.name != record["run_id"] + ".json":
         raise OSError("invalid temporary directory owner")
-    with _directory(str(path.parent)) as runs:
+    with _directory(str(root)) as parent:
         try:
-            with _directory(path.stem, runs) as owner:
+            with _directory(name, parent) as owner:
                 if _directory_identity(os.fstat(owner)) != record["temp_owner"]:
-                    raise OSError(f"temporary directory owner changed: {path.stem}")
+                    raise OSError(f"temporary directory owner changed: {name}")
                 if "temp_folder" in record:
                     with contextlib.suppress(FileNotFoundError):
                         _remove_owned_directory(owner, "tmp", record["temp_folder"], contents=True)
-            _remove_owned_directory(runs, path.stem, record["temp_owner"], contents=False)
+            _remove_owned_directory(parent, name, record["temp_owner"], contents=False)
         except FileNotFoundError:
-            if os.path.lexists(path.with_suffix("")):
+            if os.path.lexists(root / name):
                 raise
 
 
@@ -1459,10 +1495,14 @@ def prepare_command_temp(path: Path, record: RunRecord) -> None:
         raise ValueError("invalid temporary directory owner")
     if "temp_owner" in record:
         raise FileExistsError(f"{path.stem} already owns a temporary directory")
-    with _directory(str(path.parent)) as runs:
-        os.mkdir(path.stem, 0o700, dir_fd=runs)
+    root, name = _command_temp_place(path, record)
+    root.mkdir(0o700, parents=True, exist_ok=True)
+    with _directory(str(root)) as parent:
+        os.mkdir(name, 0o700, dir_fd=parent)
         try:
-            with _directory(path.stem, runs) as owner:
+            record["temp_root"] = str(root)
+            record["temp_name"] = name
+            with _directory(name, parent) as owner:
                 record["temp_owner"] = _directory_identity(os.fstat(owner))
                 os.mkdir("tmp", 0o700, dir_fd=owner)
                 with _directory("tmp", owner) as folder:
@@ -1479,7 +1519,13 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     from scripts.message import send
 
     _remove_command_temp(path, record)
-    send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
+    dispatch = record.get("pane_dispatch_id")
+    if dispatch:
+        send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text,
+                              result_pass=send.LinkedResultPass(dispatch) if isinstance(dispatch, str)
+                              else send.ResultWithoutLink.UNKNOWN)
+    else:
+        send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -1645,6 +1691,7 @@ def _complete_start_cleanup(runs: Path, reaped: OrphanReapResult, *, prune: bool
 def _prune_finished_locked(runs: Path) -> list[str]:
     from scripts.build_hold.override_guard import SharedStateWriteRefused
 
+    pending: dict[staff.StaffId, set[str]] = {}
     removed: list[str] = []
     for pattern in ("*.supervisor", "*.log"):
         for log in runs.glob(pattern):
@@ -1662,6 +1709,15 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                 continue
             if _is_run_record(current):
                 record = cast(RunRecord, with_confirmed_detached_stop(path, current))
+                if record.get("pane_dispatch_id"):
+                    from scripts.message import send
+
+                    identity = staff.StaffId(record["staff_id"])
+                    if identity not in pending:
+                        queue = send.queue_path(send.staff_queue_key(identity))
+                        pending[identity] = {item["key"] for item in send.read_queue(queue) if item["key"]}
+                    if "detached-run:" + run_id in pending[identity]:
+                        continue
                 if requests := record.get("hold_stop_requests"):
                     try:
                         _preserve_hold_stop_confirmations(requests)
@@ -2250,8 +2306,9 @@ case $DETACHED_WAIT_LOCALE in
 esac
 unset DETACHED_WAIT_LOCALE
 log=$3
-export TMPDIR="${UNIT_DETACHED_RECORD%.json}/tmp"
+export TMPDIR="$UNIT_DETACHED_TEMP"
 export TEMP="$TMPDIR" TMP="$TMPDIR"
+unset UNIT_DETACHED_TEMP
 shift 3
 exec "$@" </dev/null >>"$log" 2>&1
 """
@@ -2730,13 +2787,23 @@ class ResultPassOwnership(Enum):
     UNKNOWN = "the result's pass ownership is unknown"
 
 
-def result_pass_ownership(record: RunRecord, worker: staff.StaffRow, run: Path,
+def result_pass_ownership(record: CommandRunRecord, worker: staff.StaffRow, run: Path,
                           passed: dict[str, object]) -> ResultPassOwnership:
     """Use the same ownership decision for submission and restore."""
-    if record["staff_id"] != worker.id or Path(record["session_dir"]).resolve() != run.resolve():
+    if record["staff_id"] != worker.id:
         return ResultPassOwnership.OTHER_PASS
     instance = passed.get("instance_id")
     linked = record.get("pane_dispatch_id")
+    if Path(record["session_dir"]).resolve() != run.resolve():
+        from scripts.direct import progress_history
+        from scripts.herdr import worker_panes
+
+        current = progress_history.recorded_dispatch_run(worker.id)
+        if (not isinstance(linked, str) or not linked or linked != instance
+                or not isinstance(current, progress_history.RecordedDispatchRun)
+                or current.directory.resolve() != run.resolve()
+                or worker_panes.worker_pass(worker, run).get("instance_id") != linked):
+            return ResultPassOwnership.OTHER_PASS
     if isinstance(linked, str):
         if linked == "":
             return ResultPassOwnership.OUTSIDE_PASS
@@ -2754,6 +2821,40 @@ def result_pass_ownership(record: RunRecord, worker: staff.StaffRow, run: Path,
             and 0 <= started <= record["started_at"] < math.inf):
         return ResultPassOwnership.CURRENT
     return ResultPassOwnership.UNKNOWN
+
+
+def matching_finished_result(worker: staff.StaffRow, run: Path, passed: dict[str, object],
+                             run_id: str) -> CommandRunRecord | None:
+    """Check the saved result against the worker and its current pass under the worker lock."""
+    if not run_id or Path(run_id).name != run_id:
+        return None
+    try:
+        record = read_detached_record_if_present(run / DETACHED_RUNS_DIR / (run_id + ".json"))
+    except SystemExit:
+        return None
+    if (record is None or record["status"] != "finished" or not record.get("pane_dispatch_id")
+            or record.get("pane_dispatch_id") != passed.get("instance_id")
+            or result_pass_ownership(record, worker, run, passed) is not ResultPassOwnership.CURRENT):
+        return None
+    return record
+
+
+def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, object], *, run_id: str = "") -> bool:
+    from scripts.direct import progress_history
+    from scripts.message import send
+
+    current = progress_history.recorded_dispatch_run(worker.id)
+    if not isinstance(current, progress_history.RecordedDispatchRun) or current.directory.resolve() != run.resolve():
+        return False
+    owner = send.staff_queue_key(worker.id)
+    for entry in send.read_queue(send.queue_path(owner)):
+        key = entry["key"] or ""
+        if (entry["reason"] == send.RUN_RESULT and entry["to"] == owner and key.startswith("detached-run:")
+                and (not run_id or key == f"detached-run:{run_id}")
+                and ("result_pass" not in entry or entry["result_pass"] == passed.get("instance_id"))
+                and matching_finished_result(worker, run, passed, key.removeprefix("detached-run:")) is not None):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -2835,26 +2936,43 @@ def confirm_worker_park(run: Path, worker: staff.StaffRow, passed: dict[str, obj
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
+class WorkerLockTimeout(TimeoutError):
+    """The parked result needs another attempt after the worker lock opens."""
+
+    def __init__(self, worker: staff.StaffId) -> None:
+        super().__init__("worker lock timed out")
+        self.worker: staff.StaffId = worker
+
+
+class ResultWake(Enum):
+    AFTER_UNLOCK = "The worker lock owns the delivery request."
+
+
 def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, membership: staff.StaffSnapshot,
-                         locks: contextlib.ExitStack) -> str:
+                         locks: contextlib.ExitStack, *, retry: bool) -> str | ResultWake:
     """Resume only a worker that parked for this pass."""
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
-    run = Path(record["session_dir"])
+    run = path.parent.parent
     parent = membership.parent_of(member)
     if parent is None:
         return "the worker has no parent"
     if not _cancels_pass(record) and not progress_history.parked_worker_pass(
             worker_panes.worker_pass(member, run, record=membership)):
         return ""
-    hold = locks.enter_context(worker_panes.worker_lock(parent.id, staff.WorkerName.parse(member.name),
-                                                        blocking=_cancels_pass(record)))
+    # The park guard only tries the transport lock. It releases it before the turn hook releases the worker lock.
+    deadline = (worker_lifecycle.NO_LOCK_DEADLINE if _cancels_pass(record)
+                else time.monotonic() + conf.read("staff").number("operation_lock_seconds"))
+    hold = locks.enter_context(worker_panes.worker_lock(
+        parent.id, staff.WorkerName.parse(member.name), blocking=True, deadline=deadline))
     if isinstance(hold, worker_panes.Kept):
-        return "the worker lock is busy"
+        raise WorkerLockTimeout(member.id)
     passed = worker_panes.worker_pass(member, run)
     if not progress_history.parked_worker_pass(passed) or (_cancels_pass(record)
             and not _read_record(path).get("worker_park_confirmed")):
+        return ""
+    if retry and not waiting_worker_result(member, run, passed, run_id=record["run_id"]):
         return ""
     stage = result_submission_pass(passed)
     if (not isinstance(stage, ResultSubmissionPass)
@@ -2868,7 +2986,8 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
         return "the parked pane could not resume"
     if not clear(member, worker_panes.ParkWaitingPass(run, stage.instance, stage.completion)):
         return "the parked pass changed"
-    return ""
+    worker_panes.wake_worker_results(hold, member.id)
+    return ResultWake.AFTER_UNLOCK
 
 
 def result_message(record: CommandRunRecord, result: CommandResult) -> str:
@@ -2888,9 +3007,17 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
     return f"Detached run: {record['run_id']}\n" + result_message(record, result)
 
 
-def _send_result(path: Path, record: RunRecord) -> None:
+def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
     from scripts.message import review_hold
 
+    try:
+        review_hold.request_kept_delivery(worker)
+    except (Exception, SystemExit) as error:
+        print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
+
+
+def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
+    wake_after_unlock = False
     with contextlib.ExitStack() as locks:
         if record.get("pane_dispatch_id"):
             try:
@@ -2898,15 +3025,19 @@ def _send_result(path: Path, record: RunRecord) -> None:
                 membership = staff.snapshot()
                 member = membership.by_id(staff.StaffId(record["staff_id"]))
                 if member is not None and base_kind(member.kind) == "worker":
-                    reason = _restore_result_pane(path, record, member, membership, locks)
-                    if reason:
+                    reason = _restore_result_pane(path, record, member, membership, locks, retry=retry)
+                    if reason is ResultWake.AFTER_UNLOCK:
+                        wake_after_unlock = True
+                    elif reason:
                         print(f"detached_runs: {path.stem}: {reason}", file=sys.stderr)
+            except WorkerLockTimeout:
+                raise
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
-        try:
-            review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
-        except (Exception, SystemExit) as error:
-            print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
+    if retry:
+        return
+    if not wake_after_unlock:
+        _request_result_delivery(path, staff.StaffId(record["staff_id"]))
     if _cancels_pass(record):
         _complete_stopped_run(path, record)
 
@@ -3042,9 +3173,12 @@ def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], 
         "UNIT_DETACHED_RECORD": str(path.resolve()),
         "BUILDLOG_OWNER_STAFF_ID": record["staff_id"],
     })
+    folder = str(command_temp_folder(path.resolve(), record))
+    _ = environment.setdefault(process_stop.DETACHED_OUTER_TEMP_ENV, environment.get("TMPDIR", ""))
     if "temp_owner" in record:
-        folder = str(path.resolve().with_suffix("") / "tmp")
         environment.update(TMPDIR=folder, TEMP=folder, TMP=folder)
+    else:
+        environment["UNIT_DETACHED_TEMP"] = folder
     if "item" in record:
         from scripts.copies.copies import item_environment
 
@@ -3164,15 +3298,19 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
         record = _read_record(path)
         if record["status"] == "running" and _has_saved_cgroup(record) and not _command_has_ended(record, record["pid"]):
             return FINISH_RETRY
-        if record["status"] == "finished":
-            return 0
-        text = _worker_result_message(record, command_result(record))
-        try:
-            record = _finish_record_locked(path, record, text)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
-            return FINISH_RETRY
-    _send_result(path, record)
+        retry = record["status"] == "finished"
+        if not retry:
+            text = _worker_result_message(record, command_result(record))
+            try:
+                record = _finish_record_locked(path, record, text)
+            except (OSError, ValueError, staff.StaffRefused) as error:
+                print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
+                return FINISH_RETRY
+    # A previous finisher can exit after the queue and record writes but before the pane opens.
+    if not retry:
+        _send_result(path, record)
+    elif record.get("pane_dispatch_id") and not _cancels_pass(record):
+        _send_result(path, record, retry=True)
     return 0
 
 
@@ -3207,21 +3345,28 @@ def _remove_waiter_pin(environment: Mapping[str, str]) -> None:
 def command_finish(args: argparse.Namespace) -> int:
     """Finish one command and send its result."""
     path = Path(cast(str, args.record)).resolve()
-    with run_file_lock(path, path.with_suffix(".finish-record.lock"), blocking=False) as claimed:
+    with (contextlib.ExitStack() as after_unlock,
+          run_file_lock(path, path.with_suffix(".finish-record.lock"), blocking=False) as claimed):
         if not claimed:
             return FINISH_RETRY
         try:
             status = _finish_command(path, first=cast(bool, args.first_attempt), signaled=cast(bool, args.signaled) or path.with_suffix(".signaled").exists())
+            if status != 0:
+                return status
         except conf.Unusable:
             raise
+        except WorkerLockTimeout as error:
+            # The result is durable. The launcher repeats finish from the source repository.
+            _ = after_unlock.callback(_request_result_delivery, path, error.worker)
+            print(f"detached_runs: {path.stem}: {error}", file=sys.stderr)
+            status = FINISH_RETRY
         except (OSError, ValueError, SystemExit) as error:
             print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
             return FINISH_RETRY
-        if status == 0:
-            path.with_suffix(".exit").unlink(missing_ok=True)
-            path.with_suffix(".signaled").unlink(missing_ok=True)
-            saved = _read_record_if_present(path)
-            _remove_waiter_pin((saved.get("waiter_pin") or os.environ) if saved else os.environ)
+        path.with_suffix(".exit").unlink(missing_ok=True)
+        path.with_suffix(".signaled").unlink(missing_ok=True)
+        saved = _read_record_if_present(path)
+        _remove_waiter_pin((saved.get("waiter_pin") or os.environ) if saved else os.environ)
     return status
 
 

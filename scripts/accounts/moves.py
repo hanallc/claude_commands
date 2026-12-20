@@ -1972,8 +1972,6 @@ class GroupStopRequest:
     revision: str
     requested: datetime
     restored_account: str | None = None
-    restored_at: datetime | None = None
-    restored_explicit: bool | None = None
 
 
 def _group_stop_path(group: role_map.ClaudeGroup) -> Path:
@@ -2046,13 +2044,6 @@ def finish_group_restore(group: role_map.ClaudeGroup, revision: str, restored_ac
         request = _json_object(requests[cast(str, restore["selection"])])
         request["revision"] = revision
         request["restored_account"] = restored_account
-        request["restored_at"] = datetime.now(timezone.utc).isoformat()
-        try:
-            previous = decode_previous_group_selection(group, restore)
-        except (KeyError, ValueError):
-            _ = request.pop("restored_explicit", None)
-        else:
-            request["restored_explicit"] = isinstance(previous, PreviousExplicitSelection)
     write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
 
 
@@ -2089,18 +2080,13 @@ def group_stop_request(group: role_map.ClaudeGroup, batch_id: str, move_id: str)
     if not isinstance(source, str) or not isinstance(revision, str):
         raise ValueError("invalid group stop request")
     restored_account = fields.get("restored_account")
-    restore_fields = fields
     if move_id and move_id != batch_id and not revision and move_id in requests:
-        restore_fields = _json_object(requests[move_id])
-        revision = restore_fields.get("revision", "")
-        restored_account = restore_fields.get("restored_account")
+        selection_request = _json_object(requests[move_id])
+        revision = selection_request.get("revision", "")
+        restored_account = selection_request.get("restored_account")
     if not isinstance(revision, str) or restored_account is not None and not isinstance(restored_account, str):
         raise ValueError("invalid group stop restore result")
-    restored_at = restore_fields.get("restored_at")
-    explicit = restore_fields.get("restored_explicit")
-    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account,
-                            _progress_time(restored_at) if isinstance(restored_at, str) else None,
-                            explicit if isinstance(explicit, bool) else None)
+    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account)
 
 
 def completion_paused(group: role_map.ClaudeGroup, groups: role_map.StoredGroupSelections) -> bool:
@@ -2395,54 +2381,6 @@ class AdmittedMoveClaimLease:
 def _read_admitted_claim_lease(path: Path) -> AdmittedMoveClaimLease:
     seconds = conf.read("accounts").number("move.admitted_claim_lease_seconds")
     return AdmittedMoveClaimLease(path.stat().st_mtime + seconds)
-
-
-@dataclass(frozen=True)
-class ObservedAdmittedMoveClaim:
-    """Bind an admitted claim to the file version that proves it."""
-
-    path: Path
-    version: os.stat_result
-    lease: AdmittedMoveClaimLease
-
-    def still_held(self) -> bool:
-        try:
-            current = self.path.stat()
-        except OSError:
-            return False
-        return (os.path.samestat(current, self.version) and current.st_mtime_ns == self.version.st_mtime_ns
-                and current.st_ctime_ns == self.version.st_ctime_ns and self.lease.is_fresh())
-
-
-def _observe_admitted_claim(path: Path, matches: Callable[[MemberMoveRequest], bool], lease_seconds: float
-                            ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
-    try:
-        version = path.stat()
-        observed = ObservedAdmittedMoveClaim(path, version, AdmittedMoveClaimLease(version.st_mtime + lease_seconds))
-        claim = _read_member_move_claims(path).admitted
-        if isinstance(claim, MemberMoveClaim) and matches(claim.request) and observed.still_held():
-            return observed
-    except (OSError, ValueError):
-        pass
-    return NoAdmittedMemberMove.NONE
-
-
-def observe_member_move_claim(member: staff.StaffId, identity: str, lease_seconds: float
-                              ) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
-    return _observe_admitted_claim(_member_move_claim_path(member),
-                                  lambda request: move_claim_matches_member(request, member, identity), lease_seconds)
-
-
-def observe_native_group_claim(identity: str, lease_seconds: float) -> ObservedAdmittedMoveClaim | NoAdmittedMemberMove:
-    """Read atomically replaced claim files without the move lock."""
-    def matches(request: MemberMoveRequest) -> bool:
-        return isinstance(request.driver, NativeGroupMove) and request.driver.identity == identity
-
-    for path in member_move_claim_folder().glob("native-*"):
-        observed = _observe_admitted_claim(path, matches, lease_seconds)
-        if isinstance(observed, ObservedAdmittedMoveClaim):
-            return observed
-    return NoAdmittedMemberMove.NONE
 
 
 def native_group_claim_lease(identity: str) -> AdmittedMoveClaimLease | NoAdmittedMemberMove:
@@ -3340,18 +3278,18 @@ def _set_late_receipt(batch: str, late: LateResume, receipt: MoveResumeMessage) 
         return True
 
 
-def read_move_progress(*, recover: bool = True) -> tuple[MoveProgress, ...]:
-    """Read progress without sending any messages."""
-    return _recover_moves(recover, None)
+def read_move_progress() -> tuple[MoveProgress, ...]:
+    """Recover move results without sending messages."""
+    return _recover_moves(None)
 
 
 def complete_late_resumes(deliver: Callable[[str, str], MoveResumeMessage]) -> None:
     """Only a completion pass can claim and deliver a late message."""
-    _ = _recover_moves(True, deliver)
+    _ = _recover_moves(deliver)
 
 
-def _recover_moves(recover: bool, deliver: Callable[[str, str], MoveResumeMessage] | None) -> tuple[MoveProgress, ...]:
-    """Read recorded batches. Recover results from live sessions when requested."""
+def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> tuple[MoveProgress, ...]:
+    """Read recorded batches. Recover results from live sessions."""
     directory = _progress_folder()
     tracked: list[TrackedMove] = []
     records: list[MoveProgress] = []
@@ -3359,9 +3297,6 @@ def _recover_moves(recover: bool, deliver: Callable[[str, str], MoveResumeMessag
         try:
             record = read_tracked_move(path.stem)
             if deliver is not None and not any(row.late_resume for row in record.progress.members):
-                continue
-            if not recover:
-                records.append(record.progress)
                 continue
             progress = visible_move_progress(record)
             if isinstance(record.ended, datetime):
@@ -3375,8 +3310,6 @@ def _recover_moves(recover: bool, deliver: Callable[[str, str], MoveResumeMessag
             continue
         tracked.append(record)
         records.append(progress)
-    if not recover:
-        return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
     candidates = [index for index, progress in enumerate(records) if _can_recover(progress)]
     routes = recorded_move_routes({records[index].machine for index in candidates})
     local_indexes = [index for index in candidates if isinstance(routes.get(records[index].machine), LocalMoveRoute)]

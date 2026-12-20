@@ -159,13 +159,22 @@ class SubmissionKind(StrEnum):
     BUG = "bug"
 
 
-# The server files these List types in the investigation store (List 1114 adds Task).
-type ListKind = Literal["enhancement", "task"]
-LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "task")
+# The server files these List types in the investigation store (List 1114 adds Task, List 591 adds Feature).
+type ListKind = Literal["enhancement", "feature", "task"]
+LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "feature", "task")
+# An Enhancement (a better thing) and a Feature (a new thing) are filed as reports, as a Bug is:
+# the type starts the title, the words are the description, and nate picks the mockup choice.
+type ReportListKind = Literal["enhancement", "feature"]
+REPORT_LIST_KINDS: tuple[ReportListKind, ...] = ("enhancement", "feature")
+
+
+def report_list_kind(value: object) -> ReportListKind | None:
+    """Read an Enhancement or Feature kind; other values are not report List kinds."""
+    return next((kind for kind in REPORT_LIST_KINDS if kind == value), None)
 
 
 def list_kind(value: object) -> ListKind | None:
-    """Read an Enhancement or Task kind; other values are not List kinds."""
+    """Read an Enhancement, Feature or Task kind; other values are not List kinds."""
     return next((kind for kind in LIST_KINDS if kind == value), None)
 
 
@@ -1167,17 +1176,19 @@ def read_request_id(value: object) -> str:
 
 def read_words(value: object, label: str, maximum: int | None = None, *,
                kind: SubmissionKind | ListKind | None = None) -> str:
-    """Check the user's words before adding the Enhancement prefix."""
+    """Check the user's words before adding the Enhancement or Feature prefix."""
     if maximum is None:
         maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
     words = _text(value, label, maximum)
-    return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {words.lstrip()}" if reported is not None else words
 
 
 def submitted_title(words: str, kind: object) -> str:
     """Read the title line before Review shortens it."""
     title = next((line.strip() for line in words.splitlines() if line.strip()), "")
-    return f"Enhancement: {title}" if title and kind == "enhancement" else title
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {title}" if title and reported is not None else title
 
 
 MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
@@ -1186,9 +1197,9 @@ NO_MOCKUP = "No mockup."
 
 
 def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
-    """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
+    """Check the words, then add the type prefix and the mockup choice of a Bug, Enhancement or Feature."""
     words = read_words(request.words, "Your words", maximum, kind=request.kind)
-    if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
+    if request.kind != SubmissionKind.BUG and report_list_kind(request.kind) is None:
         return words
     if not request.mockup_first:
         return f"{words.rstrip()}\n\n{NO_MOCKUP}"
@@ -1201,12 +1212,29 @@ def optional_feedback(words: str) -> str:
     return _text(words, "Your words", 10000) if words else ""
 
 
-ACTION_WORDS_HEADING = "\n\nNate's words:\n"
+NATE_AUTHOR = "Nate"
 
 
-def append_feedback(message: str, words: str) -> str:
-    """Add the words from the box to an action message."""
-    return message + ACTION_WORDS_HEADING + words if words.strip() else message
+def words_heading(author: str) -> str:
+    """Name who wrote the words, so an agent never reads the words of another agent as Nate's (List 5767)."""
+    return f"\n\n{author}'s words:\n"
+
+
+ACTION_WORDS_HEADING = words_heading(NATE_AUTHOR)
+
+
+def append_feedback(message: str, words: str, *, author: str = NATE_AUTHOR) -> str:
+    """Add the words from the box to an action message, under the name of their author."""
+    return message + words_heading(author) + words if words.strip() else message
+
+
+def filing_author(filing: CommandFiling | NoCommandFiling) -> str:
+    """Name the author of filed words: Nate, or the agent that filed its own words."""
+    if not isinstance(filing, CommandFiling) or filing.words is FilingWords.NATE:
+        return NATE_AUTHOR
+    if isinstance(filing.filer, SessionFiler):
+        return f"session {filing.filer.session_id}"
+    return staff.snapshot().page_name(filing.filer.staff_id, unavailable=filing.filer.staff_id)
 
 
 SCHEDULED_KIND = "scheduled"
@@ -1267,6 +1295,7 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
 
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          ("enhancement", "Enhancement", "sparkles"),
+         ("feature", "Feature", "zap"),
          (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
@@ -1468,7 +1497,6 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
-:is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:not(:checked) + span svg { color: var(--item-icon); }
 :is(#review-new-item,[data-new-item-draft]) :is([data-recipients-status], [data-recipients-loading]) {
  margin: 0; color: var(--ink-2, #c3c2b7);
@@ -1667,7 +1695,7 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  const submittedKey = 'console.new-item.submitted';
  const submittedPrefix = submittedKey + '.';
  const reportDraftPrefix = source => 'console.report.pending-send.' + source + '.';
- const isReportKind = kind => kind === 'bug' || kind === 'enhancement';
+ const isReportKind = kind => kind === 'bug' || kind === 'enhancement' || kind === 'feature';
  let nextDraft = 0;
 
  function storedListDraft() {
@@ -2060,23 +2088,21 @@ function bindDraft(dialog, fresh = false) {
   const recipient = recipientChips.querySelector('input:checked');
   const scheduled = isScheduled();
   const recovering = isRecovering();
-  const locked = recovering || (scheduled && !!savedItem);
-  dialog.classList.toggle('scheduled-locked', scheduled && locked);
-  words.readOnly = locked;
-  includePage.disabled = sending || locked;
-  changeAssignee.disabled = sending || locked;
+  words.readOnly = recovering;
+  includePage.disabled = sending || recovering;
+  changeAssignee.disabled = sending || recovering;
   if (changeAssignee.disabled) showAssigneeChoices(false);
-  for (const button of previews.querySelectorAll('button')) button.disabled = sending || locked;
-  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || locked;
+  for (const button of previews.querySelectorAll('button')) button.disabled = sending || recovering;
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || recovering;
   send.textContent = sending ? 'Sending…' : recovering ? 'Retry' : 'Send';
   laterButton.hidden = !canEditSeparateListDraft();
   laterButton.disabled = sending;
   sentDetails.hidden = scheduled;
   mockup.hidden = !isReportKind(form.elements.kind.value);
-  scheduledHelp.hidden = !scheduled || !!savedItem;
+  scheduledHelp.hidden = !scheduled;
   words.placeholder = scheduled ? 'Enter the instruction, start time, and repeat.' : wordsPlaceholder;
   for (const input of kindInputs) {
-   input.disabled = sending || locked || !!savedItem ||
+   input.disabled = sending || recovering || !!savedItem ||
      (input.value === 'scheduled' && awaitingEarlierSend);
   }
   send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
@@ -2304,6 +2330,10 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function listFilingReceipt(item) {
+  if (/^L[1-9][0-9]*$/.test(item.id)) {
+   return [item.receipt || 'Saved List item ' + item.id.slice(1) + '.',
+           ...(Array.isArray(item.readback) ? item.readback : []), item.notice_warning].filter(Boolean).join('\n');
+  }
   const {list_number: number, list_owner: owner, list_producer: producer} = item;
   if (!Number.isInteger(number) || number < 1) return '';
   const label = 'List item ' + number + '.';
@@ -3015,16 +3045,12 @@ function bindDraft(dialog, fresh = false) {
  function showConfirmation(item, label, {missingListRow = false} = {}) {
   savedItem = item;
   const saved = Boolean(item);
-  const scheduled = saved && item.id.startsWith('L');
   const url = item?.studio_report;
   const place = typeof url === 'string' && URL.canParse(url, location.origin)
    ? new URL(url, location.origin) : null;
   const studio = place?.origin === location.origin && place.pathname === '/console/studio.html';
   const locationText = studio ? ' in Studio' : missingListRow && !item.attachment_warning ? ' in Review' : '';
-  confirmation.textContent = scheduled
-   ? ['Saved List item ' + item.id.slice(1) + '.', item.receipt?.replace(/ List item [1-9][0-9]*\.$/, ''),
-      ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
-   : saved ? ['Saved ' + label + locationText + '.' +
+  confirmation.textContent = saved ? ['Saved ' + label + locationText + '.' +
       (missingListRow && locationText ? ' No List row was filed.' : ''), item.attachment_warning]
       .filter(Boolean).join('\n') : '';
   const receiptUrl = studioReceiptUrl(item);
@@ -3042,7 +3068,7 @@ function bindDraft(dialog, fresh = false) {
    confirmation.append('\n', link);
   }
   confirmation.hidden = savedControls.hidden = !saved;
-  body.hidden = saved && !scheduled;
+  body.hidden = saved;
   sendControls.hidden = saved;
   closeButton.hidden = Boolean(item?.attachment_warning);
   updateSend();
@@ -3312,12 +3338,10 @@ function bindDraft(dialog, fresh = false) {
     posted = true;
     if (usedPreview && captureSession?.preview.key === item.capture_key) captureSession.sent = true;
     const receiver = !hadEarlierSend && recipients?.find(recipient => recipient.id === item.recipient_id)?.name;
-    const hold = item.kind !== 'scheduled';
-    const signal = hold ? undefined : AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
-    return post({...item, ...capture, token}, {hold, receiver: receiver || undefined, signal,
+    return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
                 holdRequestId: submittedDraft?.holdRequestId});
    };
    let result;
@@ -3418,15 +3442,11 @@ function bindDraft(dialog, fresh = false) {
     if (!dialog.open) showDialog();
     showConfirmation(saved, savedLabel, {missingListRow: true});
     dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-   } else if (!saved.id.startsWith('L')) {
+   } else {
     close({sent: true});
     const target = dialog.isConnected ? dialog : document;
     if (!onList) target.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
     target.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: saved}));
-   } else {
-    if (!dialog.open) showDialog();
-    showConfirmation(saved);
-    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
    }
   } else {
    send.focus();

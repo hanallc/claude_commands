@@ -820,7 +820,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     if completion == TurnOutcome.WAITING_ON_REAP:
         return worker.CompletionRecovery.WAITING_ON_REAP
     if completion == TurnOutcome.WAITING_ON_REPLY:
-        return worker.CompletionRecovery.WAITING_ON_REPLY
+        return worker.reply_wait(row, run, passed, lambda: worker_panes.observe_worker(parent.id, row, record))
     if isinstance(completion, (worker.DispatchWaitingForRuns, worker.DispatchAwaitingReply)):
         waiting = worker.waiting_recovery(completion)
         before_done = (isinstance(completion, worker.DispatchWaitingForRuns)
@@ -845,7 +845,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             _remove_completed_restart(row, delivery)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     if isinstance(pane, worker_panes.ReuseCompletedPane):
-        late = f"late result of pass {instance} in run {run.name}"
+        late = f"late result of pass {instance} in run {recorder_state.run_id(run)}"
         if late not in completion.details:
             completion = replace(completion, details=(*completion.details, late))
             progress_history.save_hook_completion(run, instance, completion)

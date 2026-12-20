@@ -382,6 +382,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             patcher = mock.patch.object(send, name, value)
             _ = patcher.start()
             self.addCleanup(patcher.stop)
+        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=send.STATE))
         binaries = self.root / "bin"
         binaries.mkdir()
         fake_ssh = binaries / "ssh"

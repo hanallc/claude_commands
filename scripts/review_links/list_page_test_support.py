@@ -568,7 +568,8 @@ class ListPageFixture(unittest.TestCase):
         with (patch.object(serve, "ReviewLinksHandler", Handler),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(serve.ReviewLinksServer, "list_review_version", return_value=""),
+              patch.object(serve.ReviewLinksServer, "list_review_records",
+                           return_value=list_page.LinkedReviewRead.FROM_DISK),
               patch.object(list_page, "recover_pending"),
               # The fixture controls when the background worker publishes a clock refresh.
               patch.object(studio_cache.StudioPageCache, "_warm_once", warm_clock),

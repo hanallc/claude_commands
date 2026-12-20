@@ -4695,7 +4695,7 @@ with open({str(published)!r}, 'w') as output:
                     identity = seen_args[seen_args.index("--session-id") + 1]
                     self.assertEqual(UUID(identity).version, 4)
                 folder = session_root / name
-                self.assertEqual(claude_env["TMPDIR"], str(folder))
+                self.assertEqual(claude_env["TMPDIR"], str(session_folder.temp_folder(folder)))
                 self.assertEqual(claude_env[session_folder.FOLDER_ENV], name)
                 self.assertEqual(session_folder.folder_for(session_root, identity), folder)
                 record = (session_folder.FolderRecord(owner=identity, session_id=identity) if case == "unowned"

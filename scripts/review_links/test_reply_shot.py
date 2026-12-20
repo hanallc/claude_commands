@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
 
-from scripts.lib import agent_program
+from scripts.lib import agent_program, session_folder
 from scripts.review_links import reply_shot
 
 
@@ -53,7 +53,7 @@ with open({str(observed)!r}, 'w') as output:
         launch = next(call for call in start.call_args_list if call.args[0][0] == "xterm")
         environment = cast(dict[str, str], json.loads(observed.read_text()))
         folder = sessions / "cwd"
-        self.assertEqual(environment["TMPDIR"], str(folder))
+        self.assertEqual(environment["TMPDIR"], str(session_folder.temp_folder(folder)))
         self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
         arguments = cast(list[str], launch.args[0])
         self.assertEqual(arguments[-2], "--resume")

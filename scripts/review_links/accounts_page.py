@@ -28,7 +28,7 @@ from scripts.production import development_roles, staff
 from scripts.review_links import console_theme, latest_save, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
-from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami import agent_accounts, github_unlock, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown, NumberedAccountLabel, parse_account_label
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
@@ -1775,9 +1775,8 @@ def _step_markup(step: token_expiry.RenewalStep) -> str:
 
 
 def _token_steps(token: token_expiry.TokenExpiry) -> str:
-    heading = "Replace the token on the Mac" if token.key == token_expiry.MAC_TOKEN else f"Renew {token.name}"
-    content = ("<ol>" + "".join(f"<li>{_step_markup(step)}</li>" for step in token.renewal_steps) + "</ol>"
-               if token.renewal_steps else "<p>Set <code>mac_token.account</code> first.</p>")
+    heading = f"Renew {token.name}"
+    content = "<ol>" + "".join(f"<li>{_step_markup(step)}</li>" for step in token.renewal_steps) + "</ol>"
     return (f'<details class="token-steps" data-token="{html.escape(token.key)}">'
             + f'<summary>{html.escape(heading)}</summary>{content}</details>')
 
@@ -1818,30 +1817,19 @@ def github_unlock_board(reading: accounts.StatusReading, *, notice_days: int) ->
 
 
 def tokens_board(reading: accounts.StatusReading) -> str:
-    mac = mac_fallback_token.read()
     now, zone = reading.checked_at, reading.zone
     settings = conf.read("showrunners")
-    try:
-        account = mac_fallback_token.configured_account(settings.values("mac_token.account").get("mac_token.account", ""))
-    except (OSError, ValueError):
-        account = mac_fallback_token.Unknown.VALUE
-
     try:
         leads = token_expiry.expiry_days(settings.values("token_expiry.lead_days").get("token_expiry.lead_days", ""))
     except (OSError, ValueError):
         leads = ()
 
     keys = settings.settings if isinstance(settings.settings, dict) else ()
-    tokens = (token_expiry.mac_token(mac, account), *token_expiry.configured_tokens(keys, settings.values))
+    tokens = token_expiry.configured_tokens(keys, settings.values)
     rows: list[str] = []
     for token in tokens:
         alerts: list[str] = []
-        if token.key == token_expiry.MAC_TOKEN and isinstance(mac, mac_fallback_token.MacFallbackToken):
-            if isinstance(mac.active_login_failure(now), datetime):
-                alerts.append('<span class="error">Login failed</span>')
-            if not mac.recently_checked(now):
-                alerts.append("Stale token data")
-        end_date, days = token.end_date(zone), token.days_left(now, zone)
+        end_date, days = token.end_date(), token.days_left(now, zone)
         end = f'<time datetime="{end_date}">{end_date}</time>' if end_date is not None else "Unknown"
         if token.expired(now, zone):
             alerts.append('<span class="error">Expired</span>')

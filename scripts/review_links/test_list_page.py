@@ -39,7 +39,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, image_store, list_page, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, fuzzy_search, image_store, list_page, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
@@ -1051,6 +1051,13 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
    'Org chart hides the rows and saves the view.');
   checkActiveView('org-chart');
+  chart.style.minHeight='200vh';
+  window.scrollTo({top:300,behavior:'instant'});
+  const header=document.querySelector(matchMedia('(max-width:640px)').matches ? '.page-title' : '.page-top');
+  const top=header.getBoundingClientRect().top;
+  check(window.scrollY===300 && Math.abs(top-parseFloat(getComputedStyle(header).top))<1,
+   'The Studio header stays at the top when the Org chart scrolls.');
+  window.scrollTo({top:0,behavior:'instant'});
   chart.querySelector('.org-num').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') &&
    localStorage.getItem('studio-view')==='list','An Org chart item link restores the List view.');
@@ -1215,6 +1222,8 @@ window.fetch=(path,options)=>{
  check(performance.now()-lastLetter>=2000,'The refresh waits two seconds after the last letter.');
  const current=document.querySelector('#list-search');
  check(current.value==='Te' && document.activeElement===current,'The refresh keeps the words and focus.');
+ check(document.querySelector('[data-number="1"] strong mark[data-search-match]')?.textContent==='Te',
+  'The refreshed title marks the current search.');
 ''', reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
@@ -1841,19 +1850,34 @@ window.fetch=(path,options)=>{
     def test_browser_a_tag_word_in_the_description_filters_the_list(self) -> None:
         source = self.add("Use the GPU", number=2517)
         other = self.add("Another GPU item", number=2518)
-        _ = self.add("No tag", number=2519)
+        _ = self.add("GPU without a tag", number=2519)
         for item in (source, other):
             _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
         _ = the_list.update(MORTY.id, source.id, {
-            "description": "Same GPU work as #gpuhana and #2518. Keep #unknown as text.",
+            "description": "Same GPU work as #gpuhana and #2518. Keep #unknown as text.\n\n```\nGPU\n```",
         }, source="morty")
         self.browser_action_sequence(r'''
  const description=recordDetails(row).querySelector('[data-description-text]');
  const links=[...description.querySelectorAll('a')];
  check(links.map(link=>link.textContent).join(',')==='#gpuhana,#2518',
   'Only the known tag and the item number are links.');
+ const code=description.querySelector('code'),copy=description.querySelector('[data-copy-code]');
+ const text=code.textContent,search=document.querySelector('#list-search');
+ const marked=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!code.querySelector('mark[data-search-match]')) return;
+   observer.disconnect();resolve();
+  });
+  observer.observe(code,{childList:true});
+ });
+ search.value='GPU';
+ search.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ await marked;
+ check(code.textContent===text && copy && description.querySelector('[data-copy-code]')===copy,
+  'The code keeps its text and copy button.');
+ check(links[0].querySelector('mark[data-search-match]')?.textContent==='gpu','The tag link marks the search.');
  const filtered=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
- links[0].click();
+ links[0].querySelector('mark').click();
  await filtered;
  const shown=[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.hidden)
   .map(item=>item.dataset.number).sort().join(',');
@@ -4842,6 +4866,183 @@ window.fetch=()=>new Promise(resolve=>{
         ])
         self.assertIn("data-record-jump", anchors[0].attrib)
         self.assertEqual(anchors[-1].get("rel"), "noopener")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check search marks.")
+    def test_browser_marks_rows_on_scroll_and_clears_the_whole_list(self) -> None:
+        for number in range(1, 49):
+            _ = self.add(f"Studio item {number}")
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const search=document.querySelector('#list-search');
+ const filter=value=>{
+  search.value=value;
+  search.dispatchEvent(new CustomEvent('filterchange',{detail:value,bubbles:true}));
+ };
+ const marks=row=>[...row.querySelectorAll('strong mark[data-search-match]')].map(m=>m.textContent).join('|');
+ const rows=document.querySelectorAll('[data-list-item]');
+ const first=rows[0],last=rows[rows.length-1];
+ filter('stdio');
+ check(marks(first)==='St|dio','The first row has marks when the filter returns.');
+ check(last.getBoundingClientRect().top>innerHeight && !marks(last),'The last row has no marks before the scroll.');
+ const scrolled=new Promise(resolve=>addEventListener('scroll',resolve,{once:true}));
+ last.scrollIntoView({block:'center',behavior:'instant'});
+ await scrolled;
+ check(marks(last)==='St|dio','The last row has marks when the scroll ends.');
+ filter('');
+ check(!document.querySelector('mark[data-search-match]'),'The clear removes the marks from every row.');
+ const result=document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>"""
+        self.browser_actions(markup, "", probe, reduced_motion=True, window_size=(1440, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check search marks.")
+    def test_browser_fuzzy_search_marks_the_list_chart_and_open_item(self) -> None:
+        item = self.add("Studio view", number=41)
+        description = "Read https://example.invalid/Studio?x=1&y=2.\n\nCheck the Stduio view."
+        _ = the_list.update(MORTY.id, item.id, {"description": description}, source="nate")
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        chart = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
+        setup = """<script>
+let holdChartRead=false;
+window.fetch=async(path,options)=>{
+ if(options?.body?.get('action')==='edit-title')
+  return {ok:true,json:async()=>({title:'Camera view',title_sort:'camera view'})};
+ if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
+ return {ok:true,text:async()=>ORG_MARKUP};
+};
+</script>"""
+        setup = setup.replace("ORG_MARKUP", json.dumps(chart).replace("<", r"\u003c"))
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) throw new Error(message);};
+ const wait=async (predicate,message)=>{
+  for(let i=0;i<100 && !predicate();i++) await new Promise(resolve=>setTimeout(resolve,25));
+  check(predicate(),message);
+ };
+ const marks=element=>[...element.querySelectorAll('mark[data-search-match]')].map(mark=>mark.textContent).join('|');
+ const search=document.querySelector('#list-search');
+ const row=document.querySelector('[data-number="41"]');
+ const title=row.querySelector('[data-label="Item"] strong');
+ const view=name=>document.querySelector('[data-studio-view-button="'+name+'"]');
+ const type=text=>check(document.execCommand('insertText',false,text),'The browser inserts the text.');
+ const find=text=>{search.focus();search.select();type(text);};
+ try{
+  search.focus();
+  for(const [letter,expected] of [['s','S'],['t','St'],['u','Stu'],['d','Stud']]){
+   type(letter);
+   await wait(()=>marks(title)===expected,'The title marks each letter of '+search.value+'.');
+  }
+  find('stdio');
+  await wait(()=>marks(title)==='St|dio','The List title marks the fuzzy match.');
+  view('org-chart').click();
+  const orgTitle=()=>document.querySelector('[data-org-row="L41"] .org-title');
+  await wait(()=>orgTitle() && marks(orgTitle())==='St|dio','The Org chart marks the fuzzy match.');
+  view('list').click();
+  row.querySelector('.list-toggle').click();
+  const detail=()=>recordDetails(row);
+  await wait(()=>!row.hidden && recordIsOpen(row) && !!detail().querySelector('[data-description-text]'),'The List opens the item.');
+  const box=detail().querySelector('[data-description-text]'),link=box.querySelector('a');
+  check(search.value==='stdio' && marks(title)==='St|dio' && marks(link)==='St|dio',
+   'The search marks the open title and description.');
+  const descriptionText=()=>[...box.querySelectorAll('p')].map(p=>p.textContent).join('\n\n');
+  check(title.textContent==='Studio view' && descriptionText()===DESCRIPTION &&
+   link.href==='https://example.invalid/Studio?x=1&y=2','The marks preserve the text and URL.');
+  const selected=getSelection();
+  selected.setBaseAndExtent(link.lastChild,link.lastChild.length,link.firstChild,0);
+  const savedText=selected.toString();
+  search.value='studio';
+  search.dispatchEvent(new InputEvent('input',{bubbles:true}));
+  await wait(()=>marks(title)==='Studio' && marks(box.querySelector('p:last-child'))==='Stduio',
+   'The exact title match permits a fuzzy match in the description.');
+  check(savedText.includes('Studio') && selected.toString()===savedText,'The selected link text survives a new mark.');
+  selected.removeAllRanges();
+  row.querySelector('[data-edit-title]').click();
+  const titleForm=row.querySelector('[data-title-editor]');
+  check(titleForm.elements.title.value==='Studio view','The title editor has the full title.');
+  type(' edit');
+  check(titleForm.elements.title.value==='Studio view edit','The title editor accepts text.');
+  titleForm.querySelector('[data-cancel-title]').click();
+  detail().querySelector('[data-edit-description]').click();
+  const descriptionForm=detail().querySelector('[data-description-editor]');
+  check(descriptionForm.elements.description.value===DESCRIPTION,'The description editor has the full text.');
+  descriptionForm.elements.description.select();
+  type('Edited description');
+  check(descriptionForm.elements.description.value==='Edited description','The description editor accepts text.');
+  descriptionForm.querySelector('[data-cancel-description]').click();
+  const words=detail().querySelector('textarea[name="words"]');
+  words.focus();
+  type('Keep these Studio words.');
+  find('studi');
+  await wait(()=>marks(title)==='Studi' && marks(link)==='Studi','The open item marks the new search.');
+  check(words.value==='Keep these Studio words.','The new search preserves the words.');
+  search.select();
+  check(document.execCommand('delete'),'The browser clears the search.');
+  await wait(()=>!document.querySelector('mark[data-search-match]'),'Clearing the search removes every mark.');
+  check(box.querySelector('a')===link && title.textContent==='Studio view' &&
+   descriptionText()===DESCRIPTION && words.value==='Keep these Studio words.',
+   'Clearing the search preserves the link, text and draft.');
+  find('stdio');
+  await wait(()=>marks(title)==='St|dio','The current search matches the original title.');
+  row.querySelector('[data-edit-title]').click();
+  titleForm.elements.title.select();
+  type('Camera view');
+  titleForm.requestSubmit();
+  await wait(()=>title.textContent==='Camera view' && row.hidden,'The search hides the renamed item in the List.');
+  holdChartRead=true;
+  view('org-chart').click();
+  await wait(()=>orgTitle()?.textContent==='Studio view' && marks(orgTitle())==='St|dio',
+   'The Org chart still shows and marks the previous title.');
+  const chartLink=document.querySelector('[data-org-row="L41"] .org-num');
+  chartLink.click();
+  await wait(()=>!row.hidden && recordIsOpen(row),'The Org chart link shows and opens the renamed item.');
+  check(search.value==='' && !new URLSearchParams(chartLink.hash.slice(1)).has('q'),
+   'The Org chart item link clears the search.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>""".replace("DESCRIPTION", json.dumps(description))
+        self.browser_actions(markup, setup, probe, reduced_motion=True)
+
+    def test_fuzzy_search_matches_and_marks_a_long_word_in_a_small_heap(self) -> None:
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        probe = fuzzy_search.SCRIPT + fuzzy_search.HIGHLIGHT_SCRIPT + r'''
+const assert=require('node:assert/strict');
+const shared='a'.repeat(4095),word=shared+'b',candidate=shared+'c';
+const fold=character=>character;
+const endings=['c',...Array.from({length:2048},(_,index)=>String.fromCodePoint(0x4e00+index))];
+let marked=0;
+applyFuzzyMarks=(_element,mask)=>{
+ assert.equal(mask.length,4096);
+ assert.equal(mask.indexOf(0),4095);
+ marked++;
+};
+const highlight=fuzzyHighlighter(word,fold);
+for(const ending of endings){
+ const textContent=shared+ending;
+ assert.equal(fuzzyMatches(word,[textContent]),true);
+ highlight({textContent,querySelectorAll:()=>[]});
+}
+assert.equal(marked,endings.length);
+for(const ending of endings){
+ const query=shared+(ending==='c' ? 'b' : ending);
+ assert.equal(fuzzyMatches(query,[candidate]),true);
+ fuzzyHighlighter(query,fold)({textContent:candidate,querySelectorAll:()=>[]});
+}
+assert.equal(marked,2*endings.length);
+assert.equal(fuzzyPairs.comparisons.size,1);
+assert.equal(fuzzyMatches('',[candidate]),true);
+assert.equal(fuzzyPairs.comparisons.size,0);
+'''
+        result = subprocess.run([node, '--max-old-space-size=96', '-e', probe], cwd=self.root,
+                                capture_output=True, text=True, timeout=40)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 def sequence_section(markup: str) -> ElementTree.Element:

@@ -445,7 +445,8 @@ class GitHubUnlockCardTests(TestCase):
     def test_the_card_shows_the_days_slider_and_each_machine(self) -> None:
         home = Path(self.enterContext(TemporaryDirectory()))
         config = home / "config/accounts.conf"
-        _ = write_config_fixture(config, f"github_unlock_days={UNLOCK_DAYS}\ngithub_unlock_remote_read_minutes=5\n")
+        _ = write_config_fixture(config, f"github_unlock_days={UNLOCK_DAYS}\ngithub_unlock_remote_read_minutes=5\n"
+                                 + "github_unlock_notice_days=7\n")
         _ = write_config_fixture(config.with_name("machines.conf"),
             "aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n"
             + "mac.platform=darwin\nmac.hosts=mac-host\n")
@@ -471,12 +472,20 @@ class GitHubUnlockCardTests(TestCase):
         self.assertIn(f"({UNLOCK_DAYS} days left)", card)
         self.assertIn("<b>mac</b><span>locked: run <code>github-warmup</code> in a terminal on mac</span>", card)
 
+        self.assertIn("The Accounts page warns 7 days before a lock,", card)
+        _ = write_config_fixture(config, "github_unlock_notice_days=1\n")
         _ = (state / "mac.json").write_text(github_unlock.UnlockObservation(
             github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.WARM, now)
             .json_line(), encoding="utf-8")
         with_missing_time = settings_page.unlock_card()
         self.assertIn("<b>natedev</b><span>unlocked until <time", with_missing_time)
         self.assertIn("<b>mac</b><span>unknown</span>", with_missing_time)
+        self.assertIn("The Accounts page warns 1 day before a lock,", with_missing_time)
+
+        _ = write_config_fixture(config, "github_unlock_notice_days=invalid\n")
+        error = settings_page.unlock_card()
+        self.assertIn('class="action-failure" role="alert"', error)
+        self.assertIn("github_unlock_notice_days", error)
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", UNLOCK_REFRESH_PROBE + b"</body>")), [[]])
 
     def test_the_go_route_accepts_only_whole_days_from_1_to_90(self) -> None:

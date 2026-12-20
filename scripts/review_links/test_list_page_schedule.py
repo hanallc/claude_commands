@@ -15,13 +15,14 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
     list_destination, list_records, change_routing, delivery_state, investigation, list_exchange, record_store,
     repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
@@ -2663,8 +2664,7 @@ window.fetch=async(_path,options={})=>{
                 pass
 
         browser = self.chrome()
-        with ThreadingHTTPServer(("127.0.0.1", 0), FixtureList) as server:
-            server.daemon_threads = False
+        with JoiningHTTPServer(("127.0.0.1", 0), FixtureList) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:

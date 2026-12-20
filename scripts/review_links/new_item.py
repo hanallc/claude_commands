@@ -58,6 +58,7 @@ class ItemType(StrEnum):
     PROPOSAL = "proposal"
     EFFICIENCY = "efficiency"
     ENHANCEMENT = "enhancement"
+    FEATURE = "feature"
     TASK = "task"
 
 
@@ -72,6 +73,7 @@ FILED_KINDS: dict[ItemType, _NewItemRequestKind] = {
     ItemType.PROPOSAL: new_item_dialog.SubmissionKind.PROPOSAL,
     ItemType.EFFICIENCY: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.ENHANCEMENT: "enhancement",
+    ItemType.FEATURE: "feature",
     ItemType.TASK: "task",
 }
 
@@ -368,6 +370,8 @@ def producer_line(member: staff.StaffRow, mapped: producer_map.MappedProducer) -
     """Name the producer selected for a new filing."""
     if base_kind(member.kind) == "producer":
         return ""
+    if mapped.set_by.id == mapped.producer.id:
+        return f" Producer: {mapped.producer.name}."
     why = "set for" if mapped.set_by == member else "from"
     return f" Producer: {mapped.producer.name} ({why} {mapped.set_by.name})."
 
@@ -560,7 +564,7 @@ def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId
         "page": "list", "page_recipient": routing,
         ("assignee_id" if routing == new_item_dialog.PageRecipient.PRODUCER else "list_assignee"): assignee,
         **({"caller": caller.fields()} if not isinstance(caller, LegacyFilingCaller) else {}),
-        **({"mockup_first": mockup_first(words)} if item_type in (ItemType.BUG, ItemType.ENHANCEMENT) else {}),
+        **({"mockup_first": mockup_first(words)} if item_type in DESCRIPTION_KINDS else {}),
     }).encode()
 
 
@@ -568,7 +572,7 @@ _NO_MOCKUP = re.compile(r"\bno mockup\b", re.IGNORECASE)
 
 
 def mockup_first(words: str) -> bool:
-    """A Bug or Enhancement asks for a mockup first unless nate's words say "no mockup"."""
+    """A Bug, Enhancement or Feature asks for a mockup first unless nate's words say "no mockup"."""
     return _NO_MOCKUP.search(words) is None
 
 
@@ -746,7 +750,7 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
-DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT})
+DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT, ItemType.FEATURE})
 """nate's words for these kinds are the description, not a title (List 2493)."""
 
 
@@ -771,7 +775,7 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
 
 
 def require_submitted_title(words: str, kind: object) -> None:
-    """Check the title line of a New item submission. A Bug or Enhancement has no title line."""
+    """Check the title line of a New item submission. A Bug, Enhancement or Feature has no title line."""
     if kind in DESCRIPTION_KINDS:
         return
     if title := new_item_dialog.submitted_title(words, kind):
@@ -824,7 +828,7 @@ def _filing_label(reply: ServerReply, item_type: ItemType, words: str) -> str:
     if type(number) is int and number > 0:
         return filing_number_label(number)
     title = new_item_dialog.submitted_title(words, FILED_KINDS[item_type])
-    return review_submissions.submission_title(title, word_cut=item_type in (ItemType.BUG, ItemType.ENHANCEMENT))
+    return review_submissions.submission_title(title, word_cut=item_type in DESCRIPTION_KINDS)
 
 
 def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
@@ -992,6 +996,18 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
+def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
+                            live_words_limit: int) -> Scheduled | record_store.SubmissionError:
+    """Refuse invalid schedules unless a filing record can recover the original send."""
+    try:
+        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        return _checked_schedule(words)
+    except record_store.SubmissionError as error:
+        if not has_filing_record(request.request_id.value, receipt_only=False):
+            raise
+        return error
+
+
 def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                      live_words_limit: int) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
@@ -999,14 +1015,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-    schedule: Scheduled | record_store.SubmissionError
-    try:
-        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
-        schedule = _checked_schedule(words)
-    except record_store.SubmissionError as error:
-        if not has_filing_record(request.request_id.value, receipt_only=False):
-            raise
-        schedule = error
+    schedule = check_scheduled_request(request, live_words_limit=live_words_limit)
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:

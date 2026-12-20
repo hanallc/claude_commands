@@ -99,7 +99,13 @@ waiter=$$
         unset) unset LC_ALL ;;
         set:*) LC_ALL=${locale#set:} ;;
     esac
-    eval "exec $finish"
+    # Retry FINISH_RETRY once. The first attempt releases its locks before the delay.
+    eval "set -- $finish"
+    "$@"
+    status=$?
+    if [ "$status" -ne 75 ]; then exit "$status"; fi
+    sleep "$delay"
+    exec "$@"
 ) &
 eval "exec $watch<&-"
 exec mv -f "$tmp" "${record%.json}.exit"

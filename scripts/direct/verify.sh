@@ -1406,7 +1406,7 @@ run_verify_verbs() {
         index=$((index + 1))
         offset=$((offset + length))
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
-        unset BUILDLOG_FIRST_STEP_EPISODE BUILDLOG_FIRST_STEP_PID
+        unset BUILDLOG_FIRST_STEP_EPISODE BUILDLOG_FIRST_STEP_PID BUILDLOG_FIRST_STEP_GRANT BUILDLOG_FIRST_STEP_PEAK
     done
 }
 
@@ -4910,7 +4910,18 @@ placement_once() {
         PLACEMENT_ADOPTED_ASSIGNMENT=1
         PLACEMENT_SINCE="$BUILDLOG_FIRST_STEP_SINCE"
         export BUILDLOG_PLACEMENT_EPISODE="$PLACEMENT_EPISODE"
+        if [[ "$PLACEMENT_PROVIDER" == local ]]; then
+            # A held local grant keeps its reservation until this step ends (List 2714).
+            if [[ -z "${BUILDLOG_FIRST_STEP_GRANT:-}" ]]; then
+                echo 'verify.sh: the handed local grant has no shell grant file' >&2
+                return 2
+            fi
+            PLACEMENT_GRANT_FILE=$BUILDLOG_FIRST_STEP_GRANT
+            # The queue finds the build scope through the sidecar of the request that holds the reservation.
+            if [[ -n "${BUILDLOG_FIRST_STEP_PEAK:-}" ]]; then BUILDLOG_PEAK=$BUILDLOG_FIRST_STEP_PEAK; fi
+        fi
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
+        unset BUILDLOG_FIRST_STEP_GRANT BUILDLOG_FIRST_STEP_PEAK
         local metadata
         metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || return $?
         IFS=$'\t' read -r STEP_ASSIGNED_SETTINGS STEP_ASSIGNED_PLATFORM PLACEMENT_SESSION <<< "$metadata"

@@ -67,7 +67,10 @@ The page refreshes every 15 seconds.
 The **GitHub access** card shows machines that need attention.
 If a current check shows that a machine is locked, run `github-warmup` in a terminal on that machine.
 If a check is late, the card shows its age and marks access as unknown.
-A check is late when its age exceeds three GitHub read intervals. The default limit is 15 minutes.
+A local check is late after 15 minutes.
+A check on the other machine is late after three configured intervals.
+The timer checks the other machine at the configured interval while the saved check shows a current unlock.
+Otherwise, the timer waits at most five minutes between attempts.
 If access ends soon, the card shows the end time and days left.
 The board's `next` column shows the first queued account for each group.
 The terminal table shows upcoming moves under the table and before the problems.
@@ -342,9 +345,8 @@ A second caller prints `already claimed by <id>` and exits with code 0.
 After the read, it checks whether an account needs renewal.
 When renewal is due, it starts a detached `agent_notes.py renew-logins` process.
 The usage job does not wait for the renewal probe.
-A separate renewal lock prevents concurrent probes.
-A second renewal caller prints `already claimed by <id>` and exits with code 0.
-A busy renewal lock permits usage reads.
+The renewal process waits for the shared probe lock.
+The usage job can still read usage.
 Renewal tries each expired local Claude account at most once per hour.
 A renewal error prints one diagnostic and preserves the usage messages and saved readings.
 Then it completes the Mac's own group members that are off the current group selection.
@@ -473,12 +475,13 @@ When the first argument is `update`, the launcher uses the shared `~/.codex` ins
 
 Configured groups select accounts for Claude unit, showrunner, and producer launches.
 Until the producers group has a selection, Claude producers use the showrunners account.
-Codex producers use the workers account.
+Codex showrunners, unit directors and producers use the workers account.
 Set a group with `agents move units|showrunners|producers claudeN`.
 An unconfigured group refuses with that command.
 Explicit launch overrides must name the configured account.
 New launches retain the selected account and model in herdr pane launch records.
-Shared resume uses the requested target, or the conversation's retained launch account.
+A resumed Claude unit, showrunner or producer uses the account that `--to` names, and keeps it until its group moves.
+Without `--to`, it uses the account that it keeps, or its group account.
 Each selected account uses its resolved account folder and the shared memory directory at `~/.claude`.
 The launch removes an inherited OAuth token.
 Commands accept numbered accounts and launch groups; `default` refuses.
@@ -627,35 +630,65 @@ The recovery records the fallback reason.
 
 ## Adding an account
 
-One terminal run on natedev adds an account on natedev and the Mac:
+The wizard sets up natedev only. Run one command in a terminal on natedev.
 
 ```text
 new-account claude8
 new-account codex3 <login>
 ```
 
-Before the `new-account` command exists, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
-The wizard reads the Mac over ssh with `new_account.py local <folders|folder|login|files> <label>`.
-Each step reads its state from the machines, so a rerun continues at the first open step.
-`new-account --dry-run claude8` reads both machines and shows what each open step would do. It asks nothing, starts no login and writes nothing.
-A failed commit or push stops the run with the reason; when the GitHub keys are cold, run `github-warmup`, then run the wizard again. The rerun pushes the kept commit.
+If the command is unavailable, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
+Use `new-account --dry-run claude8` to preview the steps without questions, sign-in or changes.
+Run the same command without `--dry-run` to continue at the first open step.
+If a commit or push fails, the wizard stops and gives the reason.
+If the GitHub keys are cold, run `github-warmup`, then run the wizard again.
 
-A Claude account has 10 steps:
+### Claude on natedev
 
-1. Folders: `~/.claudeN` on natedev and the Mac.
-2. Browser: on natedev, sign out of claude.ai and sign in as the new account, then press Enter.
-3. Log in: the wizard runs `claude auth login` with `CLAUDE_CONFIG_DIR` on the new folder. It stops when another home or note holds the login, or when another home's login changed.
-4. Account note: written from the natedev login; the footer then shows the label.
-5. Browser: the same on the Mac.
-6. Log in: run the printed command in a terminal on the Mac, then press Enter. The Mac keychain is not open over ssh.
-7. Settings: the three `~/.claude/settings.json` lines; one y/N, then a commit on main, a push and a Mac pull.
-8. Config: the footer color in `config/statusline.conf`; committed and pushed the same way.
-9. Rebuild: the alias lines in both nixos shell modules (one y/N for the nixos commit and push), then a rebuild prompt for each machine.
-10. Check: the command, the footer name and the Accounts row on both machines.
+1. **Folders** — The wizard prepares `~/.claudeN`.
+2. **Browser** — Sign out of claude.ai. Sign in with the new account. Press Enter.
+3. **Log in** — The wizard runs `claude auth login` with `CLAUDE_CONFIG_DIR` set to the new folder.
+   It stops if another home or note has that login or another home changes its login.
+4. **Account note** — The wizard writes the login to the account note for the footer.
+5. **Settings** — Approve the missing permissions in `~/.claude/settings.json`. The wizard commits the changes and pushes main.
+6. **Config** — The wizard adds the footer color to `config/statusline.conf`, commits the change and pushes main.
+7. **Rebuild** — Approve the aliases in `modules/linux/shell.nix`. The wizard commits and pushes the changes. Approve the rebuild on natedev.
+8. **Check** — The wizard checks the account directory. Check the account row in Hana console under Accounts.
 
-A Codex account has 6 steps: account note (from the login argument), folders, log in on natedev, log in on the Mac, rebuild and check.
-A new Codex account is a spare until `accounts.py swap workers codexN`.
+### Codex on natedev
+
+1. **Account note** — The wizard uses the login from the command.
+2. **Folders** — The wizard prepares `~/.codexN`.
+3. **Log in** — Sign in to chatgpt.com with the new account. Press Enter to start `codex login`.
+4. **Rebuild** — Approve the Linux aliases and the rebuild on natedev.
+5. **Check** — The wizard checks the Codex home.
+
 The wizard never shows a token or a secret. A step that the user refuses stays open; the wizard does not do it another way.
+
+A new Codex account stays spare until you run `accounts.py swap workers codexN`.
+
+### Manual setup on a Mac
+
+Use a terminal on the Mac. Replace the example label with your account label throughout.
+For Codex, make sure the account note is available on the Mac first.
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py setup <label>` with the actual label.
+2. Sign in to claude.ai or chatgpt.com in the browser with the new account.
+3. Run the matching command in the Mac terminal.
+
+   ```sh
+   env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$HOME/.claude8" claude auth login
+   env CODEX_HOME="$HOME/.codex3" codex login
+   ```
+
+4. Add the matching alias to `modules/darwin/shell.nix` in the nixos checkout.
+
+   ```nix
+   claude8 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec claude8";
+   codex3 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec codex3";
+   ```
+
+5. Run `rebuild` on the Mac.
 
 ## Setting up a new directory
 
@@ -718,6 +751,8 @@ Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py role worker
 
 A swap reads both usage windows and the credits before it changes the role.
 An unknown usage reading prints one anomaly and permits the move.
+A Codex swap also moves active local Codex showrunners, unit directors and producers unless they are paused.
+Each session resumes the same thread on the target account.
 Pane workers move under their worker locks.
 A worker already on the target account is not moved, and its pane stays as it is.
 A move changes only the account. The worker keeps its family and the model, effort and tier of its saved launch.
@@ -756,6 +791,7 @@ A worker interrupted during its turn adds `, interrupted and resumed`.
 Each failure keeps its worker name and reason; other workers continue and the selected role stays changed.
 `swap workers --dry-run` uses `Workers would move` without stopping workers or changing roles and history.
 `move workers <target> --dry-run` lists idle panes that would close, workers that would resume, and refusals with each reason.
+The preview lists each eligible Codex showrunner, unit director and producer with its target account.
 A kept pane adds `kept open: <reason>;` before its resume preview.
 It adds one count line for workers with nothing to move.
 For Codex, both preview and move require the target to match the workers role.
@@ -892,13 +928,17 @@ An empty list does not read watch state. If that state cannot be read or parsed,
 
 `next hold GROUP N half-point|MINUTES [--expect PERCENT TARGET]` changes only that entry’s hold mode, preserving its identity and position. A different mode clears its started hold under the watch and log locks before writing the list; the same mode keeps it, so retrying after a lost Mac reply preserves elapsed time. Other entries keep their holds. With `--expect`, a shifted entry refuses without changing either the log or holds. Always run `next list` immediately before a guarded update and copy its percent and target: listed percentages read back exactly to their stored values on both machines. On refusal re-list, and never recreate an already-consumed entry. Do not undo a mode change with another `next hold`: its cleared elapsed hold cannot be restored. Install natedev and the Mac together before writing any half-point entry. Workers refuse both hold modes.
 
-The natedev refusal watcher and the Mac usage refresher check local Claude accounts after saving usage.
+The quota pass and the refusal watcher on natedev check local Claude accounts.
+The Mac usage refresher starts the same renewal process.
+One lock permits one probe at a time on each machine.
+Each caller reads saved usage and attempts after it takes the lock.
 They start a quiet probe for a missing or expired login token at most once an hour per account.
 The probe has a 120 s limit.
 A successful probe reads usage again.
-The refusal watcher probes before it locks the move log and checks due moves.
-Dry runs skip probes.
-Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
+On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
+The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
+Test roles and dry runs skip probes.
+All three callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
 Status asks you to start a session when the login token is missing or expired and no probe result is available.

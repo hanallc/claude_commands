@@ -902,6 +902,48 @@ addEventListener('load',async()=>{
   check(feedbackField(nestedReopened).value===nestedWords,'F011: Review keeps the exact unsent feedback.');
   close();
   close();
+
+  const laterField=frame=>frame.contentDocument.querySelector('[data-review-form] [name="later"]');
+  const laterDate='2026-12-01T09:00';
+  const dateEditor=await openDialogEditor();
+  itemLink(dialogItem(2263),2264).click();
+  const dateFrame=await openLinkedReview();
+  const dateWords=feedbackField(dateFrame);
+  dateWords.value='';
+  dateWords.dispatchEvent(new Event('input',{bubbles:true}));
+  laterField(dateFrame).value=laterDate;
+  laterField(dateFrame).dispatchEvent(new dateFrame.contentWindow.CustomEvent('input',{bubbles:true,detail:{edited:true}}));
+  await followConsoleLink(0);
+  if(!dateFrame.isConnected) await until(()=>dialogItem(2262),'The Console link did not load item 2262.');
+  check(!dateFrame.isConnected,'L2306: The Console link replaces the Review card that holds only a date.');
+  close();
+  check(editorRestored(dateEditor),'L2306: Close restores the Description editor.');
+  itemLink(dialogItem(2263),2264).click();
+  const dateReopened=await openLinkedReview();
+  check(laterField(dateReopened).value===laterDate && !feedbackField(dateReopened).value,
+   'L2306: The reopened Review card keeps a draft that holds only a date.');
+  close();
+  close();
+
+  let finishSave;
+  const view=studio.contentWindow,studioFetch=view.fetch;
+  view.fetch=(path,options)=>options?.body?.get?.('action')==='edit-description'
+   ? new Promise(resolve=>{finishSave=resolve;}) : studioFetch(path,options);
+  const savingEditor=await openDialogEditor();
+  savingEditor.requestSubmit();
+  await until(()=>finishSave,'The Description save did not start.');
+  itemLink(dialogItem(2263),2264).click();
+  await until(()=>dialogItem(2264)?.querySelector('[data-edit-description]'),'Item 2264 did not load during the save.');
+  finishSave(new Response(JSON.stringify({description:dialogWords,description_html:'<p>Saved.</p>'})));
+  for(let frame=0;frame<5;frame++) await new Promise(resolve=>requestAnimationFrame(resolve));
+  view.fetch=studioFetch;
+  const afterSave=dialogItem(2264);
+  check(!afterSave.querySelector('[data-edit-description]').disabled
+   && afterSave.querySelector('[data-description-held]').hidden,
+   'L2306: After a save, the covering item has its pencil and no held notice.');
+  afterSave.querySelector('[data-edit-description]').click();
+  check(!afterSave.querySelector('[data-description-editor]').hidden,'L2306: The covering item allows edits after a save.');
+  close();
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});

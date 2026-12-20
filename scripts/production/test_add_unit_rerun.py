@@ -27,7 +27,8 @@ from scripts.agents import member_launch, pane_record, remote, shutdown, stop_re
 from scripts.herdr import pane_reader, foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
-from scripts.production import unit_lookup
+from scripts.production import production_admission, unit_lookup
+from scripts.production.admission_test_support import write_legacy_receipt
 from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry, registry_rows
 from scripts.lib.models_registry import LaunchSettings
@@ -493,11 +494,132 @@ class AddUnitRerunTests(AddUnitTestCase):
             production = read_production(pilot.parent.name)
         self.assert_fresh_codex_unit(production, pilot.name, case="legacy-missing-pane")
 
+    def test_retirement_after_a_lost_owner_reply_releases_the_pilot_name(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        publish = staff.publish_owner
+
+        def lose_reply(expected: staff.StaffRow, native_session: staff.StaffId, family: staff.NativeFamily,
+                       host: str, *, started_at: datetime, unit_process: staff.UnitProcess | None = None) -> staff.StaffRow:
+            _ = publish(expected, native_session, family, host, started_at=started_at, unit_process=unit_process)
+            raise SystemExit(91)
+
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            with patch.object(staff, "publish_owner", side_effect=lose_reply) as publication:
+                self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent", unit_type="merge")
+                publication.assert_called_once()
+            record = staff.authority_snapshot()
+            member = record.by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            self.assertTrue(add_unit.unit_intent_path(production, pilot.name).exists())
+            token = uuid4().hex
+            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+            staff.finish_unit_retirement(member.id, token)
+            with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
+                                         unit_type="direct")
+
+    def test_ordinary_test_unit_retry_recovers_its_older_opening_without_an_intent(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        worktree = self.unit_tree(pilot.name)
+        member = self.prepare_restored_worktree(pilot.name, worktree, branch=f"{pilot.name}-worktree")
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            self.assertFalse(add_unit.unit_intent_path(production, pilot.name).exists())
+            pending = add_unit.opening_record(production, pilot.name)
+        legacy = pending.parent.parent / pending.name
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        saved = json.dumps({"session_id": member.current_session, "unit_type": "direct", "prompt": "Resume work"})
+        _ = legacy.write_text(saved)
+        with patch.object(add_unit, "account_for_launch", side_effect=Refusal("fixture stopped before launch")) as select:
+            result = self.cli(pilot.name, "--resume", member.current_session, "--cwd", str(worktree))
+        self.assertIn("fixture stopped before launch", result.stderr)
+        request = cast(add_unit.RequestedUnitLaunch, select.call_args.args[0])
+        self.assertFalse(request.allow_namesakes)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(pending.read_text(), saved)
+
+    def test_one_remaining_intent_cannot_claim_an_unidentified_pane(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            other_doc = production.doc.with_name("other-production.md")
+            _ = other_doc.write_bytes(production.doc.read_bytes())
+            other = self.staff.record_production(pilot.parent.name + "-other", other_doc, log=Path("docs/other-log.md"))
+            intent = add_unit.unit_intent_path(production, pilot.name)
+            with patch.object(quota_state, "no_worker_mode", side_effect=intent.is_file):
+                result = pilot_cli(self, pilot.name, "--account", "codex2")
+            self.assertIn("pilot start deferred", result.stderr)
+            self.assertFalse(add_unit.unit_intent_path(read_production(other), pilot.name).exists())
+            pending = add_unit.opening_record(production, pilot.name)
+            legacy = pending.parent.parent / pending.name
+            legacy.parent.mkdir(parents=True, exist_ok=True)
+            saved = json.dumps({"session_id": "", "pane": "w1:p2", "unit_type": "direct"})
+            _ = legacy.write_text(saved)
+            with patch.object(quota_state, "no_worker_mode", return_value=True):
+                result = pilot_cli(self, pilot.name, "--account", "codex2")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertFalse(pending.exists())
+            self.assertEqual(legacy.read_text(), saved)
+            self.assertIn("cannot verify the production", result.stderr)
+            self.assertIn(shlex.join(["rm", "--", str(legacy)]), result.stderr)
+
+    def test_interrupted_admissions_keep_separate_bases_for_same_named_test_units(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        identity = staff.native_id(fixture_runtime_id("other-parent"))
+        other = replace(production, owner=replace(pilot.parent, id=identity, current_session=identity, name="other"))
+        launch = add_unit.UnitLaunch(production=production, identity=add_unit.UnitIdentity(pilot.name, pilot.name),
+            worktree=self.unit_tree(pilot.name), branch="fixture", plan=add_unit.PlanGiven(Path("docs/plans/given.md")),
+            port=add_unit.OmittedCell(), session=add_unit.NewSession(), timeout=5)
+        ready = add_unit.ReadyToLaunch(launch, add_unit.NoUnitRow(), add_unit.DirectorAgent("fixture", add_unit.DefaultEffort()))
+        second = ready._replace(launch=replace(launch, production=other))
+        with (patch.object(add_unit, "admit_unit", return_value=add_unit.UnitAdmissionPending()),
+              patch.object(add_unit, "write_stub"), patch.object(add_unit, "commit_unit", side_effect=OSError("interrupted")) as commit,
+              patch.object(add_unit, "git") as git):
+            for request, base in ((ready, "first"), (second, "second")):
+                git.return_value = CompletedProcess([], 0, base, "")
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    _ = add_unit.publish_unit(request)
+            commit.side_effect = None
+            _ = add_unit.publish_unit(second)
+            folder = self.checkout / ".git" / "add-unit-admissions"
+            first_base = folder / pilot.parent.id / f"{pilot.name}.base"
+            self.assertEqual(first_base.read_text().strip(), "first")
+            self.assertFalse((folder / identity / first_base.name).exists())
+            git.return_value = CompletedProcess([], 0, "first", "")
+            _ = add_unit.publish_unit(ready)
+            self.assertFalse(first_base.exists())
+
+    def test_retiring_one_pilot_preserves_another_productions_pending_opening(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent")
+            identity = staff.native_id(fixture_runtime_id("other-parent"))
+            other = replace(production, owner=replace(pilot.parent, id=identity, current_session=identity, name="other"))
+            pending = add_unit.opening_record(other, pilot.name)
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            saved = json.dumps({"session_id": "", "pane": "w2:p2", "unit_type": "merge"})
+            _ = pending.write_text(saved)
+            member = staff.authority_snapshot().by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            token = uuid4().hex
+            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+            staff.finish_unit_retirement(member.id, token)
+            with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new")
+            self.assertFalse(add_unit.opening_record(production, pilot.name).exists())
+            self.assertEqual(pending.read_text(), saved)
+
     def test_add_unit_reuses_the_name_after_an_admitted_pilot_retires(self) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
-        cases: tuple[tuple[str, staff.UnitType | None], ...] = (("explicit", "direct"), ("default", None))
+        cases: tuple[tuple[str, staff.UnitType | None], ...] = (("explicit", "direct"), ("default", None), ("legacy", None))
         for mode, unit_type in cases:
             with self.subTest(unit_type=mode):
                 name = f"{pilot.name}-{mode}"
@@ -508,7 +630,11 @@ class AddUnitRerunTests(AddUnitTestCase):
                     assert member is not None
                     path = add_unit.unit_intent_path(production, name)
                     self.assertIsInstance(add_unit.read_pilot_approval(path), add_unit.ConfirmedPilotPublication)
-                    self.assertEqual(add_unit.read_opening(add_unit.opening_record(production, name))["unit_type"], "merge")
+                    pending = add_unit.opening_record(production, name)
+                    self.assertEqual(add_unit.read_opening(pending)["unit_type"], "merge")
+                    legacy = pending.parent.parent / pending.name
+                    if mode == "legacy":
+                        _ = pending.rename(legacy)
                     token = uuid4().hex
                     staff.remove_unit_for_retirement(member, pilot.parent, (), token)
                     staff.finish_unit_retirement(member.id, token)
@@ -518,6 +644,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 self.assert_fresh_codex_unit(production, name, case="reuse-retired-name", native_suffix="-reused",
                                              unit_type=unit_type)
                 with patch.dict(os.environ, self.env):
+                    self.assertFalse(legacy.exists())
                     reused = staff.authority_snapshot().by_current_session(fixture_runtime_id(name + "-reused"))
                     assert reused is not None
                     self.assertEqual((reused.name, reused.unit_type), (name, staff.UnitDetails("direct")))
@@ -572,13 +699,19 @@ class AddUnitRerunTests(AddUnitTestCase):
                                         f"the Codex account daemon still holds conversation {native}") as refusal:
                 add_unit.require_stopped_codex_unit(member.name, member)
             add_unit.require_stopped_codex_unit(member.name, member)
-        self.assertIn("Repeat Add Unit after the daemon releases it.", str(refusal.exception))
+        self.assertEqual(str(refusal.exception),
+                         f"{member.name}: the Codex account daemon still holds conversation {native}. "
+                         + "A connection may still have it open. "
+                         + "Repeat Add Unit after the last session that uses it ends.")
         self.assertNotIn("agents stop", str(refusal.exception))
 
     def test_codex_retry_resumes_the_retained_session_after_agents_stop(self) -> None:
         self.assert_codex_stop_then_retry()
 
-    def assert_codex_stop_then_retry(self, *, replacement: bool = False) -> None:
+    def test_codex_retry_recovers_a_flat_opening_after_a_handoff(self) -> None:
+        self.assert_codex_stop_then_retry(replacement=True, legacy=True)
+
+    def assert_codex_stop_then_retry(self, *, replacement: bool = False, legacy: bool = False) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
@@ -604,6 +737,8 @@ class AddUnitRerunTests(AddUnitTestCase):
             _ = rollout.write_text(json.dumps({"type": "event_msg", "timestamp": delivered_at.isoformat(),
                                                "payload": {"type": "user_message", "message": fields["prompt"]}}) + "\n")
         claim = pending.read_bytes()
+        if legacy:
+            _ = pending.rename(pending.parent.parent / pending.name)
         pid = 199111
         live_pid = True
         native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start", {})
@@ -1165,6 +1300,35 @@ class AddUnitRerunTests(AddUnitTestCase):
                   patch.object(staff, "local_snapshot", return_value=record)):
                 models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], updated)
+
+    def test_prune_preserves_an_older_pilot_before_retry_after_a_document_move(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            intent = add_unit.unit_intent_path(production, pilot.name)
+            with patch.object(quota_state, "no_worker_mode", side_effect=intent.is_file):
+                result = pilot_cli(self, pilot.name, "--account", "codex2")
+            self.assertIn("pilot start deferred", result.stderr)
+            locator = staff.record_path().with_name("pilot-launch-intents") / pilot.parent.id / intent.name
+            locator.unlink()
+            before = pilot.registry.read_bytes()
+            write_legacy_receipt(pilot.parent.id)
+            destination = staff.LiveDoc(remote.local_machine(), production.doc.with_name("moved-production.md"))
+            production_admission.prepare_document_rebind(pilot.parent, destination)
+            _ = production.doc.rename(destination.path)
+            # Prune can run before Staff records the new document path.
+            key = f"unit.{pilot.name}.model"
+            record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
+            with (patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}),
+                  patch.object(staff, "authority_snapshot", return_value=record),
+                  patch.object(staff, "local_snapshot", return_value=record),
+                  patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertEqual(pilot.registry.read_bytes(), before)
+            peer.assert_not_called()
+            moved = production_admission.complete_document_rebind(pilot.parent, destination)
+            self.assertEqual(locator.read_text().strip(), str(intent))
+            self.assertEqual(add_unit.unit_intent_path(read_production(moved), pilot.name), intent)
 
     def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
         pilot = prepare_pilot_launch(self)

@@ -52,33 +52,6 @@ Herdr upkeep handles producer recovery, layout saves and detection rules.
 It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
-## Weekly forecast log
-
-The notes part passes its saved account status to `scripts/accounts/forecast_log.py` before the fault watch runs.
-The first notes pass in each UTC hour records one `forecast` row per account.
-The row records the weekly percent left, the read time, the usage rate, the reset time and the predicted empty time.
-The recorder uses the same reading and usage rate as the Accounts page.
-An unavailable value is `null`.
-
-The recorder compares the saved weekly reading with the last reading it sampled for that account.
-Only a newer reading can add an event.
-
-1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
-2. `reset` marks a refill of at least one percentage point or a later boundary after the prior boundary passes.
-   It uses the prior boundary when the new boundary confirms a reset. Otherwise it uses the refill read time.
-3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
-
-`~/.local/state/accounts/forecast_log.jsonl` stores all timestamps in UTC.
-The first pass each UTC day removes rows older than `forecast_log.retention_days`.
-The default is 35 days.
-Other passes read from the end of the log and append new rows.
-The recorder skips invalid JSON and invalid `state` rows.
-The last valid `state` row records each account's last weekly reading and the progress of the role events.
-If the log contains no valid `state` row, the recorder keeps the complete rows within the retention period.
-The forecast log uses `lock.seconds` in `waits.conf` as the wait limit for its directory lock.
-The recorder stores account labels and role names. It makes no new account request.
-A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
-
 ## Producer folder sizes
 
 `Part.FOLDER_SIZE` checks active producers' recorded folders below `producer_folder_root`.
@@ -291,7 +264,7 @@ Natedev owns the role map for both machines.
 The map contains the Claude groups `units`, `showrunners`, and `producers`.
 It also contains the Codex `workers` account and an optional timed Claude worker route.
 Claude groups can share an account.
-Codex producers use the workers account.
+Codex showrunners, unit directors and producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
 The `producer` row in `[roles]` sets the producer default.
@@ -580,7 +553,8 @@ Both commands show a fresh batch command for an off-target legacy member.
 The command uses `--group` when the legacy report names a group.
 `retry` starts a new move for each saved request that still needs a move.
 It uses the current selection for a saved group.
-A workers swap also selects eligible Codex producers.
+A workers swap also selects active local Codex showrunners, unit directors and producers without a pause request.
+The selector uses the recorded family and host. For legacy rows, it uses the launch settings and local document and worktree locations.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
@@ -771,7 +745,7 @@ A repeat stop whose faults did not change exits 0, so systemd records no failed 
 A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
 A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
-The quota pass checks every Codex account at weekly zero with credits off.
+Only natedev selects Codex accounts for a stop at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 The quota pass checks the current time and saved weekly reading under the state lock.
@@ -790,18 +764,8 @@ Before the first signal for an account, the quota pass checks eligibility again 
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
 It resolves the account's sessions directory before checking the rollout path.
 It records which leaders receive SIGKILL before it waits for exit.
-On natedev, the quota pass also stops the same Codex login on the Mac.
-It sends `accounts.py codex-stop-local` over ssh with the login and the time of the zero reading.
-The SSH input stays open until the weekly reset, and the Mac checks it before each signal.
-The Mac stops each Codex home that holds the login, and skips a linked home.
-It selects a process when its own Codex home and its nearest Codex ancestor use that account.
-It reads processes through libproc and signals each one by its PID version.
-A process that fails a read is read again after 0, 0.05 and 0.2 seconds.
-So a short-lived process that exits during the scan is skipped, not reported as unverified.
-It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
-The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
-The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
-So a failed Mac stop is tried again on the next pass, also with a stale reading.
+natedev tracks the account until the local stop succeeds.
+It retries an incomplete stop even with a stale reading until the weekly reset.
 A shared Codex server's rollout does not identify a worker.
 Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
 After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
@@ -885,10 +849,22 @@ The stop deadline adds `stop_grace_seconds` and `kill_grace_seconds` from `confi
 The [quota guide](../quota_alerts.md) owns phone episodes, forecasts, routing notices, and delivery retries.
 
 Login renewal uses named success and failure results.
-The watcher rate-limits attempts and records their reason.
-A failed renewal remains visible; it does not convert a stale reading into a fresh reading.
+On natedev, the quota pass calls `agent_notes.renew_logins` before it checks Claude reminders.
+It reads the clock again to include usage that the probe saves during the pass.
+The refusal watcher renews logins before it takes the watch lock.
+It reads the clock again before it checks due moves.
+On the Mac, `usage-only` starts `renew-logins` when an account needs renewal.
+All three callers use `login_renewals.probe.lock` in the accounts state directory.
+The lock permits one probe at a time on each machine.
+Each caller reads usage and attempts after it takes the lock.
+The hourly limit permits one attempt per account.
+A failed or skipped renewal leaves the stale reading in place for the reminder check.
 
 ### Worker move results
+
+The preview and the move use the same selection.
+For Codex showrunners, unit directors and producers, `stop_resume.move_sessions` resumes the current thread on the target account.
+Only workers use the worker pane commands.
 
 `accounts.py move workers <target>` stops same-family workers and leaves their restart pending.
 `assign.sh` cannot yet carry both the fixed staff ID and the destination account for this operation.
@@ -960,8 +936,8 @@ Its delivered state means a successful push, not an unfinished send claim.
 
 Config publication uses a blocking `fcntl.flock` with no time limit or retry settings.
 The kernel releases the lock when its holder exits.
-Usage and renewal schedules keep separate claims.
-A second schedule caller prints `already claimed by <id>` and exits with code 0.
+The usage schedule has a separate lock.
+A second usage caller prints `already claimed by <id>` and exits with code 0.
 
 ## Status, counts, and notes
 
@@ -1056,9 +1032,8 @@ The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 With credits off, natedev uses only its own fresh weekly reading to decide when to move or stop Claude.
 At zero, natedev checks prepared group moves before it stops Claude.
-The Mac still checks its own usage before each signal and refuses the signal if a newer reading shows allowance.
 The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
-It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
+It holds those claims during the local stop on natedev.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
 The scan excludes processes that no longer exist or belong to another user.
 For an unreadable process, the scan uses the executable link to identify Claude or another program.
@@ -1548,18 +1523,22 @@ It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
-The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
-The default is five minutes.
+The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
+The setting accepts 1 to 1440 whole minutes. The default is five minutes.
+For a locked, unknown or late check, the timer uses the shorter of five minutes and the configured interval.
+An unlock that reaches its end counts as locked.
+A new or updated GitHub access step requests a check on the next timer pass.
 If a peer read fails, the timer keeps the last saved observation and reports one line.
 The page reads the local workstation first and the peer second.
 
 The page ignores files for other names.
 The page accepts a check time up to 60 seconds after its own time.
 Each saved check supplies the age for its machine.
-The reader marks a check late when its age exceeds three peer read intervals. The default limit is 15 minutes.
+The timer checks this machine on each pass. Its check is late after 15 minutes.
+The other machine's check is late after three configured intervals.
 The server renders the card on each refresh.
 For a late check, the card shows its age and marks access as unknown.
-The **GitHub unlock** card in Settings uses the same limit.
+The **GitHub unlock** card in Settings uses the same limit for each machine.
 The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
 The setting accepts 1 to 90 whole days. The default is 30 days.
 Go saves the setting and updates the dates.
@@ -1721,7 +1700,7 @@ An account move retains its ID if a profile move uses the same ID.
 The Tokens table appears below Models on the Accounts page.
 It shows each token's purpose, end date, days left, and state.
 The page uses the user's time zone and shows the renewal steps below the table.
-Each token's steps are closed by default under a **Renew `<name>`** or **Replace the token on the Mac** summary.
+Each **Renew `<name>`** section starts closed.
 A click on the summary opens the steps.
 Set a GitHub token's end date with `/tune showrunners token_expiry.<name>.ends <YYYY-MM-DD>`.
 The page warns during a reminder window and marks expired tokens as errors.
@@ -1736,25 +1715,14 @@ After publication starts, the helper replaces the credential or removes the temp
 
 ### Mac fallback token
 
-The Mac notes timer publishes `Mac fallback token.md` in the shared account notes.
-The `mac_token.account` key in `config/showrunners.conf` sets the Claude account for display and renewal.
-A blank or invalid label prompts the user to set the account.
-The relay and timer use no account probe.
-The note stores the token file's modification time and the times of relay results.
-The `note_observation_max_age_hours` key in `config/accounts.conf` sets the stale limit for the Mac fallback token note.
-The default is 24 hours. For the same token file, the write interval is half this value.
-The page marks data stale when the observation exceeds the configured age, is missing, or is in the future.
-Replacing the file starts a new record.
-The page estimates expiry as 365 days after the modification time.
-Copying the file or changing its timestamp can change this estimate.
-The table shows an active login failure until a relay succeeds.
+The `mac_token.account` key in `config/showrunners.conf` selects the numbered Claude account for renewal.
+The command refuses a blank or invalid account label.
 
 The relay puts the decoded value in its Claude child environment.
 The selected account folder remains in `CLAUDE_CONFIG_DIR`.
 The relay removes inherited credential, provider, endpoint, proxy, and TLS overrides.
 It tells Claude Code to ignore provider and endpoint overrides from settings files.
 Settings stored in the account folder can still select another credential, such as a gateway sign-in or an `apiKeyHelper`.
-The relay records the login result separately from the message delivery result.
 See https://code.claude.com/docs/en/authentication#authentication-precedence and https://code.claude.com/docs/en/network-config.
 
 
@@ -1784,12 +1752,11 @@ The command replaces `~/.config/claude/oauth-token.gpg` with one rename.
 After `setup-token` starts, the command clears the terminal screen, scrollback, and system clipboard when the command exits.
 The `pbcopy` utility clears only the system clipboard.
 If a clipboard history app or Universal Clipboard holds the token, clear it there too.
-The command publishes the new file date.
-It prints the account and estimated expiry in the user's zone.
+The command prints the account and the estimated end date in the user's time zone.
+It estimates 365 days from the encrypted file's modification time.
 
 The relay child holds `CLAUDE_CODE_OAUTH_TOKEN` in its environment.
 Any process that runs as the same user can read the variable.
-The relay has used this design since 2026-10-01.
 
 ## Account faults
 
