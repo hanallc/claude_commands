@@ -1277,6 +1277,7 @@ Pane labels do not identify a consultation.
   A read waits `codex.reply_wait_ms` for a new footer, then gives the last good footer of its thread and folder.
   The first read of a thread and folder waits `codex.first_wait_ms`, then shows "Status line unavailable".
   A failed render keeps the last good footer. The next render starts after `codex.retry_delay` seconds.
+  A footer older than one minute ends its first row with a gray age, such as "| 3 min old" (L5670).
   The next read after a render shows its footer.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
