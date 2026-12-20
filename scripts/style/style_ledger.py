@@ -7988,9 +7988,12 @@ class Ledger:
         def attempt() -> dict[str, DeclineOutcome]:
             findings = tuple(self._held(finding_id) for finding_id in ids)
             # A newer verdict withdrew a withdrawn finding, so a decline does not make it waived.
-            resolved = next((finding for finding in findings if isinstance(finding.state, (Built, Withdrawn))), None)
-            if resolved is not None:
-                raise LedgerError(f"{resolved.finding_id}: finding already {held_state_name(resolved.state)}")
+            if self._ticket_writer is not None:
+                _ = _decision(self._ticket_writer, "finding-decline", ids)
+            else:
+                resolved = next((finding for finding in findings if isinstance(finding.state, (Built, Withdrawn))), None)
+                if resolved is not None:
+                    raise LedgerError(f"{resolved.finding_id}: finding already {held_state_name(resolved.state)}")
             if not findings:
                 return {}
             commit = self.synced_commit()
@@ -8007,6 +8010,10 @@ class Ledger:
 
             def still_held() -> set[tuple[str, str]]:
                 """The cells that a finding outside this decline still holds."""
+                if self._ticket_writer is not None:
+                    sites = cast(list[tuple[str, str]], _decision(self._ticket_writer, "finding-remaining", ids))
+                    return {(rule, _finding_cell(definition, path, tip)) for rule, path in sites
+                            if rule in definitions and isinstance(definition := definitions[rule], Rule)}
                 remaining = cast(list[tuple[str, str, str]], self._connection.execute(
                     "SELECT finding_id,rule,path FROM held_findings WHERE state NOT IN ('waived','built','withdrawn')",
                 ).fetchall())
@@ -8055,18 +8062,26 @@ class Ledger:
         return retry_on_change(attempt)
 
     def newest_held_judgment(self, rule: str, path: str) -> NewestHeldJudgment | NoHeldJudgment:
-        rows = cast(list[tuple[int, str, str, str, str, str, str, str, str, str, str]], self._connection.execute(
-            'SELECT id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files FROM active_judgments '
-            + "WHERE rule=? AND path=? AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1",
-            (rule, path),
-        ).fetchall())
-        if not rows:
-            return NoHeldJudgment()
-        row = rows[0]
-        newest = cast(tuple[int], self._connection.execute(
-            "SELECT id FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
-            (rule, path),
-        ).fetchone())[0]
+        if self._ticket_writer is not None:
+            selected = cast(tuple[int, str, str, str, str, str, str, str, str, str, str, int] | None,
+                            _decision(self._ticket_writer, "finding-newest", rule, path))
+            if selected is None:
+                return NoHeldJudgment()
+            row = selected[:11]
+            newest = selected[11]
+        else:
+            rows = cast(list[tuple[int, str, str, str, str, str, str, str, str, str, str]], self._connection.execute(
+                'SELECT id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files FROM active_judgments '
+                + "WHERE rule=? AND path=? AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1",
+                (rule, path),
+            ).fetchall())
+            if not rows:
+                return NoHeldJudgment()
+            row = rows[0]
+            newest = cast(tuple[int], self._connection.execute(
+                "SELECT id FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1",
+                (rule, path),
+            ).fetchone())[0]
         inputs = Judgment(row[6], row[8], row[3], "held", CellInputScope(row[7]), DeclaredInputScope(row[9]), _read_files(row[10]))
         return NewestHeldJudgment(row[0], HeldJudgment(*row[1:7]), inputs, newest)
 
@@ -11232,19 +11247,23 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             finding = self._held(finding_id)
-            if not isinstance(finding.state, Waived):
-                raise LedgerError(f"{finding_id}: cannot replace a {held_state_name(finding.state)} finding")
-            if finding.waive_provenance == WaiveProvenance.LEDGER:
-                raise LedgerError(f"{finding_id}: cannot replace a ledger waive")
-            if finding.waive_provenance == WaiveProvenance.PERSON:
-                raise LedgerError(f"{finding_id}: cannot replace a person's waived finding; use the person-attributed unwaive path")
-            if isinstance(person, WaiveUndoneBy) and not person.by.strip():
-                raise LedgerError(f"{finding_id}: held replace --person requires a name")
-            if finding.waive_provenance == WaiveProvenance.UNRECORDED and isinstance(person, NoWaiveUndo):
-                raise LedgerError(f"{finding_id}: unrecorded waive requires held replace --person <name>")
-            detail = f"replaced waived finding {finding_id}"
-            if isinstance(person, WaiveUndoneBy):
-                detail += f"; unwaived by {person.by}"
+            if self._ticket_writer is not None:
+                attribution = (person.by,) if isinstance(person, WaiveUndoneBy) else ()
+                detail = style_reader.json_text(_decision(self._ticket_writer, "finding-replace", finding_id, *attribution))
+            else:
+                if not isinstance(finding.state, Waived):
+                    raise LedgerError(f"{finding_id}: cannot replace a {held_state_name(finding.state)} finding")
+                if finding.waive_provenance == WaiveProvenance.LEDGER:
+                    raise LedgerError(f"{finding_id}: cannot replace a ledger waive")
+                if finding.waive_provenance == WaiveProvenance.PERSON:
+                    raise LedgerError(f"{finding_id}: cannot replace a person's waived finding; use the person-attributed unwaive path")
+                if isinstance(person, WaiveUndoneBy) and not person.by.strip():
+                    raise LedgerError(f"{finding_id}: held replace --person requires a name")
+                if finding.waive_provenance == WaiveProvenance.UNRECORDED and isinstance(person, NoWaiveUndo):
+                    raise LedgerError(f"{finding_id}: unrecorded waive requires held replace --person <name>")
+                detail = f"replaced waived finding {finding_id}"
+                if isinstance(person, WaiveUndoneBy):
+                    detail += f"; unwaived by {person.by}"
             if self._ticket_source is style_config.ReaderSource.RUST:
                 self._apply_rust_ticket("replace-held", {
                     "identity": finding_id, "after": after, "person": person.by if isinstance(person, WaiveUndoneBy) else "",
@@ -11273,11 +11292,16 @@ class Ledger:
             self._catalog = self._load_rules()
             definitions = {rule.rule_id: rule for rule in self._catalog}
             for finding in findings:
-                if not isinstance(finding.state, Waived):
+                if self._ticket_writer is not None:
+                    _ = _decision(self._ticket_writer, "finding-unwaive", finding.finding_id)
+                elif not isinstance(finding.state, Waived):
                     raise LedgerError(f"{finding.finding_id}: cannot unwaive a {held_state_name(finding.state)} finding")
                 # Filing skips such a finding, so it would stay unfiled.
                 if rule_changed_since_judged(finding, definitions):
                     raise LedgerError(f"{finding.finding_id}: rule changed since judged")
+                if self._ticket_writer is not None:
+                    _ = _decision(self._ticket_writer, "finding-release", finding.finding_id)
+                    continue
                 self._refuse_open_build_ticket(finding)
                 # An unfiled finding of an open ticket waits for that ticket, and a yield of its file deletes it.
                 judging = cast(list[tuple[str]], self._connection.execute(
@@ -11347,11 +11371,15 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             finding = self._held(finding_id)
             provenance, by = _waive_actor_record(actor)
-            if isinstance(actor, WaiveByUnit) and actor.ticket != finding.ticket:
-                raise LedgerError(f"{finding_id}: ticket {actor.ticket} did not judge this finding; expected {finding.ticket}")
-            # A unit cannot relabel an existing waive. A person's explicit waive protects it from replacement.
-            if isinstance(finding.state, Withdrawn) or isinstance(finding.state, Waived) and isinstance(actor, WaiveByUnit):
-                return
+            if self._ticket_writer is not None:
+                if not _decision(self._ticket_writer, "finding-waive", finding_id, provenance, by):
+                    return
+            else:
+                if isinstance(actor, WaiveByUnit) and actor.ticket != finding.ticket:
+                    raise LedgerError(f"{finding_id}: ticket {actor.ticket} did not judge this finding; expected {finding.ticket}")
+                # A unit cannot relabel an existing waive. A person's explicit waive protects it from replacement.
+                if isinstance(finding.state, Withdrawn) or isinstance(finding.state, Waived) and isinstance(actor, WaiveByUnit):
+                    return
             if self._ticket_source is style_config.ReaderSource.RUST:
                 self._apply_rust_ticket("waive-held", {
                     "revision": self.revision(), "identities": (finding_id,), "recorded_at": _now(),

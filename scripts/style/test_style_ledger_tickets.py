@@ -1224,6 +1224,28 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("waive-held", "waive-held", "unwaive-held"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_waiver_ownership_and_rollback(self) -> None:
+        rule = self.rule("ownership")
+        self.set_tip(self.initial_tip)
+        identity = self.hold_finding(rule, 1)
+        ledger = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            person = style_ledger.WaiveByPerson("ana")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "did not judge"):
+                copy.waive_held(identity, style_ledger.WaiveByUnit("other"))
+            self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.waive_held(identity, person))
+            copy.waive_held(identity, person)
+            copy.waive_held(identity, style_ledger.WaiveByUnit("36001"))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "person-attributed"):
+                _ = copy.replace_held(identity, "new")
+            copy.waive_held(identity, style_ledger.WaiveByLedger())
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot replace a ledger waive"):
+                _ = copy.replace_held(identity, "new")
+
+        self.compare_ticket_writers(ledger, ("waive-held",) * 3, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_replace(self) -> None:
         rule = self.rule("replace")
         self.set_tip(self.initial_tip)
