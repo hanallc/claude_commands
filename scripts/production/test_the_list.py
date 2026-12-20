@@ -2946,7 +2946,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         command = ("update", "--source", "nate", "--id", item.id)
                     before = the_list.records(MORTY.id)
                     result = self.command(*command, "--" + option, over_limit)
-                    self.assertEqual(result, (1, "", f"the_list: --{option} limit is {limit} {unit}. "
+                    name = option.replace("-", "_")
+                    self.assertEqual(result, (1, "", f"the_list: {name}: --{option} limit is {limit} {unit}. "
                                                      + "write it for nate: two short sentences\n"))
                     self.assertEqual(the_list.records(MORTY.id), before)
                     code, output, error = self.command(*command, "--" + option, at_limit)
@@ -2988,19 +2989,39 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIn("done_when: Revise the list field draft.", errors)
             reader.side_effect = None
             reader.return_value = refused
+            # The call omits done_when, so its own field gets its one refusal: the fixed rule and the review.
             code, _, errors = self.command(*command, "Read /tmp/proof.txt.")
             self.assertEqual(code, 1)
             self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("latest_status: Revise the list field draft. Name the panel.", errors)
             self.assertEqual(list_records.load(MORTY.id, item.id), item)
-            # The call omits done_when, so its own field gets its one review.
-            code, _, errors = self.command(*command, "It opens on the left.")
-            self.assertEqual(code, 1)
-            self.assertIn("latest_status: Revise the list field draft.", errors)
             self.assertEqual(reader.call_count, 3)
             status = "It opens on the right."
             self.assertEqual(self.command(*command, status), (0, "", ""))
             self.assertEqual(reader.call_count, 3)
             self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
+
+    def test_a_fixed_rule_refusal_is_the_one_refusal(self) -> None:
+        """List 2474: a sentence or length refusal also gives the review, and the next call that keeps the rules saves."""
+        limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+        four = "The fix is in. It is small. It merges today. You do nothing."
+        cases = (("sentences", four, "point-at-most-three-sentences"),
+                 ("length", "The fix is in. " + "x" * limit, "--latest-status limit is"))
+        refused = review.QuestionReviewFailed("", ("Name the fix.",))
+        for name, first, rule in cases:
+            with self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}):
+                item = self.add()
+                command = ("update", "--source", "nate", "--id", item.id, "--latest-status")
+                with patch.object(review, "review_question", return_value=refused) as reader:
+                    code, _, errors = self.command(*command, first)
+                    self.assertEqual(code, 1)
+                    self.assertIn(rule, errors)
+                    self.assertIn("Name the fix.", errors)
+                    self.assertEqual(list_records.load(MORTY.id, item.id), item)
+                    status = "The fix is in. It merges today. You do nothing."
+                    self.assertEqual(self.command(*command, status), (0, "", ""))
+                    reader.assert_called_once()
+                self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
 
     def test_a_save_of_another_field_keeps_the_one_refusal_of_a_field(self) -> None:
         """List 2474: an edited field is refused one time, also after a save of another field."""
@@ -3144,12 +3165,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         refused = review.QuestionReviewFailed("", ("Name the source.",))
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               patch.object(review, "review_question", return_value=refused) as reader):
+            # The limit refusal is the one refusal, so it also gives the review.
             code, _, error = self.command(*command, too_long)
             self.assertEqual(code, 1)
             self.assertIn("A title has 201 characters. The limit is 200.", error)
-            reader.assert_not_called()
-            code, _, error = self.command(*command, "Review the source")
-            self.assertEqual(code, 1)
             self.assertIn("Name the source.", error)
             code, _, error = self.command(*command, too_long)
             self.assertEqual(code, 1)

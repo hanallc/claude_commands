@@ -208,14 +208,15 @@ def draft_field_refusals(draft: review.QuestionKey) -> list[review.QuestionKey]:
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
           title: str = "", caption_layout: review.CaptionLayout | None = None,
           prepare_rewrite: RewritePreparation = "as written", keep_title: bool = False,
-          runner: review.ProcessRunner | None = None) -> review.QuestionOutcome:
+          runner: review.ProcessRunner | None = None, caller_refused: bool = False) -> review.QuestionOutcome:
     """Check a prepared draft and suggest one verified rewrite on failure.
 
     A filing path can supply a function that raises ValueError for a rewrite it cannot file.
+    Set caller_refused when a fixed rule of the caller, such as a length limit, refuses the draft.
     """
     draft = review.ConsoleDraft(text, title)
     context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
-    result = _check_draft(draft, kind, context, key, runner=runner)
+    result = _check_draft(draft, kind, context, key, runner=runner, caller_refused=caller_refused)
     if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
         return _check_rewrite(draft, kind, context, result, prepare_rewrite, keep_title=keep_title)
     return result
@@ -237,24 +238,31 @@ def _model_context(context: review.QuestionReview, draft: review.ConsoleDraft) -
 
 
 def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
-                 key: review.QuestionKey | None, *, list_item: str | None = None, runner: review.ProcessRunner | None = None
-                 ) -> review.QuestionOutcome:
+                 key: review.QuestionKey | None, *, list_item: str | None = None, runner: review.ProcessRunner | None = None,
+                 caller_refused: bool = False) -> review.QuestionOutcome:
+    """Refuse a keyed draft one time at most (List 2474).
+
+    A fixed-rule refusal is the one refusal too, and it also gives the model findings. The next draft
+    that keeps the fixed rules is accepted. A fixed rule refuses each draft that breaks it.
+    """
     failures = _draft_failures(draft, kind, list_item) if kind == "image caption" else ()
-    if not failures and kind not in _FAST_ONLY and review.accept_approved_console_rewrite(context, draft):
+    if (not failures and not caller_refused and kind not in _FAST_ONLY
+            and review.accept_approved_console_rewrite(context, draft)):
         if key is not None:
             clear_refusal(key)
         return review.QuestionAccepted(draft.text)
     if kind != "image caption":
         failures = _draft_failures(draft, kind, list_item)
-    if failures:
-        outcome = review.QuestionReviewFailed(draft.text, (), failures, model_refusal=False)
+    fixed = review.QuestionReviewFailed(draft.text, (), failures, model_refusal=False)
+    marker = _refusal_path(key) if key is not None else None
+    refused_before = marker is not None and marker.is_file()
+    if failures and (key is None or refused_before):
         if key is not None:
-            review.save_question_review(key, outcome)
-        return outcome
+            review.save_question_review(key, fixed)
+        return fixed
     if kind in _FAST_ONLY and key is None:
         return review.QuestionAccepted(draft.text)
-    marker = _refusal_path(key) if key is not None else None
-    if marker is not None and marker.is_file():
+    if refused_before:
         return review.QuestionAccepted(draft.text)
     words = draft.full_text
     model_key = replace(key or review.QuestionKey(kind, words), console_filing=True)
@@ -267,13 +275,21 @@ def _check_draft(draft: review.ConsoleDraft, kind: Kind, context: review.Questio
     result = review.review_question(model.key, words, **options)
     model_refused = (isinstance(result, review.QuestionAwaitingFacts) and not result.model_unavailable
                      or isinstance(result, review.QuestionReviewFailed) and result.model_refusal)
-    if marker is not None and model_refused:
+    if marker is not None and (model_refused or failures or caller_refused):
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             with marker.open("x", encoding="utf-8"):
                 pass
         except FileExistsError:
-            return review.QuestionAccepted(draft.text)
+            # A parallel call took the one refusal.
+            if not failures:
+                return review.QuestionAccepted(draft.text)
+    if failures:
+        result = (replace(result, failures=(*failures, *result.failures))
+                  if model_refused and isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed))
+                  else fixed)
+        if key is not None:
+            review.save_question_review(key, result)
     return replace(result, question=draft.text) if draft.has_separate_title else result
 
 

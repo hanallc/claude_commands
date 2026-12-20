@@ -43,7 +43,8 @@ The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The model sees the first line as a title once. The saved item keeps nate's words.
-The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
+The shared Console text check allows one refusal per draft. A refusal by a length limit or a fixed text rule is that refusal.
+It also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
 A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
 Review answers use the saved item and exchange as the draft identity.
