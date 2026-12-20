@@ -958,7 +958,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with copy.follow_outcomes():
                 with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
                     _ = copy.follow_declarations([identity], self.initial_tip, lambda _: True)
-                self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: self.follow_approved(copy, [identity]))
+                # The first read commits refill facts before the write transaction starts.
+                reading = copy.declaration_reading([identity], lambda _: True)
+                self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.follow_declarations(
+                    [identity], reading.tip, lambda _: True, reading=reading))
                 replies.append(self.follow_approved(copy, [identity]))
                 replies.append(self.follow_approved(copy, [identity]))
 

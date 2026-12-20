@@ -11182,8 +11182,11 @@ class Ledger:
 
     def _use_finding_reader(self) -> bool:
         # Selection effects can read changes in their open transaction.
+        # The first Python read records dependencies for the next refill.
+        maintain = self._maintain_findings and not self._git_operation_depth
         return (not self._publishing_selection and not self._connection.in_transaction
-                and (self._ticket_writer is not None or self._finding_source == style_config.ReaderSource.RUST))
+                and (self._finding_source == style_config.ReaderSource.RUST
+                     or self._ticket_writer is not None and not maintain))
 
     def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
                           approved: Callable[[Path], bool], *, outside: bool = False,
@@ -11289,13 +11292,14 @@ class Ledger:
             changed = tuple(item for item in plan.outcomes
                             if isinstance(item, DeclarationMoved | DeclarationRenamed | DeclarationRemoved)
                             or isinstance(item, FindingSite) and isinstance(item.evidence, UnchangedSite))
+            ticket_read = self._ticket_snapshot_available()
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
                 changed_ids = tuple(item.finding.finding_id for item in changed)
                 anchors: Mapping[str, str]
                 changes: dict[str, object] = {}
-                if tip is None:
+                if tip is None or ticket_read:
                     current, anchors = self._proposal_declarations(changed_ids, at, approved, changes=changes)
                 else:
                     current = self._declaration_reading(changed_ids, tip, approved)
