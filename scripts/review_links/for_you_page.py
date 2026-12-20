@@ -5,17 +5,18 @@ import hashlib
 import html
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 from pathlib import Path
+from typing import NamedTuple
 
 from scripts.for_you.action import REVIEW_PATH, ActionListItem
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
-from scripts.review_links.for_you_rows import ForYouRow, Requesters, machine_location
+from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
 PAGE_PATH = "/console/for-you.html"
@@ -98,11 +99,19 @@ def _refusal_body(text: str) -> str:
     return '<div class="for-you-question">' + "".join(content) + '</div>'
 
 
-def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
-                    receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-                    link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
-    """Render the shared refusal card in For you and Studio."""
+class RefusalParts(NamedTuple):
+    """Hold the three parts of a refusal card, so a Needs me row can place them in its own cells."""
+
+    introduction: str
+    answers: str
+    footer: str
+
+
+def refusal_parts(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
+                  receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
+                  targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                  link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> RefusalParts:
+    """Render the title and context, the answer buttons, and the command detail of one refusal."""
     def link_prose(markup: str) -> str:
         return item_links.link_html(markup, targets.get, link_location) if targets else markup
 
@@ -125,53 +134,122 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
     # The permission check reason is raw check text, so it stays in the closed detail with the command.
     detail = page_frame.refused_command_detail(refusal.command, tool=refusal.tool,
                                                reason=change_page.inline_html(refusal.reason))
-    return ('<div class="refusal-card">' + introduction
-            + '<div class="refusal-answers">' + ''.join(choices) + '</div>'
-            + '<div class="refusal-footer">' + detail + cut + tools + '</div></div>')
+    return RefusalParts(introduction, '<div class="refusal-answers">' + ''.join(choices) + '</div>',
+                        '<div class="refusal-footer">' + detail + cut + tools + '</div>')
 
 
-def _requested_time(row: ForYouRow, zone: tzinfo | None) -> str:
-    if row.created_at:
-        zone = zone or user_zone()
-        if (moment := row.request_time(zone)) is not None:
-            try:
-                label = shown_time(moment, zone, labeled=True)
-            except OverflowError:
-                pass
-            else:
-                return f'<time datetime="{moment.isoformat()}">{html.escape(label)}</time>'
-    return "Not recorded"
+def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
+                    receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
+                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                    link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
+    """Render the shared refusal card in Review."""
+    parts = refusal_parts(title, refusal, tools=tools, receiver=receiver, answerable=answerable, targets=targets,
+                          link_location=link_location)
+    return '<div class="refusal-card">' + ''.join(parts) + '</div>'
 
 
-def _metadata(row: ForYouRow, names: staff_names.StaffNames, targets: Mapping[int, item_links.ItemLinkTarget],
-              zone: tzinfo | None) -> str:
-    """Keep the same sender, item and time lines on every card."""
-    fields = requester_fields(row, names, targets)
-    fields.append(("Requested", _requested_time(row, zone)))
-    return '<dl class="for-you-requesters">' + "".join(
-        f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+def waits_text(opened: datetime, today: datetime) -> str:
+    """Say how long a request waits: minutes, then hours, then days."""
+    minutes = max(0, int((today - opened).total_seconds() // 60))
+    if minutes < 60:
+        return f"waits {minutes} min"
+    hours = minutes // 60
+    return f"waits {hours} h" if hours < 48 else f"waits {hours // 24} days"
+
+
+class StopKind(NamedTuple):
+    """Name one kind of row that stops work, with the tone of its pill."""
+
+    label: str
+    tone: str
+
+
+GO_KIND = StopKind("Waiting for your Go", "go")
+REFUSED_KIND = StopKind("Refused action", "refused")
+COMMAND_KIND = StopKind("Command for you", "command")
+REBUILD_KIND = StopKind("Rebuild", "rebuild")
+NO_ITEM = '<span class="stop-no-item" aria-label="No List item">—</span>'
+
+
+def stop_kind(row: ForYouRow) -> StopKind:
+    if row.key.startswith("list-go/"):
+        return GO_KIND
+    if row.refusal is not None or row.key.startswith("question/"):
+        return REFUSED_KIND
+    return REBUILD_KIND if row.kind == "rebuild" else COMMAND_KIND
+
+
+class StopSenders(NamedTuple):
+    """Show the sender of a row: its owner, its producer and the whole chain (List 2403)."""
+
+    owner: str
+    producer: str
+    chain: str
+
+
+def stop_senders(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames, *,
+                 no_item: bool = False) -> StopSenders:
+    parts = [html.escape(member) if isinstance(member, str)
+             else f'{html.escape(member.kind.capitalize())} {names.html(member.id, member.name)}' for member in chain]
+    if no_item:
+        parts.append('no List item')
+    owner = next(iter(chain), "")
+    producer = next((member for member in chain if not isinstance(member, str) and member.kind == "producer"), None)
+    return StopSenders(html.escape(owner) if isinstance(owner, str) else names.html(owner.id, owner.name),
+                       names.html(producer.id, producer.name) if producer is not None else '',
+                       '<p class="stop-chain">' + ' · '.join(parts) + '</p>')
+
+
+def stop_state(kind: StopKind, stops: str, moment: datetime | None, today: datetime) -> str:
+    """Show the kind, what stops until nate acts, and how long the row waits."""
+    waits = f'<span class="stop-waits">{waits_text(moment, today)}</span>' if moment is not None else ''
+    stops_line = f'<span class="stop-stops">Stops: {html.escape(stops)}</span>' if stops and stops != "Not recorded" else ''
+    return f'<span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span>' + stops_line + waits
+
+
+def stop_row(attributes: str, *, number: str, senders: StopSenders, item: str, state: str, next_step: str,
+             moment: datetime | None) -> str:
+    """Lay out one row that stops work in the six Studio columns."""
+    order = f' data-stop-at="{moment.timestamp()}"' if moment is not None else ''
+    return (f'<article class="stop-row"{attributes}{order}>'
+            + f'<div class="stop-number">{number}</div><div class="stop-owner">{senders.owner}</div>'
+            + f'<div class="stop-producer">{senders.producer}</div><div class="stop-item">{item}</div>'
+            + f'<div class="stop-state">{state}</div><div class="stop-next">{next_step}</div></article>')
+
+
+def _number(row: ForYouRow, targets: Mapping[int, item_links.ItemLinkTarget]) -> str:
+    if not isinstance(row.item, ActionListItem):
+        return NO_ITEM
+    label = str(row.item.number)
+    target = row.question_target or targets.get(row.item.number)
+    if target is None:
+        return label
+    href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
+    return item_links.studio_dialog_link(href, label, style=' class="list-number-reference"', review_overlay=True)
 
 
 def card(row: ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-         requesters: Requesters | None = None, zone: tzinfo | None = None) -> str:
-    """Show the action details and the command in two columns."""
+         requesters: Requesters | None = None, zone: tzinfo | None = None, today: datetime | None = None) -> str:
+    """Show one thing that stops work as a Needs me row: sender, item, kind, what stops, and its controls."""
     close_id = row.refusal_close_id
     card_id = close_id or row.clear_id
     clear_attr, close = "", ""
     if close_id:
         clear_attr = f' data-clear-id="{html.escape(close_id, quote=True)}"'
-        close = ('<div class="for-you-close"><button type="button" class="button-outline" '
-                 'data-for-you-clear data-for-you-close>Close item</button></div>')
+        close = ('<button type="button" class="button-outline" data-for-you-clear data-for-you-close>Close item</button>')
     names = staff_names.for_page(names, staff.StaffSnapshot(()))
     if not row.requester_chain:
         row = replace(row, requesters=requesters or Requesters(names.members))
+    zone = zone or user_zone()
+    moment = row.request_time(zone)
+    today = today or datetime.now(zone)
     delivery_attr = ''
     delivery_status = ''
     delivery = row.refusal_delivery
     if isinstance(delivery, (RefusalAnswerSending, RefusalAnswerFailed)):
-        # A card with a sending answer stays hidden. A failed delivery shows on the card.
+        # A row with a sending answer stays hidden. A failed delivery shows on the row.
         state = "failed" if isinstance(delivery, RefusalAnswerFailed) else "sending"
         delivery_attr = f' data-refusal-delivery="{state}"'
         if isinstance(delivery, RefusalAnswerFailed):
@@ -180,50 +258,50 @@ def card(row: ForYouRow, *,
                                'Answer saved. Delivery failed.</p>')
         else:
             delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
+    senders = stop_senders(row.requester_chain, names, no_item=not isinstance(row.item, ActionListItem))
+    title = f'<h2>{html.escape(row.title)}</h2>' + senders.chain
     if row.refusal is not None:
         if row.question_href:
             tools = ('<div class="refusal-tools">' + question_link(row, label='Ask question', control='ask')
-                     + question_link(row, label='Later', control='later') + '</div>')
+                     + question_link(row, label='Later', control='later') + close + '</div>')
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
-            tools, status = '', delivery_status or question_link(row)
-        body = (refusal_content(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets)
-                + status)
+            tools, status = ('<div class="refusal-tools">' + close + '</div>' if close else ''), delivery_status or question_link(row)
+        parts = refusal_parts(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets)
+        context = parts.introduction.split('</h2>', 1)[1]
+        item = title + context
+        next_step = '<div class="refusal-card">' + parts.answers + parts.footer + status + '</div>'
+    elif row.is_question_card:
+        item = title + item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        next_step = (delivery_status or question_link(row)) + close
     else:
         if (decision := row.decision) is not None:
             sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                          ("If you do nothing:", decision.if_nothing))
-            lines = "".join(f'<p><strong>{label}</strong> {html.escape(sentence)}</p>'
-                            for label, sentence in sentences)
-            details = f'<div class="for-you-facts">{lines}</div>'
-        elif row.key.startswith("question/"):
-            details = item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+            details = '<div class="for-you-facts">' + "".join(
+                f'<p><strong>{label}</strong> {html.escape(sentence)}</p>' for label, sentence in sentences) + '</div>'
         else:
             reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
             reason = "\n".join(reasons) or row.reason
-            details = f'<p>{html.escape(reason)}</p>'
-        body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
-        if row.is_question_card:
-            body += f'</div><div>{delivery_status or question_link(row)}'
-        else:
-            where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
-                     or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
-            close_line = html.escape(row.card_kind.close_line(row.machine))
-            body += (f'<div class="for-you-close"><span>{close_line}</span>'
-                     + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
-                     + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
-                     + page_frame.copy_code_block(row.command))
-            clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
-    body += _metadata(row, names, targets, zone) + close
-    if row.refusal is None:
-        body += '</div>'
-    style = "for-you-refusal" if row.refusal is not None else "for-you-card"
+            details = f'<p>{html.escape(reason)}</p>' if reason else ''
+        item = title + details
+        where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
+                 or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
+        close_line = html.escape(row.card_kind.close_line(row.machine))
+        next_step = (f'<div class="for-you-close"><span>{close_line}</span>'
+                     + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div>'
+                     + f'<p class="for-you-instruction">{html.escape(where)}</p>' + page_frame.copy_code_block(row.command))
+        clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
+    state = stop_state(stop_kind(row), row.waits, moment, today)
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.refusal is not None or row.is_question_card or isinstance(row.item, ActionListItem) else "")
-    revision = hashlib.sha256((card_id + "\0" + body).encode()).hexdigest()
-    return (f'<article class="{style}" data-action="{html.escape(row.key, quote=True)}"'
-            + clear_attr + focus_attr + delivery_attr
-            + f' data-card-revision="{revision}">{body}</article>')
+    style = ' data-stop-refusal' if row.refusal is not None else ''
+    content = item + state + next_step
+    revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
+    attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
+                  + f' data-card-revision="{revision}"')
+    return stop_row(attributes, number=_number(row, targets), senders=senders, item=item, state=state,
+                    next_step=next_step, moment=moment)
 
 
 def render(*, clear_token: str = "", delivery_status: change_page.DeliveryStatus | None = None) -> bytes:
