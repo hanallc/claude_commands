@@ -11,9 +11,7 @@ workspace is the repo every worktree shares, named by its folder (hana), so
 both machines and every worktree add into it.
 
 Usage: verify_saved.py [--from DATE] [--to DATE] [--days N] [--workspace NAME]
-                       [--by workspace|worktree|day|week] [--no-mac]
-
---no-mac keeps only this machine's calls.
+                       [--by workspace|worktree|day|week]
 """
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -23,7 +21,6 @@ except FileNotFoundError:
 import argparse
 import json
 import os
-import socket
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -83,11 +80,6 @@ def build_log_root() -> Path:
     return Path(override) if override else Path.home() / ".local/state/buildlog"
 
 
-def this_host() -> str:
-    """The short host name the build log files this machine's records under."""
-    return socket.gethostname().split(".")[0]
-
-
 def calls() -> list[Call]:
     result = subprocess.run([str(BUILDLOG), "query", "--json", QUERY], capture_output=True, text=True, check=False)
     if result.returncode != 0:
@@ -129,19 +121,14 @@ def main() -> None:
     _ = parser.add_argument("--days", type=int, default=7)
     _ = parser.add_argument("--workspace")
     _ = parser.add_argument("--by", choices=("workspace", "worktree", "day", "week"), default="workspace")
-    _ = parser.add_argument("--no-mac", action="store_true")
     args = parser.parse_args()
     end = cast(date | None, args.end) or datetime.now(user_zone()).date()
     start = cast(date | None, args.start) or end - timedelta(days=cast(int, args.days) - 1)
     workspace_filter = cast(str | None, args.workspace)
     by = cast(str, args.by)
-    only_here = cast(bool, args.no_mac)
-    host = this_host()
 
     tallies: dict[str, Tally] = {}
     for call in calls():
-        if only_here and call["host"] != host:
-            continue
         if not start <= local_time(call["started_at"]).date() <= end:
             continue
         if workspace_filter and call["repo"] != workspace_filter:
@@ -158,10 +145,8 @@ def main() -> None:
             tally.run_time += call["wall_s"]
 
     scope = workspace_filter or "all workspaces"
-    where = f", {host} only" if only_here else ""
-    print(f"verify.sh time saved, {scope}{where}, {start} to {end}, by {by}\n")
-    if not only_here:
-        print(f"{sync_note()}\n")
+    print(f"verify.sh time saved, {scope}, {start} to {end}, by {by}\n")
+    print(f"{sync_note()}\n")
     if not tallies:
         print("No calls recorded in that span.")
         return

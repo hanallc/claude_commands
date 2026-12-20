@@ -1,7 +1,4 @@
-"""Classify what one model request did: work, wait on a running job, or post a status.
-
-Standard library only: the collector ships this module to the Mac.
-"""
+"""Classify each model request as work, a wait or a status update."""
 
 from __future__ import annotations
 

@@ -31,13 +31,9 @@ from scripts.usage.collect_test_support import (
     COLLISION,
     CollectorFixture as CollectorFixture,
     FIXTURES as FIXTURES,
-    MacRun as MacRun,
-    MacStreamReport as MacStreamReport,
     READABLE_SESSION,
     REPOSITORY as REPOSITORY,
     SESSION,
-    SNAPSHOT_COMMIT_SCRIPT as SNAPSHOT_COMMIT_SCRIPT,
-    SshBehavior as SshBehavior,
     THREAD,
 )
 from scripts.lib.fork_test_support import ForkChildren
@@ -82,8 +78,7 @@ class CollectTests(CollectorFixture):
         paths = outcomes.LocalOutcomeSources(self.root / "readings.jsonl", self.root / "baseline-readings.jsonl",
                                             self.root / "account-roles.jsonl", self.root / "fixture-repository",
                                             self.root / "production-docs")
-        with (mock.patch.dict(os.environ, environment), mock.patch.object(outcomes, "default_paths", return_value=paths),
-              mock.patch.object(collect, "collect_mac", return_value=None)):
+        with (mock.patch.dict(os.environ, environment), mock.patch.object(outcomes, "default_paths", return_value=paths)):
             self.assertEqual(collect.store_path().resolve(), self.db_path.resolve())
             yield
 
@@ -1306,7 +1301,7 @@ with open(sys.argv[1], 'a') as lock:
         _ = ssh.write_text('#!/bin/sh\n: > "$HOME/ssh-called"\nexit 99\n', encoding="utf-8")
         ssh.chmod(0o700)
 
-    def test_no_mac_never_starts_ssh(self) -> None:
+    def test_collect_never_starts_ssh(self) -> None:
         self.install_ssh_guard()
         output = self.collect()
         self.assertFalse((self.root / "ssh-called").exists())
@@ -1314,11 +1309,11 @@ with open(sys.argv[1], 'a') as lock:
         sources = self.rows("SELECT machine, family, state, last_complete_at FROM turn_sources "
                             + "WHERE family IN ('claude', 'codex') ORDER BY machine, family")
         self.assertEqual(self.values(sources, "machine", "family", "state"), [
-            ("mac", "claude", "skipped"), ("mac", "codex", "skipped"),
             ("natedev", "claude", "ready"), ("natedev", "codex", "ready"),
         ])
-        self.assertEqual(self.values(sources[:2], "last_complete_at"), [(None,), (None,)])
-        self.assertTrue(all(line.endswith("skipped") for line in output.splitlines() if line.startswith("mac ")))
+
+        self.assertTrue(all(row["last_complete_at"] for row in sources))
+        self.assertFalse(any(line.startswith("mac ") for line in output.splitlines()))
 
     def test_weights_apply_on_read_per_model_without_changing_raw_rows(self) -> None:
         _ = self.collect()

@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import TypedDict, cast, final, override
 from zoneinfo import ZoneInfo
 
-from scripts.usage import collect, usage_report, weights
+from scripts.usage import agents_log, collect, usage_report, weights
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner
-from scripts.usage.test_collect import FIXTURES as COLLECT_FIXTURES, MacStreamReport, REPOSITORY, SNAPSHOT_COMMIT_SCRIPT, SshBehavior
+from scripts.usage.collect_test_support import REPOSITORY, SNAPSHOT_COMMIT_SCRIPT
 from scripts.usage.test_outcomes import OutcomeFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
@@ -111,7 +111,14 @@ class ReportFixture(OutcomeFixture):
         _ = self.commit("checkpoint(report-plan): phase 7 — First", "2026-10-10T21:37:00Z")
         _ = self.commit("checkpoint(report-plan): phase 7 — Second", "2026-10-10T21:38:00Z")
         _ = self.commit("checkpoint(other-plan): phase 7 — Unmapped", "2026-10-11T07:01:00Z")
+        self.collect_report_fixture()
+
+    def collect_report_fixture(self) -> None:
         _ = self.collect()
+        # Historical reports include the source states from an earlier local pass.
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            for family in ("claude", "codex", "history"):
+                collect.save_turn_source(db, "mac", family, collect.SourceState.SKIPPED)
 
     def report_environment(self) -> dict[str, str]:
         environment = os.environ.copy()
@@ -133,13 +140,6 @@ class ReportFixture(OutcomeFixture):
                                "--production-docs", str(self.production_docs), *arguments],
                               env=self.report_environment(), cwd=REPOSITORY, capture_output=True,
                               text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-
-    def mac_complete_times(self) -> dict[str, str]:
-        rows = self.rows("SELECT family, last_complete_at FROM turn_sources WHERE machine = 'mac' ORDER BY family")
-        self.assertEqual([cast(str, row["family"]) for row in rows], ["claude", "codex", "history"])
-        for row in rows:
-            self.assertIsInstance(cast(object, row["last_complete_at"]), str)
-        return {cast(str, row["family"]): cast(str, row["last_complete_at"]) for row in rows}
 
     def expected_report(self, name: str, zone: str = "America/Los_Angeles") -> str:
         expected = (FIXTURES / "expected" / f"{name}.md").read_text(encoding="utf-8")
@@ -164,36 +164,6 @@ class ReportFixture(OutcomeFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, self.expected_report(name, zone))
-
-    def mac_pass(self, behavior: SshBehavior) -> MacStreamReport:
-        mac_home = self.root / "fixture-mac-home"
-        if not mac_home.exists():
-            _ = shutil.copytree(FIXTURES / "home", mac_home)
-            # A first-file cut preserves only this parent; other fixture agents stay local.
-            for path in (mac_home / ".claude/projects/project").glob("*.jsonl"):
-                if path.name != "report-parent.jsonl":
-                    path.unlink()
-            shutil.rmtree(mac_home / ".claude/projects/project/report-parent")
-            shutil.rmtree(mac_home / ".codex/sessions")
-            (mac_home / ".codex/sessions").mkdir()
-            _ = (mac_home / ".local/state/plan-delegate/runs/report-run.jsonl").write_bytes(b"")
-            (mac_home / ".local/state/usage-model/agents.jsonl").unlink()
-            (self.root / "outside-checkout").mkdir()
-            (self.root / "bin").mkdir()
-            ssh = self.root / "bin/ssh"
-            _ = ssh.write_text((COLLECT_FIXTURES / "mac/fake_ssh.py").read_text().replace(
-                "${HOME}/.claude/scripts/lib/py", str(REPOSITORY / "scripts/lib/py")))
-            ssh.chmod(0o700)
-        report_path = self.root / "ssh-report.json"
-        self.assertFalse(report_path.exists())
-        configuration = {"home": str(mac_home), "execution_directory": str(self.root / "outside-checkout"),
-                         "report": str(report_path), "behavior": behavior, "database": str(self.db_path),
-                         "previous_role_read_at": ""}
-        _ = (self.root / "ssh-configuration.json").write_text(json.dumps(configuration), encoding="utf-8")
-        _ = self.collect(mac_pass="fixture")
-        stream = cast(MacStreamReport, json.loads(report_path.read_text(encoding="utf-8")))
-        report_path.unlink()
-        return stream
 
 
 @final
@@ -472,7 +442,7 @@ raise SystemExit(result)
         _ = shutil.copyfile(FIXTURES / "time-zones" / f"{name}.jsonl", project / "time-zone-session.jsonl")
         _ = self.agents_path.write_bytes(b"")
         self.db_path.unlink()
-        _ = self.collect()
+        self.collect_report_fixture()
 
     def test_fractional_offset_midnight_keeps_subsecond_turns_on_their_local_days(self) -> None:
         self.collect_time_fixture("fractional-midnight")
@@ -557,33 +527,30 @@ raise SystemExit(result)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, (FIXTURES / "expected/unsupported-dimension.txt").read_text(encoding="utf-8"))
 
-    def test_partial_mac_is_listed_before_complete_sources_with_kept_turns(self) -> None:
-        stream = self.mac_pass("cut_after_first_cursor")
-        self.assertEqual(stream["cursor_records"], 1)
-        self.assert_report("mac-partial", "weighted", "--by", "machine")
 
-    def test_unreachable_mac_lists_last_complete_time_and_preserves_prior_turns(self) -> None:
-        _ = self.mac_pass("complete")
-        complete_times = self.mac_complete_times()
-        _ = self.mac_pass("unreachable")
-        self.assertEqual(self.mac_complete_times(), complete_times)
-        self.assert_report("mac-unreachable", "weighted", "--by", "machine")
-
-    def test_skipped_mac_after_full_read_keeps_last_complete_time(self) -> None:
-        _ = self.mac_pass("complete")
-        complete_times = self.mac_complete_times()
-        _ = self.collect()
-        self.assertEqual(self.mac_complete_times(), complete_times)
-        self.assert_report("mac-skipped", "weighted", "--by", "machine")
-
-    def test_partial_mac_after_full_read_keeps_last_complete_time(self) -> None:
-        _ = self.mac_pass("complete")
-        complete_times = self.mac_complete_times()
-        self.append_bytes(self.root / "fixture-mac-home/.claude/projects/project/report-parent.jsonl", b"\n")
-        stream = self.mac_pass("cut_after_first_cursor")
-        self.assertEqual(stream["cursor_records"], 1)
-        self.assertEqual(self.mac_complete_times(), complete_times)
-        self.assert_report("mac-partial-after-full", "weighted", "--by", "machine")
+    def test_local_collection_preserves_historical_mac_reports(self) -> None:
+        path = self.claude_root / "project/report-parent.jsonl"
+        log = agents_log.RoleLog({}, ())
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            _ = collect.collect_file(db, "mac", str(path), path, "claude", collect.RoleResolver(log, set()))
+            for name, state in (("mac-partial", collect.SourceState.PARTIAL),
+                                ("mac-unreachable", collect.SourceState.UNREACHABLE),
+                                ("mac-skipped", collect.SourceState.SKIPPED),
+                                ("mac-partial-after-full", collect.SourceState.PARTIAL)):
+                with self.subTest(name=name):
+                    with db:
+                        for family in ("claude", "codex", "history"):
+                            if name != "mac-partial":
+                                collect.save_turn_source(db, "mac", family, collect.SourceState.READY)
+                            collect.save_turn_source(db, "mac", family, state)
+                        role_state = state if state is collect.SourceState.UNREACHABLE else collect.SourceState.MISSING
+                        collect.save_role_source(db, "mac", log, role_state)
+                    query = "SELECT * FROM turn_sources WHERE machine = 'mac' ORDER BY family"
+                    before = self.all_values(self.rows(query))
+                    _ = self.collect()
+                    self.assertEqual(self.all_values(self.rows(query)), before)
+                    self.assert_report(name, "weighted", "--by", "machine")
 
     def test_refusals_name_accepted_choices_on_one_stderr_line(self) -> None:
         cases = (
@@ -759,7 +726,7 @@ print(json.dumps(reports))
         _ = shutil.copyfile(FIXTURES / "large-counts/claude.jsonl", project / "large-count-session.jsonl")
         _ = self.agents_path.write_bytes(b"")
         self.db_path.unlink()
-        _ = self.collect()
+        self.collect_report_fixture()
         self.assertEqual(self.values(self.rows("SELECT input, cache_read, output FROM turns"),
                                      "input", "cache_read", "output"), [(2**62, 1, 1)] * 2)
         for metric in ("cache_read_share", "weighted", "output_share"):
@@ -872,7 +839,7 @@ print(json.dumps(results))
                             expanded.extend([line] * 3)
                 _ = path.write_bytes(b"".join(expanded))
         self.db_path.unlink()
-        _ = self.collect()
+        self.collect_report_fixture()
         self.assertEqual(len(self.rows("SELECT * FROM turns")), 48)
         self.assertEqual(sorted(self.all_values(self.rows(group_query)), key=repr), groups)
         self.assertEqual(self.all_values(self.rows("SELECT * FROM folders ORDER BY family, agent_id")), folders)
