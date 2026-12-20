@@ -643,7 +643,7 @@ def _finish_lint_checkout(checkout: Path, parent: build_folders.AuthorizedRemova
 
 def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | None = None) -> bool:
     """Remove the lint checkout and its registration through checked descriptors."""
-    if not lint_dir.use_supervisor() or _rule_request.in_setup():
+    if not lint_dir.use_supervisor():
         return _remove_lint_dir(repo, directory, expected)
     try:
         with _rule_request.session():
@@ -715,7 +715,7 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                         cargo = scratch.discover_cargo_outputs(checkout)
                         reviewed = _review_lint_checkout(tree)
 
-        except (Refusal, style_reader.ReaderError, OSError, ValueError, scratch.ScratchError) as error:
+        except (Refusal, OSError, ValueError, scratch.ScratchError) as error:
             return _kept_lint_dir(directory, error)
 
         def prepare() -> bool:
@@ -864,7 +864,9 @@ def remove_if_stale(directory: Path) -> None:
     except (OSError, ValueError):
         return
     try:
-        if remove_lint_dir(owner_record.repo, directory, expected=status):
+        # The sweep must close a failed session before it inspects the next folder.
+        remove = _remove_lint_dir if _rule_request.in_setup() else remove_lint_dir
+        if remove(owner_record.repo, directory, expected=status):
             print(f"style_sync: removed stale lint checkout {directory} (owner {owner_record.owner} not running)")
     except FileNotFoundError:
         # The keeper may finish cleanup while the sweep waits for the lock.
