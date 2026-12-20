@@ -801,20 +801,22 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         original = (self.repo / kept).read_text()
         _ = self.git("checkout", "-q", "-b", "outside", self.initial_tip)
         peer = self.sources[2]
+        seed.ticket_add("5001", ticket_owner_id("other"), "read", "names", "crates/beta", [peer], [rule])
+        seed.ticket_assign("5001", "outside")
+        self.assertEqual(seed.ticket_base("5001"), self.initial_tip)
         self.write(peer, "pub fn outside() {}")
         outside = self.commit("Change the other crate outside the ticket")
+        self.record(rule, peer, outside, ticket="5001")
+        seed.ticket_checkpoint("5001", outside)
         _ = self.git("checkout", "-q", "main")
         self.write(kept, "pub fn temporary() {}")
         _ = self.commit("Change the first file")
         self.write(kept, original)
         end = self.commit("Revert the first file")
-        seed.ticket_add("5001", ticket_owner_id("other"), "read", "names", "crates/beta", [peer], [rule])
-        with closing(sqlite3.connect(seed.database)) as db, db:
-            _ = db.execute("UPDATE tickets SET state='checkpointed',branch='refs/heads/outside',base=?,checkpoint=? WHERE id='5001'",
-                           (self.initial_tip, outside))
-            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','5001')")
         _ = self.git("branch", "style-base", self.initial_tip)
         seed.set_tip(self.initial_tip, "style-base")
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1','5001')")
 
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)
