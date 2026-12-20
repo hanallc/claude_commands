@@ -10331,8 +10331,6 @@ class RowTabTests(StaffTestCase):
                 expired = self.client.scan_row_panes(record, [pane])
             self.assertFalse(expired.unknown[0].starting)
             self.assertIn("agent argv is unavailable", errors.getvalue())
-            _ = errors.truncate(0)
-            _ = errors.seek(0)
             return herdr.PromptSubmissionNotRequired()
 
         with (patch.dict(os.environ, {**config_environment(configuration), "HERDR_PLATFORM": "darwin",
@@ -10350,7 +10348,8 @@ class RowTabTests(StaffTestCase):
             with patch.object(time, "time", return_value=130):
                 scan = self.client.scan_row_panes(record, [pane])
             self.assertFalse(scan.unknown[0].starting)
-            self.assertIn("agent argv is unavailable", errors.getvalue())
+            self.assertIn("agent argv is unavailable", scan.unknown[0].reason)
+            self.assertEqual(errors.getvalue().count("agent argv is unavailable"), 1)
 
     def test_transfer_continues_for_a_proved_tab_and_keeps_an_unknown_tab(self) -> None:
         unknown = dict(self.client.tabs[2])
@@ -10665,7 +10664,8 @@ class RowTabTests(StaffTestCase):
                 if unknown:
                     self.assertEqual(sum(call.args == ("pane", "process-info", "--pane", "p1")
                                          for call in reads.call_args_list), 2)
-                    self.assertEqual(len(errors.getvalue().splitlines()), 2)
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertIn("p1 tab t0: pane evidence is unknown", errors.getvalue())
 
     def test_ordering_retry_keeps_split_tabs_and_closes_only_the_placeholder(self) -> None:
         self.assertTrue(self.client.move_row_tabs(self.rows["unit"].id))
