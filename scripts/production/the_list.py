@@ -1594,6 +1594,25 @@ _LIST_PROJECTION_VERSION = 5
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
+@dataclass(frozen=True)
+class PendingListRevision:
+    path: Path
+    stamp: record_store.FileStamp
+    allowance_stamp: record_store.FileStamp
+    zone: str
+
+    def rejected(self) -> bool:
+        return _projection_rejections.get(self.path) == (self.stamp, self.allowance_stamp, self.zone)
+
+
+class ListProjectionSources(dict[Path, record_store.FileStamp]):
+    """Track file stamps and the revisions that still need validation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: list[PendingListRevision] = []
+
+
 def _projection_path(folder: Path, identity: str) -> Path:
     return _projection_folder(folder) / f"{identity}.json.z"
 
@@ -2003,9 +2022,9 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
                 row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
-            if pending and source_stamps is not None:
-                # Check the row again after the validator accepts or rejects this revision.
-                source_stamps[path] = record_store.MISSING_STAMP
+            if pending and isinstance(source_stamps, ListProjectionSources):
+                # Acceptance replaces the index file. Rejection changes only the in-memory record.
+                source_stamps.pending.append(PendingListRevision(path, source_stamps[path], allowance, zone))
             unindexed |= pending
         except (OSError, ValueError, RecursionError) as error:
             unreadable = True
