@@ -11755,14 +11755,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     elif copies < limit and not pending:
         try:
             entry["prior_copies"] = copies
-            if initial is None:
-                result = _send_kept(entry, receipt)
-            else:
-                # Reserve time to save the notice and the copy count.
-                end = worker_lifecycle.effective_deadline()
-                reserve = min(1.0, operation_deadline.remaining() / 4)
-                with operation_deadline.within(end - reserve):
-                    result = _send_kept(entry, receipt)
+            result = _send_kept(entry, receipt)
         except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed) as error:
             result = Result("retry", str(error))
         if initial is not None:
@@ -11877,7 +11870,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             _ = sustained_absence(item, RecipientPresence.UNRESOLVED)
     if not accepted and not notice:
         print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
-        if isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
+        if entry.get("prior_copies", 0) > copies and initial is not None:
+            copies = entry["prior_copies"]
+        elif isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
         if isinstance(result, DeliveryLimitReached):
             copies = limit
@@ -13336,9 +13331,21 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     timeout = operation_deadline.remaining(timeout)
                 if not isinstance(relay_message.acceptance, StaffTransportAcceptance):
                     relay_message.acceptance.start()
-                delivery_message, relayed_result = relay_socket(
-                    relay_message, timeout, selection=options.selection,
-                    pinned_generation=bool(options.director_release) or isinstance(owner, staff.StaffOwner))
+                kept = options.kept_entry
+                retry = kept is not None and "initial_receipt" in kept
+                if retry:
+                    reserve = min(1.0, operation_deadline.remaining() / 4)
+                    transport = operation_deadline.within(worker_lifecycle.effective_deadline() - reserve)
+                else:
+                    transport = nullcontext()
+                with transport:
+                    delivery_message, relayed_result = relay_socket(
+                        relay_message, operation_deadline.remaining(timeout) if retry else timeout,
+                        selection=options.selection,
+                        pinned_generation=bool(options.director_release) or isinstance(owner, staff.StaffOwner))
+                if retry and kept is not None and isinstance(relayed_result, UncertainRelayDelivery):
+                    # Count the forwarded copy before a receipt or notice can time out.
+                    kept["prior_copies"] = record_copy([kept_attempt_key(kept)], _saved_mailbox_key(kept))
                 if fixed and relayed_result.outcome == "sent":
                     attempt = delivery_message.claude_attempt
                     assert isinstance(attempt, ClaudeDeliveryAttempt) and isinstance(attempt.recipient, StaffClaudeRecipient)
