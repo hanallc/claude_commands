@@ -392,7 +392,7 @@ class BasisNotRecorded(_FieldlessTag):
 
 TestPhaseNeedForm = Literal["same_width", "wider_unscaled", "scaled_up"]
 # A new filter set uses the highest peak of the other filter sets of its package (L78).
-TestPhaseNeedFilters = Literal["same_filters", "any_filter"]
+TestPhaseNeedHistoryFilters = Literal["same_filter_set", "any_filter_set"]
 
 
 @dataclass(frozen=True)
@@ -404,7 +404,7 @@ class TestPhaseNeed:
     recorded_width: int
     form: TestPhaseNeedForm
     margin: float
-    filters: TestPhaseNeedFilters = field(default="same_filters", kw_only=True)
+    history_filters: TestPhaseNeedHistoryFilters = field(default="same_filter_set", kw_only=True)
 
 FinalOutcomeName = Literal["completed", "failed", "killed", "owner_gone", "handed_off"]
 
