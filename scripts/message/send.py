@@ -11464,11 +11464,11 @@ def kept_session(member: KeptMember) -> str:
     return str(member.current_session) if isinstance(member, staff.StaffRow) else member.conversation
 
 
-class KeptBatchRetry(int):
-    """Keep the command exit code and identify a batch for the retry timer."""
+class KeptBatchRetry(NamedTuple):
+    exit_code: int
 
 
-def deliver_kept(identity: staff.StaffId) -> int:
+def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
     review_hold.prepare_message_keys(STATE)
     member = kept_member(identity)
@@ -13877,10 +13877,12 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         elif parked:
             finished = transfer_parked_peer(identity)
         else:
-            code = deliver_kept(identity)
-            finished = not code and not review_hold.kept_marker(identity).exists()
-            if isinstance(code, KeptBatchRetry):
+            delivery = deliver_kept(identity)
+            if isinstance(delivery, KeptBatchRetry):
                 first_delay = min(first_delay, review_hold.batch_retry_seconds())
+                finished = False
+            else:
+                finished = not delivery and not review_hold.kept_marker(identity).exists()
             if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
                 for entry in read_queue(queue_path(staff_queue_key(identity))):
                     if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
@@ -14528,7 +14530,8 @@ def main(argv: list[str]) -> int:
             return code
         case ["deliver-kept", identity]:
             try:
-                return deliver_kept(staff.StaffId(identity))
+                result = deliver_kept(staff.StaffId(identity))
+                return result.exit_code if isinstance(result, KeptBatchRetry) else result
             except (OSError, ValueError, staff.StaffRefused) as error:
                 print(f"send.py: deliver-kept: {error}", file=sys.stderr)
                 return EXIT["failed"]

@@ -1784,7 +1784,7 @@ class SendTests(SendFixture):
         with mock.patch.object(review_hold, "request_kept_delivery"), redirect_stderr(io.StringIO()):
             send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
             self.outcome = send.UncertainRelayDelivery("failed", "timeout")
-            self.assertEqual(send.deliver_kept(owner), send.EXIT["failed"])
+            self.assertEqual(send.deliver_kept(owner), send.KeptBatchRetry(send.EXIT["failed"]))
             entry, = send.read_queue(send.queue_for(owner))
             receipt = entry["kept_receipt"]
             pending = send.pending_deliveries(send.read_key_states()[receipt])
@@ -1794,7 +1794,7 @@ class SendTests(SendFixture):
                 result = send.deliver_kept(owner)
             scan.assert_called()
             self.assertEqual(len(self.relayed), 1)
-            self.assertEqual(result, send.EXIT["failed"])
+            self.assertEqual(result, send.KeptBatchRetry(send.EXIT["failed"]))
             self.assertEqual(send.pending_deliveries(send.read_key_states()[receipt]), pending)
 
             with (mock.patch.object(sessions, "transcript_locations", side_effect=OSError("unreadable")),
@@ -1851,7 +1851,7 @@ class SendTests(SendFixture):
               mock.patch.object(send, "now", return_value=at) as clock):
             send.enqueue(message, "timeout", at, recipient=send.StableRecipient(owner), kept_after_busy=True,
                          attempted=True, initial_receipt=send.relay_body_receipt(message, "recipient", at.isoformat()))
-            self.assertEqual(send.deliver_kept(owner), send.EXIT["failed"])
+            self.assertEqual(send.deliver_kept(owner), send.KeptBatchRetry(send.EXIT["failed"]))
             self.assertFalse(self.relayed)
             clock.return_value = at + timedelta(seconds=301)
             self.assertEqual(send.deliver_kept(owner), 0)
