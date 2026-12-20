@@ -1130,6 +1130,44 @@ class LaunchSettingsTests(unittest.TestCase):
     def unit_profile(owner: models_registry.ProfileOwner) -> models_registry.ResolvedProfile:
         return models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
 
+    def test_shared_showrunner_name_selects_the_live_owner(self) -> None:
+        _ = self.enterContext(patch.object(staff, "pending_profile_owner", return_value=()))
+        east, west = self.namesake_units("desk").rows[:2]
+        test = replace(west, kind="test_showrunner", name=east.name)
+        record = staff.StaffSnapshot((test, east))
+        live_owner = models_registry.resolve_profile_owner("showrunner", east.name, record)
+        test_owner = models_registry.resolve_profile_owner("showrunner", test.id, record)
+        assert isinstance(live_owner, models_registry.EnrolledProfileOwner)
+        assert isinstance(test_owner, models_registry.EnrolledProfileOwner)
+        self.assertEqual((live_owner.staff_id, test_owner.staff_id), (east.id, test.id))
+        self.assertNotEqual(live_owner.key, test_owner.key)
+
+    def test_prune_keeps_an_identical_pilot_replacement(self) -> None:
+        key = "unit.parent/desk.model"
+        value = "claude:opus:high"
+        record = staff.StaffSnapshot((), retired_test_model_keys=frozenset({key}))
+        registry = write_registry(self.path, {"roles": {key.removesuffix(".model"): value}})
+        before = registry.read_text()
+        replaced = False
+
+        def reserve(address: registry_rows.RoleKey, saved: str, authority: staff.StaffSnapshot) -> bool:
+            nonlocal replaced
+            self.assertEqual((address.encoded(), saved, authority), (key, value, record))
+            if replaced:
+                return True
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _address, _value, _record: False)
+            self.assertNotIn(("roles", key), registry_rows.role_values(registry.read_text()))
+            write_text_atomic(registry, before)
+            replaced = True
+            return False
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=False)):
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=reserve)
+        self.assertTrue(replaced)
+        self.assertEqual(registry.read_text(), before)
+
     def test_conditional_unit_edit_keeps_namesake_profiles_separate(self) -> None:
         name = "long.name #1=on % café"
         bare = f"unit.{registry_rows.encode_component(name)}"
