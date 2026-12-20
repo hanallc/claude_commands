@@ -1,29 +1,47 @@
-"""Publish the Disks page and give its link."""
+"""Publish the Disks page beside its data file and give its link, or start a measure for it."""
 from __future__ import annotations
 
 import argparse
+import enum
 import html
 import json
 import os
-from collections.abc import Sequence
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import NamedTuple, TypedDict
-from urllib.parse import urlencode
+from typing import NamedTuple, TypedDict, cast
 
 from scripts.build_queue import memory_files
-from scripts.lib import conf, session_folder
+from scripts.lib import conf, file_lock, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.review_links import console_theme, page_frame, record_table, review_link
 from scripts.review_links import staff_names
 
 PAGE_NAME = "disks.html"
-SIZES_NAME = "sizes.json"
+DATA_FILE = "disks.json"
+LOCK_FILE = "disks.lock"
+ACTIVE_FILE = "disks.active"
+COORD_FILE = "disks.coord"
 # The page posts to this name beside it to ask for a measure.
 MEASURE_NAME = "measure"
 NAME_KEY = "name."
 # The Builds page marks its step tooltip rules and code with these words; the Disks page uses both as they are.
 STEP_TIP_START = "shared:step-tip:start"
 STEP_TIP_END = "shared:step-tip:end"
+REPOSITORY = Path(__file__).resolve().parents[2]
+
+
+class MeasureStart(enum.Enum):
+    STARTED = "started"
+    RUNNING = "running"
+    CURRENT = "current"
+
+
+class MeasureRequest(NamedTuple):
+    state: MeasureStart
+    target: int
 
 
 class PageSettings(TypedDict):
@@ -47,10 +65,11 @@ def output_folder() -> Path:
 def page_settings() -> PageSettings:
     """The config values the page reads: the slider, the cache time, the measure wait and each drive's name."""
     settings = conf.read("disks")
-    names = {key.removeprefix(NAME_KEY): name for key, name in settings.values().items() if key.startswith(NAME_KEY)}
+    drives = settings.words("drives")
+    names = {mount: name for mount in drives if (name := settings.values().get(NAME_KEY + mount))}
     return {"slider_min_gib": settings.number("slider.min_gib"), "slider_default_gib": settings.number("slider.default_gib"),
             "cache_seconds": settings.whole("cache_seconds"), "poll_seconds": settings.whole("page.poll_seconds"),
-            "wait_seconds": settings.whole("measure.timeout_seconds"),
+            "wait_seconds": settings.whole("measure.timeout_seconds") * len(drives),
             "names": names}
 
 
@@ -96,11 +115,10 @@ def publish(folder: Path, settings: PageSettings) -> Path:
     tip = shared_step_tip(memory_files.PAGE_SOURCE.read_text(encoding="utf-8"))
     source = source.replace("__PAGE_FRAME_STYLE__", console_theme.TOKENS + "__PAGE_FRAME_STYLE__")
     button = ('<button type="button" id="measure-now" aria-label="Measure now" title="Measure now">'
-              + page_frame.icon_svg("refresh-cw") + '<span data-measure-label>Measure now</span></button>')
+              + page_frame.icon_svg("refresh-cw") + 'Measure now</button>')
     title = page_frame.title("Disks", "disks").replace('<span class="page-status-state">',
                                                     '<span class="page-status-state">' + button)
     source = source.replace("__PAGE_TITLE__", title)
-    source = source.replace("__REPORT_HOST__", html.escape(conf.local_host_key_name()))
     # A '</' in a name must not end the script element.
     page = (page_frame.template(source, "Disks", "disks")
             .replace("__STEP_TIP_STYLE__", tip.style).replace("__STEP_TIP_SCRIPT__", tip.script)
@@ -125,15 +143,66 @@ def page_url() -> str:
     return review_link.snapshot_url(review_link.review_root().resolve(), page.resolve())
 
 
-def data_path(root: Path, name: str) -> str:
-    """Return the server path of a Disks endpoint."""
-    return "/" + (output_folder().resolve() / name).relative_to(root.resolve()).as_posix()
+def measure_path(root: Path) -> str:
+    """The server path that starts a measure: the measure name beside the page."""
+    return "/" + (output_folder().resolve() / MEASURE_NAME).relative_to(root.resolve()).as_posix()
 
 
-def repair_url() -> str:
-    """Open Disks in the Console at the repair steps."""
-    path = data_path(review_link.review_root(), PAGE_NAME) + "#disks-repair"
-    return "/console/?" + urlencode({"page": "disks", "at.disks": path})
+def measured_at(folder: Path) -> float | None:
+    try:
+        data = cast(object, json.loads((folder / DATA_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    value = cast(dict[str, object], data).get("measured_at") if isinstance(data, dict) else None
+    return float(value) if isinstance(value, int | float) else None
+
+
+def launch_measure(generation: int, lock: file_lock.ExclusiveLock) -> None:
+    """Start measure.py with its reserved generation and inherited lock; a thread collects its exit status."""
+    process = subprocess.Popen([sys.executable, "-m", "scripts.disks.measure", "--generation", str(generation),
+                                "--lock-fd", str(lock.descriptor)], cwd=REPOSITORY, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                               pass_fds=(lock.descriptor,))
+    reap_measure(process)
+
+
+def reap_measure(process: subprocess.Popen[bytes]) -> None:
+    """Collect the child's exit status without delaying the request."""
+    try:
+        threading.Thread(target=process.wait, name="disks-measure", daemon=True).start()
+    except Exception as error:
+        print(f"review-links disks reaper: {error}", file=sys.stderr)
+
+
+def published_generation(folder: Path) -> int:
+    """Read the last published generation. Legacy data has generation 0."""
+    try:
+        data = cast(object, json.loads((folder / DATA_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return 0
+    return cast(int, cast(dict[str, object], data).get("generation", 0)) if isinstance(data, dict) else 0
+
+
+def start_measure(now: float, launch: Callable[[int, file_lock.ExclusiveLock], None] = launch_measure,
+                  *, force: bool = False) -> MeasureRequest:
+    """Start a measure without waiting. Force skips the cache check; a running measure still prevents a launch."""
+    folder = output_folder()
+    last = measured_at(folder)
+    if not force and last is not None and now - last < conf.read("disks").whole("cache_seconds"):
+        return MeasureRequest(MeasureStart.CURRENT, published_generation(folder))
+    folder.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(folder / COORD_FILE):
+        lock = file_lock.take_exclusive(folder / LOCK_FILE)
+        if lock is file_lock.LockResult.BUSY:
+            target = int((folder / ACTIVE_FILE).read_text(encoding="utf-8"))
+            return MeasureRequest(MeasureStart.RUNNING, target)
+        try:
+            target = published_generation(folder) + 1
+            write_text_atomic(folder / ACTIVE_FILE, str(target) + "\n", new_file_mode=0o644)
+            launch(target, lock)
+        finally:
+            lock.close()
+    return MeasureRequest(MeasureStart.STARTED, target)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

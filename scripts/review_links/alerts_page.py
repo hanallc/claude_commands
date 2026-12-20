@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from scripts.alerts import active, registry, switch
-from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.production import duty_alert, staff
@@ -235,19 +234,10 @@ def detail(row: Row) -> str:
                  ("Repair", alert.sender.repair), ("Switch", f"{registry.Switch.LOCKED.value} until a sender exists."))
     else:
         return ""
-    cells: list[str] = []
-    for name, value in items:
-        text = html.escape(value or "—")
-        if name == "Action" and alert.number == registry.DISKS_REPORT_ALERT:
-            try:
-                url = disks_page.repair_url()
-            except (OSError, ValueError) as error:
-                print(f"alerts Disks link: {error}", file=sys.stderr)
-            else:
-                text = f'<a href="{html.escape(url)}" target="_top">{text}</a>'
-        cells.append(f'<dt>{html.escape(name)}</dt><dd{DETAIL_CLASSES.get(name, "")}>{text}</dd>')
+    cells = "".join(f'<dt>{html.escape(name)}</dt><dd{DETAIL_CLASSES.get(name, "")}>{html.escape(value or "—")}</dd>'
+                    for name, value in items)
     return (f'<tr class="detail" data-detail="{alert.number}" hidden><td colspan="{len(HEADS)}">'
-            f'<dl class="alert-detail">{"".join(cells)}</dl></td></tr>')
+            f'<dl class="alert-detail">{cells}</dl></td></tr>')
 
 
 def _switch(row: Row) -> str:

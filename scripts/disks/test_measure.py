@@ -1,36 +1,140 @@
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
-from collections.abc import Iterator
+from collections.abc import Sequence
+from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path, PurePath
-from typing import cast
+from typing import TypedDict, cast
 from unittest import mock
 
-from scripts.alerts import active, registry
-from scripts.disks import measure, report_health
-from scripts.lib import conf
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.disks import disks_page, measure
+from scripts.lib import file_lock
+from scripts.lib.atomic_file import write_text_atomic
 
-FIXTURES = Path(__file__).with_name("fixtures")
+GIB = 1 << 30
+KEEP = 256 << 20
 
 
-def successive_reports(directory: Path, names: tuple[str, ...]) -> Iterator[measure.SizeReport]:
-    path = directory / "sizes.json"
-    config = directory / "disks.conf"
-    _ = write_config_fixture(config, f"tonnage_file={path}\n")
-    settings = conf.read(config)
-    samples = measure.ReportSamples()
-    for name in names:
-        _ = path.write_bytes((FIXTURES / f"{name}.json").read_bytes())
-        yield samples.read(settings)
+class DustFolder(TypedDict):
+    """One folder of the dust -j output, for the comparison with the du walk."""
+
+    name: str
+    size: str
+    children: list[DustFolder]
+
+
+def du_output(*entries: tuple[str, int]) -> str:
+    """The du -0 output: each folder's size in bytes, a tab and its path, ended by a NUL."""
+    return "".join(f"{size}\t{path}\0" for path, size in entries)
+
+
+# du lists each folder after its children, the mount last.
+DU_OUTPUT = du_output(("/fixture/home/natepiano/rust/target", 40 * GIB), ("/fixture/home/natepiano/rust", 50 * GIB),
+                      ("/fixture/home/natepiano/.cache", 2 * GIB), ("/fixture/home/natepiano", 60 * GIB),
+                      ("/fixture/home", 60 * GIB + 100), ("/fixture/nix/store", 5 * GIB), ("/fixture/nix", 5 * GIB + 10),
+                      ("/fixture/", 70 * GIB))
+
+
+def settings(folder: Path, *drives: str) -> measure.MeasureSettings:
+    return measure.MeasureSettings(drives, KEEP, "2G", 30, folder, 7, 128)
+
+
+def no_floors(mounts: Sequence[str]) -> dict[int, int | None]:
+    return {os.stat(mount).st_dev: 300 * GIB for mount in mounts}
+
+
+class TreeTests(unittest.TestCase):
+    def tree(self) -> measure.Folder:
+        return measure.folder_tree("/fixture", measure.parse_du(DU_OUTPUT, 128), KEEP)
+
+    def test_each_folder_hangs_from_its_nearest_listed_ancestor_by_size(self) -> None:
+        root = self.tree()
+        self.assertEqual((root["name"], root["size"]), ("/fixture", 70 * GIB))
+        self.assertEqual([child["name"] for child in root["children"]], ["home/natepiano", "nix/store"])
+        natepiano = root["children"][0]
+        self.assertEqual([child["name"] for child in natepiano["children"]], ["rust", ".cache"])
+        self.assertEqual([child["name"] for child in natepiano["children"][0]["children"]], ["target"])
+
+    def test_other_is_the_size_less_the_listed_children(self) -> None:
+        root = self.tree()
+        self.assertEqual(root["other"], 70 * GIB - (60 * GIB + 100) - (5 * GIB + 10))
+        natepiano = root["children"][0]
+        self.assertEqual(natepiano["other"], 100 + 60 * GIB - 52 * GIB)
+        self.assertEqual(natepiano["children"][0]["other"], 10 * GIB)
+
+    def test_a_single_child_joins_its_parent_only_while_the_parent_files_are_below_the_limit(self) -> None:
+        root = self.tree()
+        home = root["children"][0]
+        self.assertEqual((home["name"], home["size"]), ("home/natepiano", 60 * GIB + 100))
+        rust = home["children"][0]
+        self.assertEqual(rust["name"], "rust", "rust keeps 10 GiB of its own files, so target stays its child")
+
+    def test_the_root_never_joins_its_only_child(self) -> None:
+        root = measure.folder_tree("/fixture", {"/fixture": 3 * GIB, "/fixture/data": 3 * GIB}, KEEP)
+        self.assertEqual([child["name"] for child in root["children"]], ["data"])
+
+    def test_the_line_limit_keeps_the_largest_folders(self) -> None:
+        sizes = measure.parse_du(DU_OUTPUT, 3)
+        self.assertEqual(sizes, {"/fixture": 70 * GIB, "/fixture/home": 60 * GIB + 100, "/fixture/home/natepiano": 60 * GIB})
+
+    def test_walk_command_runs_at_idle_priority_under_the_memory_cap(self) -> None:
+        for name in ("", "builds-detached-r1.slice"):
+            with self.subTest(slice=name), mock.patch.dict(os.environ, {"DETACHED_RUN_SLICE": name}):
+                command = measure.walk_command("/build", settings(Path("/unused"), "/build"))
+                slice_args = [f"--slice={name}"] if name else []
+                self.assertEqual(command, ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                    *slice_args, "-p", "MemoryMax=2G", "--", "nice", "-n", "19", "du", "-x", "-B1",
+                    "-t", str(KEEP), "-d", "7", "-0", "/build"])
+
+    @unittest.skipUnless(shutil.which("dust") and shutil.which("du"), "the comparison needs dust and du")
+    def test_the_du_walk_gives_the_same_tree_as_the_dust_walk(self) -> None:
+        # List 914: du replaced dust, because dust holds every file of a drive in memory; the drive card stays the same.
+        keep = 64 << 10
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "drive"
+            for path, size in (("a/b/c/f1", 300_000), ("a/b/f2", 200_000), ("a/d/f3", 50_000), ("e/f4", 400_000),
+                               ("sp ace/f5", 100_000), ("tab\there/f6", 90_000), ("small/f7", 1000)):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                _ = file.write_bytes(os.urandom(size))
+            # Both tools count a hard-linked inode once. They can assign it to different folders.
+            os.link(root / "e/f4", root / "e/hard")
+            with (root / "e/sparse").open("wb") as sparse:
+                _ = sparse.truncate(5_000_000)
+            walk = replace(settings(Path("/unused"), str(root)), keep_bytes=keep, max_depth=1000000, max_lines=1000000)
+            command = measure.walk_command(str(root), walk)
+            du = subprocess.run(command[command.index("--") + 1:], capture_output=True, text=True, check=True)
+            dust = subprocess.run(["dust", "-x", "-D", "-j", "-P", "-o", "b", "-z", str(keep - 1), "-d", "1000000",
+                                   "-n", "1000000", str(root)], capture_output=True, text=True, check=True,
+                                  env={**os.environ, "XDG_CONFIG_HOME": directory, "HOME": directory})
+            dust_sizes: dict[str, int] = {}
+            pending = [cast(DustFolder, json.loads(dust.stdout))]
+            while pending:
+                folder = pending.pop()
+                dust_sizes[os.path.normpath(folder["name"])] = int(folder["size"].removesuffix("B"))
+                pending.extend(folder["children"])
+            du_sizes = measure.parse_du(du.stdout, walk.max_lines)
+            self.assertEqual(du_sizes, dust_sizes)
+            self.assertEqual(measure.folder_tree(str(root), du_sizes, keep), measure.folder_tree(str(root), dust_sizes, keep))
+            self.assertGreater(len(du_sizes), 5)
+            linked_folder = root / "e"
+            blocks_by_inode: dict[tuple[int, int], int] = {}
+            for path in (linked_folder, *linked_folder.rglob("*")):
+                entry = path.stat()
+                blocks_by_inode[entry.st_dev, entry.st_ino] = entry.st_blocks
+            self.assertEqual(du_sizes.get(str(linked_folder)), 512 * sum(blocks_by_inode.values()))
 
 
 class MountTests(unittest.TestCase):
-    def test_read_mounts_keeps_the_device_root_and_mount_point(self) -> None:
+    def test_a_path_under_a_mount_of_a_subfolder_is_found_under_its_whole_file_system(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             table = Path(directory) / "mountinfo"
             _ = table.write_text("\n".join((
@@ -41,193 +145,257 @@ class MountTests(unittest.TestCase):
                 "short line")) + "\n")
             mounts = measure.read_mounts(table)
             self.assertEqual(measure.read_mounts(Path(directory) / "absent"), ())
-        self.assertEqual(mounts, (
-            measure.Mount("259:2", PurePath("/"), PurePath("/")),
-            measure.Mount("254:0", PurePath("/"), PurePath("/build")),
-            measure.Mount("254:0", PurePath("/session"), PurePath("/session")),
-            measure.Mount("254:0", PurePath("/my disk"), PurePath("/space here")),
-        ))
+        self.assertEqual(len(mounts), 4)
+        cases = {"/session/fps/run": "/build/session/fps/run", "/session": "/build/session", "/build/cargo": "/build/cargo",
+                 "/home/natepiano": "/home/natepiano", "/space here/x": "/build/my disk/x"}
+        self.assertEqual({path: str(measure.drive_path(PurePath(path), mounts)) for path in cases}, cases)
+        # With no mount of the whole file system, the path stays as it is.
+        self.assertEqual(measure.drive_path(PurePath("/session/fps"), mounts[2:3]), PurePath("/session/fps"))
+        self.assertEqual(measure.drive_path(PurePath("/session/fps"), ()), PurePath("/session/fps"))
 
 
 class MeasureTests(unittest.TestCase):
-    def test_missing_report_opens_one_alert_immediately_and_only_a_fresh_valid_report_clears_it(self) -> None:
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(folder / "state")})))
-        path, config, cache = folder / "sizes.json", folder / "disks.conf", folder / "last.json"
-        _ = write_config_fixture(config, f"tonnage_file.natedev={path}\n")
-        settings = conf.read(config)
-        saved = measure.read_report(FIXTURES / "ready.json")
-        start = saved["updated_at"]
-        samples = measure.ReportSamples(cache)
-        watch = report_health.SizeReportWatch(samples)
-        number = registry.DISKS_REPORT_ALERT
-        _ = path.write_text(json.dumps(saved))
-        with (mock.patch.object(conf, "local_host_key_name", return_value="natedev"),
-              mock.patch.object(report_health, "time", return_value=start + 100.0) as clock):
-            self.assertIsInstance(watch.read(settings), dict)
-            path.unlink()
-            self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(404, "The size report is not available.", True))
-            first_alert = active.active()[number]
-            _ = path.write_text("{")
-            self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(503, "The size report could not be read.", True))
-            self.assertEqual(active.active(), {number: first_alert})
-            clock.return_value = start + 101.0
-            restarted_samples = measure.ReportSamples(cache)
-            restarted = report_health.SizeReportWatch(restarted_samples)
-            _ = path.write_text(json.dumps(saved))
-            self.assertEqual(restarted.read(settings),
-                             report_health.UnavailableSizeReport(503, "The size report has not been updated.", True))
-            self.assertEqual(active.active(), {number: first_alert})
-            fallback = restarted_samples.last_complete(settings)
-            assert isinstance(fallback, dict)
-            self.assertEqual(fallback["roots"][0]["folders"], saved["roots"][0]["folders"])
-            saved["updated_at"] = start + 101
-            _ = path.write_text(json.dumps(saved))
-            self.assertIsInstance(restarted.read(settings), dict)
-            self.assertEqual(active.active(), {})
+    def temporary(self) -> Path:
+        """A page folder for one test; the measure's printed result stays out of the test output."""
+        _ = self.enterContext(redirect_stdout(io.StringIO()))
+        return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def test_only_the_configured_host_reads_the_report_and_alerts_on_invalid_data(self) -> None:
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(folder / "state")})))
-        path, config = folder / "sizes.json", folder / "disks.conf"
-        _ = write_config_fixture(config, f"tonnage_file.natedev={path}\n")
-        _ = path.write_text("{")
-        settings = conf.read(config)
-        samples = measure.ReportSamples()
-        watch = report_health.SizeReportWatch(samples)
-        with mock.patch.object(conf, "local_host_key_name", return_value="natedev"):
-            self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(503, "The size report could not be read.", True))
-            self.assertIn(registry.DISKS_REPORT_ALERT, active.active())
-        with (mock.patch.object(conf, "local_host_key_name", return_value="mac"),
-              mock.patch.object(samples, "read") as read):
-            self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(404, "This host has no size report setting.", False))
-            read.assert_not_called()
-            self.assertEqual(active.active(), {})
+    def data(self, folder: Path) -> measure.DisksData:
+        return cast(measure.DisksData, json.loads((folder / disks_page.DATA_FILE).read_text()))
 
-    def test_the_report_keeps_samples_from_the_previous_walk(self) -> None:
-        names = ("first-walk", "ready", "rewalk", "completed")
-        with tempfile.TemporaryDirectory() as directory:
-            first, ready, rewalk, completed = successive_reports(Path(directory), names)
-        self.assertEqual((first["roots"][0]["state"], first["roots"][0]["walked_at"]), ("walking", None))
-        self.assertEqual(rewalk["roots"][0]["state"], "walking")
-        partial = measure.read_report(FIXTURES / "rewalk.json")["roots"][0]["folders"]
-        original = ready["roots"][0]["folders"]
-        self.assertNotEqual(partial["/build/cargo"]["bytes"], original["/build/cargo"]["bytes"])
-        self.assertNotEqual(partial["/build/cargo"]["measured_at"], original["/build/cargo"]["measured_at"])
-        self.assertIn("/build/new", partial)
-        self.assertEqual(rewalk["roots"][0]["folders"], ready["roots"][0]["folders"])
-        root, session, error = completed["roots"]
-        self.assertEqual(root["state"], "ready")
-        self.assertNotIn("/build/removed", root["folders"])
-        self.assertEqual(root["folders"]["/build/awaiting"], {"bytes": 0, "measured_at": None})
-        self.assertEqual(root["folders"]["/build/empty"]["bytes"], 0)
-        self.assertIsNotNone(root["folders"]["/build/empty"]["measured_at"])
-        self.assertIn("/session/report", session["folders"])
-        self.assertEqual((error["state"], error["error"]), ("error", "The filesystem does not support file handles."))
+    def test_a_failed_walk_runs_in_a_scope_that_collects(self) -> None:
+        folder = self.temporary()
 
-    def test_a_first_walk_does_not_show_partial_samples_as_complete(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            (walking,) = successive_reports(Path(directory), ("rewalk",))
-        self.assertEqual(walking["roots"][0]["folders"]["/build/cargo"], {"bytes": 0, "measured_at": None})
-        self.assertEqual(walking["roots"][1]["folders"]["/session/report"]["bytes"], 25 * (1 << 30))
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            self.assertIn("--collect", argv[:argv.index("--")])
+            return subprocess.CompletedProcess(argv, 1, "", "walk failed")
 
-    def test_an_error_keeps_the_current_folder_list(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "sizes.json"
-            config = Path(directory) / "disks.conf"
-            _ = write_config_fixture(config, f"tonnage_file={path}\n")
-            settings = conf.read(config)
-            ready = measure.read_report(FIXTURES / "ready.json")
-            _ = path.write_text(json.dumps(ready))
-            samples = measure.ReportSamples()
-            _ = samples.read(settings)
-            root = ready["roots"][0]
-            root["state"] = "error"
-            root["error"] = "The root could not be read."
-            del root["folders"]["/build/removed"]
-            _ = path.write_text(json.dumps(ready))
-            self.assertEqual(samples.read(settings)["roots"][0]["folders"], root["folders"])
+        self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
+        self.assertEqual(self.data(folder)["drives"][0].get("error"), "du exited 1: walk failed")
 
-    def test_an_invalid_report_does_not_provide_roots(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "sizes.json"
-            invalid: tuple[dict[str, object], ...] = (
-                {"version": 1, "roots": [], "updated_at": 10}, {"version": 2, "roots": [{}], "updated_at": 20},
-            )
-            for value in invalid:
-                with self.subTest(value=value):
-                    _ = path.write_text(json.dumps(value))
-                    with self.assertRaises(ValueError):
-                        _ = measure.read_report(path)
+    def test_a_measure_publishes_the_next_generation_before_removing_the_active_file(self) -> None:
+        folder = self.temporary()
+        active = folder / disks_page.ACTIVE_FILE
+        write = write_text_atomic
 
-    def test_attempt_id_accepts_only_unsigned_64_bit_integers(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "sizes.json"
-            source = (FIXTURES / "restart.json").read_text()
-            for value in (0, 1, (1 << 64) - 1):
-                with self.subTest(value=value):
-                    _ = path.write_text(source.replace('"attempt_id": 1', f'"attempt_id": {value}'))
-                    self.assertEqual(measure.read_report(path)["roots"][0].get("attempt_id"), value)
-            for value in ("build-1", "1", True, False, -1, 1.0, None, 1 << 64):
-                with self.subTest(value=value):
-                    _ = path.write_text(source.replace('"attempt_id": 1', f'"attempt_id": {json.dumps(value)}'))
-                    with self.assertRaisesRegex(ValueError, "invalid attempt ID"):
-                        _ = measure.read_report(path)
+        def publish(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            write(path, text, new_file_mode=new_file_mode)
+            if path.name == disks_page.DATA_FILE:
+                self.assertEqual(int(active.read_text()), self.data(folder).get("generation"))
+                with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as lock:
+                    self.assertIs(lock, file_lock.LockResult.BUSY)
+                with file_lock.exclusive(folder / disks_page.COORD_FILE, wait=False) as coordination:
+                    self.assertIs(coordination, file_lock.LockResult.BUSY)
 
-    def test_the_report_uses_folders_when_additive_fields_are_present(self) -> None:
-        report = measure.read_report(FIXTURES / "additive-fields.json")
-        root = report["roots"][0]
-        self.assertEqual(root.get("attempt_id"), 2)
-        self.assertEqual(root["folders"], {"/build": {"bytes": 600 * (1 << 30), "measured_at": report["updated_at"]}})
+        def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(timeout, 30)
+            self.assertEqual(int(active.read_text()), expected)
+            with file_lock.exclusive(folder / disks_page.COORD_FILE, wait=False) as coordination:
+                self.assertIs(coordination, file_lock.LockResult.ACQUIRED)
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
 
-    def test_a_walking_report_can_reuse_samples_from_a_cache_with_old_ids(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "sizes.json"
-            config = Path(directory) / "disks.conf"
-            cache = Path(directory) / measure.COMPLETE_SAMPLES_FILE
-            _ = write_config_fixture(config, f"tonnage_file={path}\n")
-            ready = (FIXTURES / "ready.json").read_text().replace('"attempt_id": 1', '"attempt_id": "old-id"')
-            _ = cache.write_text(ready.replace('"version": 2,', f'"version": 2, "source": {json.dumps(str(path))},'))
-            _ = path.write_bytes((FIXTURES / "rewalk.json").read_bytes())
-            root = measure.ReportSamples(cache).read(conf.read(config))["roots"][0]
-        self.assertEqual(root.get("attempt_id"), 2)
-        self.assertIn("/build/removed", root["folders"])
+        read_generation = disks_page.published_generation
 
-    def test_rewalk_uses_each_reported_root_and_keeps_the_previous_walk_times(self) -> None:
-        report = measure.read_report(FIXTURES / "completed.json")
-        report["publication_ns"] = "1796750020000000001"
-        commands = [mock.call(["cargo-tonnage", "rewalk", "--root", root], capture_output=True,
-                             text=True, errors="replace", timeout=30, check=False)
-                    for root in ("/build", "/session", "/archive")]
-        with mock.patch("scripts.disks.measure.subprocess.run", side_effect=[
-            subprocess.CompletedProcess([], 0),
-            subprocess.CompletedProcess([], 1, stderr="Could not open the socket.\nMore details."),
-            subprocess.CompletedProcess([], 0),
-        ]) as run:
-            request = measure.rewalk(report, 30)
-        self.assertEqual(run.call_args_list, commands)
-        self.assertEqual(request["updated_at"], report["updated_at"])
-        self.assertEqual(request.get("publication_ns"), report["publication_ns"])
-        self.assertEqual(request["roots"], [
-            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
-             "attempt_id": 2},
-            {"path": "/archive", "state": "error", "walked_at": None,
-             "error": "The filesystem does not support file handles.", "attempt_id": 2},
-        ])
-        self.assertEqual(request["failures"], ["/session: Could not open the socket."])
+        def generation_under_locks(path: Path) -> int:
+            for name in (disks_page.LOCK_FILE, disks_page.COORD_FILE):
+                with file_lock.exclusive(path / name, wait=False) as held:
+                    self.assertIs(held, file_lock.LockResult.BUSY)
+            return read_generation(path)
 
-    def test_rewalk_joins_a_walk_in_progress(self) -> None:
-        report = measure.read_report(FIXTURES / "first-walk.json")
-        with mock.patch("scripts.disks.measure.subprocess.run") as run:
-            request = measure.rewalk(report, 30)
-        run.assert_not_called()
-        self.assertEqual(request["roots"], [
-            {"path": "/build", "state": "walking", "walked_at": None, "error": None, "attempt_id": 1},
-        ])
+        for previous, expected in ((None, 1), ({"measured_at": 900}, 1), ({"generation": 7}, 8)):
+            with self.subTest(previous=previous):
+                if previous is not None:
+                    write(folder / disks_page.DATA_FILE, json.dumps(previous))
+                with mock.patch.object(measure, "write_text_atomic", side_effect=publish), \
+                        mock.patch.object(disks_page, "published_generation", side_effect=generation_under_locks):
+                    self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
+                self.assertEqual(self.data(folder).get("generation"), expected)
+                self.assertFalse(active.exists())
+
+    def test_a_failed_measure_removes_the_active_file_and_keeps_the_published_generation(self) -> None:
+        folder = self.temporary()
+        published = folder / disks_page.DATA_FILE
+        _ = published.write_text('{"generation":7}\n')
+
+        def fail(mounts: Sequence[str]) -> dict[int, int | None]:
+            self.assertEqual(tuple(mounts), (str(folder),))
+            self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
+            raise OSError("the measure failed")
+
+        with self.assertRaisesRegex(OSError, "the measure failed"):
+            _ = measure.measure(settings(folder, str(folder)), floors=fail)
+        self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
+        self.assertEqual(self.data(folder).get("generation"), 7)
+        with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
+            self.assertIs(released, file_lock.LockResult.ACQUIRED)
+
+    def test_an_inherited_reservation_keeps_its_generation(self) -> None:
+        folder = self.temporary()
+        lock = file_lock.take_exclusive(folder / disks_page.LOCK_FILE)
+        assert isinstance(lock, file_lock.ExclusiveLock)
+        _ = (folder / disks_page.ACTIVE_FILE).write_text("8\n")
+        _ = (folder / disks_page.DATA_FILE).write_text('{"generation":99}')
+
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
+
+        with mock.patch.object(disks_page, "published_generation", side_effect=AssertionError("generation selected again")):
+            self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors,
+                                             reservation=measure.MeasureReservation(8, lock)), 0)
+        self.assertEqual(self.data(folder).get("generation"), 8)
+        self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
+        with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
+            self.assertIs(released, file_lock.LockResult.ACQUIRED)
+
+    def test_a_failed_reserved_measure_publishes_nothing_and_releases_the_lock(self) -> None:
+        folder = self.temporary()
+        lock = file_lock.take_exclusive(folder / disks_page.LOCK_FILE)
+        assert isinstance(lock, file_lock.ExclusiveLock)
+        _ = (folder / disks_page.ACTIVE_FILE).write_text("1\n")
+
+        def fail(_mounts: Sequence[str]) -> dict[int, int | None]:
+            raise OSError("the measure failed")
+
+        with self.assertRaisesRegex(OSError, "the measure failed"):
+            _ = measure.measure(settings(folder, str(folder)), floors=fail,
+                                reservation=measure.MeasureReservation(1, lock))
+        self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
+        self.assertFalse((folder / disks_page.DATA_FILE).exists())
+        with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
+            self.assertIs(released, file_lock.LockResult.ACQUIRED)
+
+    def test_measured_at_records_the_end_of_the_drive_measures(self) -> None:
+        folder = self.temporary()
+        clock = [1000.0]
+
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            clock[0] = 1056.0
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
+
+        with mock.patch("scripts.disks.measure.time.time", side_effect=lambda: clock[0]):
+            self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
+        self.assertGreaterEqual(self.data(folder)["measured_at"], 1056.0)
+        self.assertGreater(self.data(folder)["render_seconds"], 0)
+
+    def test_a_publish_failure_removes_the_active_file_and_releases_the_lock(self) -> None:
+        folder = self.temporary()
+        write = write_text_atomic
+
+        def publish(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path.name == disks_page.DATA_FILE:
+                raise OSError("cannot publish")
+            write(path, text, new_file_mode=new_file_mode)
+
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
+
+        with mock.patch.object(measure, "write_text_atomic", side_effect=publish), \
+                self.assertRaisesRegex(OSError, "cannot publish"):
+            _ = measure.measure(settings(folder, str(folder)), runner, no_floors)
+        self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
+        self.assertFalse((folder / disks_page.DATA_FILE).exists())
+        with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
+            self.assertIs(released, file_lock.LockResult.ACQUIRED)
+
+    def test_the_command_adopts_the_reserved_descriptor_and_generation(self) -> None:
+        folder = self.temporary()
+        lock = file_lock.take_exclusive(folder / disks_page.LOCK_FILE)
+        assert isinstance(lock, file_lock.ExclusiveLock)
+        _ = (folder / disks_page.ACTIVE_FILE).write_text("8\n")
+        _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
+        with mock.patch.object(measure, "read_settings", return_value=settings(folder, str(folder))), \
+                mock.patch.object(measure, "measure", return_value=0) as run:
+            try:
+                self.assertEqual(measure.main(["--generation", "8", "--lock-fd", str(lock.descriptor)]), 0)
+                run.assert_called_once_with(settings(folder, str(folder)), reservation=measure.MeasureReservation(8, lock))
+            finally:
+                lock.release()
+
+    def test_a_measure_writes_each_drive_with_capacity_floor_and_tree(self) -> None:
+        folder = self.temporary()
+
+        def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(timeout, 30)
+            return subprocess.CompletedProcess(argv, measure.UNREADABLE_FOLDERS_EXIT, du_output((argv[-1], KEEP * 2)),
+                                               f"du: cannot read directory '{argv[-1]}/private': Permission denied")
+
+        self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
+        self.assertGreater(self.data(folder)["render_seconds"], 0)
+        drive = self.data(folder)["drives"][0]
+        self.assertEqual(drive.get("floor"), 300 * GIB)
+        self.assertGreater(drive.get("total", 0), 0)
+        self.assertEqual(drive.get("tree", {}).get("size"), KEEP * 2)
+        self.assertNotIn("error", drive)
+
+    def test_a_timeout_records_an_error_and_the_next_drive_still_runs(self) -> None:
+        folder = self.temporary()
+        second_mount = folder / "second"
+        second_mount.mkdir()
+
+        def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            if argv[-1] == str(folder):
+                raise subprocess.TimeoutExpired(list(argv), timeout)
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], KEEP)), "")
+
+        self.assertEqual(measure.measure(settings(folder, str(folder), str(second_mount)), runner, no_floors), 0)
+        first, second = self.data(folder)["drives"]
+        self.assertEqual(first.get("error"), "the measure stopped after 30 seconds")
+        self.assertNotIn("error", second)
+
+    def test_a_failed_walk_records_its_last_error_line(self) -> None:
+        folder = self.temporary()
+        for code, output, error, expected in (
+            (2, "", "first\nMemoryMax: bad value", "du exited 2: MemoryMax: bad value"),
+            (1, "", "first\ndu: cannot access '/missing'", "du exited 1: du: cannot access '/missing'"),
+            (0, "", "", "du exited 0: no output"),
+            (2, du_output((str(folder), KEEP)), "walk failed", "du exited 2: walk failed"),
+            (-9, du_output((str(folder), KEEP)), "", "du exited -9: no output"),
+        ):
+            with self.subTest(code=code, error=error):
+                def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(timeout, 30)
+                    return subprocess.CompletedProcess(argv, code, output, error)
+
+                _ = measure.measure(settings(folder, str(folder)), runner, no_floors)
+                self.assertEqual(self.data(folder)["drives"][0].get("error"), expected)
+
+    def test_both_drives_start_before_either_walk_ends_and_keep_the_config_order(self) -> None:
+        folder = self.temporary()
+        second_mount = folder / "second"
+        second_mount.mkdir()
+        barrier = threading.Barrier(2)
+
+        def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            _ = barrier.wait(timeout=min(timeout, 5))
+            size = KEEP if argv[-1] == str(folder) else KEEP * 2
+            return subprocess.CompletedProcess(argv, 0, du_output((argv[-1], size)), "")
+
+        self.assertEqual(measure.measure(settings(folder, str(folder), str(second_mount)), runner, no_floors), 0)
+        drives = self.data(folder)["drives"]
+        self.assertEqual([drive["mount"] for drive in drives], [str(folder), str(second_mount)])
+        self.assertEqual([drive.get("tree", {}).get("size") for drive in drives], [KEEP, KEEP * 2])
+
+    def test_a_start_failure_records_why_the_measure_did_not_start(self) -> None:
+        folder = self.temporary()
+
+        def runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError(f"du absent: {argv[-1]} ({timeout} seconds)")
+
+        _ = measure.measure(settings(folder, str(folder)), runner, no_floors)
+        self.assertEqual(self.data(folder)["drives"][0].get("error"),
+                         f"the measure did not start: du absent: {folder} (30 seconds)")
+
+    def test_a_second_measure_exits_while_one_holds_the_lock(self) -> None:
+        folder = self.temporary()
+
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            self.fail(f"a busy lock ran {argv}")
+
+        with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
+            self.assertIs(held, file_lock.LockResult.ACQUIRED)
+            self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors),
+                             measure.LOCK_BUSY_EXIT)
+        self.assertFalse((folder / disks_page.DATA_FILE).exists())
 
 
 if __name__ == "__main__":
