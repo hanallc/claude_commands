@@ -2254,13 +2254,14 @@ class SendTests(SendFixture):
                 self.assertEqual(notice["text"].splitlines()[-1], "body")
                 claims = list((self.root / "postmaster" / "claimed").glob("*.json"))
                 self.assertEqual(len(claims), 1)
+                identity = staff.StaffId(send.POSTMASTER_CHECK + claims[0].stem)
                 if not abandoned:
+                    self.assertFalse(send.check_postmaster_result(identity))
                     clock.elapsed += postmaster.claim_grace_seconds()
                     clock.after_sleep()
                 receipt = self.root / "postmaster" / "results" / claims[0].name
                 self.assertEqual(send.as_dict(send.loads(receipt.read_text()))["outcome"], "abandoned" if abandoned else "delivered")
                 attempt, saved = self.log()[-2:]
-                identity = staff.StaffId(send.POSTMASTER_CHECK + claims[0].stem)
                 send.release_kept(identity, {})
                 send.release_kept(identity, {})
                 if abandoned:

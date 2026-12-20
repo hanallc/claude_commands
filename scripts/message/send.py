@@ -1245,6 +1245,7 @@ class ClaudeRoute:
     postmaster: postmaster.PostmasterStatus
     seconds: float
     pending_id: str = ""
+    pending_session: sessions.SessionRecord | None = None
 
 
 Route = NoClaudeRoute | ClaudeRoute
@@ -11915,8 +11916,6 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
             if not address and "initial_receipt" in entry:
                 native = entry.get("sender_native_id", "")
                 address = native if native.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
-                if not address:
-                    address = staff_queue_key(notice_reader(membership, entry["to"])[0].id)
             if not address:
                 _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
                                     kept_attempt_key(entry), membership)
@@ -13357,7 +13356,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         log_route = ClaudeRoute("postmaster", "delivered", time.monotonic() - claude_started)
                     elif isinstance(delivery, postmaster.DeliveryUnconfirmed):
                         result = UnconfirmedPostmasterDelivery("failed", POSTMASTER_UNCONFIRMED)
-                        log_route = ClaudeRoute("postmaster", "claimed-no-result", time.monotonic() - claude_started, entry_id)
+                        log_route = ClaudeRoute("postmaster", "claimed-no-result", time.monotonic() - claude_started,
+                                                entry_id, postmaster_recipient.session)
                     else:
                         if finish_postmaster_claim(postmaster_identity, entry_id, delivery, recipient=stable):
                             result = relay_with_claim(relay_message, max(1.0, options.timeout - delivery.seconds), entry_id)
@@ -13525,11 +13525,14 @@ POSTMASTER_CHECK = "postmaster-check:"
 
 
 def watch_postmaster_result(message: Message, route: Route) -> None:
-    if not isinstance(route, ClaudeRoute) or not route.pending_id:
+    if not isinstance(route, ClaudeRoute) or not route.pending_id or route.pending_session is None:
         return
     identity = staff.StaffId(POSTMASTER_CHECK + route.pending_id)
     path = STATE / "postmaster" / "outbox" / (route.pending_id + ".watch")
-    write_atomic(path, json.dumps({"to": message.to, "from": message.sender, "key": message.key,
+    session = route.pending_session
+    write_atomic(path, json.dumps({"session": session["sessionId"], "pid": session["pid"],
+                                   "start": session.get("procStart", ""),
+                                   "to": message.to, "from": message.sender, "key": message.key,
                                    "text": message.text, "summary": message.summary}), new_file_mode=0o600)
     review_hold.request_kept_delivery(identity)
 
@@ -13547,16 +13550,16 @@ def check_postmaster_result(identity: staff.StaffId) -> bool:
             return True
         receipt = postmaster.receipt(STATE, entry_id)
         if isinstance(receipt, postmaster.ResultPending):
-            if path.with_suffix(".json").exists():
+            if not postmaster.unpublished(STATE, entry_id):
                 return False
         elif receipt["outcome"] == "delivered":
-            original = loads(path.with_suffix(".json").read_text())
-            if not postmaster.is_outbox_entry(original) or original["id"] != entry_id:
+            saved = as_dict(loads(path.read_text()))
+            pid = saved.get("pid")
+            if not isinstance(pid, int):
                 return False
             if postmaster.receipt_has_recipient_fields(receipt) and not postmaster.receipt_matches_recipient(
-                    receipt, original["session_id"], original["recipient_pid"], original["recipient_start"]):
+                    receipt, as_str(saved["session"]), pid, as_str(saved["start"])):
                 return False
-            saved = as_dict(loads(path.read_text()))
             key = saved.get("key")
             message = Message(as_str(saved["to"]), as_str(saved["from"]), as_str(saved["summary"]),
                               as_str(saved["text"]), key if isinstance(key, str) else None)
