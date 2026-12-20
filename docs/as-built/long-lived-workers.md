@@ -712,9 +712,12 @@ The finisher takes the transport lock after it releases the run record lock.
 If the worker parked for this run, the finisher checks the pass again under the worker lock.
 For an ordinary result, both worker locks share the deadline from `staff.conf` (`operation_lock_seconds`).
 A stopped run keeps its blocking wait.
-On timeout, the finisher logs the reason, releases the locks and leaves the result in the queue.
+On timeout, the finisher and the orphan reaper request delivery after they release their locks.
+The finisher removes the exit file, the signal marker and the Verify pin even on the first worker lock timeout.
+The launcher runs the next attempt from the original repository. It reads the finished record and uses the same queue entry.
 The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETRY` (75).
-After a second timeout or an orphan timeout, worker restore uses the queued result to open the pane.
+The delivery timer can notify the director even if the pane stays closed after both attempts or after orphan recovery.
+Worker restore uses the queued result to open the pane.
 It restores the pane and clears the park marker before it requests delivery at unlock.
 A repeated finish can restore a still parked pass for the same queued result. It adds no second queue entry.
 A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.

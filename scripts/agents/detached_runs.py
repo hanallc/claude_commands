@@ -1344,6 +1344,8 @@ class OrphanReapResult:
                 if record:
                     _send_result(path, record)
             except (Exception, SystemExit) as error:
+                if isinstance(error, WorkerLockTimeout):
+                    _request_result_delivery(path, error.worker)
                 print(f"detached_runs: {path.stem}: cannot send the result: {error}", file=sys.stderr)
         for path in self.parked_stops:
             try:
@@ -2898,6 +2900,10 @@ def confirm_worker_park(run: Path, worker: staff.StaffRow, passed: dict[str, obj
 class WorkerLockTimeout(TimeoutError):
     """The parked result needs another attempt after the worker lock opens."""
 
+    def __init__(self, worker: staff.StaffId) -> None:
+        super().__init__("worker lock timed out")
+        self.worker: staff.StaffId = worker
+
 
 class ResultWake(Enum):
     AFTER_UNLOCK = "The worker lock owns the delivery request."
@@ -2922,7 +2928,7 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
     hold = locks.enter_context(worker_panes.worker_lock(
         parent.id, staff.WorkerName.parse(member.name), blocking=True, deadline=deadline))
     if isinstance(hold, worker_panes.Kept):
-        raise WorkerLockTimeout("worker lock timed out")
+        raise WorkerLockTimeout(member.id)
     passed = worker_panes.worker_pass(member, run)
     if not progress_history.parked_worker_pass(passed) or (_cancels_pass(record)
             and not _read_record(path).get("worker_park_confirmed")):
@@ -2962,9 +2968,16 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
     return f"Detached run: {record['run_id']}\n" + result_message(record, result)
 
 
-def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
+def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
     from scripts.message import review_hold
 
+    try:
+        review_hold.request_kept_delivery(worker)
+    except (Exception, SystemExit) as error:
+        print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
+
+
+def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
     with contextlib.ExitStack() as locks:
         if record.get("pane_dispatch_id"):
@@ -2985,10 +2998,7 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     if retry:
         return
     if not wake_after_unlock:
-        try:
-            review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
-        except (Exception, SystemExit) as error:
-            print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
+        _request_result_delivery(path, staff.StaffId(record["staff_id"]))
     if _cancels_pass(record):
         _complete_stopped_run(path, record)
 
@@ -3293,24 +3303,28 @@ def _remove_waiter_pin(environment: Mapping[str, str]) -> None:
 def command_finish(args: argparse.Namespace) -> int:
     """Finish one command and send its result."""
     path = Path(cast(str, args.record)).resolve()
-    with run_file_lock(path, path.with_suffix(".finish-record.lock"), blocking=False) as claimed:
+    with (contextlib.ExitStack() as after_unlock,
+          run_file_lock(path, path.with_suffix(".finish-record.lock"), blocking=False) as claimed):
         if not claimed:
             return FINISH_RETRY
         try:
             status = _finish_command(path, first=cast(bool, args.first_attempt), signaled=cast(bool, args.signaled) or path.with_suffix(".signaled").exists())
+            if status != 0:
+                return status
         except conf.Unusable:
             raise
         except WorkerLockTimeout as error:
+            # The result is durable. The launcher repeats finish from the source repository.
+            _ = after_unlock.callback(_request_result_delivery, path, error.worker)
             print(f"detached_runs: {path.stem}: {error}", file=sys.stderr)
-            return FINISH_RETRY
+            status = FINISH_RETRY
         except (OSError, ValueError, SystemExit) as error:
             print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
             return FINISH_RETRY
-        if status == 0:
-            path.with_suffix(".exit").unlink(missing_ok=True)
-            path.with_suffix(".signaled").unlink(missing_ok=True)
-            saved = _read_record_if_present(path)
-            _remove_waiter_pin((saved.get("waiter_pin") or os.environ) if saved else os.environ)
+        path.with_suffix(".exit").unlink(missing_ok=True)
+        path.with_suffix(".signaled").unlink(missing_ok=True)
+        saved = _read_record_if_present(path)
+        _remove_waiter_pin((saved.get("waiter_pin") or os.environ) if saved else os.environ)
     return status
 
 

@@ -584,7 +584,7 @@ class TurnEndTests(unittest.TestCase):
         for config in ("detached_runs.conf", "postmaster.conf", "codex_daemon.conf"):
             _ = shutil.copyfile(source / config, self.case.fixture.root / "conf" / config)
         for case in ("done", "result", "retry-close", "role-change", "held-lock", "stage-one", "during-close", "retry-finish",
-                     "lock-timeout", "orphan-timeout"):
+                     "lock-timeout", "orphan-timeout", "finish-deadline", "orphan-deadline"):
             with self.subTest(park=case):
                 self.check_parked_pass(case)
 
@@ -665,28 +665,11 @@ class TurnEndTests(unittest.TestCase):
             self.finish_with_worker_lock(row, pane, path, during_close=False)
             self.assertEqual(progress_history.active_dispatch(row.id, run), active)
             return
+        if case in ("lock-timeout", "orphan-timeout", "finish-deadline", "orphan-deadline"):
+            self.check_result_timeout(case, row, path, pane, launches)
+            if case.endswith("-deadline"):
+                return
         with patch.object(review_hold, "request_kept_delivery") as sender:
-            if case in ("lock-timeout", "orphan-timeout"):
-                from scripts.lib.process_stop import run_file_lock
-
-                _ = write_config_fixture(self.case.fixture.root / "conf/staff.conf", "operation_lock_seconds=0.1\n")
-                with ThreadPoolExecutor(max_workers=1) as pool, redirect_stderr(io.StringIO()) as errors:
-                    with worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(name)) as hold:
-                        self.assertIsInstance(hold, worker_panes.WorkerLockHold)
-                        if case == "orphan-timeout":
-                            pool.submit(detached_runs.reap_orphan, path).result(timeout=5)
-                        else:
-                            attempt = pool.submit(detached_runs.main, ["finish", str(path)])
-                            self.assertEqual(attempt.result(timeout=5), detached_runs.FINISH_RETRY)
-                        with run_file_lock(path, path.with_name(f".{path.stem}.transport.lock"), blocking=False) as free:
-                            self.assertTrue(free)
-                        queued, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
-                        self.assertIn("The final type check passed.", queued["text"])
-                        self.assertNotIn(pane, self.case.fixture.world.locations)
-                        self.assertEqual(len(self.case.fixture.world.launches), launches)
-                        sender.assert_not_called()
-                prefix = "cannot send the result: " if case == "orphan-timeout" else ""
-                self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: {path.stem}: {prefix}worker lock timed out"])
             if case == "retry-finish":
                 with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
                     self.assertEqual(detached_runs.main(["finish", str(path)]), detached_runs.FINISH_RETRY)
@@ -718,6 +701,52 @@ class TurnEndTests(unittest.TestCase):
             family, arguments, _ = self.case.fixture.world.requests[-1]
             self.assertEqual((family, arguments[arguments.index("--model"):]),
                              (original_family, original_args[original_args.index("--model"):]))
+
+    def check_result_timeout(self, case: str, row: staff.StaffRow, path: Path, pane: str, launches: int) -> None:
+        from scripts.lib.process_stop import run_file_lock
+
+        _ = write_config_fixture(self.case.fixture.root / "conf/staff.conf", "operation_lock_seconds=0.1\n")
+        orphan = case.startswith("orphan-")
+        attempts = 2 if case == "finish-deadline" else 1
+        queue = send.queue_path(send.staff_queue_key(row.id))
+        world = self.case.fixture.world
+        # Hold the private inbox so the test controls the release timer.
+        with (patch.object(review_hold, "message_state_directory", return_value=self.case.fixture.root / "message-state"),
+              run_file_lock(path, review_hold.release_inbox() / "owner") as owner,
+              ThreadPoolExecutor(max_workers=1) as pool, redirect_stderr(io.StringIO()) as errors,
+              worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold):
+            self.assertTrue(owner)
+            self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+            for attempt in range(attempts):
+                if orphan:
+                    pool.submit(detached_runs.reap_orphan, path).result(timeout=5)
+                else:
+                    result = pool.submit(detached_runs.main, ["finish", str(path)])
+                    self.assertEqual(result.result(timeout=5), detached_runs.FINISH_RETRY)
+                for lock in (path.with_name(f".{path.stem}.transport.lock"), path.with_suffix(".finish-record.lock")):
+                    with run_file_lock(path, lock, blocking=False) as free:
+                        self.assertTrue(free)
+                queued, = send.read_queue(queue)
+                self.assertIn("The final type check passed.", queued["text"])
+                self.assertNotIn(pane, world.locations)
+                self.assertEqual(len(world.launches), launches)
+                self.assertTrue(send.take_kept_request(row.id), attempt)
+            prefix = "cannot send the result: " if orphan else ""
+            self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: {path.stem}: {prefix}worker lock timed out"] * attempts)
+            if case.endswith("-deadline"):
+                entry, = send.read_queue(queue)
+                deadline = datetime.fromtimestamp(entry.get("kept_notice_at", 0), timezone.utc)
+                with patch.object(send, "now", return_value=deadline):
+                    send.release_kept(row.id, {})
+                    send.release_kept(row.id, {})
+                notices = [text for text in self.case.agent.notices if f"Detached run: {path.stem}\n" in text]
+                self.assertEqual(len(notices), 1)
+                self.assertIn("The final type check passed.", notices[0])
+                saved, = send.read_queue(queue)
+                self.assertEqual(saved["key"], entry["key"])
+                self.assertTrue(saved.get("result_director_accepted"))
+                self.assertFalse(send.active_kept(saved))
+                self.assertEqual(len(world.launches), launches)
 
     def finish_with_worker_lock(self, row: staff.StaffRow, pane: str, path: Path, *, during_close: bool) -> None:
         world = self.case.fixture.world

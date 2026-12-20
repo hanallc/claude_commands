@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -148,6 +149,25 @@ sleep() { exit 2; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, "finished\n")
+
+    def test_launcher_retries_only_one_temporary_finish_failure(self) -> None:
+        for first, second, expected in ((75, 75, "75\n75\n"), (75, 0, "75\n0\n"), (0, 75, "0\n")):
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as folder, ExitStack() as files:
+                record = Path(folder) / "run with spaces.json"
+                finish = 'if test -f "$1"; then status=$3; else touch "$1"; status=$2; fi; echo "$status"; exit "$status"'
+                environment = dict(os.environ, DETACHED_WAIT_COMMAND="true", DETACHED_SCOPED_COMMAND="",
+                                   DETACHED_WAIT_LOCALE="unset", DETACHED_WAIT_SIGNAL=str(record.with_suffix(".signaled")),
+                                   DETACHED_FINISH_COMMAND=shlex.join(
+                                       ["sh", "-c", finish, "finish", str(record), str(first), str(second)]))
+                descriptors: list[int] = []
+                for name in ("REPORT", "RELEASE", "WATCH", "DONE"):
+                    stream = files.enter_context(open(os.devnull, "r+"))
+                    descriptors.append(stream.fileno())
+                    environment["DETACHED_WAIT_" + name] = str(stream.fileno())
+                result = subprocess.run([str(SCRIPT.with_name("detached_wait.sh")), str(record), "0.05"],
+                                        env=environment, pass_fds=descriptors, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected, result.stderr)
 
     def test_a_gate_module_and_its_waiter_use_private_run_roots(self) -> None:
         from scripts.production import gate
