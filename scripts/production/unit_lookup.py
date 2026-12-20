@@ -28,6 +28,7 @@ from scripts.message import sessions  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message.sessions import SessionRecord, sessions_dir as sessions_dir  # noqa: E402
+from scripts.direct import recorder_state
 from scripts.production import staff, session_staff, unit_config  # noqa: E402
 from scripts.agents import remote
 from scripts.lib import conf, unit_runs  # noqa: E402
@@ -340,7 +341,7 @@ def read_run_states(*, record: staff.StaffSnapshot | None = None) -> RunStates:
     for row in record.rows:
         if isinstance(row.run, staff.OpenRun) and not isinstance(row.worktree, staff.WorktreeUnfilled):
             if unit_runs.run_is_open(row.run.path):
-                path = directory / f"{row.run.path.name}.jsonl"
+                path = recorder_state.run_events_path(row.run.path)
                 records[str(row.worktree.path.resolve())] = RunRecord(path, UnitState.RUNNING)
     return RunStates(records)
 
