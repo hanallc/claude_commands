@@ -489,6 +489,8 @@ The key file replacement syncs its content and directory before the next step st
 
 For an unconfirmed Claude socket write, the recipient queue keeps the first relay receipt with the message.
 This includes account move prompts and messages without keys.
+Older workers preserve the `receipt_message` row for a worker that can check the receipt.
+The sender saves the mailbox marker after the queue write. It starts the worker after it releases the locks.
 Each relay submission has a unique delivery ID in the Sent line.
 The receipt records that ID, the conversation, the start time and the encoded body hash.
 Only an uncertain write needs a transcript search.
@@ -500,7 +502,12 @@ For a confirmed receipt, the worker logs a `sent` event and removes the copy.
 For a move, the retry timer allows `receipt_scan_max_seconds` for the session to resume.
 Other sends keep their normal retry schedule.
 If the receipt is missing, the worker keeps one delay notice until the send path accepts it.
+The transcript scan can use one third of the remaining release time.
+If the scan times out, delivery remains unconfirmed.
 The worker retries the message before it sends the notice.
+If the retry succeeds, the notice reports success.
+If the retry uses the available time, the sender queue keeps the notice for the next release.
+For ordinary messages without a receipt, the worker tries the delay notice once.
 If the sender cannot receive the notice or a lock blocks it, the recovery reader takes the notice.
 The first write counts toward `delivery_copy_limit` (default three).
 If the sender has no address, the notice goes to the duty holder.
@@ -508,7 +515,9 @@ At the limit, the director or the recovery reader takes the message.
 A `kept` event records that transfer. It does not confirm delivery to the original recipient.
 For a pending postmaster claim, the release timer checks the result by entry ID with or without a message key.
 The ten-minute cleanup preserves each pending watch, claim and result until the worker handles the receipt.
-A missing watch gives no proof of completion.
+The worker checks for a matching receipt before it applies the `receipt_scan_max_seconds` deadline.
+At the deadline, the reader keeps the unresolved message. The worker logs `kept` and removes the watch and timer.
+If the watch disappears, the worker stops the timer. The original reader notice remains in effect.
 A late delivery receipt adds a final `sent` event. The check never sends another copy.
 A peer receipt can confirm delivery after a reader receives a notice.
 The log marks these updates with `kept_event`. They do not add send attempts or Review Asks.

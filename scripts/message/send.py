@@ -1693,6 +1693,10 @@ def _valid_queued_mailbox(value: object) -> bool:
 
 def _queued_message(value: object) -> QueuedMessage | None:
     values = as_dict(value)
+    if "receipt_message" in values:
+        values = as_dict(values["receipt_message"])
+        if "initial_receipt" not in values:
+            return None
     string_fields = ("time", "from", "to", "summary", "text", "reason")
     if not all(isinstance(values.get(field), str) for field in string_fields):
         return None
@@ -1788,7 +1792,9 @@ def read_queue(path: Path) -> list[QueuedMessage]:
 
 
 def _new_queue_row(entry: QueuedMessage) -> ReadableQueueRow:
-    return ReadableQueueRow(entry, (json.dumps(entry) + "\n").encode("utf-8"))
+    # Older workers preserve unknown rows. They cannot confirm a director handoff as delivery.
+    saved = {"receipt_message": entry} if "initial_receipt" in entry else entry
+    return ReadableQueueRow(entry, (json.dumps(saved) + "\n").encode("utf-8"))
 
 
 def _insert_queue_entry(rows: list[QueueRow], entry: QueuedMessage) -> None:
@@ -2011,6 +2017,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 state.setdefault("delivery_copies", {})[_saved_mailbox_key(entry)] = 1
             write_key_states(states)
         _write_queue(path, kept)
+        if initial_receipt is not None:
+            review_hold.mark_kept(staff.StaffId(_saved_mailbox_key(entry).removeprefix(STAFF_PREFIX)))
         if len(kept) <= len(queues[0][1]):
             log_replaced_locked(queues[0][1], kept)
         if windowed:
@@ -10583,16 +10591,32 @@ def delay_notice_attempted(state: KeyState) -> bool:
     return bool(state.get("delay_notice_attempted") or state.get("once_accepted") or state.get("once_confirmed"))
 
 
-def send_delay_notice(address: str, receiver: str, text: str, key: str) -> None:
-    timeout = operation_deadline.remaining(delivery_timeout())
-    # The once key protects concurrent sends. Only acceptance ends the retry.
+def delay_notice_body(receiver: str, text: str, succeeded: bool) -> str:
     preview = " ".join(text.split()[:10])[:120]
-    body = f"Delivery to {receiver} missed the release time. The message entered recovery. It starts with “{preview}”."
-    result = send(Options(RosterLookup(address), "send.py", "Grouped message delivery failed",
+    status = (f"The retry succeeded for {receiver}." if succeeded else
+              f"Delivery to {receiver} missed the release time. The message entered recovery.")
+    return f"{status} It starts with “{preview}”."
+
+
+def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succeeded: bool | None = None) -> None:
+    timeout = operation_deadline.remaining(delivery_timeout())
+    if succeeded is None:
+        # Ordinary notices have one attempt, even if the sender refuses delivery.
+        with key_states(require_readable=True) as states:
+            state = states.setdefault(key, {"last": {}})
+            if delay_notice_attempted(state):
+                return
+            state["delay_notice_attempted"] = True
+    body = delay_notice_body(receiver, text, bool(succeeded))
+    summary = "Delivery retry succeeded" if succeeded else "Grouped message delivery failed"
+    result = send(Options(RosterLookup(address), "send.py", summary,
                      key, None, LocalThenPeer(), timeout, "note", NoUserRecipient(),
                      body, None, once_per_key=True))
+    if succeeded is None:
+        return
     if result.outcome not in ("sent", "queued", "kept") and not (
             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
+        operation_deadline.check()
         raise OSError(result.detail)
     record_once(key)
 
@@ -11480,7 +11504,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
                 if ("initial_receipt" in entry or entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) or entry.get("socket_reply")
-                        or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith("missing-recipient:")
+                        or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith(("missing-recipient:", "group-delay:"))
                         or states.get(key, {"last": {}}).get("absence_checks")
                         or states.get(key, {"last": {}}).get("socket_failures")):
                     return 0, key
@@ -11662,7 +11686,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         return 0
     keys = [kept_attempt_key(item) for item in entries]
     owner = kept_owner(member)
-    notice = (entries[0]["key"] or "").startswith("missing-recipient:")
+    notice = (entries[0]["key"] or "").startswith(("missing-recipient:", "group-delay:"))
     handoff = (entries[0]["key"] or "").startswith("kept-handoff:")
     limit = 1 if handoff else delivery_copy_limit()
     copies = delivery_copies(keys, owner)
@@ -11691,7 +11715,12 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     result = Result("pending", "The previous delivery is unconfirmed.")
     worker_expired = entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) and now().timestamp() >= entry.get("kept_notice_at", 0)
     initial = entry.get("initial_receipt")
-    if initial is not None and relay_transcript_received(initial):
+    confirmed = False
+    if initial is not None:
+        # Leave time for the retry and its notice even on a large transcript.
+        with operation_deadline.within(shared_deadline(math.inf, 3)):
+            confirmed = bool(relay_transcript_received(initial))
+    if confirmed:
         result = Result("sent", "The recipient transcript confirms the original relay message.")
     elif initial is not None and initial.get("wait_for_resume") and copies == 1 and now().timestamp() < (
             datetime.fromisoformat(entry["time"]).timestamp()
@@ -11726,13 +11755,21 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     elif copies < limit and not pending:
         try:
             entry["prior_copies"] = copies
-            result = _send_kept(entry, receipt)
+            if initial is None:
+                result = _send_kept(entry, receipt)
+            else:
+                # Reserve time to save the notice and the copy count.
+                end = worker_lifecycle.effective_deadline()
+                reserve = min(1.0, operation_deadline.remaining() / 4)
+                with operation_deadline.within(end - reserve):
+                    result = _send_kept(entry, receipt)
         except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed) as error:
             result = Result("retry", str(error))
         if initial is not None:
             due = entry.copy()
             due["kept_notice_at"] = now().timestamp()
-            if report_late_kept(member, [due]) is not None:
+            succeeded = result.outcome == "sent" or (result.outcome == "skipped" and is_once_accepted_skip(result.detail))
+            if report_late_kept(member, [due], succeeded=succeeded) is not None:
                 key = "group-delay:" + entry["kept_id"]
                 _ = archive_failed_message(entry["to"], entry["from"], entry["text"],
                                            "The delay notice needs a reader.", key)
@@ -11767,7 +11804,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if (copies < limit and notice_key.startswith("missing-recipient:owner:")
                 and (copies or result.outcome == "pending")):
             return EXIT["failed"]
-        if notice_key.startswith("missing-recipient:director:"):
+        if notice_key.startswith("group-delay:"):
+            _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
+                                notice_key, staff.authority_snapshot())
+        elif notice_key.startswith("missing-recipient:director:"):
             _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
                                 notice_key.removeprefix("missing-recipient:director:"), staff.authority_snapshot())
         elif notice_key.startswith("missing-recipient:owner:") and not copies and result.outcome != "pending":
@@ -11939,7 +11979,7 @@ def check_kept_notices(member: KeptMember) -> float | None:
     return report_late_kept(member, entries)
 
 
-def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float | None:
+def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succeeded: bool = False) -> float | None:
     """Return the next notice time so a busy lock cannot suppress a notice."""
     if not entries:
         return None
@@ -11980,7 +12020,22 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
                 continue
             receiver = member.name if isinstance(member, staff.StaffRow) else member.address
             try:
-                send_delay_notice(address, receiver, entry["text"], notice_key)
+                if "initial_receipt" not in entry:
+                    send_delay_notice(address, receiver, entry["text"], notice_key)
+                    continue
+                try:
+                    if operation_deadline.remaining() <= 1:
+                        raise TimeoutError("The retry used the notice budget.")
+                    with operation_deadline.within(worker_lifecycle.effective_deadline() - 1):
+                        send_delay_notice(address, receiver, entry["text"], notice_key, succeeded=succeeded)
+                except review_hold.DirectorReleaseLockBusy:
+                    raise
+                except TimeoutError:
+                    body = delay_notice_body(receiver, entry["text"], succeeded)
+                    notice = Message(address, "send.py", "Delivery retry", body, notice_key, once_per_key=True)
+                    enqueue(notice, "The retry used the notice budget.", now(), recipient=StableRecipient(address),
+                            membership=membership, kept_after_busy=True)
+                    review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
             except (OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused) as error:
                 if "initial_receipt" not in entry:
                     raise
@@ -13602,6 +13657,10 @@ def watch_postmaster_result(message: Message, route: Route) -> None:
     review_hold.request_kept_delivery(identity)
 
 
+def watch_deadline(path: Path) -> float:
+    return path.stat().st_mtime + conf.read("send").value("receipt_scan_max_seconds", conf.positive_whole, default=300)
+
+
 def check_postmaster_result(identity: staff.StaffId) -> bool:
     """The reader owns recovery. This timer checks only the original receipt."""
     entry_id = identity.removeprefix(POSTMASTER_CHECK)
@@ -13611,22 +13670,27 @@ def check_postmaster_result(identity: staff.StaffId) -> bool:
     with kept_turn(identity) as acquired:
         if not acquired:
             return False
-        if not path.exists():
+        try:
+            saved = as_dict(loads(path.read_text()))
+        except FileNotFoundError:
+            # The original reader notice remains the only evidence.
+            review_hold.clear_kept_mark(identity)
             return False
         receipt = postmaster.receipt(STATE, entry_id)
-        if isinstance(receipt, postmaster.ResultPending):
-            return False
-        elif receipt["outcome"] == "delivered":
-            saved = as_dict(loads(path.read_text()))
-            pid = saved.get("pid")
-            if not isinstance(pid, int):
+        pid = saved.get("pid")
+        unresolved = (isinstance(receipt, postmaster.ResultPending) or not isinstance(pid, int)
+                      or postmaster.receipt_has_recipient_fields(receipt) and not postmaster.receipt_matches_recipient(
+                          receipt, as_str(saved.get("session")), pid, as_str(saved.get("start"))))
+        key = saved.get("key")
+        message = Message(as_str(saved.get("to")), as_str(saved.get("from")), as_str(saved.get("summary")),
+                          as_str(saved.get("text")), key if isinstance(key, str) else None)
+        if unresolved:
+            if now().timestamp() < watch_deadline(path):
                 return False
-            if postmaster.receipt_has_recipient_fields(receipt) and not postmaster.receipt_matches_recipient(
-                    receipt, as_str(saved["session"]), pid, as_str(saved["start"])):
-                return False
-            key = saved.get("key")
-            message = Message(as_str(saved["to"]), as_str(saved["from"]), as_str(saved["summary"]),
-                              as_str(saved["text"]), key if isinstance(key, str) else None)
+            # The initial send already gave the body to the reader.
+            log(message, Result("kept", f"Postmaster did not confirm {entry_id}. The reader retains the message."),
+                now(), kept_event="reader", require_saved=True)
+        elif not isinstance(receipt, postmaster.ResultPending) and receipt["outcome"] == "delivered":
             log(message, Result("sent", f"Postmaster confirmed delivery of {entry_id}."), now(),
                 kept_event="delivered", require_saved=True)
         path.unlink()
@@ -13670,6 +13734,12 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
                 return
         if identity.startswith(POSTMASTER_CHECK):
             finished = check_postmaster_result(identity)
+            if not finished:
+                watch = STATE / "postmaster" / "outbox" / (identity.removeprefix(POSTMASTER_CHECK) + ".watch")
+                try:
+                    expiry = watch_deadline(watch)
+                except FileNotFoundError:
+                    finished = True
         elif identity.startswith(RELAY_REPLY_PREFIX):
             reply = STATE / "unresolved-replies" / (identity.removeprefix(RELAY_REPLY_PREFIX) + ".jsonl")
             _recover_relay_reply(reply, now(), sessions.read_registry())
