@@ -4959,7 +4959,7 @@ class Ledger:
                 read = self._yielded_findings(ticket, findings, path)
             else:
                 plan = self._ticket_read("yield_path", id=id, path=path)
-                if plan.get("revision") != revision:
+                if plan.get("revision") != {"revision": revision}:
                     raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
                 read = (FindingYield(tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"]))),
                                      style_reader.json_text(plan["commit"])) if "commit" in plan else FileYield())
@@ -5028,7 +5028,7 @@ class Ledger:
                 paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
             else:
                 plan = self._ticket_read("yield_findings", id=id, named=identities)
-                if (plan.get("revision") != revision or plan.get("tip") != tip
+                if (plan.get("revision") != {"revision": revision} or plan.get("tip") != tip
                         or plan.get("base") != ticket["base"] or plan.get("named") != list(named)):
                     raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
                 paths = {key: tuple(map(style_reader.json_text, style_reader.json_list(value)))
@@ -5210,7 +5210,7 @@ class Ledger:
             reply = self._ticket_read(operation, locked=False, id=id, policy=str(policy), **inputs)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if reply["revision"] != self.revision():
+                if reply["revision"] != {"revision": self.revision()}:
                     raise ChangedBeforeLock(f"{id}: the ticket changed before release")
                 ticket = self._ticket(id)
                 self._check_publication_mutation(id)
