@@ -4814,6 +4814,24 @@ class Ledger:
         path = self._path(path)
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if self._ticket_writer is not None:
+                decision = cast(tuple[bool, str | None, str | None] | None,
+                                _decision(self._ticket_writer, "reservation-need", finding_id, path))
+                if decision is None:
+                    return
+                blocked, unit, data = decision
+                encoded = None
+                if data is not None:
+                    saved = self._decode_reservation(data)
+                    entries = saved.entries | {ReservedPath(path, ReservationRole.NEED)}
+                    encoded = self._reservation_json(replace(saved, entries=entries))
+                self._apply_rust_ticket("finding-need", {
+                    "revision": self.revision(), "identity": finding_id, "path": path,
+                    "blocked": blocked, "recorded_at": _now(), "plan": encoded,
+                })
+                if not blocked and unit is not None:
+                    self._check_ticket_pipelines(unit)
+                return
             finding = self._held(finding_id)
             ticket = self._ticket(finding.build_ticket.ticket) if isinstance(finding.build_ticket, BuildTicket) else NoBuildTicket()
             if not isinstance(ticket, NoBuildTicket):
@@ -4822,12 +4840,6 @@ class Ledger:
             try:
                 self._check_reservation_overlap(ticket, TicketReservation(frozenset({entry})), include_same_unit=True)
             except TicketPathOverlap:
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    self._apply_rust_ticket("finding-need", {
-                        "revision": self.revision(), "identity": finding_id, "path": path,
-                        "blocked": True, "recorded_at": _now(),
-                    })
-                    return
                 _ = self._connection.execute("DELETE FROM finding_needs WHERE finding_id=? AND path=?", (finding_id, path))
                 _ = self._connection.execute("INSERT OR IGNORE INTO blocked_finding_needs VALUES (?,?)", (finding_id, path))
                 return
@@ -4837,23 +4849,20 @@ class Ledger:
             if not isinstance(ticket, NoBuildTicket) and ticket["state"] in ("assigned", "checkpointed"):
                 plan = self.open_ticket_reservation(ticket)
                 updated = replace(plan, entries=plan.entries | {entry})
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                self._apply_rust_ticket("finding-need", {
-                    "revision": self.revision(), "identity": finding_id, "path": path, "blocked": False,
-                    "recorded_at": _now(), "plan": self._reservation_json(updated) if updated else None,
-                })
-            else:
-                if updated and not isinstance(ticket, NoBuildTicket):
-                    self._save_reservation(ticket["id"], updated)
-                _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE finding_id=? AND path=?",
-                                             (finding_id, path))
-                _ = self._connection.execute(
-                    "INSERT OR IGNORE INTO finding_needs VALUES (?,?,?)", (finding_id, path, _now()),
-                )
+            if updated and not isinstance(ticket, NoBuildTicket):
+                self._save_reservation(ticket["id"], updated)
+            _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE finding_id=? AND path=?",
+                                         (finding_id, path))
+            _ = self._connection.execute(
+                "INSERT OR IGNORE INTO finding_needs VALUES (?,?,?)", (finding_id, path, _now()),
+            )
             if not isinstance(ticket, NoBuildTicket):
                 self._check_ticket_pipelines(ticket["unit"])
 
     def check_blocked_needs(self, ticket: TicketRecord) -> None:
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "reservation-blocked", ticket["id"], ticket["finding_ids"])
+            return
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT DISTINCT path FROM blocked_finding_needs WHERE finding_id IN "
             + "(SELECT value FROM json_each(?)) ORDER BY path", (json.dumps(ticket["finding_ids"]),),
@@ -5520,6 +5529,10 @@ class Ledger:
             if not row:
                 raise LedgerError(f"{ticket['id']}: missing saved reservation")
             data = row[0]
+        return self._decode_reservation(data)
+
+    @staticmethod
+    def _decode_reservation(data: str) -> TicketReservation:
         encoded = cast(dict[str, object], json.loads(data))
         return TicketReservation(
             frozenset(ReservedPath(path, ReservationRole(role))

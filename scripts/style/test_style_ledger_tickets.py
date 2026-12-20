@@ -1092,6 +1092,31 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("build-change",) * 5, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_need(self) -> None:
+        rule = self.rule("need")
+        self.set_tip(self.initial_tip)
+        identity = self.hold_finding(rule, 1)
+        seed = self.ledger()
+        path = self.sources[1]
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "INSERT ON finding_needs", lambda: copy.finding_need(identity, path))
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for key, name, reason in ((identity, path, ""), (identity, path, ""),
+                                          ("missing", path, "unknown held finding missing"),
+                                          (identity, "../outside", "path must be relative")):
+                    result = self.cli("held", "need", "--finding", key, "--path", name, success=not reason)
+                    self.assertEqual(result.returncode, 2 if reason else 0)
+                    self.assertIn(reason, result.stderr)
+                    replies.append((result.returncode, result.stdout, result.stderr))
+            self.assertEqual(copy.finding_needs(identity, acquired_only=True), (path,))
+
+        self.compare_ticket_writers(seed, ("finding-need", "finding-need"), exercise)
+        self.assertEqual(replies[:4], replies[4:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_blocked_need(self) -> None:
         rule = self.rule("blocked")
         self.set_tip(self.initial_tip)
@@ -1102,8 +1127,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         ledger.ticket_assign("1", "main")
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("1")
+            ticket["finding_ids"] = [identity]
+            copy.check_blocked_needs(ticket)
             for _ in range(2):
                 copy.finding_need(identity, path)
+                with self.assertRaisesRegex(style_ledger.LedgerError, f"1: blocked need: {path}"):
+                    copy.check_blocked_needs(ticket)
                 self.assertEqual(copy.finding_needs(identity), (path,))
                 self.assertEqual(copy.finding_needs(identity, acquired_only=True), ())
 
