@@ -6635,6 +6635,8 @@ class Ledger:
             candidates.append({"id": row.judgment_id, "commit": row.commit,
                                "paths": (row.path, *row.reads.paths) if isinstance(row.reads, ReadFiles) else (row.path,),
                                "removals": boundaries.get((row.rule, row.path), [])})
+        if not candidates:
+            return set()
         return set(cast(list[int], self._history(writer, {"carry": {
             "base": ticket["base"], "end": checkpoint, "judgments": candidates}})))
 
@@ -6646,6 +6648,8 @@ class Ledger:
         removals = self._removals(latest)
         if self._ticket_writer is not None:
             selected = self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
+            if not selected:
+                return CheckpointRestamps(latest, removals, ())
             inputs = [{"id": row.judgment_id, "rule": row.rule, "path": row.path,
                        "file": row.declared_scope == DeclaredInputScope.FILE,
                        "reads": row.reads.paths if isinstance(row.reads, ReadFiles) else None}
@@ -12487,7 +12491,8 @@ class Ledger:
                 action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
                 raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
             expected = "absent" if revision is None else {"revision": revision}
-            if reply["ledger_revision"] != expected or self.selection_revision() != revision:
+            if (("checkpoint" not in selection and reply["ledger_revision"] != expected)
+                    or self.selection_revision() != revision):
                 raise ChangedBeforeLock("the ledger changed during coverage")
             return reply
 
