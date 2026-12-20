@@ -686,6 +686,7 @@ The desktop rail and phone navigation show the count beside the icon.
 The entry opens `/console/?page=for-you`.
 The console loads `/console/for-you.html` in its page frame.
 Each open card shows the title, reason, machine, working directory, and command.
+The **Requested** row shows the original request time or **Not recorded**.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
 The close line names the check or says the user clears the card when it is done.
@@ -880,7 +881,9 @@ It uses the same action reader as the For you page.
 That reader excludes cleared rebuild cards from the Review chip and status line counts.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
-The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
+The first row, **Asked at**, shows the original request time in the user's time zone.
+A rebuild uses the oldest active request. If the time is missing, the row shows **Not recorded**.
+The card also shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Open actions show Done for both manual and automatic completion.
 Review shows the same confirmation for both methods.

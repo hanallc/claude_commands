@@ -12,7 +12,7 @@ from pathlib import Path
 
 from scripts.for_you.action import REVIEW_PATH, ActionListItem
 from scripts.lib import conf
-from scripts.lib.user_zone import shown_time, user_zone
+from scripts.lib.user_zone import user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 from scripts.review_links.for_you_rows import ForYouRow, Requesters, machine_location
@@ -131,16 +131,12 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
 
 
 def _requested_time(row: ForYouRow, zone: tzinfo | None) -> str:
-    if row.created_at:
-        zone = zone or user_zone()
-        if (moment := row.request_time(zone)) is not None:
-            try:
-                label = shown_time(moment, zone, labeled=True)
-            except OverflowError:
-                pass
-            else:
-                return f'<time datetime="{moment.isoformat()}">{html.escape(label)}</time>'
-    return "Not recorded"
+    if not row.created_at:
+        return "Not recorded"
+    asked = for_you.requested_at(row, zone or user_zone())
+    if asked is None:
+        return "Not recorded"
+    return f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
 
 
 def _metadata(row: ForYouRow, names: staff_names.StaffNames, targets: Mapping[int, item_links.ItemLinkTarget],
