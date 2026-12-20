@@ -135,6 +135,27 @@ def measure_stored_filing(root: Path) -> int:
 @final
 class StyleProposalsTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_follow_matches_preview_and_refreshes_the_moved_issue(self) -> None:
+        with self.ledger() as ledger:
+            moved, issue, _ = self.moved_parent(ledger)
+            before = issue.read_bytes()
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+
+            def run(source: style_config.ReaderSource, *, dry_run: bool) -> tuple[str, str]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    result = style_proposals.run_follow(writer, (moved,), dry_run=dry_run)
+                    return output.getvalue(), style_proposals.follow_totals(result)
+
+            expected = run(style_config.ReaderSource.PYTHON, dry_run=True)
+            self.assertIn("alpha/src/b.rs", expected[0])
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=True), expected)
+            self.assertEqual(issue.read_bytes(), before)
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=False), expected)
+            self.assertNotEqual(issue.read_bytes(), before)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_withdrawal_previews_match_and_rust_closes_the_same_decision(self) -> None:
         with self.ledger() as ledger:
             _ = self.hold(ledger)

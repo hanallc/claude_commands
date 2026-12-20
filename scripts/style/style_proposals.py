@@ -1983,6 +1983,19 @@ def _withdrawal_reason(row: Mapping[str, object]) -> style_ledger.RuleBodyChange
     raise style_ledger.LedgerError("unknown withdrawal reason")
 
 
+def _withdrawal_plan(ledger: style_ledger.Ledger, pending: Mapping[str, object], expected: object) -> WithdrawalPlan:
+    try:
+        plan = _ledger_plan(ledger, pending, "proposal-withdrawal", "--ledger", str(ledger.database))
+        if plan["schema"] != 1 or plan["ledger_revision"] != expected:
+            raise style_ledger.ChangedBeforeLock("the ledger changed before withdrawal planning")
+        return WithdrawalPlan(
+            tuple(EmptiedDecisionClose(Path(json_text(row["issue"])), json_text(row["reason"]))
+                  for row in map(json_object, json_list(plan["closes"]))),
+            tuple(Path(json_text(path)) for path in json_list(plan["refreshes"])))
+    except (KeyError, style_reader.ReaderError) as error:
+        raise style_ledger.LedgerError(f"invalid withdrawal plan: {error}") from error
+
+
 def _rust_withdrawal(writer: DecisionWriter, dry_run: bool) -> tuple[style_ledger.Withdrawal, WithdrawalPlan]:
     ledger = writer.ledger
     revision = ledger.selection_revision()
@@ -2008,13 +2021,7 @@ def _rust_withdrawal(writer: DecisionWriter, dry_run: bool) -> tuple[style_ledge
                        if isinstance(item.verdict, style_ledger.RuleBodyChanged)
                        else {"kind": "exception_verdict", "value": item.verdict.judgment_id})}
             for item in withdrawal.withdrawn if isinstance(item.finding.state, style_ledger.Filed)}
-        plan = _ledger_plan(ledger, pending, "proposal-withdrawal", "--ledger", str(ledger.database))
-        if plan["schema"] != 1 or plan["ledger_revision"] != expected:
-            raise style_ledger.ChangedBeforeLock("the ledger changed before withdrawal planning")
-        actions = WithdrawalPlan(
-            tuple(EmptiedDecisionClose(Path(json_text(row["issue"])), json_text(row["reason"]))
-                  for row in map(json_object, json_list(plan["closes"]))),
-            tuple(Path(json_text(path)) for path in json_list(plan["refreshes"])))
+        actions = _withdrawal_plan(ledger, pending, expected)
     except (KeyError, style_reader.ReaderError) as error:
         raise style_ledger.LedgerError(f"invalid withdrawal evidence: {error}") from error
     if not dry_run:
@@ -2210,6 +2217,51 @@ def unfiled_and_filed(ledger: style_ledger.Ledger) -> tuple[style_ledger.HeldFin
             *ledger.held_findings(style_ledger.HeldFindingsInState("filed")))
 
 
+@dataclass(frozen=True)
+class _FollowPlan:
+    inspect: tuple[Path, ...]
+    writes: frozenset[str]
+    removed: Mapping[str, Path]
+
+
+def _follow_change(outcome: style_ledger.DeclarationOutcome) -> str:
+    match outcome:
+        case style_ledger.DeclarationMoved():
+            return "moved"
+        case style_ledger.DeclarationRenamed():
+            return "renamed"
+        case style_ledger.DeclarationRemoved():
+            return "removed"
+        case style_ledger.FindingSite(evidence=style_ledger.UnchangedSite()):
+            return "unchanged_site"
+        case _:
+            return "no_write"
+
+
+def _follow_plan(reading: style_ledger.DeclarationReading) -> _FollowPlan:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        rows = [{"id": item.finding.finding_id, "change": _follow_change(item),
+                 "issue": str(item.finding.state.proposal) if isinstance(item.finding.state, style_ledger.Filed) else ""}
+                for item in reading.outcomes]
+        reply = _proposal_request({"operation": "follow", "outcomes": rows}, "ticket-work")
+        try:
+            return _FollowPlan(tuple(Path(json_text(path)) for path in json_list(reply["inspect"])),
+                               frozenset(map(json_text, json_list(reply["writes"]))),
+                               {key: Path(json_text(value)) for key, value in json_object(reply["removed"]).items()})
+        except (KeyError, style_reader.ReaderError) as error:
+            raise style_ledger.LedgerError(f"invalid follow plan: {error}") from error
+    inspect = {outcome.finding.state.proposal for outcome in reading.outcomes
+               if (isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRemoved))
+                   or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite))
+               and isinstance(outcome.finding.state, style_ledger.Filed)}
+    writes = frozenset(outcome.finding.finding_id for outcome in reading.outcomes
+                       if isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
+                       or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite))
+    removed = {item.finding.finding_id: item.finding.state.proposal for item in reading.outcomes
+               if isinstance(item, style_ledger.DeclarationRemoved) and isinstance(item.finding.state, style_ledger.Filed)}
+    return _FollowPlan(tuple(sorted(inspect)), writes, removed)
+
+
 def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFinding], *, dry_run: bool) -> FollowRun:
     """Move each finding whose declaration moved to one other file there, build each renamed finding of an approved
     decision, and withdraw each whose declaration is gone. Then close each open decision that has no finding left
@@ -2227,10 +2279,8 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
     with ledger.follow_outcomes():
         planned = ledger.declaration_reading(ids, approved_decision)
     skipped: list[Path] = []
-    for issue in sorted({outcome.finding.state.proposal for outcome in planned.outcomes
-                         if (isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRemoved))
-                             or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite))
-                         and isinstance(outcome.finding.state, style_ledger.Filed)}):
+    actions = _follow_plan(planned)
+    for issue in actions.inspect:
         if not open_decision(issue):
             continue
         try:
@@ -2256,10 +2306,7 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
     reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
                                                                  if outcome.finding.finding_id not in refused))
                if refused else planned)
-    if not dry_run and any(
-            isinstance(outcome, (style_ledger.DeclarationMoved, style_ledger.DeclarationRenamed, style_ledger.DeclarationRemoved))
-            or isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite)
-            for outcome in reading.outcomes):
+    if not dry_run and actions.writes - refused:
         with ledger.follow_outcomes():
             reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
                                                  reading.tip, approved_decision, reading=reading)
@@ -2267,9 +2314,15 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
         if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                     style_ledger.RenameAwaitingApproval)):
             print(follow_line(outcome, reading.tip))
-    plan = plan_withdrawal(ledger, {outcome.finding.finding_id: (outcome.finding.state.proposal, style_ledger.DeclarationGone(reading.tip))
-                                    for outcome in reading.outcomes if isinstance(outcome, style_ledger.DeclarationRemoved)
-                                    and isinstance(outcome.finding.state, style_ledger.Filed)})
+    removed = (_follow_plan(reading) if reading is not planned and not dry_run else actions).removed
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        revision = ledger.selection_revision()
+        pending = {key: {"issue": str(path), "reason": {"kind": "declaration_gone", "value": reading.tip}}
+                   for key, path in removed.items() if key not in refused}
+        plan = _withdrawal_plan(ledger, pending, "absent" if revision is None else {"revision": revision})
+    else:
+        plan = plan_withdrawal(ledger, {key: (path, style_ledger.DeclarationGone(reading.tip))
+                                        for key, path in removed.items() if key not in refused})
     closes: list[Path] = []
     for close in plan.closes:
         print(f"close {close.issue}: {close.reason}")
