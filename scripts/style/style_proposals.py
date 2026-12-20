@@ -162,6 +162,16 @@ def approved_decisions(folder: Path, unit: str) -> tuple[Issue, ...]:
     members = staff.snapshot()
     parent = members.parent_of(staff_reference(unit, "unit"))
     owner = parent.id if parent is not None else None
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        issues = {str(issue.path): issue for issue in _open_store_issues(folder, "style", owner=owner) if is_decision(issue)}
+        rows = [{"path": path, "name": item.path.name, "created": item.value("date_created"),
+                 "rule": item.value("style_rule"), "approved": isinstance(decision_answer(item), ApprovedDecision)}
+                for path, item in issues.items()]
+        reply = _proposal_request({"operation": "decisions", "owned": sorted(owned_rules), "issues": rows}, "ticket-work")
+        try:
+            return tuple(issues[json_text(path)] for path in json_list(reply["paths"]))
+        except (KeyError, style_reader.ReaderError) as error:
+            raise style_ledger.LedgerError(f"invalid approved decisions: {error}") from error
     return tuple(sorted((issue for issue in _open_store_issues(folder, "style", owner=owner)
                          if is_decision(issue) and isinstance(decision_answer(issue), ApprovedDecision)
                          and issue.value("style_rule").removesuffix("#uncovered") in owned_rules),
@@ -1326,10 +1336,24 @@ def sites(ledger: style_ledger.Ledger, issue: Path) -> None:
         print(f"{finding.finding_id} {style_ledger.held_state_name(finding.state)} {finding.path}:{finding.line}\nBefore: {finding.before}\nAfter: {finding.after}")
 
 
-def candidates(ledger: style_ledger.Ledger) -> None:
+def _candidate_groups(ledger: style_ledger.Ledger) -> dict[str, list[style_ledger.RuleCandidate]]:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _ledger_plan(ledger, {"operation": "candidates", "ledger": str(ledger.database)}, "ticket-work")
+        try:
+            return {idea: [style_ledger.RuleCandidate(json_text(row["ticket"]), json_text(row["unit"]), json_text(row["path"]),
+                                                      json_integer(row["line"]), idea, json_text(row["created_at"]))
+                           for row in map(json_object, json_list(items))]
+                    for idea, items in json_object(reply["groups"]).items()}
+        except (KeyError, style_reader.ReaderError) as error:
+            raise style_ledger.LedgerError(f"invalid rule candidates: {error}") from error
     groups: dict[str, list[style_ledger.RuleCandidate]] = defaultdict(list)
     for candidate in ledger.rule_candidates():
         groups[candidate.idea].append(candidate)
+    return groups
+
+
+def candidates(ledger: style_ledger.Ledger) -> None:
+    groups = _candidate_groups(ledger)
     unavailable: set[str] = set()
     for idea, items in sorted(groups.items()):
         print(idea)

@@ -135,6 +135,30 @@ def measure_stored_filing(root: Path) -> int:
 @final
 class StyleProposalsTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_candidate_groups_and_approved_decisions_match(self) -> None:
+        with self.ledger() as ledger:
+            issue = self.approved_decision(ledger, self.hold(ledger))
+            _ = self.hold(ledger, crate="beta")
+            _ = self.file(ledger)
+            ticket = self.assign_ticket(ledger, "candidate")
+            ledger.record_candidate(ticket, "alpha/src/lib.rs", 2, "Consider a new rule")
+            ledger.record_candidate(ticket, "beta/src/lib.rs", 3, "Consider a new rule")
+            ledger.record_candidate(ticket, "beta/src/lib.rs", 4, "Another rule")
+
+            def read(source: style_config.ReaderSource) -> tuple[str, tuple[Path, ...]]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    style_proposals.candidates(ledger)
+                    return output.getvalue(), tuple(item.path for item in style_proposals.approved_decisions(self.proposals, "names"))
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(expected[0].count("Consider a new rule"), 1)
+            self.assertTrue(expected[0].startswith("Another rule"))
+            self.assertEqual(expected[1], (issue,))
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_ticket_reopen_and_completion_match_for_a_missing_rename(self) -> None:
         with self.ledger() as ledger:
             issue, _, missing = self.built_decision(ledger, "alpha")
