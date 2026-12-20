@@ -1434,8 +1434,9 @@ Each note shows its roles and live session count.
 Existing session rows remain as history and supply no current staff facts.
 Unchanged notes are not rewritten.
 Usage reads retain account identity and reading outcome; a failed read never becomes a zero-percent reading.
-Recent usage can be reused, but low quota, resets, queued moves, and identity changes require fresh checks.
-One Codex app-server serves each home within a pass.
+The notes timer checks the age and low quota limits in `agent_notes.conf` before it reuses usage.
+A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
+The timer starts one Codex app-server per numbered home on a live read.
 
 ## Machine-local settings and promotion
 

@@ -18,6 +18,7 @@ from typing import cast, final, override
 from unittest.mock import patch
 
 
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.whoami import usage_store
 from scripts.whoami import agent_accounts
@@ -160,6 +161,8 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_timer_cache_rejects_expiry_clock_reversal_selection_change_and_damage(self) -> None:
         usage_store.save_timer_usage("selection", [], READ)
+        _ = write_config_fixture(self.home / "agent_notes.conf", "usage_reuse.max_age_seconds=600\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.home)})))
         for signature, at in (("other", READ), ("selection", READ - timedelta(seconds=1)),
                               ("selection", READ + timedelta(minutes=10))):
             self.assertIsInstance(usage_store.recent_timer_usage(signature, at), usage_store.TimerUsageDue)
@@ -167,6 +170,15 @@ class UsageStoreTests(unittest.TestCase):
                      json.dumps({"signature": "selection", "at": READ.isoformat(), "reports": [None]})):
             _ = usage_store.timer_file().write_text(text)
             self.assertIsInstance(usage_store.recent_timer_usage("selection", READ), usage_store.TimerUsageDue)
+
+    def test_timer_cache_uses_the_configured_age_limit(self) -> None:
+        usage_store.save_timer_usage("selection", [], READ)
+        _ = write_config_fixture(self.home / "agent_notes.conf", "usage_reuse.max_age_seconds=90\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(self.home)}):
+            self.assertIsInstance(usage_store.recent_timer_usage("selection", READ + timedelta(seconds=89)),
+                                  usage_store.RecentTimerUsage)
+            self.assertIsInstance(usage_store.recent_timer_usage("selection", READ + timedelta(seconds=90)),
+                                  usage_store.TimerUsageDue)
 
     def test_timer_cache_cannot_hide_a_reset(self) -> None:
         usage_store.save_timer_usage("selection", [Report("Codex",
@@ -378,10 +390,9 @@ class UsageStoreTests(unittest.TestCase):
             (agent_accounts.CheckedNamedClaudeAccount("claude2", directory, identity),),
             frozenset())
         with (patch.object(agent_accounts, "claude_on_disk", return_value=Report("Claude")),
-              patch.object(agent_accounts, "codex_homes", return_value=[]),
               patch.object(agent_accounts, "claude_live", return_value=Report("Claude",
                   source=agent_accounts.ClaudeDirectorySource(directory), problem="identity unavailable"))):
-            reports = asyncio.run(agent_accounts.live_reports(selection, self.home / ".codex"))
+            reports = asyncio.run(agent_accounts.live_reports(selection, []))
         usage_store.save(reports, READ + timedelta(minutes=2))
         stored = usage_store.load()
         self.assertEqual(usage_store.latest_read_outcome(stored[login]), UsageReadOutcome.ERROR)

@@ -374,21 +374,32 @@ A rerun skips completed parts until their next interval and retries failed parts
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
-Notes reuse usage reports for less than ten minutes and keep their original reading times.
-Each notes pass counts sessions from the local roster only.
-Usage reports without credentials stay in `~/.local/state/agent-notes/timer-usage.json`.
+The notes part reads only numbered Codex homes such as `~/.codex1`.
+It starts no app-server for `~/.codex` and saves no report for that home.
+The shared sessions directory stays under `~/.codex`.
 
-An explicit refresh reads at once. A queued account move on the role-map host, a
-weekly or five-hour window at or below 10% remaining on an account in use,
-a passed window reset, or a changed login or account selection also requires a live read.
+The notes timer keeps the original reading times.
+Each pass counts sessions from the local roster only.
+The timer saves reports without credentials in `~/.local/state/agent-notes/timer-usage.json`.
+
+Two settings in `config/agent_notes.conf` control reuse.
+
+- `usage_reuse.max_age_seconds` sets the age limit. The default is 600 seconds.
+- `usage_reuse.low_percent` sets the low quota threshold. The default is 10%.
+
+The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
+For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.
+Claude moves use the weekly quota for all models or Fable, as the entry specifies.
+Workers moves use the mapped Codex account's weekly quota in both directions.
+An unknown source or reading, an unreadable queue, or a due reset requires a live read.
+The timer also reads live usage after a login or selection change, on explicit refresh, or when the cache is missing, damaged or expired.
+
 A new Claude refusal refreshes usage
 before placement when a new refusal needs a decision. It does not repeat the notes pass.
 An unchanged refusal already requested, cancelled, continued or assigned to a group
 does not refresh usage. A failed refusal refresh reports one line and keeps placement
 and the watchdog running with stored readings.
-The Codex blocked-command path keeps its own immediate live read. These exceptions
-keep moves and restarts on their existing cadence. A missing or damaged timer cache
-requires a live read.
+The Codex blocked-command path keeps its own immediate live read.
 
 For a readable Claude directory with a stored subscription type, the live usage pass
 uses its on-disk login and plan and sends the stored OAuth token to the usage endpoint.

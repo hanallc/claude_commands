@@ -177,7 +177,7 @@ def _perform(part: Part) -> int:
             workers = agent_accounts.observe_workers_home()
             now = datetime.now(timezone.utc)
             selection = accounts.claude_account_selection()
-            signature = agent_notes.timer_usage_signature(selection, workers)
+            signature = agent_notes.timer_usage_signature(selection, workers, agent_accounts.numbered_codex_homes())
             saved = usage_store.recent_timer_usage(signature, now)
             reports = saved.reports if isinstance(saved, usage_store.RecentTimerUsage) else []
             observed = saved.observed_at if isinstance(saved, usage_store.RecentTimerUsage) else now
@@ -203,7 +203,8 @@ def _perform(part: Part) -> int:
 
             def refresh_refusal_usage() -> None:
                 refreshed = agent_notes.refresh_usage(accounts.claude_account_selection(),
-                    agent_accounts.observe_workers_home(), agent_notes.claude_note_logins(note_file.read_notes()))
+                    agent_accounts.codex_homes(agent_accounts.observe_workers_home()),
+                    agent_notes.claude_note_logins(note_file.read_notes()))
                 for line in refreshed.messages:
                     print(line)
 

@@ -145,7 +145,7 @@ class AgentNotesTests(unittest.TestCase):
             _ = agent_notes.main()
         publish.assert_called_once_with()
         _ = reads.assert_awaited_once()
-        self.assertEqual(reads.call_args.args, (selection, home))
+        self.assertEqual(reads.call_args.args, (selection, [self.root / ".codex", home]))
         self.assertIsInstance(cast(object, reads.call_args.kwargs["schedule"]), agent_accounts.ScheduledUsageReads)
         stored = usage_store.load()["desktop@example.invalid"]
         weekly = stored.get("weekly")
@@ -691,7 +691,7 @@ class AgentNotesTests(unittest.TestCase):
         report = Report("Claude", email="desktop@example.invalid",
             usage_read_outcome=agent_accounts.UsageReadOutcome.CREDENTIALS_UNAVAILABLE)
         with patch.object(agent_notes, "live_reports", return_value=[report]):
-            refreshed = agent_notes.refresh_usage(selection, self.root / ".codex", {})
+            refreshed = agent_notes.refresh_usage(selection, [], {})
         self.assertEqual(refreshed.messages, (
             "usage refresh: 1 account(s) have login credentials unavailable in this session",))
         self.assertFalse(usage_store.store_file().exists())
@@ -700,8 +700,23 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(applied.readings, ())
         self.assertEqual(note.path.read_bytes(), before)
 
+    def test_notes_start_one_server_per_numbered_codex_home_only(self) -> None:
+        legacy = self.root / ".codex"
+        homes = [self.root / ".codex2", self.root / ".codex10"]
+        for home in (legacy, *homes, self.root / ".codex0", self.root / ".codex-other"):
+            home.mkdir()
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
+        with (patch.object(agent_accounts, "executable", return_value="fixture-codex"),
+              patch.object(asyncio, "create_subprocess_exec", side_effect=OSError("fixture")) as start,
+              patch.object(five_hour, "watch", return_value=[])):
+            result = agent_notes.update_alert_pass(selection, legacy)
+        self.assertCountEqual([Path(cast(dict[str, str], invocation.kwargs["env"])["CODEX_HOME"])
+                               for invocation in start.call_args_list], homes)
+        self.assertEqual([reading.home for reading in result.codex_readings.checked_homes], homes)
+
     def test_timer_reuses_usage_but_updates_session_sections_each_pass(self) -> None:
-        home = self.root / ".codex"
+        home = self.root / ".codex1"
         self.codex_login(home, "timer@example.invalid")
         note = self.note("codex1.md", "timer@example.invalid")
         report = Report("Codex", email="timer@example.invalid", source=CodexHomeSource(home),
@@ -756,8 +771,8 @@ class AgentNotesTests(unittest.TestCase):
             frozenset(("first@example.invalid", "second@example.invalid")),
             (self.root / ".claude2", self.root / ".claude3"))
         reordered = replace(selection, live_directories=tuple(reversed(selection.live_directories)))
-        self.assertEqual(agent_notes.timer_usage_signature(selection, self.root / ".codex"),
-                         agent_notes.timer_usage_signature(reordered, self.root / ".codex"))
+        self.assertEqual(agent_notes.timer_usage_signature(selection, self.root / ".codex", []),
+                         agent_notes.timer_usage_signature(reordered, self.root / ".codex", []))
 
     def test_refusal_refresh_saves_the_same_login_labels_as_the_main_pass(self) -> None:
         from collections.abc import Callable
@@ -803,7 +818,7 @@ class AgentNotesTests(unittest.TestCase):
                         self.assertFalse(result.usage_reused)
 
     def test_timer_reads_again_when_a_codex_login_changes(self) -> None:
-        home = self.root / ".codex"
+        home = self.root / ".codex1"
         self.codex_login(home, "first@example.invalid")
         selection = agent_accounts.ClaudeAccountsInUse(
             agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
@@ -818,6 +833,7 @@ class AgentNotesTests(unittest.TestCase):
         selection = agent_accounts.ClaudeAccountsInUse(
             agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
         observed = self.now
+        _ = write_config_fixture(self.job_config, "usage_reuse.max_age_seconds=600\n")
 
         class ObservationTime(datetime):
             @classmethod
@@ -836,21 +852,67 @@ class AgentNotesTests(unittest.TestCase):
             _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
         self.assertEqual(collect.call_count, 2)
 
-    def test_timer_reads_again_for_exhaustion_or_pending_move(self) -> None:
+    def test_timer_checks_the_selected_accounts_before_reuse(self) -> None:
         from scripts.accounts import next_moves
-        for exhausted in (False, True):
-            with self.subTest(exhausted=exhausted):
-                _ = self.note("claude1.md", "timer@example.invalid",
-                              "weekly_remaining_usage: 0\n" if exhausted else "")
-                selection = agent_accounts.ClaudeAccountsInUse(
-                    agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (),
-                    frozenset(("timer@example.invalid",)))
-                with (patch.object(agent_notes, "live_reports", return_value=[]) as collect,
-                      patch.object(five_hour, "watch", return_value=[]),
-                      patch.object(next_moves, "read_next_moves", return_value=() if exhausted else (object(),))):
-                    _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
-                    _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
-                self.assertEqual(collect.call_count, 2)
+
+        _ = write_config_fixture(self.job_config, "usage_reuse.low_percent=10\n")
+        home = self.root / ".codex1"
+        home.mkdir()
+        worker = agent_accounts.KnownCodexAccount(home, "worker@example.invalid", "codex1")
+        login = "timer@example.invalid"
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset((login,)))
+        notes = [self.note("claude1.md", login, "weekly_remaining_usage: 50\n"),
+                 self.note("codex1.md", worker.login, "weekly_remaining_usage: 50\n")]
+
+        def units(percent: int, *, measure: next_moves.QuotaMeasure = next_moves.QuotaMeasure.ALL_MODELS,
+                  reset: next_moves.TargetReset | next_moves.NoTargetReset = next_moves.NO_TARGET_RESET) -> next_moves.ClaudeGroupMove:
+            return next_moves.ClaudeGroupMove("move", "units", percent, 0, "claude2", self.now,
+                                             measure=measure, at_reset=reset)
+
+        fable = units(0, measure=next_moves.QuotaMeasure.FABLE)
+        to_claude = next_moves.WorkersMove("move", 30, next_moves.WorkersToClaude(), self.now)
+        to_codex = next_moves.WorkersMove("move", 30, next_moves.CodexWorkersTarget("codex2"), self.now)
+        cases: list[tuple[next_moves.NextMove, int | None, int | None, int, bool]] = [
+            (units(0), 50, None, 50, True),
+            (units(0), 10, None, 50, False),
+            (units(30), 30, None, 50, False),
+            (units(30), 31, None, 50, True),
+            (units(0), None, None, 50, False),
+            (fable, 50, 10, 50, False),
+            (fable, 50, 50, 50, True),
+            (fable, 50, None, 50, False),
+            (to_claude, 50, None, 30, False),
+            (to_claude, 50, None, 31, True),
+            (to_codex, 50, None, 30, False),
+            (to_codex, 50, None, 31, True),
+            (units(0, reset=next_moves.TargetReset(self.now)), 50, None, 50, False),
+            (units(0, reset=next_moves.TargetReset(self.future)), 50, None, 50, True),
+        ]
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(accounts, "group_note_labels", return_value={"units": "claude1"}),
+              patch.object(agent_notes, "codex_account", return_value=worker),
+              patch.object(next_moves, "read_next_moves") as queue):
+            for entry, weekly, left, codex, reuse in cases:
+                with self.subTest(entry=entry, weekly=weekly, fable=left, codex=codex):
+                    queue.return_value = (entry,)
+                    claude = Report("Claude", email=login)
+                    if weekly is not None:
+                        claude.quotas.append(Quota("Weekly", 100 - weekly, self.future))
+                    if left is not None:
+                        claude.weekly_fable = Quota("Fable", 100 - left, self.future)
+                    reports = [claude, Report("Codex", email=worker.login, source=CodexHomeSource(home),
+                                              quotas=[Quota("Weekly", 100 - codex, self.future)])]
+                    self.assertEqual(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now), not reuse)
+            queue.return_value = (units(0),)
+            reports = [Report("Claude", email=login, quotas=[Quota("Weekly", 50, self.future)])]
+            self.assertFalse(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now))
+            _ = write_config_fixture(self.job_config, "usage_reuse.low_percent=50\n")
+            self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now))
+            queue.return_value = ()
+            self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, [], self.now))
+            queue.side_effect = next_moves.NextMoveError("fixture")
+            self.assertTrue(agent_notes.urgent_usage_read([], selection, home, [], self.now))
 
     def test_exhausted_inactive_spare_does_not_disable_timer_reuse(self) -> None:
         _ = self.note("claude1.md", "spare@example.invalid", "weekly_remaining_usage: 0\n")
@@ -1257,7 +1319,7 @@ class AgentNotesTests(unittest.TestCase):
                     self.assertEqual(updated.get("use_credits"), setting)
 
     def test_update_passes_one_frozen_codex_reading_to_watch_alert_and_refresh(self) -> None:
-        default, spare = self.root / ".codex", self.root / ".codex2"
+        default, spare = self.root / ".codex1", self.root / ".codex2"
         self.codex_login(default, "workers@example.com")
         self.codex_login(spare, "spare@example.com")
         _ = self.note("codex1.md", "workers@example.com")
@@ -1265,9 +1327,9 @@ class AgentNotesTests(unittest.TestCase):
         reports = [Report("Codex", email="workers@example.com", source=CodexHomeSource(default)),
                    Report("Codex", email="spare@example.com", source=CodexHomeSource(spare))]
 
-        async def collect(selection: agent_accounts.ClaudeAccountsInUse, workers_home: Path) -> list[Report]:
+        async def collect(selection: agent_accounts.ClaudeAccountsInUse, homes: list[Path]) -> list[Report]:
             del selection
-            self.assertEqual(workers_home, default)
+            self.assertEqual(homes, [default, spare])
             self.select_workers("codex2")
             return reports
 
@@ -1350,7 +1412,7 @@ class AgentNotesTests(unittest.TestCase):
         blocked.assert_not_called()
 
     def test_update_writes_each_codex_home_and_marks_only_the_selected_worker_note(self) -> None:
-        default = self.root / ".codex"
+        default = self.root / ".codex1"
         spare = self.root / ".codex2"
         self.codex_login(default, "workers@example.com")
         self.codex_login(spare, "spare@example.com")
@@ -1514,7 +1576,7 @@ class AgentNotesTests(unittest.TestCase):
             self.assertEqual(watch.call_args.args[0], [workers_report])
 
     def test_update_names_the_logged_out_codex_spare_home(self) -> None:
-        default = self.root / ".codex"
+        default = self.root / ".codex2"
         spare = self.root / ".codex1"
         self.codex_login(default, "workers@example.com")
         spare.mkdir()
@@ -1542,7 +1604,7 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(messages[-1], "Codex: Not logged in")
 
     def test_update_with_one_codex_home_keeps_observations_and_messages(self) -> None:
-        home = self.root / ".codex"
+        home = self.root / ".codex1"
         self.codex_login(home, "workers@example.com")
         current = self.note("codex1.md", "workers@example.com")
         self.select_workers("codex1")
@@ -1584,8 +1646,8 @@ class AgentNotesTests(unittest.TestCase):
             quotas=[Quota("Weekly", 100, self.future)]),
             Report("Codex", email="next@example.com", source=CodexHomeSource(next_home),
                 quotas=[Quota("Weekly", 10, self.future)])]
-        async def read(_selection: agent_accounts.ClaudeAccountsInUse, workers_home: Path) -> list[Report]:
-            self.assertEqual(workers_home, selected)
+        async def read(_selection: agent_accounts.ClaudeAccountsInUse, homes: list[Path]) -> list[Report]:
+            self.assertEqual(homes, [selected, next_home])
             self.select_workers("codex3")
             return reports
         with patch.dict(os.environ, {"CODEX_HOME": str(default)}), patch.object(agent_notes, "live_reports", side_effect=read), patch.object(five_hour, "watch", return_value=[]) as watch:
@@ -1825,7 +1887,7 @@ class AgentNotesTests(unittest.TestCase):
         ):
             agent_notes.main()
         resolve.assert_called_once_with()
-        collect.assert_called_once_with(selection, agent_accounts.observe_workers_home())
+        collect.assert_called_once_with(selection, [])
         notice_roles = cast(object, alert.call_args.kwargs["selection"])
         self.assertIs(notice_roles, selection)
 

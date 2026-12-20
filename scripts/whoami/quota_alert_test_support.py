@@ -170,7 +170,7 @@ def quota_entry_case(arguments: list[str]) -> None:
         workers_home = agent_accounts.observe_workers_home()
         assert workers_home == source.root / ".codex1", workers_home
         selection = accounts.claude_account_selection()
-        signature = agent_notes.timer_usage_signature(selection, workers_home)
+        signature = agent_notes.timer_usage_signature(selection, workers_home, agent_accounts.numbered_codex_homes())
         usage_store.save_timer_usage(signature, reports, source.now)
         if host == "mac":
             assert peer.called

@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
 
+from scripts.lib import conf
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
 from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
 from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
@@ -185,7 +186,8 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
         if saved.get("signature") != signature or not isinstance(saved.get("at"), str):
             return TimerUsageDue()
         at = datetime.fromisoformat(cast(str, saved["at"]))
-        if at.tzinfo is None or not timedelta(0) <= now - at < timedelta(minutes=10):
+        config = conf.read_or_repository("agent_notes", missing_keys_from_repository=True)
+        if at.tzinfo is None or not 0 <= (now - at).total_seconds() < config.number("usage_reuse.max_age_seconds"):
             return TimerUsageDue()
         rows = saved.get("reports")
         if not isinstance(rows, list):

@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 
-from scripts.whoami import five_hour
+from scripts.whoami import agent_accounts, five_hour
 from scripts.whoami import github_unlock
 from scripts.whoami import mac_fallback_token
 from scripts.whoami import note_file
@@ -51,7 +51,7 @@ from scripts.whoami.agent_accounts import KnownCodexAccount, UnknownCodexAccount
 from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsage, ClaudeProviderCreditUse,
                             CodexHomeSource, EASTERN, Quota, Report, UsageReadOutcome,
                             ScheduledUsageReads, UnscheduledUsageReads, UNSCHEDULED_USAGE_READS,
-                            claude_on_disk, codex_email_on_disk, codex_home_display, codex_homes,
+                            claude_on_disk, codex_email_on_disk, codex_home_display, numbered_codex_homes,
                             codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
 from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_session, refresh, CodexAlertPassReadings,
                          codex_alert_pass, quota_test_role, RefusedAt, RefusalTimeUnknown,
@@ -64,10 +64,6 @@ from scripts.maintenance.schedule import ScheduleBusy, locked_history, schedule_
 from scripts.maintenance.settings import InvalidPartSchedule, Part, part_cadence, positive, usage_only_intervals
 
 
-# Expand at refresh time so callers can use a scratch home.
-
-# Read low accounts every two minutes so exhaustion moves keep their cadence.
-LIVE_USAGE_REMAINING_THRESHOLD = 10
 # natedev's refusal part waits one interval after its last run ends, then the next job tick, so two plans can be
 # almost two intervals apart. A third interval covers a slow pass.
 COMPLETION_PLAN_INTERVALS = 3
@@ -359,12 +355,12 @@ class RefreshedUsage:
     messages: tuple[str, ...]
 
 
-def refresh_usage(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome,
+def refresh_usage(selection: ClaudeAccountsInUse, homes: list[Path],
                   logins: dict[str, str], *,
                   schedule: ScheduledUsageReads | UnscheduledUsageReads = UNSCHEDULED_USAGE_READS) -> RefreshedUsage:
-    """Read and save usage for both the notes timer and the Mac refresher."""
-    reading = (live_reports(selection, workers_home, schedule=schedule)
-               if isinstance(schedule, ScheduledUsageReads) else live_reports(selection, workers_home))
+    """Read and save usage for notes, refusals and the Mac refresher."""
+    reading = (live_reports(selection, homes, schedule=schedule)
+               if isinstance(schedule, ScheduledUsageReads) else live_reports(selection, homes))
     reports = asyncio.run(reading)
     observed_at = datetime.now(timezone.utc)
     messages: list[str] = []
@@ -398,9 +394,10 @@ def _publish_github_unlock() -> list[str]:
     return []
 
 
-def timer_usage_signature(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome) -> str:
+def timer_usage_signature(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome,
+                          homes: list[Path]) -> str:
     """Invalidate reuse when a login, directory, or account selection changes."""
-    identities = sorted((str(home), codex_email_on_disk(home)) for home in codex_homes(workers_home))
+    identities = sorted((str(home), codex_email_on_disk(home)) for home in homes)
     # Session order and Python's randomized set order must not change a persistent key.
     signature = (selection.home_directory_account, workers_home, identities,
                  sorted((str(account.directory), account.identity.login, account.label)
@@ -410,15 +407,19 @@ def timer_usage_signature(selection: ClaudeAccountsInUse, workers_home: Path | N
     return hashlib.sha256(repr(signature).encode()).hexdigest()
 
 
-def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome) -> bool:
-    """Moves and accounts near exhaustion keep the two-minute live cadence."""
-    try:
-        pending_moves = role_map.is_role_map_host() and bool(next_moves.read_next_moves())
-    except next_moves.NextMoveError:
-        return True
-    if pending_moves:
-        return True
+def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome,
+                      reports: list[Report], now: datetime) -> bool:
+    """Check the notes and the saved reports before reuse."""
+    low = conf.read_or_repository("agent_notes", missing_keys_from_repository=True).number("usage_reuse.low_percent")
     workers = workers_home if isinstance(workers_home, NoWorkersHome) else codex_account(workers_home)
+    return (active_account_is_low(notes, selection, workers, reports, low)
+            or next_move_needs_usage(notes, workers, reports, low, now))
+
+
+def active_account_is_low(notes: list[Note], selection: ClaudeAccountsInUse,
+                          workers: KnownCodexAccount | UnknownCodexAccount | NoWorkersHome,
+                          reports: list[Report], low: float) -> bool:
+    workers_home = workers if isinstance(workers, NoWorkersHome) else workers.home
     for note in notes:
         in_use = (selection.is_in_use(note.get("login") or "") if note.tool == "claude" else
                   isinstance(workers, KnownCodexAccount) and note.label == workers.label)
@@ -426,10 +427,60 @@ def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers
             continue
         for field in ("weekly_remaining_usage", "five_hour_remaining_usage"):
             try:
-                if float(note.get(field) or "nan") <= LIVE_USAGE_REMAINING_THRESHOLD:
+                if float(note.get(field) or "nan") <= low:
                     return True
             except ValueError:
                 pass
+    for report in reports:
+        in_use = (codex_report_in_use(report, workers_home) if report.tool == "Codex"
+                  else selection.is_in_use(report.email or ""))
+        if in_use and any(quota is not None and quota.remaining_percent is not None
+                          and quota.remaining_percent <= low for quota in (*report.quotas, report.five_hour)):
+            return True
+    return False
+
+
+def next_move_needs_usage(notes: list[Note], workers: KnownCodexAccount | UnknownCodexAccount | NoWorkersHome,
+                          reports: list[Report], low: float, now: datetime) -> bool:
+    from scripts.accounts import accounts
+
+    try:
+        moves = next_moves.read_next_moves() if role_map.is_role_map_host() else ()
+        if not moves:
+            return False
+        groups = accounts.group_note_labels() if any(isinstance(m, next_moves.ClaudeGroupMove) for m in moves) else {}
+    except (next_moves.NextMoveError, accounts.AccountsError):
+        return True
+    by_label = {note.label: note for note in notes}
+    for move in moves:
+        if isinstance(move, next_moves.WorkersMove):
+            if not isinstance(workers, KnownCodexAccount):
+                return True
+            note = by_label.get(workers.label)
+            source = next((r for r in reports if r.source == CodexHomeSource(workers.home)), None)
+        else:
+            if isinstance(move.at_reset, next_moves.TargetReset) and move.at_reset.at <= now:
+                return True
+            note = by_label.get(groups.get(move.group, ""))
+            if note is None or not (login := note.get("login")):
+                return True
+            source = next((r for r in reports if r.tool == "Claude"
+                           and (r.email or "").casefold() == login.casefold()), None)
+        if source is None or note is None:
+            return True
+        threshold = max(low, move.at_percent)
+        if isinstance(move, next_moves.ClaudeGroupMove) and move.measure == next_moves.QuotaMeasure.FABLE:
+            fable = source.weekly_fable
+            remaining = fable.remaining_percent if isinstance(fable, Quota) else None
+        else:
+            remaining = source.weekly_remaining
+            try:
+                if float(note.get("weekly_remaining_usage") or "nan") <= threshold:
+                    return True
+            except ValueError:
+                return True
+        if remaining is None or remaining <= threshold:
+            return True
     return False
 
 
@@ -449,26 +500,19 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     if isinstance(workers_home, NoWorkersHome):
         messages.append(workers_home.reason)
     notes = note_file.read_notes()
-    multiple_codex_homes = len(codex_homes(workers_home)) > 1
+    homes = numbered_codex_homes()
     checked_at = datetime.now(timezone.utc)
-    signature = timer_usage_signature(selection, workers_home)
-    recent = (usage_store.TimerUsageDue() if force_usage or urgent_usage_read(notes, selection, workers_home)
-              else usage_store.recent_timer_usage(signature, checked_at))
-    if isinstance(recent, usage_store.RecentTimerUsage):
-        for report in recent.reports:
-            in_use = (codex_report_in_use(report, workers_home) if report.tool == "Codex"
-                      else selection.is_in_use(report.email or ""))
-            if in_use and any(quota is not None and quota.remaining_percent is not None
-                              and quota.remaining_percent <= LIVE_USAGE_REMAINING_THRESHOLD
-                              for quota in (*report.quotas, report.five_hour)):
-                recent = usage_store.TimerUsageDue()
-                break
+    signature = timer_usage_signature(selection, workers_home, homes)
+    recent = usage_store.TimerUsageDue() if force_usage else usage_store.recent_timer_usage(signature, checked_at)
+    if isinstance(recent, usage_store.RecentTimerUsage) and urgent_usage_read(
+            notes, selection, workers_home, recent.reports, checked_at):
+        recent = usage_store.TimerUsageDue()
     fresh = isinstance(recent, usage_store.TimerUsageDue)
     if isinstance(recent, usage_store.RecentTimerUsage):
         reports = recent.reports
         observed_at = recent.observed_at
     else:
-        refreshed = refresh_usage(selection, workers_home, claude_note_logins(notes))
+        refreshed = refresh_usage(selection, homes, claude_note_logins(notes))
         reports, observed_at = refreshed.reports, refreshed.observed_at
         checked_at = observed_at
         messages.extend(refreshed.messages)
@@ -485,7 +529,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     notes_by_label = {note.label: note for note in notes}
     readings: list[StoredReading] = []
     for account in reports if fresh else []:
-        result = apply(notes, account, checked_at, multiple_codex_homes=multiple_codex_homes)
+        result = apply(notes, account, checked_at, multiple_codex_homes=len(homes) > 1)
         messages.extend(result.messages)
         readings.extend(result.readings)
         for label, updates in result.updates.items():
@@ -572,7 +616,7 @@ def usage_only(*, poll_seconds: float = 0) -> None:
             notes = note_file.read_notes()
             logins = claude_note_logins(notes)
             with usage_store.read_cadence(claude_interval):
-                refreshed = refresh_usage(selection, workers_home, logins,
+                refreshed = refresh_usage(selection, agent_accounts.codex_homes(workers_home), logins,
                     schedule=ScheduledUsageReads(history, claude_interval, codex_interval))
     for line in refreshed.messages:
         print(line)
@@ -718,7 +762,7 @@ def main() -> None:
                     if updated.usage_reused:
                         # Refusal placement needs current usage, without another roster probe or note pass.
                         try:
-                            reports = asyncio.run(live_reports(selection, workers_home))
+                            reports = asyncio.run(live_reports(selection, agent_accounts.codex_homes(workers_home)))
                             usage_store.save(reports, datetime.now(timezone.utc), claude_note_logins(notes))
                         except Exception as error:
                             # Keep placement and the watchdog running with stored readings.
