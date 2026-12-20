@@ -526,6 +526,27 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("share-checkpoint", "share-checkpoint"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_selection_publication(self) -> None:
+        ledger = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with self.assertRaisesRegex(style_ledger.LedgerError, "failed effect"), copy.selection_write():
+                with copy.selection_effect():
+                    self.assertEqual(copy.next_ticket_id(), "1")
+                completed = copy.selection_revision()
+                with copy.selection_effect():
+                    self.assertEqual(copy.next_ticket_id(), "2")
+                    self.assertNotEqual(copy.selection_revision(), completed)
+                    with closing(sqlite3.connect(copy.database)) as peer:
+                        self.assertEqual(peer.execute("SELECT value FROM ticket_counter").fetchone(), (0,))
+                    raise style_ledger.LedgerError("failed effect")
+            self.assertEqual(copy.selection_revision(), completed)
+            with copy.selection_write(), copy.selection_effect():
+                self.assertEqual(copy.next_ticket_id(), "2")
+
+        self.compare_ticket_writers(ledger, ("reserve-id",) * 3, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_checkpoint(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")
@@ -544,6 +565,9 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         def exercise(copy: style_ledger.Ledger) -> None:
             ticket, = copy.ticket_open(owner)
             copy.prepare_publication("1", publication, ticket, copy.open_ticket_reservation(ticket))
+            self.assertEqual(copy.pending_publication(branch), publication)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "publication is pending"):
+                copy.prepare_publication("1", publication, ticket, copy.open_ticket_reservation(ticket))
             self.assertEqual(copy.pending_publication(branch), publication)
             copy.ticket_checkpoint("1", checkpoint, str(self.root), "7")
             copy.ticket_checkpoint("1", checkpoint)
