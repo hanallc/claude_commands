@@ -22,8 +22,9 @@ from unittest.mock import patch
 from scripts.lib import models_registry, session_folder
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import sessions
+from scripts.production import staff
 from scripts.production.staff_test_support import (
-    build_fixture_sessions, fixture_runtime_id, isolated_staff_file, source_environment, unit_membership,
+    build_fixture_sessions, fixture_member, fixture_runtime_id, isolated_staff_file, source_environment, unit_membership,
 )
 from scripts.accounts import accounts, worker_names
 from scripts.lib.nix_env_test_support import NixFixture
@@ -94,6 +95,63 @@ class CodexCliLauncherTests(NixFixture):
                     if arguments:
                         expected.append("merge_branch feature")
                     self.assertEqual(launched, expected)
+
+    def helper_callers(self) -> tuple[staff.StaffRow, staff.StaffRow, Path]:
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.env))
+        live = fixture_member("showrunner", name="director")
+        test = fixture_member("test_showrunner", name="trial")
+        login = "trial@example.invalid"
+        _ = (self.root / "notes/codex2.md").write_text(f"---\nlogin: {login}\n---\n")
+        home = self.home / ".codex8"
+        home.mkdir()
+        write_codex_auth(home, login)
+        set_fixture_test_route(self.home, claude="claude2", codex="codex2")
+        return live, test, home
+
+    def test_codex_helpers_use_local_staff_during_an_authority_outage(self) -> None:
+        live, test, home = self.helper_callers()
+        with (patch.dict(os.environ, self.env),
+              patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreachable(staff.OWNER_MACHINE))):
+            for caller, expected in ((live, self.workers), (test, home)):
+                with self.subTest(kind=caller.kind), patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                    self.assertEqual(accounts.codex_helper_home(), expected)
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": fixture_runtime_id("unknown")}):
+                self.assertEqual(accounts.codex_helper_home(), self.workers)
+
+    def test_codex_helpers_use_workers_without_local_staff_during_an_authority_outage(self) -> None:
+        with (isolated_staff_file(self.root / "missing.json", self.env),
+              patch.dict(os.environ, {**self.env, "CODEX_THREAD_ID": fixture_runtime_id("unknown")}),
+              patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreachable(staff.OWNER_MACHINE))):
+            self.assertEqual(accounts.codex_helper_home(), self.workers)
+
+    def test_codex_helpers_use_workers_when_the_authority_file_is_missing(self) -> None:
+        with (isolated_staff_file(self.root / "missing.json", self.env),
+              patch.dict(os.environ, {**self.env, "CODEX_THREAD_ID": fixture_runtime_id("unknown")})):
+            self.assertTrue(staff.is_owner())
+            self.assertEqual(accounts.codex_helper_home(), self.workers)
+
+    def test_codex_helpers_select_the_account_by_caller_kind(self) -> None:
+        live, test, home = self.helper_callers()
+        _ = write_registry(Path(self.env["CONF_DIR"]) / "models.conf",
+                           {"roles": {"worker.implement": "codex:gpt-test:high"}}, update=True)
+        prompt = self.root / "prompt"
+        _ = prompt.write_text("read the task")
+        for caller, variable, expected in ((test, "CLAUDE_CODE_SESSION_ID", home), (live, "CODEX_THREAD_ID", self.workers)):
+            for launcher in ("exec", "cli"):
+                with self.subTest(caller=caller.kind, launcher=launcher):
+                    environment = {**self.env, variable: caller.current_session, "CODEX_HOME": str(self.workers)}
+                    command = ["bash", str(SCRIPTS / "cli_agent/cli_agent.sh"), "merge_branch", "feature"]
+                    if launcher == "exec":
+                        command, environment = backend_fixture_command(self.root / "assign-parent",
+                            ["bash", str(SCRIPTS / "agents/agent_exec.sh"), "direct.impl", "readonly",
+                             str(self.work), str(prompt), str(self.root / "output"), str(self.root / "log")], environment)
+                    self.launched.unlink(missing_ok=True)
+                    result = subprocess.run(command, env=environment, cwd=self.work, capture_output=True,
+                                            text=True, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.launched.read_text().split("\0")[0], str(expected))
 
     def test_a_launch_inside_a_worker_reads_the_changed_registry(self) -> None:
         registry = (Path(self.env["CONF_DIR"]) / "models.conf")

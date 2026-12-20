@@ -175,6 +175,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    If Berth reports `blocked_by_overlap`, the command retries only when you specify an order.
    If Berth gives a default answer, the command retries even without these options.
    If no holder overlaps, the phase keeps its reservation without an order.
+   For an active phase, the refusal prints the `cargo-berth` command. The phase worker runs it in its own session.
    This command saves the name and checkout before the claim.
    In the production's repository, the claim uses the production's merge branch as its target.
    In other repositories, Berth selects the target.

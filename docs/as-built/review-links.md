@@ -687,6 +687,8 @@ The desktop rail and phone navigation show the count beside the icon.
 The entry opens `/console/?page=for-you`.
 The console loads `/console/for-you.html` in its page frame.
 Each open card shows the title, reason, machine, working directory, and command.
+The **Requested** row shows the original request time or **Not recorded**.
+The time turns gold at 24 hours on the next refresh. The page keeps unchanged cards in place.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
 The close line names the check or says the user clears the card when it is done.
@@ -881,7 +883,9 @@ It uses the same action reader as the For you page.
 That reader excludes cleared rebuild cards from the Review chip and status line counts.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
-The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
+The first row, **Asked at**, shows the original request time in the user's time zone.
+A rebuild uses the oldest active request. If the time is missing, the row shows **Not recorded**.
+The card also shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Open actions show Done for both manual and automatic completion.
 Review shows the same confirmation for both methods.
@@ -2455,6 +2459,10 @@ The words match when one text contains them exactly. Otherwise each typed word m
 Words break only at ASCII spaces and marks, so Python and the browser split the same words.
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
+Studio marks the matching letters in gold in List rows, Org chart items and the title and description of an open item (List 1217).
+For example, `stdio` marks `St` and `dio` in `Studio`.
+The List marks the rows in view and a few nearby rows. It updates the marks as you scroll.
+A refresh keeps the marks. Clearing the search removes them.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total adds the Needs me, Question, and Answered chip counts.
 A zero-count chip stays visible and dimmed, except the Question and Answering chips.

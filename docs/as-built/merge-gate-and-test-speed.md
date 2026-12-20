@@ -1299,11 +1299,8 @@ The daily rule removes these jobs from default gates.
 
 The Dec 11 rule requires merges and promotions to do nothing for the Mac.
 The Mac runs its own `claude-sync` job every 15 minutes to pull main from GitHub.
-The rule permits only three commands to request a pull on the Mac.
-
-- `/tune` outside a merge
-- `zone`
-- `new-account`
+Only `/tune` outside a merge and `zone` can request a pull on the Mac.
+`new-account` sets up natedev only.
 
 `promotion_edit_conflict` refuses only edited paths that the promotion also changes.
 A private index exposes edits hidden by `assume-unchanged` or `skip-worktree`.
