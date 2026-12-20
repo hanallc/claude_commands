@@ -1552,6 +1552,38 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_restore_refusals(self) -> None:
+        cli = self.cli
+
+        def compare(*arguments: str, success: bool = True) -> subprocess.CompletedProcess[str]:
+            first = cli(*arguments, success=success)
+            with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                  mock.patch.object(style_config, "reader_protocol", return_value=1)):
+                second = cli(*arguments, success=success)
+            self.assertEqual((first.returncode, first.stdout, first.stderr),
+                             (second.returncode, second.stdout, second.stderr))
+            return first
+
+        with mock.patch.object(self, "cli", side_effect=compare):
+            self.test_restore_checkpoint_refuses_unproved_ticket_or_finding_without_writes()
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_changed_approval(self) -> None:
+        seed = self.ledger()
+        identity = self.renamed_parent(seed)
+        tip = self.commit_tip(seed, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            reading = copy.declaration_reading([identity], lambda _: True)
+            self.assertIsInstance(reading.outcomes[0], style_ledger.DeclarationRenamed)
+            outcome, = copy.follow_declarations([identity], tip, lambda _: False, reading=reading).outcomes
+            self.assertIsInstance(outcome, style_ledger.RenameAwaitingApproval)
+            self.assertFalse(self.built_time(copy, identity))
+            _ = self.follow_approved(copy, [identity])
+
+        self.compare_ticket_writers(seed, ("follow",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_restore_summary(self) -> None:
         ledger, _, _, _, checkpoint = self.withdrawn_checkpointed_ticket()
         replies: list[style_ledger.StyleLedgerSummary] = []
