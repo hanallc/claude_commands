@@ -102,6 +102,8 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
     path = session_dir / recorder_state.STATE_FILENAME
     try:
         state = recorder_state.read_state(path)
+        if not state.get("working_dir"):
+            pass_record.staff_paths(state, row)
         if progress_history.phases_at_work(state, time.time() - ended_work.keep_seconds()):
             return UnitWorkFound(f"{path}: open phase")
         raw_passes = state.get("pass", {})

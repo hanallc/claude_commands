@@ -14,12 +14,13 @@ import time
 import unittest
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from typing import cast
 from unittest import mock
 from scripts.production import staff
+from scripts.agents import remote
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -477,6 +478,22 @@ class DirectorStopTests(unittest.TestCase):
             fixture.set_unit_type("direct")
             _ = (fixture.root / "plan.md").write_text("## Phase 2 — Check the result · status: todo\n")
             fixture.update_progress(open_phases=[], plan_doc="plan.md")
+            self.assert_blocked(fixture.call())
+
+    def test_direct_unit_reads_its_plan_through_the_staff_worktree(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            document = cast(dict[str, object], json.loads(fixture.staff_file.read_text()))
+            rows = cast(list[dict[str, object]], document["rows"])
+            row = replace(staff.StaffRow.from_json(rows[0]),
+                                      worktree=staff.PresentWorktree(remote.local_machine(), fixture.root))
+            rows[0] = row.to_json()
+            _ = fixture.staff_file.write_text(json.dumps(document))
+            plan = fixture.root / ".unit-plan.md"
+            _ = plan.write_text("## Phase 2 — Check the result · status: done\n")
+            fixture.update_progress(open_phases=[], working_dir=None, project_plan_doc=plan.name)
+            self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc"))
+            _ = plan.write_text("## Phase 2 — Check the result · status: todo\n")
             self.assert_blocked(fixture.call())
 
     def test_direct_unit_with_queued_work_still_wakes_when_phase_state_is_unknown(self) -> None:
