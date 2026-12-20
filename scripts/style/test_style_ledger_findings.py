@@ -8,7 +8,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import unittest
 from collections.abc import Callable
 from contextlib import closing
@@ -16,6 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast, final
 from unittest import mock
+from scripts.lib import build_folders
 from scripts.style import style_ledger
 from scripts.style import rules
 from scripts.style.approved_renames import AppliedInCode, Folder, NoAppliedCheck, NoOuterBindingBlock, RenameNotApplied
@@ -1133,7 +1137,69 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertIsInstance(ledger.named_held((finding,))[0].state, style_ledger.Unfiled)
         self.assertEqual(ledger.latest_held_judgments(), {(rule, self.sources[0]): self.initial_tip})
 
+    def _preview_capture(self) -> Path:
+        build = self.root / "build"
+        build.mkdir()
+        _ = self.enterContext(build_folders.use_build_root(build))
+        return build / "sample/sample-style/ledger-capture"
+
+    def test_preview_ledger_keeps_both_copies_in_the_style_build_folder(self) -> None:
+        capture = self._preview_capture()
+        temporary = self.root / "style-split-test"
+        temporary.mkdir()
+        source = self.ledger().database
+        copy = shutil.copyfile
+        staged: list[Path] = []
+
+        def record_copy(live: Path, private: Path) -> Path:
+            if live == source:
+                staged.append(private)
+            return copy(live, private)
+
+        with (mock.patch.dict(os.environ, TMPDIR=str(temporary)), mock.patch.object(tempfile, "tempdir", str(temporary)),
+              mock.patch.object(shutil, "copyfile", side_effect=record_copy),
+              style_ledger.preview_ledger(self.repo) as ledger):
+            folder = ledger.database.parent
+            self.assertEqual(folder.parent, capture)
+            self.assertTrue(ledger.database.is_file())
+            staging, = staged
+            self.assertEqual(staging.parent.parent, folder)
+            self.assertFalse(staging.parent.exists())
+        self.assertFalse(folder.exists())
+
+    def test_preview_ledger_removes_the_folder_after_an_exception(self) -> None:
+        capture = self._preview_capture()
+        folder = capture / "style-ledger-preview"
+        with self.assertRaisesRegex(RuntimeError, "preview failed"):
+            with style_ledger.preview_ledger(self.repo) as ledger:
+                self.assertEqual(ledger.database.parent, folder)
+                raise RuntimeError("preview failed")
+        self.assertFalse(folder.exists())
+
+    def test_preview_ledger_removes_only_the_ended_run(self) -> None:
+        capture = self._preview_capture()
+        capture.mkdir(parents=True)
+        snapshot = capture / "snapshot-rust"
+        snapshot.mkdir()
+        ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True)
+        with build_folders.tool_folder("style-ledger-preview", capture) as live:
+            marker = live / "keep"
+            marker.touch()
+            spec = build_folders.BuildFolderSpec(kind="tool", parent=capture, purpose="style-ledger-preview",
+                                                suffix="-3", suffix_length=0, owner_pid=int(ended.stdout))
+            with build_folders.temporary_build_folder(spec, keep_on_exit=lambda: True) as leftover:
+                stale = leftover / "old"
+                stale.touch()
+            self.assertTrue(stale.exists())
+            with style_ledger.preview_ledger(self.repo) as ledger:
+                self.assertFalse(stale.exists())
+                self.assertEqual(ledger.database.parent, capture / "style-ledger-preview-2")
+            self.assertFalse(leftover.exists())
+            self.assertTrue(marker.exists())
+            self.assertTrue(snapshot.is_dir())
+
     def test_preview_ledger_migrates_and_changes_only_a_temporary_copy(self) -> None:
+        _ = self._preview_capture()
         rule = self.rule("preview")
         database = self.root / "state/sample/ledger.sqlite"
         database.parent.mkdir(parents=True)
@@ -1165,6 +1231,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertEqual(state, ("filed",))
 
     def test_preview_ledger_does_not_create_missing_state(self) -> None:
+        _ = self._preview_capture()
         state = self.root / "state"
         with style_ledger.preview_ledger(self.repo) as ledger:
             self.assertEqual(ledger.proposal_tickets(), ())
