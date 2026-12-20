@@ -391,17 +391,20 @@ class BasisNotRecorded(_FieldlessTag):
     """The basis of the memory estimate was not recorded."""
 
 TestPhaseNeedForm = Literal["same_width", "wider_unscaled", "scaled_up"]
+# A new filter set uses the highest peak of the other filter sets of its package (L78).
+TestPhaseNeedHistoryFilters = Literal["same_filter_set", "any_filter_set"]
 
 
 @dataclass(frozen=True)
 class TestPhaseNeed:
-    """The test memory estimate holds its widths, sample count, scaling form, and margin."""
+    """The test memory estimate holds its widths, sample count, scaling form, filter history, and margin."""
     bytes: int
     runs: int
     width: int
     recorded_width: int
     form: TestPhaseNeedForm
     margin: float
+    history_filters: TestPhaseNeedHistoryFilters = field(default="same_filter_set", kw_only=True)
 
 FinalOutcomeName = Literal["completed", "failed", "killed", "owner_gone", "handed_off"]
 

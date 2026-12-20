@@ -43,7 +43,7 @@ from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, process_supervisor
-from scripts.lib import session_call, testing_marker, unit_runs
+from scripts.lib import session_call, testing_marker, unit_runs, verify_script_pin
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -150,10 +150,13 @@ def private_supervisor(test: unittest.TestCase, path: Path) -> int:
     return stand_in.pid
 
 
-def finish_fixture_start_cleanup(runs: Path, reaped: detached_runs.OrphanReapResult, log: Path | None,
+launch_start_cleanup = detached_runs._launch_start_cleanup  # pyright: ignore[reportPrivateUsage]
+
+
+def finish_fixture_start_cleanup(runs: Path, reaped: detached_runs.OrphanReapResult, _log: IO[str],
                                  _source: Path) -> None:
     """Run cleanup with the fixture's sender and pane mocks."""
-    detached_runs._finish_start_cleanup(runs, reaped, prune=log is not None)  # pyright: ignore[reportPrivateUsage]
+    detached_runs._finish_start_cleanup(runs, reaped, prune=True)  # pyright: ignore[reportPrivateUsage]
 
 
 def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
@@ -488,6 +491,92 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertTrue((pin / ".detached").is_file())
         self.assertIn(f"{pin} (verify, cleanup interrupted by SIGTERM)", errors.getvalue())
 
+    def test_monitor_failure_stops_the_admitted_command_and_removes_its_files(self) -> None:
+        self.check_monitor_failure(scoped=False)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_scoped_monitor_failure_removes_the_stop_lock(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        saved = worker_lifecycle.read_json_object(path)["command_slice"]
+        path.unlink()
+        _ = events.write_text("populated 0\n")
+        with (patch.object(detached_runs, "scope_prefix", return_value=["/bin/sh", "-c", 'exec "$@"', "--"]),
+              patch.object(process_stop, "command_slice", return_value=saved),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups)):
+            self.check_monitor_failure(scoped=True)
+
+    def check_monitor_failure(self, *, scoped: bool) -> None:
+        spawn = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
+
+        def fail_monitor(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
+            if arguments[3:4] == ["stop-watch"]:
+                record = Path(arguments[-1])
+                self.assertTrue(record.with_suffix(".command-active").exists())
+                self.assertEqual(record.with_suffix(".run-slice").exists(), scoped)
+                raise OSError("monitor failed")
+            return spawn(arguments, **options)
+
+        with (patch.object(subprocess, "Popen", new=fail_monitor),
+              patch.object(detached_runs, "_finish_launch_arguments", return_value=["/bin/true"]),
+              patch.object(detached_runs, "stop_command", wraps=detached_runs.stop_command) as stop,
+              contextlib.redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(OSError, "monitor failed")):
+            _ = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "true"])
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        log, = runs.glob("*.supervisor")
+        self.assertEqual(list(runs.glob(f"{log.stem}.*")), [log])
+        stop.assert_called_once_with(log.with_suffix(".json"), ANY, stop_pass=False)
+
+    def test_pinned_waiter_timeout_reports_the_supervisor_log(self) -> None:
+        pin = verify_script_pin.VerifyScriptPin(self.root, self.root, "a" * 40)
+        timeout = subprocess.TimeoutExpired("waiter", 60)
+        with (patch.object(detached_runs, "_verify_command_pin", return_value=pin),
+              patch.object(detached_runs, "_launch_pinned_supervisor", side_effect=timeout),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "fixture"])
+        self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_START_FAILED)
+        log, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.supervisor")
+        self.assertIn(f"see {log}", errors.getvalue())
+        self.assertFalse(log.with_suffix(".json").exists())
+
+    def test_prune_removes_old_logs_from_a_failed_start(self) -> None:
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(exist_ok=True)
+        for suffix in (".supervisor", ".log"):
+            log = runs / ("failed" + suffix)
+            log.touch()
+            os.utime(log, (0, 0))
+        recent = runs / "recent.log"
+        recent.touch()
+        _ = detached_runs.prune_finished(runs)
+        self.assertEqual(list(runs.glob("failed.*")), [])
+        self.assertTrue(recent.exists())
+
+    def test_missing_waiter_keeps_orphan_output_in_the_failed_start_log(self) -> None:
+        orphan = self.record(["fixture"])
+        self.update_record(orphan, pid=0, started_at=0)
+
+        def send_result(path: Path, _record: detached_runs.RunRecord) -> None:
+            print(f"completion for {path.stem}")
+            print("completion notice", file=sys.stderr)
+
+        missing = self.root / "missing/scripts/agents/detached_runs.py"
+        with (patch.object(detached_runs, "__file__", str(missing)),
+              patch.object(detached_runs, "_launch_start_cleanup", new=launch_start_cleanup),
+              patch.object(detached_runs, "_send_result", new=send_result),
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors,
+              self.assertRaises(FileNotFoundError)):
+            _ = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", "fixture"])
+        self.assertEqual(output.getvalue(), "")
+        self.assertNotIn("completion notice", errors.getvalue())
+        log, = orphan.parent.glob("*.supervisor")
+        self.assertIn(f"see {log}", errors.getvalue())
+        self.assertIn("completion for r1", log.read_text())
+        self.assertIn("completion notice", log.read_text())
+        self.assertFalse(log.with_suffix(".log").exists())
+        self.assertFalse(log.with_suffix(".json").exists())
+
     def test_verify_launcher_exit_before_supervise_leaves_cleanup_with_verify(self) -> None:
         original = self.root / "installed"
         pin = self.root / "verify-scripts.fixture"
@@ -507,6 +596,14 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_START_FAILED, errors.getvalue())
         self.assertFalse((pin / ".detached").exists())
         self.assertFalse(list((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")))
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        log, = runs.glob("*.supervisor")
+        self.assertIn(f"see {log}", errors.getvalue())
+        self.assertFalse(log.with_suffix(".log").exists())
+        self.assertFalse(log.with_suffix(".record.lock").exists())
+        os.utime(log, (0, 0))
+        _ = detached_runs.prune_finished(runs)
+        self.assertFalse(log.exists())
         verify = Path(__file__).resolve().parents[1] / "direct/verify.sh"
         cleanup = shell_functions(verify, "finish_verify_script_pin") + 'VERIFY_OWNED_PIN=$1; finish_verify_script_pin\n'
         _ = subprocess.run(["bash", "-c", cleanup, "verify", str(pin)], check=True, timeout=TEST_HANG_GUARD_SECS)

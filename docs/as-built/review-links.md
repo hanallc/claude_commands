@@ -445,6 +445,10 @@ After one minute, the line shows the age in whole minutes, without a clock time 
 Round trip covers request start through the first frame after the data appears.
 Render time comes from the server or the data writer.
 The browser does not estimate render time.
+Studio measures the request on the server.
+For the first load, the timer stops before the server compresses the page.
+It includes any wait for a new page. The warning uses this request time.
+The hover shows the median build time and the count of up to 10 successful Studio renders.
 `config/console.conf` sets timing limits, the Reading delay and each page's age limit.
 `status.review.age_limit_seconds` supplies the age limit for Review and the legacy renderers.
 Values above the timing limits use `--warning`.
@@ -2162,6 +2166,9 @@ Each render has an ETag in the HTML and the response headers.
 The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
 Studio keeps the displayed rows and their data time.
+The initial Studio document carries the request time, median build time and render count in its status line.
+For full refreshes, deltas and 304 responses, the browser reads these values from the `X-Studio-Render` header.
+These values leave the cached body, ETag and delta unchanged.
 The successful read keeps the status live.
 Studio refreshes the counts from other pages and retries eligible Closed rows.
 The cache also keeps the preceding render of each query, including queries with filters.
@@ -2200,6 +2207,7 @@ The worker drops a query after its warm time, so the next read of that query ren
 A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
+The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
 Each process keeps the List items it decodes with `list_records.load`, by path.
@@ -3256,7 +3264,7 @@ The filters follow the line, so the list needs no scroll past the requests.
 A click on the line opens the box. The line then says Hide; while closed it says Show.
 A page refresh keeps the box open or closed.
 It shows on every filter. It lists the requests oldest first. With no open request, the Studio shows no box.
-The note “oldest first · work stops until you answer” follows the heading.
+The note “oldest first” follows the heading.
 Each card shows:
 
 1. What, as the card title.
@@ -3868,7 +3876,15 @@ A status repeats the answer when each word it adds, except words such as "answer
 A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
-The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+The menu lists Bug, Enhancement, Investigation, Proposal, Efficiency and Task.
+The first five choices convert the question immediately and send no notice.
+**Task** shows the question owner under **Where it goes**.
+Use **Change** to select another assignee from the New item choices.
+Press **Make it a Task** to confirm the assignment.
+The Task keeps the producer and uses the assignee as its owner.
+If the assignee is a unit, the Task records the unit name. Otherwise, Studio clears the unit field.
+Studio sends the assignee one notice with the item number and the question and answer.
+If the save fails, Studio restores the question and shows the error.
 The menu opens next to its button and fits inside the browser window.
 A choice keeps the item number, its words and its log.
 The item saves the chosen type and moves to **Working**. Its unread mark clears.
@@ -3876,7 +3892,7 @@ An open linked card immediately shows the saved type icon, title and tags.
 Efficiency saves the **Proposal** type and adds the `efficiency` tag.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
-The save sends no message. The converted item has no conversion menu.
+The converted item has no conversion menu.
 An older conversion could leave a stored **Question** type with no question source.
 The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).

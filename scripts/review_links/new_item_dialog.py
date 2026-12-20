@@ -1718,6 +1718,206 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
   return null;
  }
 
+ function node(tag, text = '', css = '') {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (css) element.className = css;
+  return element;
+ }
+
+ function radioChoice(name, choice, selected, className) {
+  const label = node('label', '', className), input = node('input');
+  input.type = 'radio';
+  input.name = name;
+  input.value = choice.id;
+  input.checked = choice.id === selected;
+  const face = node('span', choice.label || choice.name);
+  face.setAttribute('data-button-face', '');
+  label.append(input, face);
+  return label;
+ }
+
+ function assignmentChoices(data) {
+  return [...new Map([...data.recipients, ...data.assignees].map(choice => [choice.id, choice])).values()];
+ }
+
+ function bindAssignee(dialog, body, choose) {
+  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
+  let assignees, pageAssignee;
+  const routeAssignee = route.querySelector('[data-route-assignee]');
+  const routeAssigned = route.querySelector('[data-route-assigned]');
+  const assigneeGroup = route.querySelector('[data-assignees]');
+  const assigneeMenu = assigneeGroup.querySelector('[data-assignee-menu]');
+  const otherAssignees = assigneeMenu.querySelector('[data-other-assignees]');
+  const personnel = assigneeGroup.querySelector('[data-assignee-personnel]');
+  const assignment = changeAssignee.parentElement;
+  const assigneeMenuResize = new ResizeObserver(placeAssigneeChoices);
+  changeAssignee.setAttribute('aria-controls', assigneeGroup.id);
+
+  function setChoices(people, pageRole, selectedAssignee) {
+   assignees = people;
+   pageAssignee = pageRole?.id || '';
+   const choices = assignees ? [{id:'', name:'None'}] : [];
+   if (pageRole) choices.push(pageRole);
+   assigneeMenu.replaceChildren(...choices.map(choice =>
+    radioChoice('assignee_id', choice, selectedAssignee ?? '', 'route-assignee-option')), otherAssignees);
+  }
+
+  function placeAssigneeChoices() {
+   if (assigneeGroup.hidden) return;
+   const anchor = assignment.getBoundingClientRect(), bounds = body.getBoundingClientRect(), gap = 6;
+   const top = bounds.top + gap, bottom = bounds.bottom - gap;
+   const aboveEdge = Math.min(anchor.top - gap, bottom), belowEdge = Math.max(anchor.bottom + gap, top);
+   const above = Math.max(0, aboveEdge - top), below = Math.max(0, bottom - belowEdge);
+   const scrollTop = assigneeGroup.scrollTop;
+   assigneeGroup.style.maxBlockSize = '';
+   const preferred = assigneeGroup.getBoundingClientRect().height;
+   const opensAbove = below < preferred && above > below;
+   assigneeGroup.toggleAttribute('data-above', opensAbove);
+   assigneeGroup.style.setProperty('--assignee-gap', `${opensAbove ? anchor.top - aboveEdge : belowEdge - anchor.bottom}px`);
+   assigneeGroup.style.maxBlockSize = `${opensAbove ? above : below}px`;
+   assigneeGroup.scrollTop = scrollTop;
+   if (!personnel.hidden) {
+    const focused = document.activeElement;
+    const chip = personnel.contains(focused) ? focused : personnel.querySelector('button[aria-pressed="true"]');
+    if (chip) revealAssigneeChoice(chip);
+   }
+  }
+
+  function showAssigneeChoices(open) {
+   if (open === !assigneeGroup.hidden) return;
+   changeAssignee.setAttribute('aria-expanded', String(open));
+   assigneeGroup.hidden = !open;
+   if (open) {
+    placeAssigneeChoices();
+    assigneeMenuResize.observe(body);
+    assigneeMenuResize.observe(assignment);
+   } else {
+    assigneeMenuResize.disconnect();
+    personnel.hidden = true;
+    assigneeMenu.hidden = false;
+   }
+  }
+
+  function revealAssigneeChoice(choice) {
+   const top = assigneeGroup.getBoundingClientRect().top + assigneeGroup.clientTop;
+   const bottom = top + assigneeGroup.clientHeight;
+   const row = choice.getBoundingClientRect();
+   if (row.bottom > bottom) assigneeGroup.scrollTop += Math.ceil(row.bottom - bottom);
+   else if (row.top < top) assigneeGroup.scrollTop += Math.floor(row.top - top);
+  }
+
+  function showStudioPersonnel() {
+   const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
+   const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
+   const chips = ordered.map(choice => {
+    const chip = node('button', choice.label || choice.name, 'new-item-chip');
+    chip.type = 'button';
+    chip.value = choice.id;
+    chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
+    return chip;
+   });
+   personnel.replaceChildren(...chips);
+   personnel.hidden = false;
+   const firstFocus = chips.find(chip => chip.value === pageAssignee) || chips[0];
+   firstFocus.focus({preventScroll: true});
+   assigneeMenu.hidden = true;
+   assigneeGroup.scrollTop = 0;
+   placeAssigneeChoices();
+  }
+
+  function closeAssigneeChoices() {
+   showAssigneeChoices(false);
+   changeAssignee.focus({preventScroll: true});
+  }
+
+  function showRoute(producer, selectedAssignee, task) {
+   route.hidden = !assignees;
+   if (route.hidden) return;
+   for (const input of assigneeMenu.querySelectorAll('input'))
+    input.checked = input.value === (selectedAssignee ?? '');
+   const assignee = assignees.find(choice => choice.id === selectedAssignee);
+   const subject = producer?.label || producer?.name || 'The producer';
+   // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
+   routeAssignee.textContent = assignee?.label || assignee?.name || (task ? subject : subject + ' assigns it');
+   routeAssigned.textContent = task ? 'does it' : 'assigned';
+   routeAssigned.hidden = !assignee && !task;
+   changeAssignee.hidden = !producer || !assignees.length;
+   if (changeAssignee.hidden) showAssigneeChoices(false);
+  }
+
+  body.addEventListener('scroll', placeAssigneeChoices);
+  assignment.addEventListener('mousedown', event => {
+   if (!assigneeGroup.hidden && event.button === 0 &&
+       (changeAssignee.contains(event.target) || event.target.closest('label.route-assignee-option') &&
+        !event.target.matches('input'))) event.preventDefault();
+  });
+  changeAssignee.addEventListener('click', () => {
+   if (!assigneeGroup.hidden) {
+    closeAssigneeChoices();
+    return;
+   }
+   showAssigneeChoices(true);
+   const selected = assigneeMenu.querySelector('input:checked');
+   assigneeGroup.scrollTop = 0;
+   (selected || otherAssignees).focus({preventScroll: true});
+   revealAssigneeChoice(selected ? selected.labels[0] : otherAssignees);
+  });
+  otherAssignees.addEventListener('click', showStudioPersonnel);
+  personnel.addEventListener('click', event => {
+   const chip = event.target.closest('button');
+   if (!chip) return;
+   closeAssigneeChoices();
+   choose(chip.value);
+  });
+  assigneeGroup.addEventListener('focusout', event => {
+   if (!assigneeGroup.contains(event.relatedTarget)) showAssigneeChoices(false);
+  });
+  assigneeGroup.addEventListener('click', event => {
+   if (event.target.matches('input')) closeAssigneeChoices();
+  });
+  assigneeGroup.addEventListener('keydown', event => {
+   if (event.key !== 'Enter' || !event.target.matches('input[name="assignee_id"]')) return;
+   event.preventDefault();
+   event.target.click();
+  });
+  dialog.addEventListener('keydown', event => {
+   if (event.key !== 'Escape' || assigneeGroup.hidden) return;
+   event.preventDefault();
+   event.stopPropagation();
+   closeAssigneeChoices();
+  });
+  dialog.addEventListener('click', event => {
+   if (!assigneeGroup.hidden && !changeAssignee.contains(event.target) && !assigneeGroup.contains(event.target))
+    showAssigneeChoices(false);
+  });
+  return {setChoices, showRoute, showAssigneeChoices, closeAssigneeChoices};
+ }
+
+ let taskRouteNumber = 0;
+ window.bindTaskAssignment = (panel, data) => {
+  const route = template.querySelector('[data-route]').cloneNode(true);
+  const box = panel.querySelector('[data-task-assignment]');
+  const id = 'task-' + ++taskRouteNumber;
+  route.querySelector('h3').id = 'route-' + id;
+  route.setAttribute('aria-labelledby', 'route-' + id);
+  route.querySelector('[data-assignees]').id = 'assignees-' + id;
+  box.prepend(route);
+  const people = assignmentChoices(data);
+  const producer = data.recipients.find(person => person.id === data.producer.id) || data.producer;
+  const owner = people.find(person => person.id === data.owner);
+  const picker = bindAssignee(box, panel, choose);
+  function choose(value) {
+   box.dataset.assignee = value || producer.id;
+   picker.showRoute(producer, value, true);
+  }
+  picker.setChoices(people, owner, data.owner);
+  route.addEventListener('change', event => choose(event.target.value));
+  choose(data.owner);
+  if (!owner) route.querySelector('[data-route-assignee]').textContent = data.ownerName;
+  return picker;
+ };
+
 function bindDraft(dialog, fresh = false) {
  const syncNewItemOpen = trackDialogRoot(dialog, 'data-new-item-open');
  function showDialog() {
@@ -1734,15 +1934,13 @@ function bindDraft(dialog, fresh = false) {
  const ownerReason = dialog.querySelector('[data-owner-reason]');
  const ownerReasonText = ownerReason.querySelector('span');
  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
- const routeAssignee = route.querySelector('[data-route-assignee]');
- const routeAssigned = route.querySelector('[data-route-assigned]'), mockup = dialog.querySelector('[data-mockup]');
- const assigneeGroup = route.querySelector('[data-assignees]');
- const assigneeMenu = assigneeGroup.querySelector('[data-assignee-menu]');
- const otherAssignees = assigneeMenu.querySelector('[data-other-assignees]');
- const personnel = assigneeGroup.querySelector('[data-assignee-personnel]');
- const assignment = changeAssignee.parentElement;
- const assigneeMenuResize = new ResizeObserver(placeAssigneeChoices);
- changeAssignee.setAttribute('aria-controls', assigneeGroup.id);
+ const mockup = dialog.querySelector('[data-mockup]');
+ const picker = bindAssignee(dialog, body, value => {
+  selectedAssignee = value;
+  storeListDraft();
+  editDraft();
+ });
+ const {showAssigneeChoices} = picker;
  const words = form.elements.words, previews = dialog.querySelector('[data-previews]');
  const wordsPlaceholder = words.placeholder;
  const includePage = form.elements.include_page, sentDetails = dialog.querySelector('[data-sent-details]');
@@ -1782,13 +1980,6 @@ function bindDraft(dialog, fresh = false) {
  let pageCapture = {status: 'unavailable'};
 
  let source = '', evidence = {kind: 'none'}, tipPreview = null;
-
- function node(tag, text = '', css = '') {
-  const element = document.createElement(tag);
-  element.textContent = text;
-  if (css) element.className = css;
-  return element;
- }
 
  function captionAndValue(label, value) {
   const row = node('div');
@@ -1898,101 +2089,9 @@ function bindDraft(dialog, fresh = false) {
   else send.setAttribute('aria-describedby', producerHint.id);
  }
 
- function radioChoice(name, choice, selected, className) {
-  const label = node('label', '', className), input = node('input');
-  input.type = 'radio';
-  input.name = name;
-  input.value = choice.id;
-  input.checked = choice.id === selected;
-  const face = node('span', choice.label || choice.name);
-  face.setAttribute('data-button-face', '');
-  label.append(input, face);
-  return label;
- }
-
- function placeAssigneeChoices() {
-  if (assigneeGroup.hidden) return;
-  const anchor = assignment.getBoundingClientRect(), bounds = body.getBoundingClientRect(), gap = 6;
-  const top = bounds.top + gap, bottom = bounds.bottom - gap;
-  const aboveEdge = Math.min(anchor.top - gap, bottom), belowEdge = Math.max(anchor.bottom + gap, top);
-  const above = Math.max(0, aboveEdge - top), below = Math.max(0, bottom - belowEdge);
-  const scrollTop = assigneeGroup.scrollTop;
-  assigneeGroup.style.maxBlockSize = '';
-  const preferred = assigneeGroup.getBoundingClientRect().height;
-  const opensAbove = below < preferred && above > below;
-  assigneeGroup.toggleAttribute('data-above', opensAbove);
-  assigneeGroup.style.setProperty('--assignee-gap', `${opensAbove ? anchor.top - aboveEdge : belowEdge - anchor.bottom}px`);
-  assigneeGroup.style.maxBlockSize = `${opensAbove ? above : below}px`;
-  assigneeGroup.scrollTop = scrollTop;
-  if (!personnel.hidden) {
-   const focused = document.activeElement;
-   const chip = personnel.contains(focused) ? focused : personnel.querySelector('button[aria-pressed="true"]');
-   if (chip) revealAssigneeChoice(chip);
-  }
- }
-
- function showAssigneeChoices(open) {
-  if (open === !assigneeGroup.hidden) return;
-  changeAssignee.setAttribute('aria-expanded', String(open));
-  assigneeGroup.hidden = !open;
-  if (open) {
-   placeAssigneeChoices();
-   assigneeMenuResize.observe(body);
-   assigneeMenuResize.observe(assignment);
-  } else {
-   assigneeMenuResize.disconnect();
-   personnel.hidden = true;
-   assigneeMenu.hidden = false;
-  }
- }
-
- function revealAssigneeChoice(choice) {
-  const top = assigneeGroup.getBoundingClientRect().top + assigneeGroup.clientTop;
-  const bottom = top + assigneeGroup.clientHeight;
-  const row = choice.getBoundingClientRect();
-  if (row.bottom > bottom) assigneeGroup.scrollTop += Math.ceil(row.bottom - bottom);
-  else if (row.top < top) assigneeGroup.scrollTop += Math.floor(row.top - top);
- }
-
- function showStudioPersonnel() {
-  const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
-  const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
-  const chips = ordered.map(choice => {
-   const chip = node('button', choice.label || choice.name, 'new-item-chip');
-   chip.type = 'button';
-   chip.value = choice.id;
-   chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
-   return chip;
-  });
-  personnel.replaceChildren(...chips);
-  personnel.hidden = false;
-  const firstFocus = chips.find(chip => chip.value === pageAssignee) || chips[0];
-  firstFocus.focus({preventScroll: true});
-  assigneeMenu.hidden = true;
-  assigneeGroup.scrollTop = 0;
-  placeAssigneeChoices();
- }
-
- function closeAssigneeChoices() {
-  showAssigneeChoices(false);
-  changeAssignee.focus({preventScroll: true});
- }
-
  function showRoute() {
-  route.hidden = !assignees;
-  if (route.hidden) return;
-  for (const input of assigneeMenu.querySelectorAll('input'))
-   input.checked = input.value === (selectedAssignee ?? '');
-  const producer = recipients.find(choice => choice.id === selectedRecipient);
-  const assignee = assignees.find(choice => choice.id === selectedAssignee);
-  const subject = producer?.label || producer?.name || 'The producer';
-  // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
-  const task = form.elements.kind.value === 'task';
-  routeAssignee.textContent = assignee?.label || assignee?.name || (task ? subject : subject + ' assigns it');
-  routeAssigned.textContent = task ? 'does it' : 'assigned';
-  routeAssigned.hidden = !assignee && !task;
-  changeAssignee.hidden = !producer || !assignees.length;
-  if (changeAssignee.hidden) showAssigneeChoices(false);
+  picker.showRoute(recipients?.find(choice => choice.id === selectedRecipient), selectedAssignee,
+                   form.elements.kind.value === 'task');
  }
 
  function showRecipients() {
@@ -2181,8 +2280,7 @@ function bindDraft(dialog, fresh = false) {
   sendNotice.hidden = !data.send_disabled;
   includePage.closest('label').hidden = !pageContext || !sendNotice.hidden;
   recipients = data.recipients;
-  assignees = ownerPage && Array.isArray(data.assignees)
-   ? [...new Map([...recipients, ...data.assignees].map(choice => [choice.id, choice])).values()] : null;
+  assignees = ownerPage && Array.isArray(data.assignees) ? assignmentChoices(data) : null;
   const pageRole = assignees?.find(choice => choice.id === data.page_assignee);
   pageAssignee = pageRole?.id || '';
   pageOwner = data.page_owner || '';
@@ -2193,10 +2291,7 @@ function bindDraft(dialog, fresh = false) {
   }
   if (assignees && selectedAssignee !== null && !assignees.some(choice => choice.id === selectedAssignee))
    selectedAssignee = null;
-  const choices = assignees ? [{id:'', name:'None'}] : [];
-  if (pageRole) choices.push(pageRole);
-  assigneeMenu.replaceChildren(...choices.map(choice =>
-   radioChoice('assignee_id', choice, selectedAssignee ?? '', 'route-assignee-option')), otherAssignees);
+  picker.setChoices(assignees, pageRole, selectedAssignee);
   showRecipients();
   showRoute();
   updateSend();
@@ -3152,53 +3247,6 @@ function bindDraft(dialog, fresh = false) {
  }
 
  form.addEventListener('input', editDraft);
- body.addEventListener('scroll', placeAssigneeChoices);
- assignment.addEventListener('mousedown', event => {
-  if (!assigneeGroup.hidden && event.button === 0 &&
-      (changeAssignee.contains(event.target) || event.target.closest('label.route-assignee-option') &&
-       !event.target.matches('input'))) event.preventDefault();
- });
- changeAssignee.addEventListener('click', () => {
-  if (!assigneeGroup.hidden) {
-   closeAssigneeChoices();
-   return;
-  }
-  showAssigneeChoices(true);
-  const selected = assigneeMenu.querySelector('input:checked');
-  assigneeGroup.scrollTop = 0;
-  (selected || otherAssignees).focus({preventScroll: true});
-  revealAssigneeChoice(selected ? selected.labels[0] : otherAssignees);
- });
- otherAssignees.addEventListener('click', showStudioPersonnel);
- personnel.addEventListener('click', event => {
-  const chip = event.target.closest('button');
-  if (!chip) return;
-  selectedAssignee = chip.value;
-  storeListDraft();
-  closeAssigneeChoices();
-  editDraft();
- });
- assigneeGroup.addEventListener('focusout', event => {
-  if (!assigneeGroup.contains(event.relatedTarget)) showAssigneeChoices(false);
- });
- assigneeGroup.addEventListener('click', event => {
-  if (event.target.matches('input')) closeAssigneeChoices();
- });
- assigneeGroup.addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || !event.target.matches('input[name="assignee_id"]')) return;
-  event.preventDefault();
-  event.target.click();
- });
- dialog.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || assigneeGroup.hidden) return;
-  event.preventDefault();
-  event.stopPropagation();
-  closeAssigneeChoices();
- });
- dialog.addEventListener('click', event => {
-  if (!assigneeGroup.hidden && !changeAssignee.contains(event.target) && !assigneeGroup.contains(event.target))
-   showAssigneeChoices(false);
- });
  bindConsoleDialog(dialog, close);
  dialog.querySelector('[data-cancel]').addEventListener('click', () => close());
  done.addEventListener('click', () => close({acknowledged: true}));

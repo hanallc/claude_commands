@@ -667,6 +667,27 @@ NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
 
 @final
 class StopResumeTests(unittest.TestCase):
+    def test_producer_opening_matches_the_confirmation_for_each_family(self) -> None:
+        from scripts.lib.script_envelope import script_prompt
+
+        request = stop_resume.ProducerFirstStart("dwight", self.root)
+        since = datetime.now(timezone.utc)
+        opening = stop_resume.PendingProducerOpening(self.root / "pending", self.root, since, {})
+        identity = fixture_runtime_id("dwight")
+        for family in ("claude", "codex"):
+            command = "$producer-produce" if family == "codex" else "/producer:produce"
+            expected = f"Read ~/rust/hanadocs/dwight/README.md, then run {command}."
+            pending = stop_resume.PendingProducerAdmission("w1:p1", "terminal", family, self.root)
+            with (self.subTest(family=family), patch.object(producer_creation, "write_record"),
+                  patch.object(stop_resume, "_write_producer_reservation"),
+                  patch.object(herdr.TranscriptCursor, "submitted_prompt",
+                               return_value=herdr.PromptNotSubmitted("new pane")) as check,
+                  patch.object(self.client, "submit_opening_prompt", return_value=herdr.PromptSubmitted(since)) as send):
+                stop_resume._confirm_producer_opening(  # pyright: ignore[reportPrivateUsage]
+                    request, opening, pending, identity, self.client, resend=False)
+                check.assert_called_once_with(script_prompt(expected))
+                self.assertEqual(cast(herdr.OpeningPrompt, send.call_args.args[1]).text, expected)
+
     def test_named_producer_stop_holds_until_a_confirmed_resume(self) -> None:
         row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         identity = str(row.current_session)
@@ -9330,6 +9351,7 @@ class StopResumeTests(unittest.TestCase):
                     if batch_setup_unavailable:
                         _ = faults.enter_context(patch.object(
                             review_hold, "producer_batch_minutes", side_effect=batch_setup_failure))
+                    wake = faults.enter_context(patch.object(review_hold, "request_kept_delivery"))
                     run_timer = faults.enter_context(patch.object(review_hold, "_run_timer", return_value=False))
                     result = stop_resume.move_sessions([identity], "claude4", why="maintenance")
                     queued_messages = send.read_queue(send.queue_for(f"session:{identity}"))
@@ -9425,9 +9447,19 @@ class StopResumeTests(unittest.TestCase):
                         self.assertEqual(entry["reason"], reason)
                         self.assertEqual(relay_errors, [f"{identity}: prompt anomaly: resume message queued: {reason}"])
                     else:
-                        self.assertEqual(queued_messages, [])
+                        entry, = queued_messages
+                        self.assertEqual(entry["initial_receipt"]["session"], identity)
+                        self.assertEqual(entry["text"], deliveries[0][1].text)
+                        wake.assert_called_once_with(f"session:{identity}")
                         self.assertEqual(relay_errors, [
-                            f"{identity}: prompt anomaly: resume message relay failed: {reason}; delivery unconfirmed"])
+                            f"{identity}: prompt anomaly: resume message kept: {reason}; delivery unconfirmed"])
+                elif isinstance(transport, send.UncertainRelayDelivery):
+                    entry, = queued_messages
+                    self.assertEqual(entry["initial_receipt"]["session"], identity)
+                    self.assertEqual(entry["text"], deliveries[0][1].text)
+                    wake.assert_called_once_with(f"session:{identity}")
+                    self.assertEqual(relay_errors, [
+                        f"{identity}: prompt anomaly: resume message kept: {transport.detail}"])
                 elif transport.outcome == "queued":
                     self.assertEqual(len(queued_messages), 1)
                     self.assertEqual(queued_messages[0]["to"], f"session:{identity}")

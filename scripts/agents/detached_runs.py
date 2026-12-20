@@ -1653,6 +1653,10 @@ def _prune_finished_locked(runs: Path) -> list[str]:
 
     pending: dict[staff.StaffId, set[str]] = {}
     removed: list[str] = []
+    for pattern in ("*.supervisor", "*.log"):
+        for log in runs.glob(pattern):
+            if not log.with_suffix(".json").exists() and not _finished_within(log, {}):
+                log.unlink(missing_ok=True)
     for path in sorted(runs.glob("*.json")):
         run_id = path.stem
         with record_lock(path):
@@ -2227,7 +2231,7 @@ def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch:
     return [*_waiter_entry(source), "finish", str(record)]
 
 
-def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
+def _launch_supervisor(record: Path, log: IO[str], cwd: str, *,
                        pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = _run_environment()
@@ -2269,7 +2273,7 @@ exec "$@" </dev/null >>"$log" 2>&1
 """
 
 
-def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str, str], launch_args: list[str],
+def _start_waiter(record: Path, log: IO[str], cwd: str, environment: dict[str, str], launch_args: list[str],
                   source: Path, prefix: list[str], plain: list[str], scoped: list[str],
                   scope: process_stop.ScopeUnit, pin: verify_script_pin.VerifyScriptPin | None) -> subprocess.Popen[bytes]:
     with contextlib.ExitStack() as stack:
@@ -2298,27 +2302,37 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
                                        cwd=cwd, env=environment,
                                        pass_fds=(report_end.fileno(), release_end.fileno(),
                                                  watch_end.fileno(), done_end.fileno()))
-        if _admit_waiter(record, process.pid, scope, pin, reader, writer):
-            # The waiter closes the pipe on exit. A signal creates an empty file while the command still runs.
-            from threading import Thread
+        try:
+            if _admit_waiter(record, process.pid, scope, pin, reader, writer):
+                # The waiter closes the pipe on exit. A signal creates an empty file while the command still runs.
+                from threading import Thread
 
-            monitor = subprocess.Popen(
-                ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
-                 "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
-                cwd="/", env=_run_environment(), start_new_session=True)
-            Thread(target=monitor.wait, daemon=True).start()
-            with record_lock(record):
-                current = _read_record(record)
-                prepare_command_temp(record, current)
-                try:
-                    _ = writer.write(b"go\n")
-                except OSError:
-                    _remove_command_temp(record, current)
-                    raise
+                monitor = subprocess.Popen(
+                    ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
+                     "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
+                    cwd="/", env=_run_environment(), start_new_session=True)
+                Thread(target=monitor.wait, daemon=True).start()
+                with record_lock(record):
+                    current = _read_record(record)
+                    prepare_command_temp(record, current)
+                    try:
+                        _ = writer.write(b"go\n")
+                    except OSError:
+                        _remove_command_temp(record, current)
+                        raise
+                return process
+            if pin:
+                raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
             return process
-        if pin:
-            raise PinnedSupervisorStartFailed("the waiter did not accept the Verify script copy")
-        return process
+        except (OSError, PinnedSupervisorStartFailed):
+            try:
+                if command_group(record) is not None:
+                    _ = stop_command(record, "the supervisor could not start", stop_pass=False)
+            finally:
+                # The waiter writes its exit file before it exits. Remove the file only after that write.
+                writer.close()
+                _ = process.wait(timeout=DETACHED_RUN_START_GRACE_SECS)
+            raise
 
 
 def _admit_waiter(record: Path, waiter: int, scope: process_stop.ScopeUnit,
@@ -2367,36 +2381,29 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+def _launch_pinned_supervisor(record: Path, log: IO[str], cwd: str,
                               pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Accept the script copy before the workload can start."""
     return _launch_supervisor(record, log, cwd, pin=pin)
 
 
-def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None, source: Path) -> None:
+def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, stream: IO[str], source: Path) -> None:
     """Send orphan results outside admission. Prune old records in a separate process."""
     from threading import Thread
 
-    try:
-        descriptor = os.open(log, os.O_WRONLY | os.O_APPEND) if log is not None else None
-    except OSError:
-        descriptor = None
-    if descriptor is None or log is None:
+    with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
         _complete_start_cleanup(runs, reaped, prune=False)
-        return
     try:
-        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
-                _complete_start_cleanup(runs, reaped, prune=False)
-            if not any(path.stem != log.stem for path in runs.glob("*.json")):
-                return
-            script = source / "scripts/agents/detached_runs.py"
-            command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
-                       "--start-cleanup", "prune"]
-            environment = {key: value for key, value in _run_environment().items()
-                           if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
-            cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                                       start_new_session=True, env=environment)
+        run_id = Path(cast(str, stream.name)).stem
+        if not any(path.stem != run_id for path in runs.iterdir() if path.suffix in {".json", ".supervisor", ".log"}):
+            return
+        script = source / "scripts/agents/detached_runs.py"
+        command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
+                   "--start-cleanup", "prune"]
+        environment = {key: value for key, value in _run_environment().items()
+                       if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
+        cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                   start_new_session=True, env=environment)
         Thread(target=cleanup.wait, daemon=True).start()
     except OSError as error:
         print(f"detached_runs: could not launch old run cleanup in {runs}: {error}", file=sys.stderr)
@@ -2502,7 +2509,7 @@ def command_start(args: argparse.Namespace) -> int:
     runs.mkdir(parents=True, exist_ok=True)
     cwd = os.getcwd()
     reaped = OrphanReapResult()
-    cleanup_log: Path | None = None
+    cleanup_log: IO[str] | None = None
     finish_source = _main_checkout(Path(__file__).resolve().parents[2])
     try:
         with contextlib.ExitStack() as locks:
@@ -2533,12 +2540,14 @@ def command_start(args: argparse.Namespace) -> int:
             if refusal := _start_refusal(Path(session_dir)):
                 print(f"detached_runs: {session_dir}: {refusal}", file=sys.stderr)
                 return 2
-            reaped = _reap_orphans_locked(runs)
             run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}"
             if isinstance(target, PaneRunSeat):
                 run_id += f"@{identity}"
             record_path = runs / f"{run_id}.json"
             log_path = runs / f"{run_id}.log"
+            supervisor_log = record_path.with_suffix(".supervisor")
+            cleanup_log = supervisor_log.open("a", encoding="utf-8")
+            reaped = _reap_orphans_locked(runs)
             pin = _verify_command_pin(command)
             if isinstance(pin, verify_script_pin.VerifyScriptPin):
                 finish_source = pin.repository
@@ -2566,22 +2575,27 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
-            log_path.touch()
-            supervisor_log = record_path.with_suffix(".supervisor")
-            with supervisor_log.open("ab") as log:
+            try:
+                log_path.touch()
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
-                    try:
-                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
-                    except (OSError, PinnedSupervisorStartFailed) as error:
-                        record_path.unlink(missing_ok=True)
-                        print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
-                        return PINNED_SUPERVISOR_START_FAILED
+                    supervisor = _launch_pinned_supervisor(record_path, cleanup_log, cwd, pin)
                 else:
-                    try:
-                        supervisor = _launch_supervisor(record_path, log, cwd)
-                    except OSError:
-                        record_path.unlink(missing_ok=True)
-                        raise
+                    supervisor = _launch_supervisor(record_path, cleanup_log, cwd)
+            except (OSError, PinnedSupervisorStartFailed, subprocess.TimeoutExpired) as error:
+                with record_lock(record_path), cancellation.deferred_stops():
+                    for pattern in _RUN_FILES:
+                        cancellation.check()
+                        path = runs / pattern.format(run_id)
+                        if path != supervisor_log:
+                            path.unlink(missing_ok=True)
+                    for pattern in _RUN_LOCKS:
+                        cancellation.check()
+                        process_stop.remove_idle_run_lock(runs / pattern.format(run_id))
+                print(error, file=cleanup_log)
+                print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
+                if isinstance(pin, verify_script_pin.VerifyScriptPin):
+                    return PINNED_SUPERVISOR_START_FAILED
+                raise
             record["pid"] = supervisor.pid
             started = process_start.process_start(supervisor.pid)
             if isinstance(started, process_start.Started):
@@ -2596,9 +2610,10 @@ def command_start(args: argparse.Namespace) -> int:
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
               + "its result arrives as your next message", flush=True)
-        cleanup_log = supervisor_log
     finally:
-        _launch_start_cleanup(runs, reaped, cleanup_log, finish_source)
+        if cleanup_log is not None:
+            with cleanup_log:
+                _launch_start_cleanup(runs, reaped, cleanup_log, finish_source)
     return 0
 
 

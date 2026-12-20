@@ -16,6 +16,7 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cache, cached_property, lru_cache
 from pathlib import Path
+from statistics import median
 from typing import NotRequired, TypedDict, cast, final
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -30,7 +32,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.production import record_store, the_list
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import record_table, settings_page, studio_page
+from scripts.review_links import page_frame, record_table, settings_page, studio_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -752,6 +754,7 @@ class StudioPageCache:
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     normalize_query: Callable[[str], str] = field(default=str, kw_only=True)
+    _recent_times: deque[float] = field(default_factory=page_frame.recent_render_times, init=False)
     _renders: int = field(default=0, init=False)
     _read_sequence: int = field(default=0, init=False)
     _slots: dict[str, _QuerySlot] = field(default_factory=dict, init=False)
@@ -923,6 +926,12 @@ class StudioPageCache:
             slot.rendering = owned
         _ = self._publish(slot, query, owned, "clock")
 
+    def render_history(self) -> tuple[float, int]:
+        """Return the median build time and the number of successful renders in the sample."""
+        with self._lock:
+            times = tuple(self._recent_times)
+        return (median(times), len(times)) if times else (0.0, 0)
+
     def _publish(self, slot: _QuerySlot, query: str, owned: Future[StudioPage], cause: str) -> StudioPage:
         slots: int | None = None
         try:
@@ -960,6 +969,7 @@ class StudioPageCache:
             history = () if kept is None else (PreviousStudioRender(kept.etag, kept.body, kept.rendered_at), *kept.history)
             page = replace(page, stamps=self._shared_stamps(stamps), history=history)
             slot.page = page
+            self._recent_times.append(page.render_seconds)
             slot.deltas.clear()
             self._trim_slots(slots)
             self._trim_renders(limit)
