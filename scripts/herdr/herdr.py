@@ -2583,29 +2583,37 @@ class Herdr(pane_reader.HerdrReader):
                                      changing=isinstance(sessions, pane_reader.PaneSessionsChanging),
                                      codex_identity_pending=sessions is pane_reader.PaneSessionsStarting.CODEX_IDENTITY)
                 unknown.append(unread)
-                if not isinstance(sessions, pane_reader.PaneSessionsUnknown):
-                    continue
-                if launches is None:
-                    try:
-                        launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
-                    except (OSError, ValueError):
-                        launches = {}
-                launch = launches.get(unread.pane)
-                member = launch.get("staff_id", "") if launch is not None else ""
-                if member and member not in record.rows_by_id:
-                    continue
-                notice = (self.session, unread.pane, unread.reason)
-                with run.lock:
-                    if notice in run.reported:
-                        continue
-                    print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
-                          + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
-                    run.reported.add(notice)
             else:
                 for identity in sessions:
                     if (row := record.by_current_session(identity)) is not None:
                         found.setdefault(row.id, []).append(pane)
+        if not isinstance(run, RestorePaneEvidenceRun):
+            self.report_unknown_panes(record, unknown, run, launches=launches)
         return RowPaneScan(found, unknown)
+
+    def report_unknown_panes(self, record: staff.StaffSnapshot, unknown: list[UnknownPane],
+                             run: pane_reader.PaneEvidenceRun, *,
+                             launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> None:
+        """Report each persistent problem once. Restore selects the parent tabs first."""
+        for unread in unknown:
+            if unread.starting or unread.changing:
+                continue
+            if launches is None:
+                try:
+                    launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
+                except (OSError, ValueError):
+                    launches = {}
+            launch = launches.get(unread.pane)
+            member = launch.get("staff_id", "") if launch is not None else ""
+            if member and member not in record.rows_by_id:
+                continue
+            notice = (self.session, unread.pane, unread.reason)
+            with run.lock:
+                if notice in run.reported:
+                    continue
+                print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
+                      + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
+                run.reported.add(notice)
 
     @pane_evidence_run()
     def retitle_row(self, row_id: str) -> bool:

@@ -750,6 +750,8 @@ class WorkerCommandTests(unittest.TestCase):
                 worker_name=state.row.name, worker_id=state.row.id, launcher_command=["assign.sh"],
                 prompt=self.prompt, kind="impl", lens="")
             _ = self.fixture.world.stop(state.row, self.fixture.world)
+        self.fixture.world.add(self.fixture.parent, "w2:p9", live=False, label="foreign", workspace="w2", tab="w2:t2")
+        self.fixture.world.unknown["w2:p9"] = "foreign process unreadable"
         for sibling in ("absent", "unreadable", "still listed", "replaced terminal", "proved gone"):
             with self.subTest(sibling=sibling):
                 for row in staff.snapshot().find(kind="worker", parent=self.fixture.parent.id):
@@ -808,6 +810,7 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertEqual(active.call_count, 4)
                     self.assertEqual(searches.call_count, 0)
                     self.assertEqual([call.args[1] for call in active.call_args_list], [self.run_dir, first] * 2)
+                self.assertNotIn("foreign process unreadable", errors.getvalue())
                 if sibling in ("unreadable", "still listed"):
                     self.assertEqual(self.fixture.world.process_reads.count(pane) - before, 1)
                     self.assertEqual(sum("pane evidence is unknown" in line
@@ -4625,11 +4628,18 @@ class WorkerCommandTests(unittest.TestCase):
             record = worker_lifecycle.read_json_object(path)
             record["command_slice"] = scope
             atomic_file.write_text_atomic(path, json.dumps(record))
+            code, output, error = self.command("answer", row.name, "--text", "Use JSON.")
+            self.assertEqual((code, output), (worker.ExitCode.UNCERTAIN, ""))
+            self.assertIn(f"parked for detached run {path.stem}.", error)
+            self.assertNotIn("assign.sh", error)
+            command = shlex.split(error.splitlines()[-1])
+            self.assertEqual(command[:2], ["~/.claude/scripts/lib/py", "~/.claude/scripts/agents/detached_runs.py"])
+            self.assertEqual(command[2:], ["stop", "--reason", "Cancel the parked work", str(path)])
             with (patch.object(process_stop, "supported", return_value=True),
                   patch.object(process_stop, "slice_has_ended", return_value=False),
                   patch.object(process_stop, "stop_slice") as stop_slice,
                   patch.object(detached_runs, "_stop_caller_is_owner", return_value=False)):
-                self.assertEqual(detached_runs.main(["stop", "--reason", "Stop the fixture check", str(path)]), 0)
+                self.assertEqual(detached_runs.main(command[2:]), 0)
             stop_slice.assert_called_once()
             stopped = worker_lifecycle.read_json_object(path)
             stopped.update(exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
@@ -4642,7 +4652,7 @@ class WorkerCommandTests(unittest.TestCase):
                 sender.assert_called_once_with(row.id)
                 entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
                 self.assertIn("Result: STOPPED (exit 143)", entry["text"])
-                self.assertIn("Stop reason: Stop the fixture check", entry["text"])
+                self.assertIn("Stop reason: Cancel the parked work", entry["text"])
                 expected = "completed" if prior_done else "canceled"
                 self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], expected)
 

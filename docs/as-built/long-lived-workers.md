@@ -941,6 +941,13 @@ Detached command records retain their own process and working directory checks.
 
 ## Pane closure and restore
 
+Restore scans all panes for duplicate identities.
+It reports unknown panes only in the parent’s tabs.
+
+When a detached run holds a parked worker, `worker.py answer` returns 8.
+It names each run and gives the `detached_runs.py stop` command for its record.
+Wait for the result unless you intend to cancel the run.
+
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
