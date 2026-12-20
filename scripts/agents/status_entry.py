@@ -43,7 +43,7 @@ def _selected_account(requested: str | None) -> Account:
     parsed = note_file.parse_account_label(requested.casefold())
     if isinstance(parsed, note_file.NumberedAccountLabel) and parsed.tool == "codex":
         if sys.platform == "darwin":
-            raise ValueError("Codex account labels are available on natedev only")
+            raise ValueError("Codex account labels are unavailable on this machine")
         for note in note_file.read_notes():
             if note.label == parsed.label and (login := note.get("login")):
                 return Account("codex", login, note.label)
