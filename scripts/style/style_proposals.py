@@ -1219,7 +1219,16 @@ def _completion_issue_stamp(issue: Path) -> str:
     return repr(stamp)
 
 
-def complete(ledger: style_ledger.Ledger) -> None:
+def _completion_candidates(ledger: style_ledger.Ledger) -> tuple[list[tuple[str]], bool]:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _ledger_plan(ledger, {"operation": "completion", "ledger": str(ledger.database)}, "ticket-work")
+        try:
+            merged = reply.get("merged")
+            if not isinstance(merged, bool):
+                raise style_reader.ReaderError("missing merge status")
+            return [(json_text(path),) for path in json_list(reply.get("issues"))], merged
+        except style_reader.ReaderError as error:
+            raise style_ledger.LedgerError(f"invalid completion plan: {error}") from error
     # Only proposals with resolved findings can close. The writer checks the current state before closing.
     with closing(sqlite3.connect(ledger.database.resolve().as_uri() + "?mode=ro", uri=True,
                                  timeout=style_ledger.BUSY_TIMEOUT_SECONDS)) as connection:
@@ -1230,6 +1239,11 @@ def complete(ledger: style_ledger.Ledger) -> None:
         merged = connection.execute(
             "SELECT 1 FROM tickets WHERE kind='proposal' AND state='merged' LIMIT 1"
         ).fetchone() is not None
+    return candidates, merged
+
+
+def complete(ledger: style_ledger.Ledger) -> None:
+    candidates, merged = _completion_candidates(ledger)
     memo = ledger.database.with_name("proposal-completion-v1.json")
     try:
         stored = cast(dict[str, object], json.loads(memo.read_text()))
@@ -1732,31 +1746,34 @@ def person_verdicts(issue: Path, findings: tuple[style_ledger.HeldFinding, ...],
     return PersonVerdicts(not_applied, applied)
 
 
-def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, reading: ReopenReading, *,
-                         dry_run: bool) -> Reopening:
-    """File each built rename of the issue that is not in the synced code again, and each one a person found not applied.
-
-    Record each built finding that a person found applied. Print a line for each finding filed again, for each
-    finding a person found applied and for each built rename that the applied check cannot judge.
-    Every refusal comes before the first write.
-    """
-    building = [ticket["id"] for ticket in ledger.proposal_tickets()
-                if ticket["state"] not in style_ledger.FINAL_TICKET_STATES
-                and issue in ledger.ticket_proposals(ticket["id"])]
-    if building:
-        raise style_ledger.LedgerError(f"{issue}: open ticket {building[0]} builds it")
-    commit = ledger.synced_commit()
-    # Until a sync takes in a merged ticket, the synced code lacks its renames.
-    unsynced = ledger.unsynced_merges(issue)
-    if unsynced:
-        raise style_ledger.LedgerError(f"{issue}: merged ticket {unsynced[0]['id']} is not in synced commit "
-                                       + f"{commit[:7]}; sync first")
-    source = Issue(issue, frontmatter(issue))
-    if not isinstance(decision_answer(source), ApprovedDecision):
-        raise style_ledger.LedgerError(f"{issue}: not approved")
-    decision = is_decision(source)
-    findings = issue_findings(ledger, issue)
-    verdicts = person_verdicts(issue, findings, reading)
+def _reopen_plan(ledger: style_ledger.Ledger, issue: Path, findings: tuple[style_ledger.HeldFinding, ...],
+                 verdicts: PersonVerdicts, decision: bool, commit: str) -> Reopening:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        rows: list[dict[str, object]] = [{"id": item.finding_id, "state": style_ledger.held_state_name(item.state),
+                 "settled": isinstance(item.reading, style_ledger.ReadByPerson), "rename": item.kind == "rename",
+                 "verdict": ("not_applied" if item.finding_id in verdicts.not_applied else
+                             "applied" if item.finding_id in verdicts.applied else "check_only"),
+                 "proof": "pending"} for item in findings]
+        payload = {"operation": "reopen", "decision": decision, "findings": rows}
+        actions = _proposal_request(payload, "ticket-work")
+        if "check" in actions.values():
+            for row, item in zip(rows, findings, strict=True):
+                if actions.get(item.finding_id) == "check":
+                    proof = ledger.proposal_applied_check(item, commit)
+                    row["proof"] = ("not_applied" if isinstance(proof, RenameNotApplied) else
+                                    "unchecked" if isinstance(proof, NoAppliedCheck) else "other")
+            actions = _proposal_request(payload, "ticket-work")
+        groups: dict[str, list[style_ledger.HeldFinding]] = defaultdict(list)
+        for item in findings:
+            action = actions.get(item.finding_id)
+            if action == "refuse":
+                raise style_ledger.LedgerError(
+                    f"{issue}: finding {item.finding_id}: the check finds the rename not applied; use --finding")
+            if not isinstance(action, str) or action not in ("keep", "file_again", "record_applied", "unchecked_rename", "unjudged_restructure"):
+                raise style_ledger.LedgerError(f"invalid reopen action for {item.finding_id}")
+            groups[action].append(item)
+        return Reopening(tuple(groups["file_again"]), tuple(groups["record_applied"]),
+                         tuple(groups["unchecked_rename"]), tuple(groups["unjudged_restructure"]))
     unbuilt: list[style_ledger.HeldFinding] = []
     applied: list[style_ledger.HeldFinding] = []
     unchecked_renames: list[style_ledger.HeldFinding] = []
@@ -1785,7 +1802,38 @@ def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, 
             unbuilt.append(finding)
         elif isinstance(check, NoAppliedCheck) and isinstance(finding.state, style_ledger.Built):
             (unchecked_renames if finding.kind == "rename" else unjudged_restructures).append(finding)
-    filed_again = file_again(ledger, source, parent, tuple(unbuilt), verdicts.not_applied, dry_run=dry_run) if unbuilt else ()
+    return Reopening(tuple(unbuilt), tuple(applied), tuple(unchecked_renames), tuple(unjudged_restructures))
+
+
+def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, reading: ReopenReading, *,
+                         dry_run: bool) -> Reopening:
+    """File each built rename of the issue that is not in the synced code again, and each one a person found not applied.
+
+    Record each built finding that a person found applied. Print a line for each finding filed again, for each
+    finding a person found applied and for each built rename that the applied check cannot judge.
+    Every refusal comes before the first write.
+    """
+    building = [ticket["id"] for ticket in ledger.proposal_tickets()
+                if ticket["state"] not in style_ledger.FINAL_TICKET_STATES
+                and issue in ledger.ticket_proposals(ticket["id"])]
+    if building:
+        raise style_ledger.LedgerError(f"{issue}: open ticket {building[0]} builds it")
+    commit = ledger.synced_commit()
+    # Until a sync takes in a merged ticket, the synced code lacks its renames.
+    unsynced = ledger.unsynced_merges(issue)
+    if unsynced:
+        raise style_ledger.LedgerError(f"{issue}: merged ticket {unsynced[0]['id']} is not in synced commit "
+                                       + f"{commit[:7]}; sync first")
+    source = Issue(issue, frontmatter(issue))
+    if not isinstance(decision_answer(source), ApprovedDecision):
+        raise style_ledger.LedgerError(f"{issue}: not approved")
+    decision = is_decision(source)
+    findings = issue_findings(ledger, issue)
+    verdicts = person_verdicts(issue, findings, reading)
+    plan = _reopen_plan(ledger, issue, findings, verdicts, decision, commit)
+    unbuilt, applied = plan.filed_again, plan.applied
+    unchecked_renames = plan.unchecked_renames
+    filed_again = file_again(ledger, source, parent, unbuilt, verdicts.not_applied, dry_run=dry_run) if unbuilt else ()
     if applied and not dry_run:
         ledger.record_person_applied(verdicts.applied)
     for finding in applied:
@@ -1794,7 +1842,7 @@ def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, 
     for finding in unchecked_renames:
         print(f"cannot check {finding.finding_id} in {finding.path}: {finding.before} -> {finding.after}; "
               + f"pass --finding {finding.finding_id} or --applied {finding.finding_id}")
-    return Reopening(filed_again, tuple(applied), tuple(unchecked_renames), tuple(unjudged_restructures))
+    return replace(plan, filed_again=filed_again)
 
 
 def file_again(ledger: style_ledger.Ledger, source: Issue, parent: str, unbuilt: tuple[style_ledger.HeldFinding, ...],

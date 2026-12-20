@@ -135,6 +135,27 @@ def measure_stored_filing(root: Path) -> int:
 @final
 class StyleProposalsTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_reopen_and_completion_match_for_a_missing_rename(self) -> None:
+        with self.ledger() as ledger:
+            issue, _, missing = self.built_decision(ledger, "alpha")
+            before = self.written(ledger)
+
+            def read(source: style_config.ReaderSource) -> tuple[str, int]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      mock.patch.object(style_proposals, "close_finished_decision", return_value=False) as close,
+                      redirect_stdout(io.StringIO()) as output):
+                    _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
+                    style_proposals.complete(ledger)
+                    close.assert_called_once_with(ledger, issue)
+                    return output.getvalue(), close.call_count
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(expected, (self.filed_again_line(issue, missing) + "\n", 1))
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+            self.assertEqual(self.written(ledger), before)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_ticket_follow_matches_preview_and_refreshes_the_moved_issue(self) -> None:
         with self.ledger() as ledger:
             moved, issue, _ = self.moved_parent(ledger)
