@@ -3994,10 +3994,24 @@ class Ledger:
             self._object_groups[name] = stored
         return stored
 
+    def _decision(self, operation: str, evidence: object) -> object:
+        assert self._ticket_writer is not None
+        try:
+            return self._ticket_writer.decide(operation, evidence)
+        except (sqlite3.Error, ValueError, style_reader.ReaderError) as error:
+            raise LedgerError(str(error)) from error
+
+    def _same_rule(self, blob: str, rule: Rule, compared_blob: str = "") -> bool:
+        current = compared_blob or rule.blob
+        identities = rule_catalog.historical_identities({blob, current}, rule)
+        return self._decision("rule", (identities[blob], identities[current])) is True
+
     def _judgment_rule_matches(self, blob: str, rule: Rule) -> bool:
         repository = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
         if repository is not None and blob != rule.blob:
             self._judgment_reads.add("rule:" + json.dumps((str(repository), blob), separators=(",", ":")))
+        if self._ticket_writer is not None:
+            return self._same_rule(blob, rule)
         return rule_catalog.judged_text_unchanged(blob, rule)
 
     def _finding_rule_matches(self, blob: str, rule: Rule, *, compared_blob: str = "") -> bool:
@@ -4005,6 +4019,8 @@ class Ledger:
             repository = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
             if repository is not None and blob != rule.blob:
                 self._finding_objects.add("rule:" + json.dumps((str(repository), blob), separators=(",", ":")))
+        if self._ticket_writer is not None:
+            return self._same_rule(blob, rule, compared_blob=compared_blob)
         return rule_catalog.judged_text_unchanged(blob, rule, compared_blob=compared_blob)
 
     def _rust_code(self, blob: str) -> RustCode | NotTokenized:
@@ -4082,6 +4098,23 @@ class Ledger:
         after the fingerprints differ.
         """
         try:
+            if self._ticket_writer is not None:
+                if isinstance(row.reads, ReadFiles):
+                    previous, current = row.input_fingerprint, _read_fingerprint(tip, path, row.reads)
+                else:
+                    scope = _comparison_scope(row.declared_scope, scope)
+                    previous = (row.input_fingerprint if row.input_scope == scope
+                                else self._fingerprint(self._tip(row.commit), scope, path))
+                    current = self._fingerprint(tip, scope, path)
+                decision = self._decision("inputs", (previous, current, family or ""))
+                if decision != "compare_code":
+                    return decision == "equal"
+                before = self._tip(row.commit)
+                if isinstance(row.reads, ReadFiles):
+                    return _only_comments_changed(_read_inputs(before, path, row.reads),
+                                                  _read_inputs(tip, path, row.reads), self._rust_code)
+                return _only_comments_changed(self._scope_inputs(before, scope, path),
+                                              self._scope_inputs(tip, scope, path), self._rust_code)
             if isinstance(row.reads, ReadFiles):
                 if row.input_fingerprint == _read_fingerprint(tip, path, row.reads):
                     return True
@@ -11861,10 +11894,13 @@ class Ledger:
             )
 
     def _judgments(self, rule: str, path: str) -> tuple[Judgment, ...]:
-        rows = cast(list[tuple[str, str, str, Verdict, str, str, str, str]], self._connection.execute(
-            'SELECT rule_blob,input_fingerprint,"commit",verdict,input_scope,declared_scope,read_files,ticket FROM active_judgments '
-            + "WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC", (rule, path),
-        ).fetchall())
+        if self._ticket_writer is not None:
+            rows = cast(list[tuple[str, str, str, Verdict, str, str, str, str]], self._decision("history", (rule, path)))
+        else:
+            rows = cast(list[tuple[str, str, str, Verdict, str, str, str, str]], self._connection.execute(
+                'SELECT rule_blob,input_fingerprint,"commit",verdict,input_scope,declared_scope,read_files,ticket FROM active_judgments '
+                + "WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC", (rule, path),
+            ).fetchall())
         return tuple(Judgment(blob, fingerprint, commit, verdict, CellInputScope(scope), DeclaredInputScope(declared), _read_files(reads), ticket)
                      for blob, fingerprint, commit, verdict, scope, declared, reads, ticket in rows)
 
@@ -11888,6 +11924,25 @@ class Ledger:
                 except LedgerError:
                     pass
 
+        if self._ticket_writer is not None and removals:
+            descendants: dict[str, list[str]] = {removed: [] for removed in removals}
+            for row in rows:
+                if row.verdict == "removed" and row.commit in removals:
+                    continue
+                for removed in removals:
+                    try:
+                        if not self._is_ancestor(removed, row.commit):
+                            break
+                        descendants[removed].append(row.commit)
+                    except GitReadFailed:
+                        raise
+                    except LedgerError:
+                        break
+            kept = cast(list[int], self._decision("surviving", {
+                "rows": [(row.verdict, row.commit) for row in rows],
+                "removals": sorted(removals), "descendants": descendants}))
+            return tuple(rows[index] for index in kept)
+
         def after_removals(row: Judgment) -> bool:
             if row.verdict == "removed" and row.commit in removals:
                 return False
@@ -11899,6 +11954,18 @@ class Ledger:
                 return False
 
         return tuple(row for row in rows if after_removals(row))
+
+    def _selected_judgment(self, rule: Rule, path: str, rows: tuple[Judgment, ...],
+                           evidence: Callable[[Judgment], str], *, repeat: bool = False) -> dict[str, object]:
+        proofs: list[str] = []
+        request = {"rule": rule.rule_id, "path": path, "rows": [(row.verdict, row.declared_scope) for row in rows],
+                   "evidence": proofs, "repeat": repeat}
+        for _ in range(len(rows) + 1):
+            selection = style_reader.json_object(self._decision("selection", request))
+            if "read" not in selection:
+                return selection
+            proofs.append(evidence(rows[style_reader.json_integer(selection["read"])]))
+        raise LedgerError("incomplete judgment selection")
 
     def _judgment_state(self, rule: Rule, path: str, tip: RepositoryTip,
                         reads: CellTipReads | None = None) -> tuple[CellState, str]:
@@ -11917,6 +11984,51 @@ class Ledger:
 
         rows = self._rows_after_removals(self._judgments(rule.rule_id, path), tip.commit, at_tip)
         scope = _cell_scope(rule, path, tip)
+        if self._ticket_writer is not None:
+            branch = self._style_branch()
+
+            def evidence(row: Judgment) -> str:
+                if row.verdict != "removed":
+                    if not self._judgment_rule_matches(row.rule_blob, rule):
+                        return "different_rule"
+                    try:
+                        ancestor = at_tip(row.commit)
+                    except GitReadFailed:
+                        if self._judged_commit_missing(row.commit):
+                            return "no_match"
+                        raise
+                    except LedgerError:
+                        return "no_match"
+                    if ancestor:
+                        if reads is not None:
+                            if isinstance(row.reads, ReadFiles):
+                                reads.file_sets.add(row.reads.paths)
+                            else:
+                                reads.scopes.add(_comparison_scope(row.declared_scope, scope))
+                        matches = self._judgment_inputs_match(row, tip, scope, path, rule.family, synced=reads is not None)
+                        return "at_tip" if matches else "no_match"
+                if reads is not None:
+                    reads.branch = True
+                if isinstance(branch, StoredStyleBranch):
+                    try:
+                        commit = self._branch_commit(branch.name)
+                        if row.verdict == "removed":
+                            if self._is_ancestor(row.commit, commit) and path not in self._tip(commit).entries:
+                                return "on_branch"
+                        else:
+                            candidate = self._tip(commit)
+                            if self._is_ancestor(row.commit, commit) and self._judgment_inputs_match(
+                                    row, candidate, scope, path, rule.family):
+                                return "on_branch"
+                    except GitReadFailed:
+                        if not self._judged_commit_missing(row.commit):
+                            raise
+                    except LedgerError:
+                        pass
+                return "no_match"
+
+            selected = self._selected_judgment(rule, path, rows, evidence)
+            return cast(CellState, selected["state"]), style_reader.json_text(selected["verdict"])
         pending = ""
         # Inactive generations remain history, but never supply coverage.
         judged = not rows and self._connection.execute(
@@ -12081,6 +12193,25 @@ class Ledger:
             scope = _cell_scope(rule, cell.path, synced)
             # Rows before a removal in base judged a file that is gone.
             rows = self._rows_after_removals(self._judgments(cell.rule, cell.path), tip.commit)
+            if self._ticket_writer is not None:
+                def at_base(row: Judgment) -> str:
+                    if not self._same_rule(row.rule_blob, rule):
+                        return "different_rule"
+                    try:
+                        with self._maintained_cell_reads():
+                            if (self._is_ancestor(row.commit, tip.commit) and self._is_ancestor(row.commit, merged)
+                                    and self._judgment_inputs_match(row, tip, scope, cell.path, rule.family)):
+                                return "at_tip"
+                    except GitReadFailed:
+                        raise
+                    except LedgerError:
+                        pass
+                    return "no_match"
+
+                selected = self._selected_judgment(rule, cell.path, rows, at_base, repeat=True)
+                if "index" in selected:
+                    yield cell, rows[style_reader.json_integer(selected["index"])], scope
+                continue
             for row in rows:
                 if row.verdict == "removed":
                     break

@@ -467,6 +467,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("lint",) * 4, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_judgment_history(self) -> None:
+        rule = self.rule("history")
+        path, current = self.sources[:2]
+        self.set_tip(self.initial_tip)
+        for source in (path, current):
+            self.record(rule, source, self.initial_tip)
+        self.write(path, "pub fn changed() {}\n")
+        self.set_tip(self.commit("Change one judged input"))
+        seed = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            self._check_writer_rollback(copy, "INSERT ON refill_cells", lambda: tuple(copy.cells(rule)))
+            for _ in range(2):
+                cells = tuple(copy.cells(rule))
+                self.assertEqual({cell.path: cell.state for cell in cells},
+                                 {**dict.fromkeys(self.sources, "open"), path: "stale", current: "current"})
+                self.assertEqual([cell.path for cell in copy.judged_at_base(cells, self.initial_tip)], [path])
+                with self.assertRaisesRegex(style_ledger.LedgerError, "unknown rule"):
+                    _ = tuple(copy.cells("unknown"))
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_record(self) -> None:
         ledger, rule, _ = self.removed_ticket()
         kept, removed = self.sources[:2]
