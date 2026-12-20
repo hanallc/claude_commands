@@ -245,6 +245,8 @@ One log line says `workers wait for <label>'s 5-hour reset at <time>`.
 Exactly 20 minutes, a passed reset, or an unknown window or reset causes a move.
 The picker excludes the refusing home and chooses the Codex account with room whose weekly reset is soonest, including credits.
 The workers role changes through `swap workers`.
+Each Codex swap also moves active local Codex showrunners, unit directors and producers unless they are paused.
+Each resumes the same thread on the new account.
 A pane move stops a live agent, then resumes its conversation in the same pane.
 An active or refused pass receives one resume message; an idle worker receives no text.
 The log says `workers moved from <old> to <new>: <old> refused (<window> limit until <reset>)`.

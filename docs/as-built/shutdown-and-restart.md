@@ -722,9 +722,10 @@ An explicit `--to` overrides that selection.
 `accounts.producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.
 Invalid settings exclude each producer.
 `settings_report_scope` limits its warning to one per operation.
-A workers swap includes eligible Codex producers.
+A workers swap includes active local Codex showrunners, unit directors and producers unless they are paused.
+Each resumes the same Codex thread on the selected account.
 A producers group move includes eligible Claude producers.
-Units and showrunners retain their existing group selection.
+Claude unit directors and showrunners keep their group selection.
 
 A repeated move selects a stopped producer even when its recorded home already names the target.
 Only proof that the producer runs on the target permits the move to skip it.

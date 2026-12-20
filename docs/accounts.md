@@ -473,7 +473,7 @@ When the first argument is `update`, the launcher uses the shared `~/.codex` ins
 
 Configured groups select accounts for Claude unit, showrunner, and producer launches.
 Until the producers group has a selection, Claude producers use the showrunners account.
-Codex producers use the workers account.
+Codex showrunners, unit directors and producers use the workers account.
 Set a group with `agents move units|showrunners|producers claudeN`.
 An unconfigured group refuses with that command.
 Explicit launch overrides must name the configured account.
@@ -718,6 +718,8 @@ Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py role worker
 
 A swap reads both usage windows and the credits before it changes the role.
 An unknown usage reading prints one anomaly and permits the move.
+A Codex swap also moves active local Codex showrunners, unit directors and producers unless they are paused.
+Each session resumes the same thread on the target account.
 Pane workers move under their worker locks.
 A worker already on the target account is not moved, and its pane stays as it is.
 A move changes only the account. The worker keeps its family and the model, effort and tier of its saved launch.
@@ -756,6 +758,7 @@ A worker interrupted during its turn adds `, interrupted and resumed`.
 Each failure keeps its worker name and reason; other workers continue and the selected role stays changed.
 `swap workers --dry-run` uses `Workers would move` without stopping workers or changing roles and history.
 `move workers <target> --dry-run` lists idle panes that would close, workers that would resume, and refusals with each reason.
+The preview lists each eligible Codex showrunner, unit director and producer with its target account.
 A kept pane adds `kept open: <reason>;` before its resume preview.
 It adds one count line for workers with nothing to move.
 For Codex, both preview and move require the target to match the workers role.
