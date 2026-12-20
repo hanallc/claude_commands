@@ -37,7 +37,8 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import change_review, investigation, next_item, production_admission, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, unrouted_alert, update_registration
+from scripts.production.admission_test_support import write_legacy_receipt
+from scripts.production import change_review, investigation, next_item, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, unrouted_alert, update_registration
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -1756,7 +1757,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         active = staff.StaffSnapshot((row,))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=active))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=active))
-        _ = production_admission.capture_rollout_inventory([identity])
+        write_legacy_receipt(identity)
         production = read_production(row)
         native_folder = proposals_folder.issues_folder(active_doc)
         assert native_folder is not None
