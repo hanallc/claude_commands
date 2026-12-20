@@ -2153,16 +2153,59 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
                  and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
     if durations:
         return max(durations)
-    account_config = conf.read_or_repository("accounts", missing_keys_from_repository=True)
-    return account_config.whole("move.start_default_seconds")
+    return _move_default_seconds()
 
 
-def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
+def _move_default_seconds() -> int:
+    return conf.read_or_repository("accounts", missing_keys_from_repository=True).whole("move.start_default_seconds")
+
+
+def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float | None:
+    selection = move.selection_id or move.batch_id
+    previous = [past for past in history
+                if past.group == move.group and past.machine == move.machine and past.cause == move.cause
+                and (past.selection_id or past.batch_id) != selection and not past.retry_of
+                and not past.writer_dead and past.stopped is None and not past.active
+                and past.ended_at is not None and past.ended_at <= move.started
+                and not any(row.retry_batch for row in past.members)]
+    if not previous:
+        return None
+    latest = max(previous, key=_move_ended_at)
+    key = latest.selection_id or latest.batch_id
+    gaps: list[float] = []
+    for past in previous:
+        if (past.selection_id or past.batch_id) != key:
+            continue
+        ends = [row.state.ended for row in past.members if row.kind is not moves.MoveMemberKind.REQUEST
+                and (isinstance(row.state, moves.MemberAlreadyOnTarget)
+                     or isinstance(row.state, moves.MemberMoved) and not row.state.later)]
+        if len(ends) >= 2 and (span := max(ends) - min(ends)) > timedelta():
+            gaps.append(span.total_seconds() / (len(ends) - 1))
+    return sum(gaps) / len(gaps) if gaps else None
+
+
+def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
+                    history: Sequence[moves.MoveProgress], counts: Counter[str]) -> str:
+    if any(isinstance(row.state, moves.MemberWaiting) for row in move.members):
+        return ""
+    total = counts.total()
+    unfinished = counts["waiting"] + counts["stopping"] + counts["starting"]
+    if not unfinished:
+        return ""
+    if total > 1 and not move.retry_of and not any(row.retry_batch for row in move.members):
+        gap = _move_gap(move, history)
+        budget = total * gap if gap is not None else _move_default_seconds()
+        age = (now - move.started).total_seconds()
+        seconds = ceil(min(unfinished * budget / total, budget - age))
+        if seconds <= 0:
+            return "Taking longer than expected"
+        duration = f"{seconds // 60} min {seconds % 60} s" if seconds > 90 else f"{seconds} s"
+        return f"about {duration} left"
     remaining = 0.0
     for row in move.members:
         state = row.state
-        if isinstance(state, moves.MemberWaiting):
-            return ""
+        if row.kind is moves.MoveMemberKind.REQUEST:
+            continue
         if isinstance(state, moves.MoveQueued):
             remaining = max(remaining, usual)
         elif isinstance(state, moves.MemberMoving):
@@ -2199,9 +2242,13 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
 
 
 def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]],
-                  usual: float = 0, now: datetime | None = None) -> str:
-    time_left = _move_time_left(move, usual, now) if now is not None and move.active else ""
+                  history: Sequence[moves.MoveProgress] = (), now: datetime | None = None) -> str:
     counts = _move_counts(move)
+    usual = 0.0
+    time_left = ""
+    if now is not None and move.active:
+        usual = _move_start_seconds(move, history)
+        time_left = _move_time_left(move, usual, now, history, counts)
     total = counts.total()
     group_name = move.group.removesuffix("s") if total == 1 else move.group
     units = f"{total} {group_name} · " if total else ""
@@ -2288,8 +2335,8 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
     for move in history:
         if move is newest or move.active:
             active = " data-move-active" if move.active else ""
-            usual = _move_start_seconds(move, history if saved is None else saved) if move.active else 0
-            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, usual, now) + "</div>")
+            samples = history if saved is None else saved
+            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, samples, now) + "</div>")
         elif shown_after_end > timedelta():
             result = _move_count_text(_move_counts(move))
             if not result and any(isinstance(row.state, moves.MemberMoveFailed) for row in move.members):

@@ -313,6 +313,55 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("The start then takes about 60 s.", board)
         self.assertNotIn(" left</small>", board)
 
+    def test_dec_20_group_estimate(self) -> None:
+        start = datetime.fromisoformat("2026-12-20T05:57:32.154+07:00")
+        move = replace(move_progress_fixture(), started=start, machine="natedev", cause="auto",
+                       selection_id="d" * 32, initiator=moves.MoveInitiator.AUTOMATIC)
+        end = start - timedelta(days=1)
+
+        def batch(key: str, gap: float, count: int) -> moves.MoveProgress:
+            rows = tuple(moves.MoveMemberProgress(moves.MoveMember(str(i), str(i)), moves.MemberMoved(
+                end - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
+            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=end - timedelta(minutes=5),
+                           ended_at=end, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
+                               end - timedelta(seconds=count * gap), timedelta(), "claude1"))))
+
+        first = batch("a", 5.1134, 46)
+        second = batch("b", 3.0013, 11)
+        other = replace(batch("c", 30, 2), ended_at=start - timedelta(seconds=1), selection_id="c" * 32)
+        manual = replace(other, cause="by hand", initiator=moves.MoveInitiator.HAND,
+                         members=(replace(move.members[0], state=moves.MemberMoved(end, timedelta(seconds=393))),))
+        for clock, queued, starting, failed, expected in (
+            ("05:58:30", 28, 7, 0, "2 min 13 s"), ("05:59:30", 6, 16, 0, "73 s"), ("06:00:15", 0, 1, 1, "5 s"),
+        ):
+            now = datetime.fromisoformat(f"2026-12-20T{clock}+07:00")
+            moving = replace(move.members[2], state=moves.MemberMoving(now, "claude1", stopped=True))
+            rows = ((move.members[3],) * queued + (moving,) * starting + (move.members[1],) * failed)
+            active = replace(move, members=rows + (move.members[0],) * (47 - len(rows)))
+            for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
+                             replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
+                             replace(other, writer_dead=True), replace(other, ended_at=now),
+                             replace(other, stopped=moves.StoppedGroupMove("claude2", end, True))):
+                with self.subTest(clock=clock, excluded=excluded.batch_id):
+                    card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
+                    self.assertIn(f"about {expected} left", card)
+
+    def test_group_starts_do_not_reset_the_default_budget(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.start_default_seconds=73\n")
+        move = move_progress_fixture()
+        for elapsed, expected in ((0, "about 73 s left"), (30, "about 43 s left"), (73, "Taking longer than expected"),
+                                  (80, "Taking longer than expected")):
+            now = AT + timedelta(seconds=elapsed)
+            row = replace(move.members[2], state=moves.MemberMoving(now, "claude1"))
+            active = replace(move, members=(row, move.members[3]))
+            self.assertIn(expected, accounts_page.moves_board((active,), now, timezone.utc))
+        done = replace(move, members=move.members[:2], ended_at=AT)
+        self.assertNotIn("Taking longer than expected", accounts_page.moves_board((done,), AT, timezone.utc))
+        retry = replace(move.members[1], retry_batch="e" * 32, state=moves.MemberMoving(AT, "claude1"))
+        joined = replace(move, started=AT - timedelta(hours=1), members=(move.members[0], retry))
+        card = accounts_page.moves_board((joined,), AT + timedelta(seconds=5), timezone.utc)
+        self.assertIn("about 68 s left", card)
+
     def test_dec_17_producer_estimate_each_second(self) -> None:
         move = replace(move_progress_fixture(), group="producers", machine="natedev")
         durations = (18.2, 37.2, 39.0, 41.0, 41.8, 42.6, 43.1, 46.7, 48.0, 76.7, 81.3)

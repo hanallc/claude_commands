@@ -1578,9 +1578,24 @@ The card uses neutral text and counts during the move. Only an ended move can sh
 
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
-The card uses the longest successful start for this group on this machine before the move or latest retry.
-Without a sample, it uses `move.start_default_seconds` in `config/accounts.conf` (72 seconds).
-It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
+For a group, the card uses the previous completed selection with the same cause, group and machine.
+It excludes the current selection, retries, stopped batches and batches whose writer died.
+Only batches that ended before this move started qualify.
+Each batch needs two or more successful results at distinct times.
+The card counts members already on the target and excludes later recoveries.
+It divides the span from the first success to the last by the number of gaps.
+It averages those values with equal weight for each batch.
+
+Each member adds one average gap to the time budget.
+Without a sample, the whole group gets `move.start_default_seconds` from `config/accounts.conf`.
+The card divides this budget equally among the members.
+It shows the smaller of the unfinished members’ share and the budget minus the batch age.
+It rounds up to seconds and shows minutes and seconds above 90 seconds.
+When the budget expires, the card shows **Taking longer than expected** until all members finish.
+
+For one member or a linked retry, the card uses the longest successful start for this group on this machine before the move or latest retry.
+Without a sample, it uses `move.start_default_seconds`.
+It subtracts each row's elapsed time and shows the largest time left.
 While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
 A late row shows how much longer it takes than usual.
 
