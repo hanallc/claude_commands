@@ -3488,25 +3488,25 @@ def folder_choice_lines(choices: FolderChoices, shortfall: int, *, folder_count:
     return lines
 
 
-def disk_floor_push(free: int, floor: int, choices: FolderChoices, *,
+def disk_floor_push(free: int, floor: int, choices: FolderChoices, *, session: str,
                     machine: FloorMachine = FloorMachine.NATEDEV) -> RenderedPush:
-    """Render free space, the alert line, and one folder recommendation."""
+    """Render free space, the alert line, and one folder recommendation; session names the duty holder."""
     if TYPE_CHECKING:
         from scripts.notify.push_texts import render
     else:
         prepare_push_texts()
         from scripts.notify.push_texts import render
-    folder_action = ("In the natedev Claude session, reply measure or delete nothing."
+    folder_action = (f"In the {session} session, reply measure or delete nothing."
                      if isinstance(choices, UnavailableFolderChoices)
-                     else "In the natedev Claude session, reply delete nothing."
+                     else f"In the {session} session, reply delete nothing."
                      if isinstance(choices, HeldOnlyFolderChoices)
-                     else f"In the natedev Claude session, say which {machine.value} folders to delete.")
+                     else f"In the {session} session, say which {machine.value} folders to delete.")
     recommendation = folder_recommendation(choices, max(0, floor - free))
     if isinstance(choices, UnavailableFolderChoices):
         recommendation += (" Measure (recommended): natedev lists folder sizes, then you choose. "
                            "Delete nothing: free space stays low.")
     elif isinstance(choices, InsufficientFolderChoices):
-        recommendation = recommendation.removesuffix(".") + "; the disk-floor-alerts duty notice lists every folder."
+        recommendation = recommendation.removesuffix(".") + f"; the {session} session lists every folder."
     return render("sweep.disk_floor", machine=machine.value, free=gib(free), floor=gib(floor), folder_action=folder_action,
                   recommendation=recommendation)
 
@@ -3523,9 +3523,15 @@ def fit_disk_floor_push(free: int, floor: int, choices: FolderChoices, *,
                         lint_settings: conf.ConfigRead,
                         machine: FloorMachine = FloorMachine.NATEDEV) -> RenderedPush | NoPhoneAlert:
     """Use the unavailable text when the recommendation reaches the limit."""
+    try:
+        # The text names the session of the current disk-floor-alerts holder, read at send time.
+        session = staff.require_duty_holder(staff.snapshot(), staff.Duty.DISK_FLOOR_ALERTS).name
+    except (staff.StaffRefused, OSError) as error:
+        print(f"lint sweep: the phone text has no session: {error}", file=sys.stderr)
+        return NO_PHONE_ALERT
     limit = lint_settings.whole("sweep_push_text_limit")
     for candidate in (choices, UNAVAILABLE_FOLDER_CHOICES):
-        rendered = disk_floor_push(free, floor, candidate, machine=machine)
+        rendered = disk_floor_push(free, floor, candidate, session=session, machine=machine)
         if len(rendered.phone_message) < limit:
             return rendered
     print("lint sweep: phone text exceeds sweep_push_text_limit", file=sys.stderr)

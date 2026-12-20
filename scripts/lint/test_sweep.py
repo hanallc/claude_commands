@@ -5309,20 +5309,20 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             ("insufficient", sweep.InsufficientFolderChoices((
                 sweep.FolderChoice("/private/largest", 6 * GIB, kind.OTHER),
                 sweep.FolderChoice("/private/second", 2 * GIB, kind.OTHER),
-            )), "The largest folder is /private/largest at 6.0 GiB. Deleting it frees only part of the 10.0 GiB shortfall; the disk-floor-alerts duty notice lists every folder."),
+            )), f"The largest folder is /private/largest at 6.0 GiB. Deleting it frees only part of the 10.0 GiB shortfall; the {FLOOR_HOLDER.name} session lists every folder."),
             ("unavailable", sweep.UNAVAILABLE_FOLDER_CHOICES,
              "Folder sizes are unknown. Measure (recommended): natedev lists folder sizes, then you choose. Delete nothing: free space stays low."),
         ):
             for machine in sweep.FloorMachine:
                 with self.subTest(state=state, machine=machine):
-                    push = sweep.disk_floor_push(140 * GIB, 150 * GIB, choices, machine=machine)
+                    push = sweep.disk_floor_push(140 * GIB, 150 * GIB, choices, session=FLOOR_HOLDER.name, machine=machine)
                     self.assertEqual(push.title, f"{machine.value} disk is low; {machine.value} tests can fail")
                     self.assertEqual(push.body, f"{machine.value} has 140.0 GiB free, below the 150.0 GiB alert line, "
                                      + f"so {machine.value} test builds can fail. " + expected)
                     assert isinstance(push.action, ActionRequired)
                     self.assertEqual(push.action.text,
-                        "In the natedev Claude session, reply measure or delete nothing." if state == "unavailable"
-                        else f"In the natedev Claude session, say which {machine.value} folders to delete.")
+                        f"In the {FLOOR_HOLDER.name} session, reply measure or delete nothing." if state == "unavailable"
+                        else f"In the {FLOOR_HOLDER.name} session, say which {machine.value} folders to delete.")
 
     def test_crossing_session_keeps_trash_and_scratch_effects(self) -> None:
         for folder, effect, recommendation, age in (
@@ -5381,7 +5381,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 with mock.patch.object(sweep, "read_disk_measurement", return_value=measurement):
                     self.finalize_crossing(140)
                 text = phone_text(delivery.attempts)
-                self.assertIn("In the natedev Claude session, reply measure or delete nothing.", text)
+                self.assertIn(f"In the {FLOOR_HOLDER.name} session, reply measure or delete nothing.", text)
                 self.assertIn("Folder sizes are unknown. Measure (recommended): natedev lists folder sizes, then you choose. Delete nothing: free space stays low.", text)
                 self.assertNotIn("/", text)
                 message = delivery.attempts[0].text
@@ -5557,7 +5557,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     self.assertNotIn(str(large.parent / "cargo-liner"), delivery.attempts[0].text)
                 if links in ("external", "held-insufficient"):
                     self.assertNotIn("which covers", text)
-                    self.assertIn(recommendation[:-1] + "; the disk-floor-alerts duty notice lists every folder.", text)
+                    self.assertIn(recommendation[:-1] + f"; the {FLOOR_HOLDER.name} session lists every folder.", text)
                 else:
                     self.assertIn(recommendation, text)
                 if links.startswith("held-"):
@@ -5567,9 +5567,9 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 if links == "symlink-target":
                     self.assertNotIn(str(large), text)
                 if links == "held-only":
-                    self.assertIn("In the natedev Claude session, reply delete nothing.", text)
+                    self.assertIn(f"In the {FLOOR_HOLDER.name} session, reply delete nothing.", text)
                 else:
-                    self.assertIn(f"In the natedev Claude session, say which {machine} folders to delete.", text)
+                    self.assertIn(f"In the {FLOOR_HOLDER.name} session, say which {machine} folders to delete.", text)
                 message = delivery.attempts[0].text
                 held_effect = "A build is using output inside it; deleting it can break that build."
                 other_effect = "Deleting it removes its contents; their use is unknown."
@@ -5604,10 +5604,10 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                   mock.patch.object(sweep, "read_disk_measurement", return_value=measurement)):
                 self.finalize_crossing(0)
             recommendation = ("The largest folder is /tmp/claude/largest at 60.0 GiB. "
-                              "Deleting it frees only part of the 150.0 GiB shortfall; the disk-floor-alerts duty notice lists every folder.")
+                              f"Deleting it frees only part of the 150.0 GiB shortfall; the {FLOOR_HOLDER.name} session lists every folder.")
             text = phone_text(delivery.attempts)
             self.assertIn(recommendation, text)
-            self.assertIn("In the natedev Claude session, say which natedev folders to delete.", text)
+            self.assertIn(f"In the {FLOOR_HOLDER.name} session, say which natedev folders to delete.", text)
             self.assertNotIn("/tmp/claude/small/target", text)
             message = delivery.attempts[0].text
             session_fact = ("The largest folder is /tmp/claude/largest at 60.0 GiB. "
@@ -5704,7 +5704,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             recommendation = ("Review /private/protected first (recommended): deleting it frees 27.0 GiB, "
                               "which covers the 10.0 GiB shortfall.")
             self.assertIn(recommendation, phone_text(delivery.attempts))
-            self.assertIn("In the natedev Claude session, say which natedev folders to delete.", phone_text(delivery.attempts))
+            self.assertIn(f"In the {FLOOR_HOLDER.name} session, say which natedev folders to delete.", phone_text(delivery.attempts))
             message = delivery.attempts[0].text
             self.assertIn("It is protected", message)
             self.assertIn("The cleanup run freed nothing.", message)
@@ -5802,14 +5802,26 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             for attempt in delivery.attempts:
                 self.assertEqual(float(attempt.command[attempt.command.index("--repeat-minutes") + 1]), interval)
 
+    def test_a_new_floor_duty_holder_changes_the_session_in_the_phone_text(self) -> None:
+        _ = self.base()
+        for name in ("kestrel", "osprey"):
+            holder = duty_holder_fixture(staff.Duty.DISK_FLOOR_ALERTS, name)
+            with (self.subTest(name=name),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder, OUTAGE_HOLDER)))):
+                push = sweep.fit_disk_floor_push(140 * GIB, 150 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES,
+                                                 lint_settings=conf.read("lint"))
+                assert not isinstance(push, sweep.NoPhoneAlert) and isinstance(push.action, ActionRequired)
+                self.assertEqual(push.action.text, f"In the {name} session, reply measure or delete nothing.")
+
     def test_disk_floor_push_fit_falls_back_at_each_limit(self) -> None:
         _ = self.base()
         choices = sweep.AvailableFolderChoices((
             sweep.FolderChoice("/private/" + "large" * 60, 180 * GIB, sweep.FolderChoiceKind.OTHER),
             sweep.FolderChoice("/private/small", 20 * GIB, sweep.FolderChoiceKind.OTHER),
         ))
-        named = sweep.disk_floor_push(140 * GIB, 150 * GIB, choices)
-        unavailable = sweep.disk_floor_push(140 * GIB, 150 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES)
+        named = sweep.disk_floor_push(140 * GIB, 150 * GIB, choices, session=FLOOR_HOLDER.name)
+        unavailable = sweep.disk_floor_push(140 * GIB, 150 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES,
+                                              session=FLOOR_HOLDER.name)
         for state, selected, rendered, fallback in (
             ("measured", choices, named, unavailable),
             ("unavailable", sweep.UNAVAILABLE_FOLDER_CHOICES, unavailable, sweep.NO_PHONE_ALERT),

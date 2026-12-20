@@ -549,22 +549,22 @@ ENTRIES = (
         "{machine} has {free} free, below the {floor} alert line, so {machine} test builds can fail. {recommendation}",
         (PushExample("available", {
             "machine": "natedev",
-            "folder_action": "In the natedev Claude session, say which natedev folders to delete.",
+            "folder_action": f"In the {SAMPLE_AGENT} session, say which natedev folders to delete.",
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Delete ~/.local/share/Trash (recommended): this frees 26.0 GiB, which covers the 10.0 GiB shortfall."}),
          PushExample("unavailable", {
             "machine": "natedev",
-            "folder_action": "In the natedev Claude session, reply measure or delete nothing.",
+            "folder_action": f"In the {SAMPLE_AGENT} session, reply measure or delete nothing.",
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Folder sizes are unknown. Measure (recommended): natedev lists folder sizes, then you choose. Delete nothing: free space stays low."}),
          PushExample("insufficient", {
             "machine": "natedev",
-            "folder_action": "In the natedev Claude session, say which natedev folders to delete.",
+            "folder_action": f"In the {SAMPLE_AGENT} session, say which natedev folders to delete.",
             "free": "120.0 GiB", "floor": "150.0 GiB",
-            "recommendation": "The largest folder is ~/Trash at 20.0 GiB. Deleting it frees only part of the 30.0 GiB shortfall; the natedev session lists every folder."}),
+            "recommendation": f"The largest folder is ~/Trash at 20.0 GiB. Deleting it frees only part of the 30.0 GiB shortfall; the {SAMPLE_AGENT} session lists every folder."}),
          PushExample("protected", {
             "machine": "Mac",
-            "folder_action": "In the natedev Claude session, say which Mac folders to delete.",
+            "folder_action": f"In the {SAMPLE_AGENT} session, say which Mac folders to delete.",
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Review ~/old-output first (recommended): deleting it frees 26.0 GiB, which covers the 10.0 GiB shortfall."})),
         purpose="A low-disk alert recommends one folder for natedev review."),
