@@ -1810,7 +1810,7 @@ class SendTests(SendFixture):
                 send.release_kept(owner, retries)
                 self.assertEqual(submit.call_count, 1 if late_receipt else 2)
                 self.assertNotIn(owner, retries)
-                self.assertFalse(send.read_queue(send.queue_path(owner)))
+                self.assertFalse(send.read_queue(send.queue_for(owner)))
 
     def test_producer_release_keeps_the_batch_when_queue_order_cannot_take_shared_state(self) -> None:
         at = self.producer_batch()

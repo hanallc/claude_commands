@@ -131,6 +131,10 @@ A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
+If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
+The worker allows up to `release_request_attempts` attempts, including the first attempt.
+It reserves one equal share of the remaining release interval for the lock waits.
+Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
 Send checks the group again if the shared lock becomes available within the remaining delivery timeout.
@@ -312,7 +316,10 @@ The peer removes the counter after acceptance or the last permitted copy. It rem
 The peer retains up to `send_repeat_guard.max_keys` recent results to answer retries after a lost SSH reply.
 Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
 Send retries a kept message when the conversation lock opens or the recipient ends a turn.
-If Send misses the event, a timer retries after 1, 2 and 4 minutes, up to the batch interval.
+If Send misses the event, the timer normally retries after one minute.
+For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
+Send checks the saved receipts before it submits another copy. An incomplete initial receipt check defers the batch.
+Each delay doubles up to four minutes or the batch interval, whichever is shorter.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.

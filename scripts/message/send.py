@@ -1187,6 +1187,16 @@ class DirectorBatchLockBusy(Result):
     """The saved group needs another release attempt."""
 
 
+class BatchMessageStateBusy(DirectorBatchLockBusy):
+    """The worker can retry after it takes the shared message lock."""
+
+
+def busy_release(error: review_hold.DirectorReleaseLockBusy) -> DirectorBatchLockBusy:
+    if isinstance(error, review_hold.MessageStateBusy):
+        return BatchMessageStateBusy("kept", str(error))
+    return DirectorBatchLockBusy("kept", str(error))
+
+
 class DirectorBatchQueueUnreadable(OSError):
     """A queue that can hold the group receipt is unreadable."""
 
@@ -10274,7 +10284,7 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         try:
             result = try_producer_batch(key, timer_unit=timer_unit, previous_session=previous_session, worker=worker)
         except review_hold.DirectorReleaseLockBusy as error:
-            result = DirectorBatchLockBusy("kept", str(error))
+            result = busy_release(error)
         if not timer_unit and isinstance(result, DirectorBatchLockBusy):
             log_busy_reservations(key, result.detail)
         return result
@@ -10351,7 +10361,7 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
             except review_hold.DirectorReleaseLockBusy as error:
                 if urgent_id:
                     raise
-                return DirectorBatchLockBusy("kept", str(error))
+                return busy_release(error)
     if timer_unit and review_hold.matches_producer_timer(key, timer_unit):
         return release_legacy_batch_timer(key, timer_unit, membership)
     return missing_producer(key.value, f"staff ID {key.value} has no current producer or showrunner")
@@ -11085,7 +11095,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
     except review_hold.DirectorReleaseLockBusy as error:
         with review_hold.try_director_release_locks():
             report_overdue_messages(review_hold.BatchRecipientKey.director(session))
-        return DirectorBatchLockBusy("kept", str(error))
+        return busy_release(error)
     except OSError as error:
         if isinstance(error, (TimeoutError, ConnectionError, BlockingIOError)) or _transient_socket_error(str(error)):
             return Result("kept", str(error))
@@ -11414,6 +11424,10 @@ def kept_session(member: KeptMember) -> str:
     return str(member.current_session) if isinstance(member, staff.StaffRow) else member.conversation
 
 
+class KeptBatchRetry(int):
+    """Keep the command exit code and identify a batch for the retry timer."""
+
+
 def deliver_kept(identity: staff.StaffId) -> int:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
     review_hold.prepare_message_keys(STATE)
@@ -11443,6 +11457,8 @@ def deliver_kept(identity: staff.StaffId) -> int:
     if code:
         review_hold.mark_kept(identity)
         _ = report_late_kept(member, entries)
+        if any(item.get("review_batch") and (item["key"] or "").startswith("producer-batch:") for item in entries):
+            return KeptBatchRetry(code)
     return code
 
 
@@ -11770,7 +11786,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     if initial is not None:
         # Leave time for the retry and its notice even on a large transcript.
         with operation_deadline.within(shared_deadline(math.inf, 3)):
-            confirmed = bool(relay_transcript_received(initial))
+            status = relay_transcript_received(initial)
+            if status is None and keys[0].startswith("producer-batch:"):
+                return EXIT["failed"]
+            confirmed = bool(status)
     if confirmed:
         result = Result("sent", "The recipient transcript confirms the original relay message.")
     elif initial is not None and initial.get("wait_for_resume") and copies == 1 and now().timestamp() < (
@@ -13786,6 +13805,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         return
     path = review_hold.kept_marker(identity).with_suffix(".retry")
     previous = 0.0
+    first_delay = 60.0
     expiry = math.inf
     try:
         peer = identity.startswith("peer:")
@@ -13815,7 +13835,10 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         elif parked:
             finished = transfer_parked_peer(identity)
         else:
-            finished = not deliver_kept(identity) and not review_hold.kept_marker(identity).exists()
+            code = deliver_kept(identity)
+            finished = not code and not review_hold.kept_marker(identity).exists()
+            if isinstance(code, KeptBatchRetry):
+                first_delay = min(first_delay, review_hold.batch_retry_seconds())
             if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
                 for entry in read_queue(queue_path(staff_queue_key(identity))):
                     if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
@@ -13834,10 +13857,31 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
     except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, subprocess.SubprocessError, SystemExit) as error:
         report_release_error(identity, f"kept release: {identity}: {error}")
     if retries is not None:
-        delay = min(previous * 2 if previous else 60.0, 240.0, conf.read("send").number("session_batch_minutes") * 60)
+        delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
         retries[identity] = min(now().timestamp() + delay, max(at + 1, expiry))
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_atomic(path, f"{retries[identity]} {delay}")
+
+
+def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result, previous_session: str = "") -> Result:
+    if not isinstance(result, BatchMessageStateBusy):
+        return result
+    attempts = conf.read("send").value("release_request_attempts", conf.positive_whole, default=3)
+    deadline = shared_deadline(time.monotonic() + review_hold.batch_retry_seconds(), attempts)
+    for _ in range(1, attempts):
+        if time.monotonic() >= deadline:
+            break
+        # The first attempt can replace its timer. Read the current reservations on each retry.
+        try:
+            with review_hold.lock_message_state(STATE, timeout=max(0.0, deadline - time.monotonic())):
+                pass
+        except review_hold.MessageStateBusy:
+            break
+        operation_deadline.check()
+        result = release_producer_batch(key, worker=True, previous_session=previous_session)
+        if not isinstance(result, BatchMessageStateBusy):
+            break
+    return result
 
 
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
@@ -13868,6 +13912,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
                 if acquired:
                     operation_deadline.check()
                     result = release_producer_batch(key, worker=True)
+                    result = retry_busy_message_state(key, result)
                     if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("sent", "queued", "skipped", "kept"):
                         continue
                 report_overdue_messages(key)
@@ -13910,10 +13955,12 @@ def release_inbox_batch(key: review_hold.BatchRecipientKey, args: list[str], own
             report_overdue_messages(key)
         else:
             operation_deadline.check()
+            previous_session = args[3] if len(args) == 4 else ""
             if unit:
                 result = release_batch_from_timer(key, unit)
             else:
-                result = release_producer_batch(key, worker=True, previous_session=args[3] if len(args) == 4 else "")
+                result = release_producer_batch(key, worker=True, previous_session=previous_session)
+            result = retry_busy_message_state(key, result, previous_session)
             if isinstance(result, DirectorBatchLockBusy):
                 busy = result.detail
     finally:
