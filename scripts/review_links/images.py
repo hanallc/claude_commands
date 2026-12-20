@@ -1954,10 +1954,13 @@ function preventDraftLoss(event) {
   event.preventDefault();
   event.returnValue = true;
 }
+function keepDraft(draft) {
+  return draft && (draft.words.trim() || draft.retryAction || draft.questionRequest);
+}
 function saveDrafts() {
   const drafts = [];
   for (const [image, {draft, draftError}] of pictureStates) {
-    if (draft && (draft.words || draft.retryAction || draftError)) drafts.push([image, {...draft, error: draftError}]);
+    if (keepDraft(draft)) drafts.push([image, {...draft, error: draftError}]);
   }
   try {
     if (drafts.length) sessionStorage.setItem(draftStorageKey, JSON.stringify(drafts));
@@ -2057,7 +2060,7 @@ function restoreForms(root, previous = []) {
     }
     const draft = state.draft;
     let form = editable.get(image);
-    if (draft && !form && (draft.words || draft.retryAction || state.draftError)) {
+    if (!form && keepDraft(draft)) {
       const template = document.querySelector('[data-image-draft-template]').content;
       const savedCard = removed.get(image);
       if (suppressed.has(draft.token)) continue;

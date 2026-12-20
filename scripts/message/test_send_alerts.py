@@ -870,7 +870,6 @@ class SendTests(SendFixture):
 
         with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
               mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
-              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
               mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot),
               mock.patch.object(send, "machine", return_value="natedev"),
               mock.patch.object(send, "run", side_effect=ssh)):
@@ -883,6 +882,36 @@ class SendTests(SendFixture):
             with mock.patch.object(send, "run", return_value=(None, "", "The peer did not answer.")):
                 no_peer = send.send(send.parse(args))
             local_only = send.send(send.parse([*args, "--here"]))
+            self.assertEqual(requests, ["--no-accounting", "review-handoff"])
+            # The peer moves the saved batch to a pause before it delivers the words.
+            pause = staff.Paused(send.now().isoformat(), "operator", "maintenance")
+            resume = pause.resume_key(identity)
+            hold = review_hold.DirectorPauseHold(identity, resume, review_hold.PausedDirector())
+            with mock.patch.object(send, "STATE", peer_state):
+                message = send.Message(identity, "images", "", "Keep the border.", key, sent_header="")
+                saved = review_hold.ReviewMessage("images", send.now().timestamp(), message.text, "", key=key)
+                hold.keep((review_hold.PauseHeldMessage.incoming(saved),), saved.sent)
+                send.record_acceptance(message, send.now(), wait=send_result.HandoffWait.RESUME, resume_key=resume)
+            paused = send.send(send.parse(args))
+            self.assertEqual(paused.outcome, "skipped")
+            self.assertIs(send.result_wait(paused), send_result.HandoffWait.RESUME)
+            pending = replace(row, resume_pending=staff.ResumePending(resume, pause))
+            snapshot = staff.StaffSnapshot((pending,))
+            with (mock.patch.object(self, "relayed", []), mock.patch.object(send, "STATE", peer_state),
+                  mock.patch.object(send, "machine", return_value="mac"),
+                  mock.patch.object(staff, "snapshot", return_value=snapshot),
+                  mock.patch.object(staff, "authority_snapshot", return_value=snapshot)):
+                continuation = local_options(["--to", f"session:{native}", "--from", "shutdown",
+                                              "--summary", "agents lifecycle", "--key", resume,
+                                              "--once-per-key", "--text", "Continue where you stopped."])
+                result = send.send(continuation)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertEqual(self.continuation_file().read_text().count("Keep the border."), 1)
+                self.assertNotIn("handoffs", send.read_key_states()[key])
+                self.assertEqual(len(self.relayed), 1)
+            delivered = send.send(send.parse(args))
+            self.assertEqual(delivered.outcome, "skipped")
+            self.assertIsNone(send.result_wait(delivered))
         reply = send_result.send_outcome(code, output.getvalue())
         assert isinstance(reply, send_result.ConfirmedSendOutcome)
         self.assertEqual(reply.header.outcome, "skipped")
@@ -893,7 +922,7 @@ class SendTests(SendFixture):
         self.assertEqual(local_only.detail, send_result.HANDOFF_UNREAD)
         self.assertIsNone(send.result_wait(no_peer))
         self.assertIsNone(send.result_wait(local_only))
-        self.assertEqual(requests, ["--no-accounting", "review-handoff"])
+        self.assertEqual(requests[2:], ["review-handoff", "review-handoff"])
         self.assertEqual(self.relayed, [])
 
     def test_staff_successor_can_retry_after_a_definite_failure(self) -> None:

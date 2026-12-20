@@ -4211,7 +4211,14 @@ If delivery fails after the save, Mockups returns HTTP 503 with a receipt for th
 The page clears the submitted draft and shows the saved words with their delivery status.
 Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
 Mockups shows that picture's wait through refresh and reload.
-The wait clears when Send confirms delivery to the recipient.
+Send records delivery and clears the recipient’s pause waits in one write.
+Send keeps the waits until the recipient accepts all late feedback.
+Each retry includes the feedback that arrived after the failed attempt.
+If a late receipt excludes new feedback, Send keeps the file and the waits.
+The next pause and resume deliver the file again. The recipient can receive earlier words twice.
+A new pause before Send seals the file keeps the words and their waits.
+Mockups clears the wait on refresh after recovery confirms delivery.
+The original acceptance prevents a second send.
 A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
 If a picture returns, the server uses its registration for new feedback and keeps the saved route for earlier feedback.
@@ -4251,7 +4258,9 @@ An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
 The page also shows the pending attempt if the picture folder remains after its record is removed.
 The browser keeps editable drafts separate from saved answer attempts.
-Each edit saves the draft in the tab.
+The tab saves drafts with words or a pending action, including approval without words.
+An empty feedback or question field shows its error on the open card.
+The error alone does not create a draft when the picture disappears.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.

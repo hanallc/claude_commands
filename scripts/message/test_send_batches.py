@@ -288,27 +288,142 @@ class SendTests(SendFixture):
         self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
 
     def test_review_send_retry_reports_the_saved_pause_handoff(self) -> None:
+        queued_key = "review:queued"
+        address = "session:recipient"
+        queued = local_options(["--to", address, "--text", "Queued feedback.", "--key", queued_key,
+                                "--review-delivery", "--repeat-minutes", "30"])
+        self.assertEqual(send.send(queued).outcome, "queued")
         row = self.pause_recipient()
+        self.assertEqual(send.pending(address), "")
+        with send.key_states() as states:
+            handoffs = states[queued_key].get("handoffs", {})
+            slot, = handoffs
+            self.assertEqual(handoffs[slot]["wait"], send_result.HandoffWait.RESUME)
+            del handoffs[slot]["resume_key"]
+        self.assertIs(send.review_handoff(queued_key, slot, row.id, "recipient"), send_result.HandoffWait.RESUME)
         args = ["--here", "--to", "session:recipient", "--from", "images",
-                "--text", "Use a darker border.", "--key", "review:picture",
                 "--recipient-key", row.id, "--repeat-minutes", "52560000", "--review-delivery", "--urgent"]
 
-        def submit(expected: send_result.Outcome) -> None:
+        def submit(expected: send_result.Outcome, *, key: str = "review:picture", waiting: bool = True,
+                   words: str = "Use a darker border.") -> None:
             output = io.StringIO()
             with redirect_stdout(output):
-                code = send.main(args)
+                code = send.main([*args, "--text", words, "--key", key])
             outcome = send_result.send_outcome(code, output.getvalue())
             assert isinstance(outcome, send_result.ConfirmedSendOutcome)
             self.assertEqual(outcome.header.outcome, expected)
-            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME)
+            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME if waiting else None)
 
         submit("kept")
         submit("skipped")
         self.assertEqual(self.relayed, [])
-        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        resume = self.resume_recipient(row)
+        assert resume.key is not None
         submit("skipped")
+        self.assertEqual(send.send(resume).outcome, "sent")
+        with self.subTest(stage="delivered"), mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Tokyo"}):
+            submit("skipped", waiting=False)
         self.assertEqual(len(self.relayed), 1)
         self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
+
+        with self.subTest(stage="queued without a resume key"):
+            self.assertEqual(self.continuation_file().read_text().count("Queued feedback."), 1)
+            self.assertIsNone(send.review_handoff(queued_key, slot, row.id, "recipient"))
+            self.assertNotIn("handoffs", send.read_key_states()[queued_key])
+        first = review_hold.PauseFiles(row.id, resume.key)
+        first.discard_accepted(directory=send.STATE)
+        assert isinstance(row.paused, staff.Paused)
+        second = replace(row, paused=replace(row.paused, since=(send.now() + timedelta(minutes=1)).isoformat()))
+        self.staff_rows["recipient"] = second
+        submit("kept", key="review:second")
+        with self.subTest(stage="later pause"):
+            send.record_once(first.continuation_key)
+            submit("skipped", key="review:second")
+            submit("skipped", waiting=False)
+        first.sealed_path.unlink()
+        with self.subTest(stage="after cleanup"):
+            submit("skipped", waiting=False)
+        submit("skipped", key="review:second")
+        _ = self.resume_recipient(second)
+        # A new pause before the seal keeps the open file and replaces the key.
+        third = replace(row, paused=replace(row.paused, since=(send.now() + timedelta(minutes=2)).isoformat()))
+        self.staff_rows["recipient"] = third
+        submit("kept", key="review:third")
+        resume = self.resume_recipient(third)
+        hold = review_hold.director_pause(self.staff_rows["recipient"], directory=send.STATE)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        _ = hold.continuation_notice()
+        _ = self.paused_message("impl", "Late report.")
+        submit("kept", key="review:late")
+        with send.key_states() as states:
+            legacy = states["review:late"]
+            legacy["pause_acceptance"] = dict(legacy["last"])
+            del legacy["handoffs"]
+        send.record_once(hold.continuation_key)
+        with self.subTest(stage="stale staff copy"), mock.patch.object(
+                staff, "local_snapshot", return_value=staff.StaffSnapshot((second,))):
+            submit("skipped", key="review:third")
+        submit("skipped", key="review:second")
+        with self.subTest(stage="legacy wait before follow-up"):
+            submit("skipped", key="review:late")
+        self.assertEqual(send.send(resume).outcome, "skipped")
+        self.assertEqual(hold.sealed_path.read_text().count("Use a darker border."), 2)
+        self.assertEqual(self.followup_file().read_text().count("Late report."), 1)
+        self.assertEqual(self.followup_file().read_text().count("Use a darker border."), 1)
+        for key in ("review:second", "review:third", "review:late"):
+            with self.subTest(delivered=key):
+                submit("skipped", key=key, waiting=False)
+                self.assertNotIn("handoffs", send.read_key_states()[key])
+                self.assertNotIn("pause_acceptance", send.read_key_states()[key])
+
+        for minute, delayed in enumerate((False, True), start=3):
+            hold.discard_accepted(directory=send.STATE)
+            pause = replace(row.paused, since=(send.now() + timedelta(minutes=minute)).isoformat())
+            self.staff_rows["recipient"] = replace(row, paused=pause)
+            _ = self.paused_message("impl", "First report.")
+            resume = self.resume_recipient(self.staff_rows["recipient"])
+            resuming = self.staff_rows["recipient"]
+            hold = review_hold.director_pause(resuming, directory=send.STATE)
+            assert isinstance(hold, review_hold.DirectorPauseHold)
+            _ = hold.continuation_notice()
+            _ = self.paused_message("impl", "Late report.")
+            send.record_once(hold.continuation_key)
+            self.outcome = (send.UncertainRelayDelivery("failed", "fixture lost the reply") if delayed
+                            else send.Result("failed", "fixture could not deliver"))
+            self.assertEqual(send.send(resume).outcome, "pending")
+            previous = self.followup_file().read_text()
+            self.assertEqual(previous.count("Late report."), 1)
+            again = replace(pause, since=(send.now() + timedelta(minutes=minute, seconds=30)).isoformat())
+            self.staff_rows["recipient"] = replace(resuming, paused=again)
+            key = f"review:retry-{minute}"
+            words = "Use a wider border."
+            submit("kept", key=key, words=words)
+            if delayed:
+                send.record_once(hold.followup_key)
+            self.staff_rows["recipient"] = resuming
+            with self.subTest(delayed=delayed):
+                submit("skipped", key=key, words=words)
+                self.outcome = send.Result("sent", "accepted")
+                attempts = len(self.relayed)
+                if delayed:
+                    self.assertEqual(send.send(resume).outcome, "skipped")
+                    hold.discard_accepted(directory=send.STATE)
+                    self.assertIn(words, hold.path.read_text())
+                    self.assertEqual(hold.followup_path.read_text(), previous)
+                    submit("skipped", key=key, words=words)
+                    later = replace(pause, since=(send.now() + timedelta(minutes=minute + 1)).isoformat())
+                    self.staff_rows["recipient"] = replace(row, paused=later)
+                    resume = self.resume_recipient(self.staff_rows["recipient"])
+                    self.assertEqual(send.send(resume).outcome, "sent")
+                    delivered = self.continuation_file().read_text()
+                else:
+                    self.assertFalse(hold.delivery_complete(send.STATE))
+                    self.assertEqual(send.send(resume).outcome, "skipped")
+                    delivered = self.followup_file().read_text()
+                    self.assertEqual(delivered.count("Late report."), 1)
+                self.assertEqual(len(self.relayed), attempts + 1)
+                self.assertEqual(delivered.count(words), 1)
+                submit("skipped", key=key, words=words, waiting=False)
 
     def test_normal_messages_wait_in_both_pause_modes(self) -> None:
         for keep_workers in (False, True):

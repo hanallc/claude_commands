@@ -4770,6 +4770,16 @@ function refreshImages() {
         round_id = images.feedback_round(set())
         draft = {"words": "Keep the title.", "token": token, "round": round_id,
                  "retryAction": "feedback", "retryRound": round_id}
+        drafts = [(identity, draft)]
+        for title, fields in (("Empty feedback", {"error": "Enter feedback first."}),
+                              ("Empty question", {"error": "Enter a question first.", "words": "  "}),
+                              ("Unsent words", {"words": "Keep the border."}),
+                              ("Approval", {"retryAction": "approved", "retryRound": round_id})):
+            missing = self.register(title)["id"]
+            shutil.rmtree(images.images_root(self.root) / missing)
+            drafts.append((missing, {"words": "", "round": round_id,
+                                     "token": images.request_token(images.console_token(self.root), missing), **fields}))
+        _ = self.register("Open picture")
         browser = Chrome(self.temporary)
         self.addCleanup(browser.close)
         seed = """if (location.pathname === PAGE) {
@@ -4782,7 +4792,7 @@ function refreshImages() {
     }
     return scroll.apply(this, options);
   };
-}""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps([[identity, draft]]))
+}""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps(drafts))
         _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": seed}, browser.session)
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={identity}")
         expression = r"""(async () => {
@@ -4801,13 +4811,25 @@ function refreshImages() {
    find();
  });
  const draft = document.getElementById('image-draft-' + identity);
- return [draft.querySelector('textarea').value, draftScrolls];
-})()""".replace("IDENTITY", json.dumps(identity))
+ const open = document.querySelector('[data-image] form[data-image-form]');
+ const errors = [];
+ for (const action of ['feedback', 'question']) {
+   open.querySelector('button[value="'+action+'"]').click();
+   errors.push(open.querySelector('[data-image-status]').innerText);
+   draft.querySelector('textarea').dispatchEvent(new Event('input', {bubbles:true}));
+   const stored = JSON.parse(sessionStorage.getItem('images.answer-drafts:' + location.pathname));
+   errors.push(stored.some(([id]) => id === open.elements.image.value));
+ }
+ const restored = MISSING.map(id => document.getElementById('image-draft-'+id)?.querySelector('textarea').value ?? null);
+ return [draft.querySelector('textarea').value, draftScrolls, restored, errors];
+})()""".replace("IDENTITY", json.dumps(identity)).replace("MISSING", json.dumps([key for key, _ in drafts[1:]]))
         result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
                                      "returnByValue": True}, browser.session)
         self.assertNotIn("exceptionDetails", result, result)
         self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
-                         ["Keep the title.", [[f"image-draft-{identity}", identity]]])
+                         ["Keep the title.", [[f"image-draft-{identity}", identity]],
+                          [None, None, "Keep the border.", ""],
+                          ["Enter feedback first.", False, "Enter a question first.", False]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_sequence_keeps_one_set_of_controls_when_it_restores_a_retry_draft(self) -> None:
