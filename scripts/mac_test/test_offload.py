@@ -28,6 +28,7 @@ from scripts.mac_test import command_capture
 from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.direct import verify_mac_offload_test_support
+from scripts.direct.verify_doc_test_support import install_verify_answers
 from scripts.lint import prebuild
 from scripts.lint.memory_test_support import (
     UNREACHABLE_WAIT_FIXTURE_SECONDS, mac_on_configuration, write_config_fixture, write_config_fault,
@@ -661,6 +662,30 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
                 self.assertEqual(reader.recv(1), b"")
             except TimeoutError:
                 self.fail("The SSH child survived the claim release deadline")
+
+    def test_mac_failures_before_the_tail_reach_the_run_log(self) -> None:
+        first = "        FAIL [   0.284s] ( 81/629) tools fusion::packed_yuyv"
+        second = "  TRY 2 FAIL [   0.123s] ( 82/629) tools fusion::other"
+        passed = "        PASS [   0.001s] ( 83/629) tools fusion::passed"
+        summary = "     Summary [  10.151s] 629 tests run: 627 passed, 2 failed, 0 skipped"
+        log = io.BytesIO(("\n".join([
+            first, "  stderr ───", "", "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:",
+            "    assertion failed: decoded", second, "  stdout ───", "    other panic text",
+            passed, "    output from a passing test", "────────────", summary, first, second,
+            "error: test run failed",
+        ]) + "\n").encode())
+        wire = io.BytesIO()
+        nextest_log.replay_log(log, Path("nextest.fixture"), 42, nextest_log.NextestOutputLimits(64, 1024), wire)
+        _ = wire.write(b"mac_exit=42\nmac_cleanup=kept\n")
+        with (fixture_ssh_process(wire.getvalue(), b"", 0) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as output):
+            result = offload.ProcessController().stream_mac_run(["ssh", "fixture", "run"])
+        self.assertEqual(result, offload.ReportedMacStatus(42, offload.CleanupKept()))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "mac_test: full nextest log: nextest.fixture", first, "  stderr ───", "",
+            "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:", "    assertion failed: decoded",
+            second, "  stdout ───", "    other panic text", summary,
+        ])
 
     def test_split_utf8_tail_preserves_status_and_counts_raw_bytes(self) -> None:
         wire = b"mac_test: tail fragment: \xa9\nmac_exit=42\nmac_cleanup=kept\n"
@@ -1416,6 +1441,7 @@ route_test
         self.assertEqual(self.local_runs(), [])
 
     def test_unreadable_history_ends_verify_without_a_retry(self) -> None:
+        install_verify_answers(self.home)
         git = self.bin_directory / "git"
         source = git.read_text().replace("#!/bin/bash\n",
             '#!/bin/bash\nif [[ " $* " == *" rev-list "* ]]; then exit 1; fi\n', 1)
@@ -2186,7 +2212,20 @@ exec(program)
                                                     include_open_files=True)
         self.assertIn('file_records=$(lsof -n -P -a -u "$uid" -Fpn) || return 1', script)
 
+    def use_direct_mac_scan(self) -> None:
+        """Run the short selector scripts with the fixture tools and the real folder descriptors."""
+        def capture(command: list[str], *, timeout: float | None = None) -> offload.CommandOutput:
+            if timeout is None:
+                timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+            result = subprocess.run(command, capture_output=True, timeout=timeout, check=False,
+                                    pass_fds=build_folders.held_build_folder_descriptors())
+            return offload.CommandOutput(result.returncode, result.stdout.decode(errors="replace"),
+                                         result.stderr.decode(errors="replace"))
+
+        _ = self.enterContext(mock.patch.object(offload, "capture_fixed_folder_scan", capture))
+
     def test_mac_clearance_uses_kernel_executable_for_open_file_holders(self) -> None:
+        self.use_direct_mac_scan()
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         tools = self.root / "selectors"
         indexer = "/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared"
@@ -2248,6 +2287,7 @@ exec(program)
                 self.assertEqual(build_folders.copy_keep_file(self.checkout).exists(), held)
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
+        self.use_direct_mac_scan()
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         write_mac_target_registry(self.root, "mac_test.conf")
         marker = build_folders.copy_keep_file(self.checkout)
@@ -2278,6 +2318,7 @@ exec(program)
                 offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
 
     def test_holder_checks_open_files_before_acknowledging_clearance(self) -> None:
+        self.use_direct_mac_scan()
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         tools = self.root / "tools"
         tools.mkdir()

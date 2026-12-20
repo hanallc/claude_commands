@@ -71,6 +71,7 @@ ABSENT_FILE = GitFileState("000000", "")
 class Outcome:
     state: str
     detail: str
+    notices: tuple[str, ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -159,6 +160,13 @@ def _finish_interrupted_update(checkout: Path, move: waiting_rows.CheckoutMove,
     remove: list[str] = []
     for name in sorted(tracked | (untracked & added)):
         try:
+            # The move compares cleaned settings and merges both the index and the live file.
+            # A raw restore here would discard local keys before that comparison.
+            if (name in waiting_rows.SETTINGS_PATHS and name in head_files and name in target_files
+                    and head_files[name].mode == target_files[name].mode == "100644"
+                    and (checkout / name).is_file() and not (checkout / name).is_symlink()
+                    and not (checkout / name).parent.is_symlink()):
+                continue
             if name in tracked and index_files.get(name, ABSENT_FILE) not in (
                     head_files.get(name, ABSENT_FILE), target_files.get(name, ABSENT_FILE)):
                 blocking_details.append(name)
@@ -260,9 +268,9 @@ def _advance(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_r
     interrupted = _finish_interrupted_update(checkout, move, blocking_details, waiting)
     if blocking_details:
         return Outcome("dirty", f"{checkout} has local changes that block the update ({', '.join(blocking_details)})")
-    main_publish.apply_live_move(checkout, move, pending)
+    notices = main_publish.apply_live_move(checkout, move, pending)
     suffix = "; finished an interrupted update" if interrupted else ""
-    return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}")
+    return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}", notices)
 
 
 def state_dir() -> Path:
@@ -274,8 +282,9 @@ def record(outcome: Outcome, checkout: Path, now: float) -> None:
     folder = state_dir()
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / SYNC_LOG).open("a", encoding="utf-8") as log:
-        _ = log.write(json.dumps({"at": now, "checkout": str(checkout), "state": outcome.state,
-                                  "detail": outcome.detail}) + "\n")
+        for notice in (*outcome.notices, outcome.detail):
+            _ = log.write(json.dumps({"at": now, "checkout": str(checkout), "state": outcome.state,
+                                      "detail": notice}) + "\n")
 
 
 # The main sync failed row on the Alerts page (scripts/alerts/registry.py).

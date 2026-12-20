@@ -249,6 +249,32 @@ class StaffRoutingTests(unittest.TestCase):
                                    expected=self.unit.worktree)
         self.assertEqual(self.router().owner(row, self.root / "change-review - top.md"), before)
 
+    def test_a_producer_id_routes_to_its_current_session(self) -> None:
+        from scripts.review_links import change_page
+
+        doc = self.configured_root_document()
+        producer = fixture_member("producer", name="writer")
+        current = staff.StaffId(fixture_runtime_id("new-writer-session"))
+        record = staff.StaffSnapshot((self.top, replace(producer, current_session=current)))
+        row = {"#": "C1", "Producer": producer.id}
+        assignment = self.router().owner_and_production(self.root / "change-review - top.md", row)
+        self.assertEqual(assignment.owner.showrunner_recipients, (producer.id,))
+        self.assertEqual(assignment.production, doc)
+        recipient, = change_page.verdict_recipients(assignment.owner, "not works")
+        with (mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.object(staff, "authority_snapshot", return_value=record),
+              mock.patch.object(change_page, "send_message") as send):
+            _ = change_page.send_to_staff(recipient, "review", "Try again")
+            send.assert_called_once_with(f"session:{current}", "review", "Try again")
+        cast(mock.Mock, self.alert).assert_not_called()
+
+    def test_a_producer_without_a_session_stays_unrouted(self) -> None:
+        producer = fixture_member("producer", name="writer")
+        record = staff.StaffSnapshot((self.top, replace(producer, current_session=staff.StaffId(""))))
+        row = {"#": "C1", "Producer": producer.id}
+        owner = self.router(record).owner(row, self.root / "change-review - top.md")
+        self.assertIsInstance(owner, change_routing.UnroutedChange)
+
     def test_a_showrunner_producer_owns_its_change(self) -> None:
         self.assertEqual(self.router().owner({"#": "C1", "Producer": self.child.id}, self.root / "change-review - top.md"),
                          change_routing.ShowrunnerOwnChange(self.child.id, "child"))
@@ -665,7 +691,7 @@ class StaffRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with routing_fixture_environment(root):
-                _ = write_config_fixture(root / "fixture-config/review_links.conf", "delivery_pause_seconds=0\n")
+                _ = write_config_fixture(root / "fixture-config/review_links.conf")
                 listing = root / "change-review - natedev.md"
                 _ = listing.write_text("## To review\n\n| # | Change | Production |\n| --- | --- | --- |\n| C1 | Known | natedev |\n")
                 checkout = root / "checkout"

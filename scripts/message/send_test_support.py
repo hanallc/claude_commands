@@ -393,8 +393,11 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             encoding="utf-8",
         )
         fake_ssh.chmod(0o755)
+        _ = self.enterContext(mock.patch.object(roster, "peer_snapshot", return_value=self.recipient_roster([], [])))
         _ = self.enterContext(use_local_timer())
         FakeProducerTimers(self.root).install(binaries)
+        _ = self.enterContext(mock.patch.object(review_hold, "_timer_output", self.timer_output))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_reply_timer_check"))
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -413,6 +416,36 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=""))
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))
+
+    def timer_output(self, command: list[str], *, report_failure: bool) -> str | None:
+        """Use the same files as FakeProducerTimers so child processes see each change."""
+        if command[0] not in ("systemd-run", "systemctl"):
+            raise AssertionError(command)
+        with (self.root / "producer-timers").open("a", encoding="utf-8") as log:
+            _ = log.write(json.dumps(command) + "\n")
+        if command[0] == "systemd-run":
+            if (self.root / "refuse-producer-timer").exists():
+                if report_failure:
+                    print("producer batch timer: Fixture cannot start the timer.", file=sys.stderr)
+                return None
+            name = next(arg.removeprefix("--unit=") for arg in command if arg.startswith("--unit="))
+            start = next(i for i, arg in enumerate(command[1:], 1) if not arg.startswith("--"))
+            (self.root / f"{name}.timer").touch()
+            _ = (self.root / f"{name}.service").write_text(" ".join(command[start:]))
+            return ""
+        unit = self.root / command[-1]
+        match command[2]:
+            case "is-active":
+                return "active\n" if unit.is_file() else None
+            case "stop":
+                unit.unlink(missing_ok=True)
+                return ""
+            case "show":
+                state = "active" if unit.with_suffix(".running").exists() else "inactive"
+                argv = unit.read_text() if unit.is_file() else ""
+                return f"ActiveState={state}\nExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}\n"
+            case _:
+                raise AssertionError(command)
 
     def pause_recipient(self, *, keep_workers: bool = False) -> staff.StaffRow:
         self.session("recipient", "Recipient")
@@ -1888,6 +1921,7 @@ with open(sys.argv[1], "a") as lock:
                             return process_start.Gone() if pid == generation.pid else read_start(pid)
 
                         with (mock.patch.object(process_start, "process_start", new=process_started),
+                              mock.patch.object(review_hold, "start_kept_delivery"),
                               mock.patch.object(send, "run") as offline_relay):
                             retried = release()
                             self.assertEqual(retried.outcome, "queued", retried.detail)
@@ -1931,14 +1965,14 @@ with open(sys.argv[1], "a") as lock:
                             checkpoint = "mark_direct_relay_write" if fault == "exit-before-batch-write" else "read_relay"
                             stop_in_child(lambda: send.send(options), send, checkpoint, when="before")
                             if delayed_receipt:
+                                transcript.unlink()
                                 unconfirmed = send.release_producer_batch(batch_key)
-                                self.assertIsInstance(unconfirmed, send.UncertainBatchDelivery)
-                                self.assertIn(f"Notice for {fault}",
-                                              review_hold.uncertain_batch_log(batch_key.state_path).read_text())
+                                self.assertEqual(unconfirmed.outcome, "pending")
+                                self.assertEqual(review_hold.reserved_batch(batch_key), options.producer_release)
                                 record, = inbox.read_text(encoding="utf-8").splitlines()
                                 self.assertIn(f"Notice for {fault}", record)
                                 _ = transcript.write_text(record + "\n", encoding="utf-8")
-                                self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+                                self.assertEqual(send.release_producer_batch(batch_key), send.Result("skipped", send.ONCE_ACCEPTED))
                                 _ = review_hold.keep_producer_message(batch_key,
                                     review_hold.ReviewMessage("fixture", send.now().timestamp(),
                                                               "URGENT: A later group."), urgent=True)

@@ -44,12 +44,13 @@ from scripts.agents.staff_record import (
     OWNER_MACHINE as OWNER_MACHINE,
     STAFF_KINDS as _KINDS,
     StaffCompleteness as StaffCompleteness,
+    StaffId as StaffId,
     UNIT_TYPES as UNIT_TYPES,
     UnitType as UnitType,
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
-from scripts.lib import conf, git_files, ssh_text
+from scripts.lib import conf
 from scripts.production.development_roles import (
     BaseKind, base_kind, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
 )
@@ -59,7 +60,6 @@ if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
 
-StaffId = NewType("StaffId", str)
 PAUSE_MESSAGE_KINDS: tuple[BaseKind, ...] = ("unit", "showrunner", "producer")
 
 
@@ -1324,6 +1324,8 @@ class UnreadableGitCheckout:
 
 def _document_checkout(path: Path) -> CheckoutDocument | OutsideGitCheckout | UnreadableGitCheckout:
     """Read document identity from Git metadata without starting a process."""
+    from scripts.lib import git_files  # Loaded here: a plain staff read needs no Git reader (L643).
+
     try:
         document = path.resolve()
         checkout = git_files.locate(next(folder for folder in document.parents if folder.is_dir()))
@@ -2305,21 +2307,14 @@ def _joined_operation(path: Path, variable: str = "STAFF_OPERATION_FD") -> bool:
 
 
 def _operation_lock_holder(path: Path) -> str:
-    """Read the kernel's current flock owner; inherited locks can outlive that pid."""
-    try:
-        target = path.stat()
-        for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines():
-            fields = line.split()
-            if len(fields) < 6 or fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
-                continue
-            major, minor, inode = fields[5].split(":")
-            if (int(major, 16), int(minor, 16), int(inode)) == (
-                os.major(target.st_dev), os.minor(target.st_dev), target.st_ino
-            ) and int(fields[4]) > 0:
-                return f"pid {fields[4]}"
-    except (OSError, ValueError):
-        pass
-    return "holder pid unavailable"
+    """Read the kernel's current flock owner; inherited locks can outlive that pid.
+
+    One table read can omit a held lock while other locks change, so the shared reader reads it again (L2887).
+    """
+    from scripts.lib import file_lock
+
+    pid = file_lock.lock_holder(str(path))
+    return f"pid {pid}" if pid else "holder pid unavailable"
 
 
 def _wait_for_operation_lock(descriptor: int, path: Path) -> None:
@@ -2636,13 +2631,14 @@ def _found_backends(rows: Sequence[StaffRow],
         homes.insert(0, Path(os.environ["CODEX_HOME"]))
     recorded_homes = {row.id: row.home.path for row in rows if isinstance(row.home, SessionHome)}
     codex_sessions: set[StaffId] = set()
+    threads = frozenset(str(key) for key in wanted)
     ids_by_folder: dict[Path, list[StaffId]] = {}
     for home in dict.fromkeys(homes):
         try:
             for folder in ("sessions", "archived_sessions"):
                 real_folder = (home / folder).resolve()
                 if real_folder not in ids_by_folder:
-                    ids_by_folder[real_folder] = [StaffId(stem[-36:]) for stem in transcript_stems(real_folder)]
+                    ids_by_folder[real_folder] = [StaffId(stem[-36:]) for stem in transcript_stems(real_folder, threads)]
                 for session_id in ids_by_folder[real_folder]:
                     identity = wanted.get(session_id)
                     if identity is not None:
@@ -2773,6 +2769,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
     import shlex
     import subprocess
     from scripts.agents import worker_lifecycle
+    from scripts.lib import ssh_text
 
     if arguments[:2] == ["ensure", "worker"] or arguments[0] in ("update-current-session", "ensure-worker"):
         arguments = [*arguments, "--row-write"]
@@ -4334,7 +4331,7 @@ def retire_document_job(native: StaffId, job_id: str) -> bool:
     if not is_owner():
         return _remote(["owner-write", "retire-job"], input_text=json.dumps({"native_session": native, "job_id": job_id})) is True
 
-    def edit(rows: list[StaffRow]) -> bool:
+    def edit(rows: list[StaffRow]) -> bool | StaffRow:
         row = next((member for member in rows if member.current_session == native), None)
         if row is None:
             return not any(member.is_document_worker and isinstance(member.job_binding, DocumentJobBinding)
@@ -4347,9 +4344,10 @@ def retire_document_job(native: StaffId, job_id: str) -> bool:
                 or not isinstance(document_job_reply(row.parent.id, job_id), DocumentJobReply)):
             return False
         rows.remove(row)
-        return True
+        return row
 
-    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+    result = _retirement_transaction(edit, report_unchanged=False)
+    return isinstance(result, StaffRow) or result
 
 
 def set_worker_role(identity: StaffId, role: KnownWorkerRole) -> StaffRow:
@@ -6385,7 +6383,7 @@ def exit(reference: str, why: str) -> StaffRow:
     return _hold(reference, why, Exited)
 
 
-def _session_started_at(start: str) -> datetime:
+def session_started_at(start: str) -> datetime:
     """Convert the OS start identity to the time used by exit records."""
     if sys.platform == "darwin":
         return datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
@@ -6425,7 +6423,7 @@ def record_start(proof: ProvedSessionStart) -> None:
     with slot_operation(proof.staff_id, str(proof.staff_id)):
         process = proof.process_generation
         if process.start and sessions.process_start(process.pid) == process.start:
-            started_at = _session_started_at(process.start)
+            started_at = session_started_at(process.start)
             if proof.producer_family == "unproved":
                 _record_session_start(proof.staff_id, proof.native_id, started_at)
                 return
@@ -6841,7 +6839,7 @@ def retire(staff_id: StaffId) -> StaffRow | None:
         removed = None if value is None else StaffRow.from_json(value)
     else:
         require_stopped(staff_id)
-        removed = _transaction(lambda rows: _retire_row(rows, staff_id))
+        removed = _retirement_transaction(lambda rows: _retire_row(rows, staff_id))
     if removed is not None:
         _forget_restart([staff_id])
         # A caller with the row lock removes this state after local cleanup.
@@ -7296,6 +7294,34 @@ def _remove_test_fixture(staff_id: StaffId) -> FixtureRemoved | FixtureAlreadyAb
     return removed
 
 
+def _retirement_transaction(edit: Callable[[list[StaffRow]], _Result], *, report_unchanged: bool = True) -> _Result:
+    """Retry only the deferred unit that lost its last worker. Release the staff lock before taking unit locks."""
+    from scripts.agents import worker_lifecycle
+
+    def remove(rows: list[StaffRow], pending: set[StaffId],
+               _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> tuple[_Result, StaffRow | None]:
+        removed = edit(rows)
+        if (isinstance(removed, StaffRow) and base_kind(removed.kind) == "worker"
+                and isinstance(removed.parent, ReportsTo) and removed.parent.id in pending):
+            parent = removed.parent.id
+            row = _row_by_id(rows, parent)
+            if row is not None and base_kind(row.kind) == "unit" and not any(child.reports_to(parent) for child in rows):
+                return removed, row
+        return removed, None
+
+    result, unit = _record_transaction(remove, report_unchanged=report_unchanged)
+    if unit is not None:
+        try:
+            record = authority_snapshot()
+            if record.by_id(unit.id) == unit:
+                _ = _retire_pending(record, (unit.id,))
+        except worker_lifecycle.OperationDeadlineExpired:
+            raise
+        except (StaffRefused, OSError, ValueError) as error:
+            print(f"staff: could not finish retirement of {unit.id}: {error}", file=sys.stderr)
+    return result
+
+
 def _retire_row(rows: list[StaffRow], staff_id: StaffId) -> StaffRow | None:
     row = _row_by_id(rows, staff_id)
     if row is None:
@@ -7426,10 +7452,17 @@ def retire_pending() -> tuple[StaffId, ...]:
             raise StaffUnreadable("invalid pending retirement ids")
         return tuple(StaffId(item) for item in cast(list[str], value))
 
+    record = initial_snapshot()
+    return _retire_pending(record, record.pending_retire)
+
+
+def _retire_pending(record: StaffSnapshot, ids: Sequence[StaffId]) -> tuple[StaffId, ...]:
+    """Check the requested members again under the staff lock."""
     removed: list[StaffId] = []
 
     def edit(rows: list[StaffRow], pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> tuple[StaffId, ...]:
-        ordered = sorted(pending, key=lambda key: (0 if (row := _row_by_id(rows, key)) is None
+        selected = pending.intersection(ids)
+        ordered = sorted(selected, key=lambda key: (0 if (row := _row_by_id(rows, key)) is None
                                                      or base_kind(row.kind) == "unit" else 1, key))
         for staff_id in ordered:
             row = _row_by_id(rows, staff_id)
@@ -7442,8 +7475,7 @@ def retire_pending() -> tuple[StaffId, ...]:
                 pending.remove(staff_id)
         return tuple(sorted(pending))
 
-    record = initial_snapshot()
-    with _lock_deferred_units(record, record.pending_retire) as locked:
+    with _lock_deferred_units(record, ids) as locked:
         remaining = _record_transaction(edit)
     if removed:
         _forget_restart(removed)
@@ -8019,7 +8051,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return apply_seed(SeedInput.from_json(_decode(seed_text)))
     if arguments.row_write and is_owner():
         require_stopped(StaffId(arguments.target))
-        return _transaction(lambda rows: _retire_row(rows, StaffId(arguments.target)))
+        return _retirement_transaction(lambda rows: _retire_row(rows, StaffId(arguments.target)))
     return retire(StaffId(arguments.target))
 
 
@@ -8144,6 +8176,8 @@ def _profile_owner_command(action: str, request: object) -> object:
 
 
 def _main(arguments: _Arguments) -> int:
+    from scripts.lib import ssh_text
+
     if arguments.verb == "unit-process-proof":
         from scripts.agents import remote
 

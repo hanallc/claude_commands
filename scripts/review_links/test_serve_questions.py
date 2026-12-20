@@ -35,6 +35,8 @@ from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerFixture
 
+AUTHORITY_SNAPSHOT_READ = staff.snapshot
+
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_list_go_writes_the_ledger_sends_the_go_and_closes_the_ask(self) -> None:
@@ -70,6 +72,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         again, reply = self.post(go_ledger.GO_PATH, body)
         self.assertEqual((again, json.loads(reply)["reason"]), (400, "This ask is no longer open."))
         self.assertEqual(len(self.go_ledger_records()), 1)
+
+    def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
+        morty, unit, _, _, body = self.go_fixture()
+        members = staff.StaffSnapshot((morty, unit))
+        reads: list[str] = []
+        at_reply: list[int] = []
+        save = list_page.save_go
+
+        def read() -> staff.StaffSnapshot:
+            reads.append("read")
+            return members
+
+        def counted_save(root: Path, ledger: Path, body: str, client: str, *,
+                         review_records: list_page.ImmediateReviewRecords
+                         ) -> tuple[str, list_page.SavedActionState | None]:
+            saved = save(root, ledger, body, client, review_records=review_records)
+            at_reply.append(len(reads))
+            return saved
+
+        with (patch.object(staff, "snapshot", AUTHORITY_SNAPSHOT_READ),
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "authority_snapshot", side_effect=read),
+              patch.object(list_page, "save_go", side_effect=counted_save)):
+            self.server.clear_staff_snapshot()
+            with self.server.staff_read_scope():
+                self.assertEqual(reads, ["read"])
+            code, reply, _ = self.post_go(body)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(at_reply, [2])
 
     def test_list_go_copies_the_console_owner_and_names_the_missing_duty(self) -> None:
         morty, unit, _, _, body = self.go_fixture()
@@ -113,7 +144,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-list-owner")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={member.id}\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         item = the_list.add(member.id, "Keep a record of this decision", owner=member.id, source="fixture author", changes={})
         request, token = list_page.signed_item_request(list_page.ListRecord(member.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": member.id, "id": item.id, "request": request, "token": token,
@@ -141,7 +171,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   "action": "park", "until": "delivered", "words": "Keep the notes."}
         started = threading.Event()
         release = threading.Event()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
 
         def fail_first(_owner: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
             started.set()
@@ -440,7 +469,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_list_go_logs_a_failed_send_once_and_server_start_sends_only_unsent(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\n")
         runner = staff.StaffRow(staff.StaffId("fixture-runner"), "showrunner", "devtools", staff.StaffRoot(),
                                 current_session=staff.StaffId("fixture-runner-session"))
         unit = replace(unit, parent=staff.ReportsTo(runner.id))
@@ -454,7 +482,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         code, _reply, delivery = self.post_go(body, send_error=unit_offline)
         self.assertEqual(code, 200)
         self.assertEqual(sorted(cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list),
-                         sorted([unit.id] * 3 + [morty.id, runner.id]))
+                         sorted([unit.id, morty.id, runner.id]))
         alert, = (sent_call for sent_call in delivery.call_args_list if sent_call.args[0] == runner.id)
         self.assertIn("List Go needs attention", cast(str, alert.args[2]))
         entry, = self.go_ledger_records()
@@ -474,9 +502,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         waiting = go_ledger.record(self.root, ask=open_ask, item=f"{morty.id}/{item.id}", recipients=(unit.id, morty.id),
                                    client="192.0.2.9", page="page", moment=the_list.now())
         self.assertEqual(go_ledger.unsent(self.root), tuple(sorted((go_id, waiting["go_id"]))))
-        self.assertEqual(self.restart_and_recover_goes(unit_offline), [unit.id] * 3, "no new alert to the showrunner")
+        self.assertEqual(self.restart_and_recover_goes(unit_offline), [unit.id], "no new alert to the showrunner")
         original = cast(str, delivery.call_args_list[0].args[2])
-        self.assertEqual(retried_messages, [original.replace("Studio:", "List page:", 1)] * 3)
+        self.assertEqual(retried_messages, [original.replace("Studio:", "List page:", 1)])
         self.assertEqual(not_delivered(), [list_records.GoNotDelivered(closed, unit.id)])
         self.assertEqual(go_ledger.unsent(self.root), (go_id,), "no ask holds the waiting go id, so the start removed it")
         self.assertTrue(list_records.load(morty.id, item.id).asks[1].is_open)
@@ -563,29 +591,38 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             "go_id": go_id, "ask": "A1", "item": "fixture-morty/L1", "target": "fixture-unit", "what": "Merge.",
             "time": "2026-11-23T00:00:00+00:00", "client": "192.0.2.9", "page": "page", "used": False,
             "sent": {}, "reported": {}}))
-        # Each child reads the record slowly, so two checks without a shared lock both see it unused.
+        # Keep the first read open until the second child sees the lock or reads the same record.
         child = textwrap.dedent("""
-            import json, sys, time
+            import json, sys
             from pathlib import Path
             from unittest.mock import patch
+            from scripts.lib import file_lock
             from scripts.review_links import go_ledger
+            root = Path(sys.argv[1])
+            blocked = False
+            if sys.argv[3] == "second":
+                with file_lock.exclusive(root / go_ledger.LEDGER_FOLDER / ".lock", wait=False) as lock:
+                    blocked = lock is file_lock.LockResult.BUSY
+                if blocked:
+                    print("ready", flush=True)
             read = getattr(go_ledger, "_read")
             def slow_read(path):
                 value = read(path)
-                time.sleep(0.5)
+                if not blocked:
+                    print("ready", flush=True)
+                _ = sys.stdin.readline()
                 return value
-            print("ready", flush=True)
-            _ = sys.stdin.readline()
             with patch.object(go_ledger, "closed_ask", return_value=object()), patch.object(go_ledger, "_read", slow_read):
-                print(json.dumps(go_ledger.check(Path(sys.argv[1]), sys.argv[2], "fixture-unit")), flush=True)
+                print(json.dumps(go_ledger.check(root, sys.argv[2], "fixture-unit")), flush=True)
         """)
         tree = Path(__file__).resolve().parents[2]
-        children = [subprocess.Popen([sys.executable, "-c", child, str(self.root), go_id], cwd=tree, text=True,
-                                     env=os.environ | {"PYTHONPATH": str(tree)}, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    for _ in range(2)]
+        children: list[subprocess.Popen[str]] = []
         try:
-            for process in children:
+            for role in ("first", "second"):
+                process = subprocess.Popen([sys.executable, "-c", child, str(self.root), go_id, role], cwd=tree,
+                                           text=True, env=os.environ | {"PYTHONPATH": str(tree)},
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                children.append(process)
                 self.assertEqual(cast(IO[str], process.stdout).readline(), "ready\n")
             for process in children:
                 _ = cast(IO[str], process.stdin).write("go\n")

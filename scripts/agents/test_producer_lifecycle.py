@@ -38,7 +38,10 @@ from scripts.worktree import worktree_links
 
 SUBMIT_OPENING = herdr.Herdr.submit_opening_prompt
 OLD_NAME_FILES = producer_lifecycle.old_name_files
-OPENING_TEXT = script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce.")
+OPENING_TEXT = {
+    "claude": script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce."),
+    "codex": script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run $producer-produce."),
+}
 ZERO_PANE_PROCESS_IDS: dict[str, object] = {
     "process_info": {"shell_pid": 0, "foreground_process_group_id": 0, "foreground_processes": []},
 }
@@ -103,6 +106,13 @@ def retain_producer_pane(row: staff.StaffRow) -> None:
 
 
 class CreateProducerTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # A creation tells the List producer; these tests do not check that notice.
+        notice = patch.object(restart_support, "send_message", return_value={"kind": "sent"})
+        _ = notice.start()
+        self.addCleanup(notice.stop)
+
     def test_add_producer_writes_media_rules(self) -> None:
         with producer_first_fixture("claude") as world:
             root = world.folder.parent
@@ -126,6 +136,30 @@ class CreateProducerTests(unittest.TestCase):
                 env=environment, check=True, text=True, capture_output=True,
             )
             self.assertEqual(result.stdout.splitlines(), ["dwight/nested/shot.PNG", "dwight/nested/demo.mp4"])
+
+    def test_add_producer_tells_the_list_producer_once_per_key(self) -> None:
+        keeper = staff.StaffId("00000000-0000-4000-8000-00000000c0de")
+        sent: list[tuple[str, str, str, int, str | None]] = []
+
+        def send(recipient: str, _summary: str, text: str, *, key: str = "", repeat_minutes: int = 0,
+                 recipient_kind: str | None = None, **_options: object) -> restart_support.MessageSendOutcome:
+            sent.append((recipient, text, key, repeat_minutes, recipient_kind))
+            return {"kind": "sent"}
+
+        with producer_first_fixture("claude") as world:
+            registry = world.case.root / "configuration/models.conf"
+            _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
+            with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  patch.object(staff, "list_keeper_id", return_value=keeper),
+                  patch.object(restart_support, "send_message", side_effect=send),
+                  opening_transcript(world, [])):
+                code, _, errors = command("add-producer", "dwight")
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(command("add-producer", "dwight")[0], 0)
+            row = next(row for row in staff.initial_snapshot().rows if row.name == "dwight")
+        notice = (keeper, f"Added producer dwight with staff ID {row.id}. Job is No job supplied.",
+                  f"producer-added-{row.id}", 1440, "producer")
+        self.assertEqual(sent, [notice, notice])
 
     def test_remote_creation_retry_uses_the_saved_name(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -170,19 +204,19 @@ class CreateProducerTests(unittest.TestCase):
                                          ["shutdown: the first turn is still being written"])
                         self.assertEqual(command("resume", "dwight", "--resend-opening-prompt")[0], 1)
                         self.assertEqual(staff.initial_snapshot().rows, ())
-                        self.assertEqual(sent, [OPENING_TEXT])
+                        self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                         with transcript.open("a", encoding="utf-8") as stream:
                             _ = stream.write("\n")
                     if rollout == "malformed-only":
                         code, _, errors = command("resume", "dwight")
                         self.assertEqual(code, 1, errors)
                         self.assertIn("Check the pane, then run agents resume dwight --resend-opening-prompt", errors)
-                        self.assertEqual(sent, [OPENING_TEXT])
+                        self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                         with patch.object(world.case.client, "composer", return_value=herdr.ComposerInput("draft")):
                             code, _, errors = command("resume", "dwight", "--resend-opening-prompt")
                         self.assertEqual(code, 1, errors)
                         self.assertIn("check that the destination pane is idle and its input is empty", errors)
-                        self.assertEqual(sent, [OPENING_TEXT])
+                        self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                         code, _, errors = command("resume", "dwight", "--resend-opening-prompt")
                         self.assertEqual(code, 0, errors)
                         self.assertEqual(command("resume", "dwight", "--resend-opening-prompt")[0], 1)
@@ -197,7 +231,7 @@ class CreateProducerTests(unittest.TestCase):
                 model = profile.split(":")[1]
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--model") + 1], model)
                 self.assertEqual(readme.read_text(), "# dwight\n\nPlan the next work\n")
-                self.assertEqual(sent, [OPENING_TEXT] * (2 if rollout == "malformed-only" else 1))
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]] * (2 if rollout == "malformed-only" else 1))
 
     def test_named_producer_admits_the_native_profile_without_changing_the_default(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
@@ -333,7 +367,7 @@ class CreateProducerTests(unittest.TestCase):
                 template.unlink()
                 code, _, errors = command("resume", "dwight")
                 self.assertEqual(code, 0, errors)
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 completed = models_registry.parse_registry(registry.read_text())
                 self.assertNotIn("dwight", completed.get("producer_creations", {}))
                 written = registry.read_bytes(), registry.stat().st_mtime_ns
@@ -346,7 +380,7 @@ class CreateProducerTests(unittest.TestCase):
             self.assertEqual((registry.read_bytes(), registry.stat().st_mtime_ns), written)
             self.assertEqual((readme.read_bytes(), readme.stat().st_mtime_ns), previous)
             self.assertEqual(len(world.case.client.opened), 1)
-            self.assertEqual(sent, [OPENING_TEXT])
+            self.assertEqual(sent, [OPENING_TEXT[world.kind]])
 
     def test_create_retry_uses_proof_from_the_existing_pane(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -372,7 +406,7 @@ class CreateProducerTests(unittest.TestCase):
                     code, output, errors = command("add-producer", "dwight")
                 self.assertEqual(code, 0, errors)
                 self.assertIn(world.identity, output)
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 self.assertEqual(len(world.case.client.opened), 1)
 
     def test_create_retry_keeps_prompt_proof_if_staff_admission_stops(self) -> None:
@@ -394,7 +428,7 @@ class CreateProducerTests(unittest.TestCase):
                                   side_effect=AssertionError("the saved mark confirms the prompt")):
                     code, _, errors = command("add-producer", "dwight")
                 self.assertEqual(code, 0, errors)
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--resume") + 1], world.identity)
 
     def test_create_retry_sends_the_missing_prompt_to_an_admitted_producer(self) -> None:
@@ -420,7 +454,7 @@ class CreateProducerTests(unittest.TestCase):
                 result = command("add-producer", "dwight")
                 self.assertEqual(result[0], 0, result[2])
                 self.assertEqual(command("add-producer", "dwight"), (0, result[1], ""))
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 self.assertEqual(len(world.case.client.opened), 1)
 
 

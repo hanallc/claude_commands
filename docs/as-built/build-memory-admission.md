@@ -336,6 +336,8 @@ A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
 The queue allows one step to take over a kept Mac claim for cleanup.
 A live cleanup holder or an observed Mac process keeps the claim busy.
+Only an open step of the claim's own repository keeps the claim busy (L3119).
+The ended step that left the claim does not, when the probe shows no start for the claim.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
@@ -1516,6 +1518,10 @@ The service freezes `TestPhaseNeed` and its margin when it writes a nextest rese
 A width update selects history again at the recorded width.
 `test_phase_need` uses the existing history selector through `store.locked_rows`.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
+When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
+It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
+The need record then carries `"filters": "any_filter"`. A record without the field means `same_filters`.
+With no row of the repository, scope and package, the run keeps the full step estimate.
 `test_phase_margin=1.2` has range `1..`. Missing or invalid values use `TEST_PHASE_MARGIN_FALLBACK`, which is 1.2.
 The config reader resolves the margin once. Each reservation retains its selected margin.
 `record.read_test_phase` supplies the observed test window and test peak.
@@ -1881,6 +1887,18 @@ Unreadable state prints a note and allows the command.
 An empty hold directory starts no hold check.
 The wrapper then runs `scripts/build_queue/queue_place.py -- <cargo> <arguments>`.
 The queue place waits for admission, starts cargo in its own `builds.slice` scope and releases the place when cargo exits.
+A scoped cargo step waits for its admission in Bash (`wait_for_grant_in_shell`, List 2710 phase 5).
+It sends a check-once admit: a placement request whose local part has `admit_only` set.
+An admit is a request of a process on its own machine.
+The queue gives an admit only the local machine and the route that an `AdmitRequest` shows (`DIRECT_CARGO`); no caller names a machine (L5641).
+After admission, a scoped place replaces its Python holder with Bash (`QueuePlace.wait_in_shell`, List 2710).
+The holder keeps its pid, its start time and its `queue_place.py` command line: it runs `bash -s -- queue_place.py -- <cargo> <arguments>` with `BASH_ENV` naming `queue_place_wait.sh`.
+Bash starts cargo, waits for its ownership record and waits for its end.
+A second Bash process samples anon plus shmem of the scope into the peak `.max` and near-peak `.wave` files.
+Each keeps to `config/waits.conf` `wait_memory_limit_kb`.
+At the end Bash runs `queue_place.py --shell-wait-end`, which stops the scope, releases the place with cargo's status and removes the place folder.
+A stop signal gives status 128 plus the signal number. A cargo killed by a signal gives the Bash status, 128 plus the signal number.
+With `BUILDLOG_SCOPE=0`, with no scope, or when Bash does not start, the wait stays in Python.
 A complete cargo command sizes from its step history, as a `verify.sh` step does; `program_first_peak_gib.cargo` is the first peak.
 Without a user bus or `systemd-run`, cargo runs directly.
 

@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -2271,7 +2270,7 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
 
 def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                          deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
-    """Retry the unconfirmed notices from the published receipt."""
+    """Send each unconfirmed notice from the published receipt once."""
     folder = _attachment_root(root) / draft_id.value
     receipt = folder / "receipt.json"
     with exclusive(folder / ".notices.lock", wait=False) as lock:
@@ -2280,20 +2279,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
         saved = _read_location_hint(folder, receipt_only=True)
         if not isinstance(saved, ListItemDestination) or not saved.pending_notices:
             return
-        settings = conf.read("review_links")
-        tries = settings.whole("delivery_tries")
-        pause = settings.number("delivery_pause_seconds")
-        for attempt in range(tries):
-            if not saved.pending_notices:
-                return
-            if attempt and pause:
-                time.sleep(pause)
-            for notice in saved.pending_notices:
-                if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
-                    saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
-                    _write_location(receipt, saved)
-        if saved.pending_notices:
-            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
+        for notice in saved.pending_notices:
+            if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
+                saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
+                _write_location(receipt, saved)
+        for missed in saved.pending_notices:
+            delivery_stops.record(1, f"New item notice {draft_id.value}:{missed.role}", 1)
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},

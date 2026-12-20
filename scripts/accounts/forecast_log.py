@@ -332,7 +332,7 @@ def _update(saved: _StateRecord | None, reading: accounts.StatusReading, now: da
     hour = now.replace(minute=0, second=0, microsecond=0).isoformat()
     due = [row for row in reading.rows if row.label not in states or states[row.label]["hour"] < hour]
     if due:
-        arrivals = accounts.read_role_arrivals(moves.read_move_progress(recover=False), now)
+        arrivals = accounts.read_role_arrivals(moves.read_move_progress(recover=False), now, account_config=settings)
         inputs = accounts.read_account_usage_rate_inputs(due, now, account_config=settings, role_arrivals=arrivals)
         lines.extend(_forecasts(due, now, inputs, settings))
     for row in reading.rows:

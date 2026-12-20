@@ -100,8 +100,9 @@ def main(arguments: list[str] | None = None) -> int:
     refuse_overrides(Path(__file__), "lib/tune.py")
     argv = sys.argv[1:] if arguments is None else arguments
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("file", "key", "value"):
-        _ = parser.add_argument(name)
+    _ = parser.add_argument("file", help="Config file stem, for example accounts.")
+    _ = parser.add_argument("key", help="Exact key in the file, for example move.next_percent.")
+    _ = parser.add_argument("value")
     _ = parser.add_argument("--why", required=True)
     _ = parser.add_argument("--user-words", required=True)
     _ = parser.add_argument("--credit-use-for", metavar="CODEX_LABEL", help="Set credit use on or off for this account.")

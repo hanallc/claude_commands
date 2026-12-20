@@ -228,6 +228,7 @@ class OffloadCommandTests(MacCommandFixture):
                     self.assertIn("LINT_CONFIG_FORCE=1", sent[:position])
 
     def test_no_package_names_the_mac_claim_for_the_workspace(self) -> None:
+        self.use_fixture_probe()
         self.write_portable_workspace()
         result = self.command("--workspace", verb="check", package="")
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -391,6 +392,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.assertEqual(self.events_for("rsync"), [])
 
     def test_doc_copies_the_supplied_snapshot_without_working_tree_ignores(self) -> None:
+        self.use_fixture_probe()
         self.write_portable_workspace()
         snapshot = self.root / "staged-doc"
         snapshot.mkdir()
@@ -432,6 +434,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.assertEqual(remote_words[lint_index + 1 :], ["nextest", *words])
 
     def test_native_mac_nextest_keeps_the_item_from_the_verify_assignment(self) -> None:
+        self.use_fixture_probe()
         options = self.assignment_options(self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, ())
         assignment_file = Path(options[1])
         reply = admission_client.read_assignment(assignment_file)
@@ -667,6 +670,7 @@ class OffloadCommandTests(MacCommandFixture):
                 self.assertNotIn("Total bytes sent", captured.getvalue())
 
     def test_non_ascii_ignored_directory_is_in_the_exclude_file(self) -> None:
+        self.use_fixture_probe()
         _ = (self.repository / ".gitignore").write_text(
             "café/\n", encoding="utf-8"
         )

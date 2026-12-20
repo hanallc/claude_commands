@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from typing import TypedDict, cast
 from unittest import mock
 
+from scripts.buildlog import cli, index, launches, record, store
 from scripts.lib import test_hang_guard
+from scripts.lib.fork_test_support import forked_main
 
 
 class CliWork(TypedDict):
@@ -33,7 +35,6 @@ class MeasuredCliRun:
 
 def probe_cli() -> None:
     """Instrument the real CLI entry point, including its preparation work."""
-    from scripts.buildlog import cli, index, launches
 
     statements: list[str] = []
     instruction_batches = 0
@@ -70,17 +71,19 @@ def probe_cli() -> None:
 
 
 def measure_cli_work(command: str, environment: dict[str, str], row_count: int, *arguments: str) -> MeasuredCliRun:
-    from scripts.buildlog import record
-
     with mock.patch.dict(os.environ, environment, clear=True):
         host = record.local_step_identity().hosts[0]
-    result = subprocess.run(
-        [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", "from scripts.buildlog.cli_probe_test_support import probe_cli; "
-         + "from scripts.buildlog import store; "
-         + f"store.host_name = lambda: {host!r}; probe_cli()", command, *arguments],
-        cwd=Path(__file__).resolve().parents[2],
-        env={**environment, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"), "BUILDLOG_TEST_INSTRUCTION_LIMIT": str(row_count * 500)},
-        capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+
+    def main() -> None:
+        with mock.patch.object(store, "host_name", lambda: host):
+            probe_cli()
+
+    checkout = Path(__file__).resolve().parents[2]
+    result = forked_main(
+        main, ["-c", command, *arguments],
+        {**environment, "PYTHONPATH": str(checkout / "scripts/lib/python_startup"),
+         "BUILDLOG_TEST_INSTRUCTION_LIMIT": str(row_count * 500)},
+        checkout, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
     )
     if result.returncode != 0:
         raise AssertionError(f"CLI failed: {result.stderr}\n{result.stdout}")

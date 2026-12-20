@@ -25,7 +25,7 @@ from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThre
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
+from scripts.review_links import console_theme, latest_save, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -1916,6 +1916,56 @@ def join_move_retries(history: Sequence[moves.MoveProgress]) -> tuple[moves.Move
     return tuple(visible.values())
 
 
+def _selection_move(batches: list[moves.MoveProgress]) -> moves.MoveProgress:
+    if len(batches) == 1:
+        return batches[0]
+    batches.sort(key=lambda batch: batch.started)
+    first = batches[0]
+    observations: list[tuple[datetime, moves.MoveProgress, moves.MoveMemberProgress]] = []
+    for batch in batches:
+        for row in batch.members:
+            state = row.state
+            if isinstance(state, moves.MoveQueued):
+                at = batch.started
+            elif isinstance(state, (moves.MemberWaiting, moves.MemberMoving)):
+                at = state.started
+            else:
+                at = state.ended
+            observations.append((at, batch, row))
+
+    rows: dict[str, moves.MoveMemberProgress] = {}
+    sources: dict[str, str] = {}
+    for _, batch, row in sorted(observations, key=lambda item: item[0]):
+        key = row.member.reference
+        previous = rows.get(key)
+        if row.writer_ended is None:
+            row = replace(row, writer_ended=batch.ended_at is not None or batch.writer_dead)
+        # An observation on the same account does not start the session again.
+        if (isinstance(row.state, moves.MemberAlreadyOnTarget) and previous is not None
+                and isinstance(previous.state, (moves.MemberMoved, moves.MemberAlreadyOnTarget))
+                and previous.state.target == row.state.target):
+            row = replace(row, resume_message=previous.resume_message, writer_ended=previous.writer_ended)
+        sources[key] = batch.batch_id
+        rows[key] = row
+    live = any(batch.active for batch in batches)
+    return moves.MoveProgress(
+        first.batch_id, first.group, first.target, first.reason, first.initiator, first.started, tuple(rows.values()),
+        cause=first.cause, selection_id=first.selection_id, machine=first.machine,
+        card_selection=moves.MoveCardSelection(live, sources),
+        ended_at=None if live else max(map(_move_ended_at, batches)),
+        stopped=next((batch.stopped for batch in reversed(batches) if batch.stopped is not None), None),
+        stop_allowed=any(batch.stop_allowed and batch.active for batch in batches),
+        stop_requested=any(batch.stop_requested for batch in batches))
+
+
+def move_cards(history: Sequence[moves.MoveProgress]) -> tuple[moves.MoveProgress, ...]:
+    """Keep the position of the newest batch and the identity of the first batch."""
+    groups: dict[str | int, list[moves.MoveProgress]] = {}
+    for index, move in enumerate(history):
+        groups.setdefault(move.selection_id or index, []).append(move)
+    return tuple(_selection_move(group) for group in groups.values())
+
+
 def checked_move_history(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading
                           ) -> tuple[tuple[moves.MoveProgress, ...], set[tuple[str, str]]]:
     history = join_move_retries(history)
@@ -2096,11 +2146,12 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
                 return _move_refusal(move, state)
             continue
         action = ""
-        if isinstance(state, moves.MemberMoved) and (
+        if isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) and (
             row.resume_message is moves.MoveResumeMessage.UNCONFIRMED
             or (row.resume_message is moves.MoveResumeMessage.PENDING and (ended if row.writer_ended is None else row.writer_ended))
         ):
-            status = '<strong>Runs.</strong> The resume message is not confirmed.'
+            account = f" on {html.escape(state.target)}" if isinstance(state.target, str) else ""
+            status = f'<strong>Moved and running{account}.</strong> Resume message delivery is unknown.'
         elif isinstance(state, moves.MemberMoveFailed):
             detail = move_failure_text(state.failure_kind, member.name, source="move row")
             if state.failure_kind is moves.MoveFailureKind.ROW_HELD and row.waited_for:
@@ -2118,8 +2169,10 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
                 status = f'<strong>Not moved.</strong> Runs on {html.escape(source)}.'
             else:
                 status = '<strong>Not moved.</strong>' + (f" {html.escape(detail)}" if detail else "")
-            if (move.batch_id, member.reference) in retryable:
-                action = (f'<button type="button" class="mv-action" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
+            source = (move.card_selection.member_batches[member.reference]
+                      if move.card_selection is not None else move.batch_id)
+            if (source, member.reference) in retryable:
+                action = (f'<button type="button" class="mv-action" data-retry-move="{html.escape(source, quote=True)}"'
                           f' data-move-member="{html.escape(member.reference, quote=True)}">'
                           f'Move {html.escape(member.name)} again</button>')
         else:
@@ -2153,16 +2206,60 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
                  and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
     if durations:
         return max(durations)
-    settings = conf.read_or_repository("shutdown", missing_keys_from_repository=True)
-    return settings.whole("move.start_default_seconds")
+    return _move_default_seconds()
 
 
-def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
+def _move_default_seconds() -> int:
+    account_config = conf.read_or_repository("accounts", missing_keys_from_repository=True)
+    return account_config.whole("move.start_default_seconds")
+
+
+def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float | None:
+    selection = move.selection_id or move.batch_id
+    previous = [past for past in history
+                if past.group == move.group and past.machine == move.machine and past.cause == move.cause
+                and (past.selection_id or past.batch_id) != selection and not past.retry_of
+                and not past.writer_dead and past.stopped is None and not past.active
+                and past.ended_at is not None and past.ended_at <= move.started
+                and not any(row.retry_batch for row in past.members)]
+    if not previous:
+        return None
+    latest = max(previous, key=_move_ended_at)
+    key = latest.selection_id or latest.batch_id
+    gaps: list[float] = []
+    for past in previous:
+        if (past.selection_id or past.batch_id) != key:
+            continue
+        ends = [row.state.ended for row in past.members if row.kind is not moves.MoveMemberKind.REQUEST
+                and (isinstance(row.state, moves.MemberAlreadyOnTarget)
+                     or isinstance(row.state, moves.MemberMoved) and not row.state.later)]
+        if len(ends) >= 2 and (span := max(ends) - min(ends)) > timedelta():
+            gaps.append(span.total_seconds() / (len(ends) - 1))
+    return sum(gaps) / len(gaps) if gaps else None
+
+
+def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
+                    history: Sequence[moves.MoveProgress], counts: Counter[str]) -> str:
+    if any(isinstance(row.state, moves.MemberWaiting) for row in move.members):
+        return ""
+    total = counts.total()
+    unfinished = counts["waiting"] + counts["stopping"] + counts["starting"]
+    if not unfinished:
+        return ""
+    if total > 1 and not move.retry_of and not any(row.retry_batch for row in move.members):
+        gap = _move_gap(move, history)
+        budget = total * gap if gap is not None else _move_default_seconds()
+        age = (now - move.started).total_seconds()
+        seconds = ceil(min(unfinished * budget / total, budget - age))
+        if seconds <= 0:
+            return "Taking longer than expected"
+        duration = f"{seconds // 60} min {seconds % 60} s" if seconds > 90 else f"{seconds} s"
+        return f"about {duration} left"
     remaining = 0.0
     for row in move.members:
         state = row.state
-        if isinstance(state, moves.MemberWaiting):
-            return ""
+        if row.kind is moves.MoveMemberKind.REQUEST:
+            continue
         if isinstance(state, moves.MoveQueued):
             remaining = max(remaining, usual)
         elif isinstance(state, moves.MemberMoving):
@@ -2199,9 +2296,13 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
 
 
 def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]],
-                  usual: float = 0, now: datetime | None = None) -> str:
-    time_left = _move_time_left(move, usual, now) if now is not None and move.active else ""
+                  history: Sequence[moves.MoveProgress] = (), now: datetime | None = None) -> str:
     counts = _move_counts(move)
+    usual = 0.0
+    time_left = ""
+    if now is not None and move.active:
+        usual = _move_start_seconds(move, history)
+        time_left = _move_time_left(move, usual, now, history, counts)
     total = counts.total()
     group_name = move.group.removesuffix("s") if total == 1 else move.group
     units = f"{total} {group_name} · " if total else ""
@@ -2264,6 +2365,8 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
 
 def _move_ended_at(move: moves.MoveProgress) -> datetime:
     """Use the stop time, batch end, last member result or start time, in that order."""
+    if move.card_selection is not None and move.ended_at is not None:
+        return move.ended_at
     if move.stopped is not None:
         return move.stopped.ended
     if move.ended_at is not None:
@@ -2277,28 +2380,20 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
                 retryable: Collection[tuple[str, str]] = (), *,
                 shown_after_end: timedelta | Literal["configured"] = "configured",
                 saved: Sequence[moves.MoveProgress] | None = None) -> str:
-    """Show running and recent moves. Keep earlier results available to the open page."""
-    if shown_after_end == "configured":
-        shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
-    newest = next((move for move in history if move.active or
-                   (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)), None)
-    if newest is None:
-        return ""
+    """Show running moves or the most recent result until it expires."""
+    samples = history if saved is None else saved
+    history = move_cards(history)
+    visible = [move for move in history if move.active]
+    if not visible:
+        if shown_after_end == "configured":
+            shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
+        if not history or shown_after_end <= timedelta() or now - _move_ended_at(history[0]) >= shown_after_end:
+            return ""
+        visible.append(history[0])
     current: list[str] = []
-    for move in history:
-        if move is newest or move.active:
-            active = " data-move-active" if move.active else ""
-            usual = _move_start_seconds(move, history if saved is None else saved) if move.active else 0
-            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, usual, now) + "</div>")
-        elif shown_after_end > timedelta():
-            result = _move_count_text(_move_counts(move))
-            if not result and any(isinstance(row.state, moves.MemberMoveFailed) for row in move.members):
-                result = '<span class="mv-count">Did not move</span>'
-            batch = html.escape(move.batch_id, quote=True)
-            current.append(f'<p class="mv-older"><span data-move-batch="{batch}"><strong>{_move_target(move)}</strong>'
-                           + f' <small>· {_move_cause(move)}</small></span>'
-                           + f'<span class="mv-older-result"><small>{_move_stage(move, zone)}'
-                           + (' · ' if result else '') + f'</small>{result}</span></p>')
+    for move in visible:
+        active = " data-move-active" if move.active else ""
+        current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, samples, now) + "</div>")
     return ('<section class="card mv-card" aria-label="Moves">'
             + '<header class="lg-heading"><h2>Moves</h2><button type="button" class="console-close"'
             + ' data-close-move-progress aria-label="Close" title="Close">×</button></header>'
@@ -2364,6 +2459,7 @@ def active_faults(reading: accounts.StatusReading) -> str:
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
                  retryable: Collection[tuple[str, str]] = ()) -> str:
     """Show running moves first in the table. Show the latest stopped move above the table."""
+    history = move_cards(history)
     latest = history[0] if history and history[0].stopped is not None and not history[0].active else None
     running = [move for move in history if move.active]
     earlier = [move for move in history if not move.active and move is not latest]
@@ -2554,7 +2650,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
     with snapshot.share():
-        board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
+        arrivals = accounts.read_role_arrivals(history, reading.checked_at, account_config=account_settings)
+        board = _board(reading, alerts, arrivals, context,
                        pilot_groups=pilot_groups, pilot_enabled=pilot_enabled, account_settings=account_settings,
                        page_settings=settings, colors=colors)
     shown_after = timedelta(minutes=settings.whole(MOVES_SHOWN_AFTER_END_KEY))
@@ -2641,13 +2738,6 @@ section.mv-card{width:100%;box-sizing:border-box}
 .mv-attention :is(th,td){padding-block:6px}
 .mv-attention td:nth-child(3){color:var(--ink-2);white-space:nowrap}
 .mv-attention td:last-child{white-space:nowrap}
-.mv-older{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 16px;border-top:1px solid var(--line);
-margin:0;padding:9px 0;font-size:.88rem}
-.mv-older[hidden]{display:none}
-.mv-older:last-child{padding-bottom:0}
-.mv-older small{color:var(--ink-2);font-size:inherit}
-.mv-older-result .mv-count:first-of-type{border-inline-start:0;padding-inline-start:0}
-.mv-older-result .mv-count:last-child{padding-inline-end:0}
 .mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-card>.lg-heading{margin-bottom:8px}
@@ -3018,13 +3108,12 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
 
 SCRIPT = (
     page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
-    + page_frame.COPY_SCRIPT + "(() => {\n"
+    + latest_save.SCRIPT + page_frame.COPY_SCRIPT + "(() => {\n"
     + f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
     + f"const contextAuto={json.dumps(autocompact.AUTO)}, contextDefaultTip={json.dumps(CONTEXT_DEFAULT_TIP)};\n"
 ) + r"""
 let view = document.querySelector('[data-accounts]');
-let contextSaving=false;
 const contextTokens=new Intl.NumberFormat('en-US');
 const contextShown=value=>Math.round(value/1000);
 function contextSaveTip(value){
@@ -3050,34 +3139,51 @@ function restoreContextDraft(editor){
  const window=saved.dataset.contextValue;
  setContextDraft(editor,window==='' ? contextAuto : Number(window)-contextReserve);
 }
-async function saveContext(editor,button,tokens){
- const fallback='Max context could not be saved.';
+// Max context of each role shows the pressed window at once. A failed save shows the saved window again.
+// The window is a token count as text, or '' for the automatic window.
+const contextSaves=new Map();
+function showContextWindow(role,window){
+ const editor=[...view.querySelectorAll('[data-context-editor]')].find(node=>node.dataset.contextEditor===role);
+ if(!editor) return;
  const saved=editor.closest('td').querySelector('[data-context-value]');
- contextSaving=true;button.disabled=true;
- updates.abandon();showActionFailure(message);
- try{
-  const body=new URLSearchParams({context_role:editor.dataset.contextEditor,context_tokens:tokens});
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
-  const result=await pageSaveReply(response);
-  if(result.state!=='saved' || !Number.isInteger(result.window)) throw new Error(result.reason || fallback);
-  noteSaveSuccess('Accounts');
-  const automatic=result.window===0;
-  const value=automatic ? contextDefaultTrigger : result.window-contextReserve;
-  saved.dataset.contextValue=automatic ? '' : String(result.window);
-  saved.textContent=`${contextShown(value)}k`;
-  saved.nextElementSibling.textContent=automatic ? contextDefaultTip : contextSaveTip(value);
-  if(result.notice) showActionFailure(message,result.notice);
- }catch(error){
-  showSaveFailure(message,'Accounts',error);
- }finally{
-  contextSaving=false;restoreContextDraft(editor);updates.changed();
+ const automatic=window==='';
+ const value=automatic ? contextDefaultTrigger : Number(window)-contextReserve;
+ saved.dataset.contextValue=window;
+ saved.textContent=`${contextShown(value)}k`;
+ saved.nextElementSibling.textContent=automatic ? contextDefaultTip : contextSaveTip(value);
+ restoreContextDraft(editor);
+}
+function saveContext(editor,tokens){
+ const role=editor.dataset.contextEditor;
+ if(!contextSaves.has(role)){
+  const saved=editor.closest('td').querySelector('[data-context-value]').dataset.contextValue;
+  contextSaves.set(role,pageLatestSave({saved,show:window=>showContextWindow(role,window),
+   send:async window=>{
+    updates.abandon();showActionFailure(message);
+    try{
+     const body=new URLSearchParams({context_role:role,
+      context_tokens:window==='' ? contextAuto : String(Number(window)-contextReserve)});
+     const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
+     const result=await pageSaveReply(response);
+     if(result.state!=='saved' || !Number.isInteger(result.window)){
+      throw new Error(result.reason || 'Max context could not be saved.');
+     }
+     noteSaveSuccess('Accounts');
+     if(result.notice) showActionFailure(message,result.notice);
+     return result.window===0 ? '' : String(result.window);
+    }finally{
+     updates.changed();
+    }
+   },
+   failed:error=>showSaveFailure(message,'Accounts',error)}));
  }
+ contextSaves.get(role)(tokens===contextAuto ? '' : String(Number(tokens)+contextReserve));
 }
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element
   ? event.target.closest('[data-context-edit],[data-context-save],[data-context-step],[data-context-default]') : null;
- if(!button || button.disabled || contextSaving) return;
+ if(!button || button.disabled) return;
  if(button.hasAttribute('data-context-edit')){
   const table=button.closest('table');
   const editing=table.toggleAttribute('data-context-editing');
@@ -3093,7 +3199,7 @@ document.addEventListener('click',event=>{
  const draft=editor.querySelector('[data-context-draft]');
  const tokens=draft.dataset.contextDraft;
  if(button.hasAttribute('data-context-save')){
-  void saveContext(editor,button,tokens===contextAuto ? contextAuto : String(contextShown(Number(tokens))*1000));
+  saveContext(editor,tokens===contextAuto ? contextAuto : String(contextShown(Number(tokens))*1000));
   return;
  }
  if(button.hasAttribute('data-context-default')){
@@ -3353,6 +3459,18 @@ let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
 let moveSaved={target:'',reset:'',resetText:'',percent:''};
 let moveRefusals={};
 const pendingMoves=new Set();
+// Request ids of the scheduled moves that are being canceled.
+const cancelingMoves=new Set();
+// A pressed action leaves at the press, and the save runs after it. A failed save brings the action back.
+function leaveAtPress(button,node=button){
+ const focused=node.contains(document.activeElement);
+ node.hidden=true;
+ return ()=>{
+  if(!node.isConnected) return;
+  node.hidden=false;
+  if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
+ };
+}
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
@@ -3491,12 +3609,13 @@ document.addEventListener('click',event=>{
  dialog.close();
 });
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
-// A clear acts at once: the rows leave the dialog before the server answers.
+// A clear acts at once: the rows leave the dialog before the server answers. A failed clear puts them back.
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-clear-move]') : null;
  if(!button) return;
  const batch=button.dataset.clearMove, history=document.querySelector('[data-moves-history]');
  const failure=document.getElementById('moves-clear-failure');
+ const before=history.cloneNode(true);
  failure.hidden=true;failure.textContent='';
  const rows=[...history.querySelectorAll('[data-move-row]')];
  const gone=batch==='all' ? rows : rows.filter(row=>row.dataset.moveRow===batch);
@@ -3516,6 +3635,7 @@ document.addEventListener('click',async event=>{
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
  }catch(error){
+  if(history.isConnected) history.replaceWith(before);
   showSaveFailure(failure,'Accounts',error);
  }finally{
   if(!hold()) void updates.refresh(true);
@@ -3523,13 +3643,13 @@ document.addEventListener('click',async event=>{
 });
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-stop-move],[data-move-back]') : null;
- if(!button || button.disabled) return;
+ if(!button || button.disabled || button.hidden) return;
  const {stopMove,moveBack}=button.dataset;
  const form={clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack};
  const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
  const fallback=stopMove ? 'The move could not be stopped.' : 'The move back could not start.';
- const save={form};
- button.disabled=true;pendingMoves.add(save);updates.abandon();
+ const save={form}, back=leaveAtPress(button);
+ pendingMoves.add(save);updates.abandon();
  showActionFailure(failure);
  try{
   const signal=stopMove
@@ -3540,9 +3660,9 @@ document.addEventListener('click',async event=>{
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
  }catch(error){
-  showSaveFailure(failure,'Accounts',error);
+  back();showSaveFailure(failure,'Accounts',error);
  }finally{
-  button.disabled=false;pendingMoves.delete(save);updates.changed();
+  pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });
@@ -4436,6 +4556,7 @@ function renderQueuedProfiles(){
    }else{
     cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.cancel_id ?? entry.id;
     row.append(cancel);
+    row.hidden=cancelingMoves.has(cancel.dataset.cancelProfileNext);
    }
   }
   return row;
@@ -4444,16 +4565,18 @@ function renderQueuedProfiles(){
 }
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-cancel-profile-next]') : null;
- if(!button || button.disabled) return;
- const error=view.querySelector('[data-queued-profile-error]');
- button.disabled=true;error.hidden=true;
+ if(!button || button.disabled || button.closest('[hidden]')) return;
+ const error=view.querySelector('[data-queued-profile-error]'), id=button.dataset.cancelProfileNext;
+ const back=leaveAtPress(button,button.closest('li'));
+ cancelingMoves.add(id);error.hidden=true;
  try{
-  await requestMove('cancel-profile-next',{request_id:button.dataset.cancelProfileNext});
+  await requestMove('cancel-profile-next',{request_id:id});
   await readMoveReceipts();
  }catch(failure){
-  showSaveFailure(error,'Accounts',failure);
+  cancelingMoves.delete(id);back();renderQueuedProfiles();
+  showSaveFailure(view.querySelector('[data-queued-profile-error]'),'Accounts',failure);
  }finally{
-  button.disabled=false;
+  cancelingMoves.delete(id);
  }
 });
 async function refreshMoveReceipts(version){
@@ -4646,8 +4769,10 @@ async function saveMove(form,button=null){
  const failure=button?.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
  const {retryFailure,retryRefusals}=document.querySelector('main').dataset;
  const fallback=button ? retryFailure : 'The move could not be saved.';
- if(button){button.disabled=true;updates.abandon();}
+ const back=button ? leaveAtPress(button) : null;
+ if(button) updates.abandon();
  pendingMoves.add(save);showActionFailure(failure);
+ let saved=false;
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
@@ -4662,11 +4787,11 @@ async function saveMove(form,button=null){
    if(fault) showSaveFailure(failure,'Accounts',new Error(reason),fallback);
    else showActionFailure(failure,refused ? result.reason : fallback);
   }
-  else noteSaveSuccess('Accounts');
+  else{saved=true;noteSaveSuccess('Accounts');}
  }catch(error){
   showSaveFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
  }finally{
-  if(button) button.disabled=false;
+  if(!saved) back?.();
   pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
@@ -4712,7 +4837,7 @@ document.addEventListener('click',async event=>{
  const focused=button===document.activeElement;
  const deadline=AbortSignal.timeout(Number(button.dataset.loginReadTimeoutMs));
  loginReading=true;
- button.disabled=true;
+ const back=leaveAtPress(button);
  loginReadError='';
  showLoginReadError();
  updates.abandon();
@@ -4725,10 +4850,9 @@ document.addEventListener('click',async event=>{
  }catch(error){
   loginReadError=deadline.aborted ? 'The read timed out. Try again.'
    : error.message || 'The login dates could not be read.';
-  showLoginReadError();
+  back();showLoginReadError();
  }finally{
   loginReading=false;
-  button.disabled=false;
   if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
   updates.changed();
   if(!loginReadError && !hold()) void updates.refresh(true);
@@ -4736,7 +4860,7 @@ document.addEventListener('click',async event=>{
 });
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-retry-move]') : null;
- if(!button || button.disabled) return;
+ if(!button || button.disabled || button.hidden) return;
  void saveMove({retry_move:button.dataset.retryMove,member:button.dataset.moveMember},button);
 });
 document.addEventListener('click',async event=>{
@@ -4842,6 +4966,11 @@ moveDialog.addEventListener('keydown',event=>{
   event.preventDefault();stops[event.shiftKey ? stops.length-1 : 0].focus();
  }
 });
+// A dialog save closes the dialog at the press and keeps its draft. A failed save opens the dialog again.
+function hideMoveDialog(){moveDialog.close();}
+function showMoveDialogAgain(){
+ if(moveButton && !moveDialog.open){moveDialog.showModal();positionMoveDialog();}
+}
 function showMoveFailure(now,busy,focus,reason){
  moveError.textContent=busy ? 'Another move is in progress. Try again when it ends.'
   : reason || (now ? 'The move did not start. Try again.' : 'The settings were not saved. Try again.');
@@ -4856,6 +4985,7 @@ async function submitSharedMove(){
  moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
  const controls=draft.unknownControls ?? [...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
+ hideMoveDialog();
  let accepted=false, reason='';
  let refused=false;
  let fault=null;
@@ -4913,6 +5043,7 @@ async function submitSharedMove(){
    void updates.refresh(true);
   }
   else{
+   showMoveDialogAgain();
    moveError.textContent=reason;moveError.hidden=!reason;
    if(fault) showSaveFailure(moveError,'Accounts',fault,reason);
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
@@ -4952,6 +5083,7 @@ async function submitMoveDialog(){
  const focused=document.activeElement;
  const controls=[...moveForm.querySelectorAll('fieldset,button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
+ hideMoveDialog();
  let accepted=false;
  let busy=false;
  let capacityRefused=false;
@@ -4979,8 +5111,9 @@ async function submitMoveDialog(){
   updateMoveWhen();
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){closeMoveDialog();void updates.refresh(true);}
-  else if(capacityRefused){positionMoveDialog();moveWhenChoice('now').focus({preventScroll:true});}
+  else if(capacityRefused){showMoveDialogAgain();moveWhenChoice('now').focus({preventScroll:true});}
   else{
+   showMoveDialogAgain();
    showMoveFailure(now,busy,focused,reason);
    if(fault) showSaveFailure(moveError,'Accounts',fault,moveError.textContent);
   }
@@ -5019,27 +5152,29 @@ document.addEventListener('pointerdown',event=>{
 document.addEventListener('keydown',event=>{
  if(event.key==='Escape' && quotaButton){event.preventDefault();closeQuota(true);}
 });
+// The warning of the account leaves at the press. A failed clear brings it back.
 quotaClear.addEventListener('click',async()=>{
  if(!quotaButton || quotaSaving) return;
  const button=quotaButton, {quotaAccount,quotaLevel,quotaReset}=button.dataset;
- quotaSaving=true;quotaClear.disabled=true;showActionFailure(message);updates.abandon();
+ const cell=button.closest('td'), hadFocus=quotaPanel.contains(document.activeElement);
+ const icons=[...view.querySelectorAll('[data-quota-account]')].filter(icon=>icon.dataset.quotaAccount===quotaAccount);
+ quotaSaving=true;showActionFailure(message);updates.abandon();
+ closeQuota(false);
+ for(const icon of icons) icon.hidden=true;
+ if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({quota_account:quotaAccount,quota_level:quotaLevel,quota_reset:quotaReset})});
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
-  const cell=button.closest('td'), hadFocus=quotaPanel.contains(document.activeElement);
-  closeQuota(false);
-  for(const icon of view.querySelectorAll('[data-quota-account]')){
-   if(icon.dataset.quotaAccount===quotaAccount) icon.remove();
-  }
-  if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
+  for(const icon of icons) icon.remove();
   window.parent.postMessage('accounts-quota-cleared',location.origin);
  }catch(error){
+  for(const icon of icons) icon.hidden=false;
   showSaveFailure(message,'Accounts',error);
  }finally{
-  quotaSaving=false;quotaClear.disabled=false;updates.changed();
+  quotaSaving=false;updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });

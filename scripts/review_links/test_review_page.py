@@ -46,7 +46,7 @@ from scripts.review_links import (
     review_later, review_submissions,
 )
 from scripts.review_links.refusal_answer_index import RefusalAnswerSending
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results, source_retry_results
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import (
     unpack_index as unpack_index, BODY_READY_SCRIPT as BODY_READY_SCRIPT,
@@ -1068,7 +1068,14 @@ window.fetch=(url,options)=>{
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_response_followup_hides_the_card_when_undo_shows(self) -> None:
+    def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
+        markup = browser_markup(self.root).replace(
+            '<ul data-review-source-notices hidden></ul>', '<ul data-review-source-notices><li>Source unavailable.</li></ul>'
+        ).replace('data-retry-review-read hidden', 'data-retry-review-read')
+        self.assertEqual(source_retry_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_response_followup_hides_the_card_before_undo_shows(self) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
         _ = self.file_response(owner.id)
@@ -1077,9 +1084,10 @@ window.fetch=(url,options)=>{
  const {realFetch,posts,until}=fixtureUndo(),failures=[];
  const check=(ok,message)=>{if(!ok) failures.push(message);};
  const respond=window.fetch;
- let releaseHold;
+ let releaseHold,releaseUndo;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && !String(url).endsWith('/undo'))
+  if(String(url).endsWith('/undo')) return new Promise(resolve=>{releaseUndo=()=>resolve(respond(url,options));});
+  if(options?.method==='POST')
    return new Promise(resolve=>{releaseHold=()=>resolve(respond(url,options));});
   return respond(url,options);
  };
@@ -1092,7 +1100,7 @@ window.fetch=(url,options)=>{
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
-  check(row()?.isConnected && recordIsOpen(row()),'The Response stays open until the Undo toast shows.');
+  check(!row(),'The Response leaves before the hold reply.');
   releaseHold();
   const toast=()=>window.top.document.querySelector('[data-send-undo]');
   await until(()=>toast()?.querySelector('button'),'The follow-up Undo toast did not show.');
@@ -1101,6 +1109,8 @@ window.fetch=(url,options)=>{
   check(toast().getAnimations().some(animation=>animation.effect.getKeyframes().at(-1).opacity==='0'),
    'The toast fades out.');
   toast().querySelector('button').click();
+  check(releaseUndo && row() && recordIsOpen(row()),'Undo must restore the Response before the reply.');
+  releaseUndo();
   await until(()=>recordIsOpen(row()) && !toast(),'Undo did not return the Response.');
   const restored=await readyReviewCard(row());
   check(restored.elements.feedback.value===words && posts.length===1 && posts[0].get('outcome')==='question',
@@ -2575,17 +2585,20 @@ function installCardTransport(view){
 
         class TitleLimit:
             def whole(self, key: str) -> int:
-                return {'question_title_max_chars':40}[key]
+                if key == 'question_title_max_chars':
+                    reads.append(key)
+                    return 40
+                # The Git history read takes its time limit from the same file.
+                return read_config('production', missing_keys_from_repository=True).whole(key)
 
-        def config(stem: str) -> conf.ConfigRead | TitleLimit:
+        def config(stem: str, *, missing_keys_from_repository: bool = False) -> conf.ConfigRead | TitleLimit:
             if stem == 'production':
-                reads.append(stem)
                 return TitleLimit()
-            return read_config(stem)
+            return read_config(stem, missing_keys_from_repository=missing_keys_from_repository)
 
         with patch.object(conf, 'read_or_repository', side_effect=config):
             rendered = review_page.render(self.root).decode()
-        self.assertEqual(reads, ['production'])
+        self.assertEqual(reads, ['question_title_max_chars'])
         self.assertIn('data-title-limit="40"', rendered)
         self.assertIn(title, rendered.split('data-review-index>', 1)[1].split('</script>', 1)[0])
 
@@ -2742,8 +2755,8 @@ function installCardTransport(view){
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
         self.assertEqual(output.getvalue().splitlines(),
                          ['3 efficiencies move: 2 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
-                          '0 List items of closed efficiencies close.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2',
-                          'page-owner/E3: List item 3',
+                          '0 List items of closed efficiencies close.', 'List 1 · tests: Faster checks',
+                          'List 2 · tests: An old change', 'List 3 · tests: Fewer builds',
                           '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
                           '0 List items of closed efficiencies close.'])
         opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
@@ -2821,6 +2834,8 @@ function installCardTransport(view){
             self.assertEqual(decision_items.move('proposal', write=True), 0)
         lines = output.getvalue().splitlines()
         self.assertEqual(lines[:2], ['4 proposals move: 3 open, 1 closed.', '0 List items of closed proposals close.'])
+        self.assertEqual(lines[2:], ['List 1 · Fewer checks', 'List 2 · Old idea',
+                                     'List 3 · Some later idea', 'List 4 · Tidy logs'])
         opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
                          [('Fewer checks', list_records.ItemState.NEW, ()),

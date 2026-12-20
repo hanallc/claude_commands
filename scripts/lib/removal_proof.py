@@ -19,7 +19,7 @@ from scripts.lib import cargo_output, removal_guard
 from scripts.lib.atomic_file import write_bytes_atomic
 
 PROOF_RUNS = 3
-LIST_NAME = re.compile(r"[a-z]+-[0-9a-f]+\.jsonl")
+LIST_NAME = re.compile(r"(?:[a-z]+|tmp_sweep)-[0-9a-f]+\.jsonl")
 
 
 @dataclass(frozen=True)

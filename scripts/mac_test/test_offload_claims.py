@@ -461,6 +461,7 @@ select.select([], [], [], 2)
         self.assertEqual(self.events(), [])
 
     def test_remote_build_target_directory_reaches_the_result_file(self) -> None:
+        self.use_fixture_probe()
         self.write_portable_workspace()
         stub = self.bin_directory / "command-stub"
         _ = stub.write_text(stub.read_text().replace("$remote == *'lint doc'*",

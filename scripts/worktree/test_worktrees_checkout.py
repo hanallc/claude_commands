@@ -73,6 +73,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     if typed == "fixture-unit":
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(Path(result.stdout.strip()), destination)
+                        self.assertEqual(self.git(destination, "branch", "--show-current"), f"{typed}-{entry}")
                         self.hold_in_use(destination)
                     else:
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -108,8 +109,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 target = self.trees / "origin" / owner.name / entry
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), str(target))
+                self.assertEqual(self.git(target, "branch", "--show-current"), f"{owner.name}-{entry}")
                 self.hold_in_use(target)
                 record = self.record(target)
+                self.assertEqual(record["branch"], f"{owner.name}-{entry}")
                 self.assertEqual(record["owner"], owner.name)
                 self.assertEqual(record["merge_branch"], "integration")
 

@@ -9,7 +9,6 @@ from datetime import timedelta
 from typing import BinaryIO, cast, override
 from unittest.mock import patch
 from scripts.production import list_records
-from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff, the_list
 from scripts.review_links import list_page, serve, studio_page
@@ -56,7 +55,8 @@ class ListPageFirefoxTests(ListPageFixture):
   if(undo){
    await wait(()=>toast()?.querySelector('button'));
    toast().querySelector('button').click();
-   await wait(()=>!picture().hidden);
+   check(!picture().hidden,'Undo after reload must restore the picture at the press.');
+   await wait(()=>!toast());
    const result=await fetch(HOLD_PATH+'/'+hold);
    check(result.status===404 && result.headers.get('X-Send-Hold-Outcome')==='undone',
          'Undo after reload cancels the original hold.');
@@ -113,8 +113,12 @@ class ListPageFirefoxTests(ListPageFixture):
  check(toast().querySelector('span').textContent==='Picture deleted. 7 seconds left.' &&
        toast().getAnimations()[0].effect.getTiming().duration===7000 && currentHold.seconds===7,
        'The browser and server use the configured 7 seconds.');
+ const restored=new Promise(resolve=>picture().querySelector('[data-delete-picture]')
+  .addEventListener('focus',resolve,{once:true}));
  toast().querySelector('button').click();
- await wait(()=>!picture().hidden && !toast());
+ check(!picture().hidden,'Undo must restore the picture at the press.');
+ await restored;
+ check(!picture().hidden && !toast(),'The confirmed Undo keeps the picture and removes the notice.');
  check(undos.length===1 && undos[0]===HOLD_PATH+'/'+currentHold.hold+'/undo','Undo cancels the held request.');
  click();
  await wait(()=>toast());
@@ -213,7 +217,16 @@ class ListPageFirefoxTests(ListPageFixture):
     check(toast().getAnimations().some(animation=>animation.effect.getKeyframes().at(-1).opacity==='0'),
      'The Remove toast fades.');
    }
-   await undo();
+   if(action.startsWith('park') || action==='remove'){
+    const toast=()=>window.top.document.querySelector('[data-send-undo] button');
+    await until(toast,'The action did not offer Undo.');
+    toast().click();
+    const shown=row.classList.contains('record-motion-source')
+     ? document.querySelector('[data-record-motion-key="'+CSS.escape(row.dataset.key)+'"] .list-row')
+     : row;
+    check(!row.hidden && shown?.getClientRects().length && state()===original,
+     action+' must restore the row and state before the reply.');
+   }else await undo();
    await until(()=>!row.hidden && recordIsOpen(row) &&
     form.querySelector('[value="read"]:enabled'),action+' did not restore the open row.');
    check(order()===before,action+' restores the row order.');
@@ -223,6 +236,22 @@ class ListPageFirefoxTests(ListPageFixture):
   }
   check(posts.map(post=>post.get('action')).join(',')==='park,park,read,remove','Each action creates one hold.');
   check(posts[1]?.get('until')==='delivered','Until delivered keeps its parking value.');
+  const held=window.fetch;
+  let finish;
+  window.fetch=(url,options)=>{
+   if(String(url).endsWith('/undo')) return Promise.resolve(Response.json({}, {status:409}));
+   if(String(url).startsWith('/send-hold/')) return new Promise(resolve=>{finish=resolve;});
+   return held(url,options);
+  };
+  form.querySelector('[value="remove"]').click();
+  const toast=()=>window.top.document.querySelector('[data-send-undo]');
+  await until(()=>toast()?.querySelector('button'),'Remove did not offer Undo.');
+  toast().querySelector('button').click();
+  check(!row.hidden,'Undo must restore the row before a refusal.');
+  await until(()=>finish,'The page did not read the held result.');
+  check(row.hidden && toast()?.textContent==='Too late to undo. Checking the result…',
+   'A failed Undo must hide the row again and show the reason.');
+  finish(Response.json({reason:'Remove refused.'},{status:400}));
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -244,7 +273,7 @@ class ListPageFirefoxTests(ListPageFixture):
   row.querySelector('.list-toggle').click();
   const button=recordDetails(row).querySelector('[value=unpark]');
   button.click();
-  if(!row.hidden || row.dataset.replyChip!=='answering') failures.push('Unpark changes the chip at once.');
+  if(!row.getClientRects().length || row.dataset.replyChip!=='answering') failures.push('Unpark changes the chip at once.');
   await undo();
   await until(()=>!row.hidden && recordIsOpen(row) && !button.disabled,'Undo did not restore the parked row.');
   if(!parking || row.dataset.parked!==parking || row.dataset.replyChip!=='parked' || button.hidden)
@@ -270,14 +299,22 @@ class ListPageFirefoxTests(ListPageFixture):
   const key=row.dataset.key,linked=document.querySelector('[data-linked-item]');
   location.hash=new URLSearchParams({show:'working',item:key,reveal:'1'});
   await until(()=>!linked.hidden && linked.contains(row) && recordIsOpen(row),'The link did not open the parked row.');
+  const linkKept=()=>{
+   const place=new URLSearchParams(location.hash.slice(1));
+   const saved=history.state?.recordTable;
+   return place.get('item')===key && place.get('reveal')==='1' && (!saved || saved.linkedItem===key);
+  };
   const button=recordDetails(row).querySelector('[value=unpark]');
   button.click();
-  if(!row.hidden || history.state.recordTable.linkedItem) failures.push('Held Unpark hides the row and releases the link.');
-  await until(()=>linked.hidden,'The linked section did not hide.');
+  const visible=()=>linked.contains(row) && row.getClientRects().length && recordIsOpen(row) &&
+   linkKept() && row.dataset.parked==='false';
+  if(!visible()) failures.push('Unpark keeps the linked row in place.');
+  await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Undo did not appear.');
+  if(!visible()) failures.push('The linked row stays visible during Undo.');
   await undo();
-  await until(()=>!linked.hidden && linked.contains(row) && !row.hidden && recordIsOpen(row),
+  await until(()=>!button.disabled && !button.hidden && linked.contains(row) && row.getClientRects().length && recordIsOpen(row),
    'Undo did not restore the linked row.');
-  if(history.state.recordTable.linkedItem!==key || row.dataset.parked!==parking)
+  if(!linkKept() || row.dataset.parked!==parking)
    failures.push('Undo keeps the link and the original parking time.');
   if(posts.length!==1 || posts[0].get('action')!=='unpark') failures.push('Unpark creates one hold.');
  }catch(error){failures.push(String(error));}
@@ -402,16 +439,14 @@ const park=preset=>card=>{
                 else:
                     super().do_POST()
 
-        tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
                  **_options: str) -> change_page.DeliveryOutcome:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
-            pending_tries = tries if "Words for second Park." in message else int(
-                "Words for first Park." in message or recipient == OWNER.id)
-            if attempts[delivery] <= pending_tries:
+            pending = ("Words for second Park." in message or "Words for first Park." in message or recipient == OWNER.id)
+            if pending and attempts[delivery] == 1:
                 return change_page.DeliveryUnconfirmed()
             return change_page.DeliveryConfirmed()
 
@@ -436,9 +471,9 @@ const park=preset=>card=>{
         first_go = [call for call in sender.call_args_list if "What: Run the first check.\n" in cast(str, call.args[2])]
         second_go = [call for call in sender.call_args_list if "What: Run the second check.\n" in cast(str, call.args[2])]
         self.assertEqual([call.args[0] for call in first_park], [MORTY.id, MORTY.id])
-        self.assertEqual([call.args[0] for call in second_park], [DWIGHT.id] * (tries + 1))
+        self.assertEqual([call.args[0] for call in second_park], [DWIGHT.id] * 2)
         self.assertEqual(first_park[0], first_park[1])
-        self.assertEqual(second_park, [second_park[0]] * (tries + 1))
+        self.assertEqual(second_park, [second_park[0]] * 2)
         self.assertNotEqual(first_park[0].kwargs["key"], second_park[0].kwargs["key"])
         for sends in (first_go, second_go):
             self.assertEqual([call.args[0] for call in sends], [OWNER.id, MORTY.id, OWNER.id])
@@ -446,7 +481,7 @@ const park=preset=>card=>{
             self.assertIn("Nate's words:\nProceed.", cast(str, sends[-1].args[2]))
         self.assertNotEqual(first_go[0].kwargs["key"], second_go[0].kwargs["key"])
         self.assertEqual(sender.call_args_list[-2:], [second_go[-1], first_go[-1]])
-        self.assertEqual(len(sender.call_args_list), tries + 10)
+        self.assertEqual(len(sender.call_args_list), 11)
         park_log = list_records.load(MORTY.id, parked.id).log
         go_log = list_records.load(MORTY.id, asked.id).log
         self.assertEqual(sum(isinstance(change.what, list_records.FieldChange) and change.what.action == "Parked"

@@ -889,7 +889,7 @@ The scan runs in series if the setting is unusable.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
 `slowest.claude_commands.runs` limits the runs used to rank each gate module.
-`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.showrunner` holds the staff ID or the name of the showrunner whose checkout supplies the gate history.
 `slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
 `slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
@@ -993,6 +993,12 @@ MCP server definitions for reference when setting up Claude Code on a new machin
 
 `corpus.max_file_bytes` sets the largest file that `/orphans` reads for references.
 The command reads this setting at the start of each scan.
+
+## transcript_guard.conf
+
+`enabled` turns the conversation file guard hook (List 922, `scripts/hooks/transcript_guard.py`) on or off. The default is `on`.
+The hook reads it only when it refuses a call. A value other than `off` keeps the guard on.
+The two `settings.json` deny rules for Write and Edit on conversation files are outside this switch.
 
 ## orphans_expected.json
 

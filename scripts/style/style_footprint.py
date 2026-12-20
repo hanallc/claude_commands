@@ -2811,6 +2811,9 @@ def macro_refusal(words: tuple[str, ...], names: frozenset[str],
         if word == "include":
             if following == ("!",):
                 return "an include! brings code the proof cannot read"
+            # A single dot selects a member. The tokenizer splits a range into separate dots.
+            if index >= 2 and words[index - 1] == "." and words[index - 2] != ".":
+                continue
             return "a use or path of include! brings code the proof cannot read"
         if word in {"macro", "macro_rules"}:
             return "a crate macro the proof cannot read"

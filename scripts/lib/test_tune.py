@@ -45,6 +45,11 @@ class TuneTests(PublicationTestCase):
             _ = program.write_text('#!/bin/sh\nprintf test >> "$HOME/unexpected-check"\nexit 99\n')
             program.chmod(0o755)
 
+    def use_online_mac(self) -> None:
+        """Answer the Mac write and pull while Git publishes to the fixture origin."""
+        reply = subprocess.CompletedProcess(["ssh"], 0, "rc=0\n", "")
+        _ = self.enterContext(mock.patch.object(main_publish, "ssh", return_value=reply))
+
     def run_tune(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         """Run the tune command in this process with the command line's environment and folder.
 
@@ -170,6 +175,7 @@ class TuneTests(PublicationTestCase):
         self.assertFalse((repo.root / "state/mac.json").exists())
 
     def test_two_hex_color_saves_publish_each_value_and_keep_the_comment(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         color_file = repo.config.with_name("statusline.conf")
         _ = color_file.write_text("account.claude1=brown # account color\n")
@@ -230,6 +236,7 @@ class TuneTests(PublicationTestCase):
         self.assertEqual(self.waiting(), [])
 
     def test_an_override_added_after_save_does_not_block_model_color_publication(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         config = repo.config.parent
         colors = "config/statusline.conf"
@@ -300,6 +307,7 @@ class TuneTests(PublicationTestCase):
             self.assertEqual(conf.effective_line(colors, "model.gpt-6.2-sol"), (1, "#506070"))
 
     def test_the_mac_fast_forward_keeps_new_model_colors_live(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         relative = Path("config/statusline.conf")
         original = "account.claude1=brown\n"
@@ -359,7 +367,7 @@ class TuneTests(PublicationTestCase):
                 self.assertEqual(self.snapshot(), baseline)
         self.assertEqual(self.waiting(), [])
 
-    def test_a_producer_map_row_is_live_and_on_main_with_its_name_comment(self) -> None:
+    def test_a_producer_map_row_is_live_and_on_main_with_no_name_comment(self) -> None:
         repo = self.repository
         rows = self.commit_producer_map()
         peer = repo.root / "peer"
@@ -370,9 +378,9 @@ class TuneTests(PublicationTestCase):
                 "producer_map", MODELS.id, BOB.id, "tune(producer_map): models reports to bob"))
             assert isinstance(saved, live_settings.StagedSave)
             self.assertEqual(saved.replaced_value, "")
-            self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n")
+            self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}\n")
             self.assertTrue(live_settings.write_mac("producer_map", MODELS.id, BOB.id, order=saved.order))
-            # An unrelated commit reaches main first; the waiting row and its comment stay live across the pull.
+            # An unrelated commit reaches main first; the waiting row stays live across the pull.
             _ = (peer / "other.txt").write_text("peer\n")
             _ = repo.git(peer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                          "commit", "-qam", "Peer change")
@@ -383,36 +391,37 @@ class TuneTests(PublicationTestCase):
             assert isinstance(remapped, live_settings.StagedSave)
             self.assertEqual(remapped.replaced_value, BOB.id)
             self.assertEqual(live_settings.publish(repo.checkout, wait=True), ["main: pushed", "mac: pulled"])
-        self.assertIn(shlex.join(["--name-comment", "# models = bob", "producer_map", MODELS.id, BOB.id]),
+        self.assertIn(shlex.join([live_settings.CHECKED_ON_NATEDEV, "producer_map", MODELS.id, BOB.id]),
                       repo.ssh_log.read_text())
-        expected = f"{MAP_HEADER}{MODELS.id} = {DWIGHT.id}  # models = dwight\n"
+        expected = f"{MAP_HEADER}{MODELS.id} = {DWIGHT.id}\n"
         self.assertEqual(rows.read_text(), expected)
         self.assertEqual(repo.git(repo.origin, "show", "main:config/producer_map.conf"), expected.rstrip("\n"))
         self.assertEqual(repo.git(repo.origin, "show", "main:other.txt"), "peer")
         self.assertEqual(self.waiting(), [])
 
-    def test_the_mac_writes_the_name_comment_from_natedev(self) -> None:
+    def test_the_mac_writes_a_row_that_natedev_checked(self) -> None:
         repo = self.repository
         rows = self.commit_producer_map()
         with (mock.patch.dict(os.environ, {**repo.env, live_settings.SAVE_ORDER_ENV: "1"}, clear=True),
                 mock.patch("platform.system", return_value="Darwin"),
                 mock.patch.object(staff, "snapshot", side_effect=AssertionError("the Mac reads no staff record"))):
-            self.assertEqual(live_settings.main(["--name-comment", "# models = bob", "producer_map", MODELS.id, BOB.id]), 0)
-        self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n")
+            self.assertEqual(live_settings.main([live_settings.CHECKED_ON_NATEDEV, "producer_map", MODELS.id, BOB.id]), 0)
+        self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}\n")
 
-    def test_natedev_checks_a_row_even_with_a_name_comment(self) -> None:
+    def test_natedev_checks_a_row_even_with_the_mac_flag(self) -> None:
         repo = self.repository
         rows = self.commit_producer_map()
         errors = io.StringIO()
         with (mock.patch.dict(os.environ, repo.env, clear=True), mock.patch("platform.system", return_value="Linux"),
                 mock.patch.object(staff, "snapshot", return_value=MEMBERS), redirect_stderr(errors)):
-            self.assertEqual(live_settings.main(["--name-comment", "# dwight = bob", "producer_map", DWIGHT.id, BOB.id]), 1)
+            self.assertEqual(live_settings.main([live_settings.CHECKED_ON_NATEDEV, "producer_map", DWIGHT.id, BOB.id]), 1)
             self.assertEqual(rows.read_text(), MAP_HEADER)
-            self.assertEqual(live_settings.main(["--name-comment", "# wrong = names", "producer_map", MODELS.id, BOB.id]), 0)
+            self.assertEqual(live_settings.main([live_settings.CHECKED_ON_NATEDEV, "producer_map", MODELS.id, BOB.id]), 0)
         self.assertIn("not the staff id of an active showrunner or unit", errors.getvalue())
-        self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n")
+        self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}\n")
 
-    def test_a_waiting_remap_keeps_its_name_comment_across_a_pull(self) -> None:
+    def test_a_waiting_remap_drops_the_old_name_comment_and_stays_across_a_pull(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         rows = self.commit_producer_map()
         published = f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n"
@@ -421,7 +430,7 @@ class TuneTests(PublicationTestCase):
         _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
         peer = repo.root / "peer"
         _ = repo.git(repo.root, "clone", "-q", "-b", "main", str(repo.origin), str(peer))
-        remapped = f"{MAP_HEADER}{MODELS.id} = {DWIGHT.id}  # models = dwight\n"
+        remapped = f"{MAP_HEADER}{MODELS.id} = {DWIGHT.id}\n"
         with (mock.patch.dict(os.environ, repo.env, clear=True),
                 mock.patch.object(staff, "snapshot", return_value=MEMBERS)):
             saved = live_settings.stage_save(live_settings.WaitingChange(
@@ -466,6 +475,7 @@ class TuneTests(PublicationTestCase):
         self.assertIn("amount=4", (mac / "config/example.conf").read_text())
 
     def test_a_return_to_the_committed_value_replaces_an_older_save_on_the_mac(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         mac = repo.root / "mac"
         _ = repo.git(repo.root, "clone", "-q", "--branch", "main", str(repo.origin), str(mac))
@@ -498,6 +508,7 @@ class TuneTests(PublicationTestCase):
                 self.assertEqual(changes, [])
 
     def test_tune_checks_the_value_after_the_locked_restore(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         args = ["example", "amount", "2", "--why", "Approved tuning", "--user-words", "yes"]
         with mock.patch.dict(os.environ, repo.env, clear=True), redirect_stdout(io.StringIO()) as output:
@@ -513,6 +524,7 @@ class TuneTests(PublicationTestCase):
                          waiting_rows.ORDER_PATH)
 
     def test_a_save_after_the_clock_steps_back_has_a_greater_order(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         args = ("--why", "Approved tuning", "--user-words", "yes")
         with mock.patch.dict(os.environ, repo.env, clear=True), redirect_stdout(io.StringIO()) as output:
@@ -538,6 +550,7 @@ class TuneTests(PublicationTestCase):
             return list(journal)
 
     def test_the_same_save_can_publish_after_the_journal_write_fails(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         args = ["example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes"]
         errors = io.StringIO()
@@ -576,6 +589,7 @@ class TuneTests(PublicationTestCase):
         self.assertEqual(self.waiting(), [])
 
     def test_a_refused_main_keeps_the_value_live_and_the_notes_pass_publishes_it(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         _ = (repo.checkout / "other.txt").write_text("unrelated local commit\n")
         _ = repo.git(repo.checkout, "commit", "-qam", "unrelated work")
@@ -658,6 +672,7 @@ class TuneTests(PublicationTestCase):
         self.assertEqual(self.waiting(), [])
 
     def test_a_failed_publication_in_a_merge_promotion_leaves_the_promotion_green(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -676,6 +691,7 @@ class TuneTests(PublicationTestCase):
         self.assertEqual([change.value for change in self.waiting()], ["3"])
 
     def test_a_superseded_waiting_value_gets_no_commit_and_the_newest_value_reaches_main(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         with mock.patch.dict(os.environ, repo.env, clear=True):
             for value in ("3", "4"):
@@ -756,6 +772,7 @@ class TuneTests(PublicationTestCase):
         self.assertFalse(repo.ssh_log.exists())
 
     def test_exact_host_key_edits_its_first_line_and_preserves_comments(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         host_key = "amount.mac"
         original = (
@@ -951,6 +968,7 @@ class TuneTests(PublicationTestCase):
             self.assertIn("Mac asleep", pending.reason)
 
     def test_the_commit_names_the_agent_that_ran_the_change(self) -> None:
+        self.use_online_mac()
         repo = self.repository
         for session, expected in ((BOB.current_session, f"bob (agent session {BOB.current_session})"),
                                   ("unlisted-session", "an agent with session unlisted-session")):

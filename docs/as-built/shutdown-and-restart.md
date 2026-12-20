@@ -457,7 +457,7 @@ An automatic move cannot replace a live hand move claim or pass a live hand move
 The restart record check keeps the move out of the gap between the stop and the start of a restart.
 The restart record is the shared list of rows to restart, and it can keep rows that an earlier stop saved.
 While any restart is active, a user command waits for each row in the record, and an automatic move reports it as busy.
-Each move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
+Each move starts its `move.stuck_seconds` timer from `config/accounts.conf` when it first records a held row. The default is 60 seconds.
 A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
 If the parent finds no held row, it sets the deadline at handoff.
 A detached automatic move starts its own timer when it first records a held row.
@@ -561,7 +561,7 @@ The push shows qualified names and gives a short command to retry pending moves.
 If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
 The group and target identify the phone push for repeat suppression.
 For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
-`move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
+`move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
 The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
@@ -788,6 +788,9 @@ The creation record keeps the time for prompt recovery after a failed start.
 Resume accepts a matching Codex user turn even when the turn has no timestamp.
 A malformed Codex rollout line blocks automatic retries of the opening prompt.
 Check the reserved pane for the opening prompt.
+After a successful creation or a repeat, the command tells the List producer (`page.list.owner`) the name, staff ID and job.
+The notice key `producer-added-<staff ID>` with a 1440-minute window stops a second notice.
+A failed notice exits nonzero; repeat the command to send it.
 If the prompt is absent, run `agents resume NAME --resend-opening-prompt` on the creation machine.
 The command sends the prompt once when the pane is idle and its input is empty.
 The create or resume command removes the shared creation entry after prompt confirmation, staff admission, and pane publication.
@@ -1017,10 +1020,7 @@ Restore, named resume, and director notes use one receipt rule.
 An unsubmitted dispatch keeps the saved assign command and its saved prompt path.
 Director notes reuse shared dispatch history reads.
 A matching DONE or a finished record suppresses the resume step for that pass.
-A later detached result from that pass still requires another matching DONE.
-Resume checks the later result records in the run that owns the dispatch.
-Resume preserves DONE when every later result belongs to another pass.
-Resume reports each unreadable record once. An unreadable record for a later result keeps that worker's transcript receipt.
+A later detached result does not require another DONE.
 Restore uses the worker pane with the proved native identity for its continuation.
 It checks that the worker is idle. The prompt checks the native identity again before it sends input.
 The decision reads the record and transcript once per worker and uses the restart's shared run index.
@@ -1315,7 +1315,13 @@ Restart does not send phone pushes or use `add_unit.py`.
 `restart_support.py` retains the continuation-message API for the quota watcher.
 `restart.wait_for_confirmation` supports the existing unit attachment path.
 
-Claude launches write folder trust in the target account before the process starts.
+Before the first Claude launch, a move writes trust once for each distinct member folder in the target home.
+This lets new Claude processes read all the entries at startup.
+A process that already runs there can still save an older file and erase entries.
+The final launcher writes trust again for its current folder after account selection.
+
+The Accounts launcher writes Claude trust after the final account selection, immediately before exec.
+It uses the current folder and the final account home.
 The write uses the repository trust key, or the folder itself outside a repository.
 A failed write prints one anomaly with the folder, account file, and error.
 The launch then returns its failure result without a process start.
@@ -1386,22 +1392,13 @@ A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.
 The shell saves the exit status before it invokes `finish`.
 `finish` loads the current code.
-The shell repeats `finish` after a retry request or a startup failure.
-If no staff row can receive the result, `finish` saves the reason and the shell exits.
+`finish` sends one ordinary `send.py` message to the worker's staff ID.
+`send.py` routes a stopped or closed worker's message to its holder.
+The supervisor does not retry the send or issue an alert.
 If the waiter dies, the next start, worker restore, or explicit `detached_runs.py reap` checks the saved command identity.
 It completes the record after the command and its processes end.
 The record, log and exit status stay in the run folder's `detached_runs` directory.
-The result goes to the worker's fixed staff row and its current conversation.
-A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
-The relay uses the sender's saved staff ID to read its current account, even after a restart.
-If the role has no account selection, the relay uses the caller account path.
-An account refusal uses the result retry and alert path.
-A failed alert send waits for `result_push_retry_seconds` before it tries to claim the transport again.
-If another caller records a failure during that pause, the next attempt requires a new pause.
-The alert can retry up to `result_push_retries` times after its first send.
-The run record saves failed alert sends across restarts.
-When the alert reaches this limit, the run retains the failed result and reports the exhausted alert in its log.
-A result in the message queue counts as accepted.
+A detached result does not require another DONE.
 
 `verify.sh final` detaches by itself only for a registered Codex worker.
 A bare call from a Claude director stays attached.

@@ -294,6 +294,7 @@ class ShellLaunchTests(NixFixture):
         _ = (self.scripts / "agents/models_config.sh").write_text(
             (ROOT / "scripts/agents/models_config.sh").read_text()
             + "\nagents_resolve() { AGENT_FAMILY=claude; AGENT_MODEL=fixture; AGENT_CLAUDE_ACCOUNT=workers; }\n"
+            + '_agents_resolve_task_from_table() { worker_window=""; agents_resolve "$2"; }\n'
             + "agents_claude_args() { echo '--model fixture'; }\n")
         _ = write_registry(Path(self.env["CONF_DIR"]) / "models.conf")
         self.env.update(MODELS_CONFIG_PUBLISH="0", MODELS_CONFIG_TIER_ONLY="1")

@@ -49,16 +49,23 @@ from unittest import mock
 source = Path(os.environ["TEST_SOURCE_REPO"])
 with open(source / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
-from scripts.aws_target import ledger
-from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement
-from scripts.aws_target.config import gpu_trial_root
-from scripts.build_targets import target_config
-from scripts.copies import copies
 ''' + support.BUILD_TARGETS_STATUS + r'''
 
 now = 1768480200
-command = sys.argv[1]
-if command == "run-hana-gpu":
+
+def main():
+    if sys.argv[1] == "hana-gpu-cost":
+        with mock.patch("time.time", return_value=now):
+            return build_targets_status()
+    if sys.argv[1] != "run-hana-gpu":
+        return build_targets_status()
+
+    from scripts.aws_target import ledger
+    from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement
+    from scripts.aws_target.config import gpu_trial_root
+    from scripts.build_targets import target_config
+    from scripts.copies import copies
+
     assignment_file = Path(sys.argv[sys.argv.index("--assignment-file") + 1])
     saved = wire.parse_reply(assignment_file.read_text())
     assert isinstance(saved, wire.Assignment)
@@ -117,7 +124,7 @@ if command == "run-hana-gpu":
               mock.patch.object(copies, "capture_source", return_value="fixture-commit"),
               mock.patch.object(admission_client, "consume_permission", new=authorize),
               mock.patch.object(admission_client, "report_execution", new=settle)):
-            raise SystemExit(build_targets_status())
+            return build_targets_status()
     if case in ("no box", "reserved only"):
         result.write_text("outcome=declined\nreason=The fixture found no Spot capacity\n")
         status = 125
@@ -125,11 +132,10 @@ if command == "run-hana-gpu":
         result.write_text(f"outcome={'failed' if status else 'passed'}\nseconds=1\n")
     if case == "compiler signal":
         print("process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)", file=sys.stderr, flush=True)
-    raise SystemExit(status)
-if command == "hana-gpu-cost":
-    with mock.patch("time.time", return_value=now):
-        raise SystemExit(build_targets_status())
-raise SystemExit(build_targets_status())
+    return status
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 ''')
         test = ("test", "sample", "--test", "shader_variants")
         cases = (

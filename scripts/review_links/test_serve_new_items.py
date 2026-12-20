@@ -367,6 +367,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(row.producer, producer.id)
                 send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
                 message = cast(str, send.call_args.args[2])
+                self.assertIn(f"List item {row.number}", message.splitlines()[0])
+                self.assertNotIn(saved["id"], message.splitlines()[0])
                 self.assertIn(the_list.summary_title_request(row.id, row.item_type), message)
                 fix = row.item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT)
                 self.assertEqual('Start with "Fix:"' in message, fix)
@@ -432,6 +434,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertIn(f"{assignee.name} is the assignee.", cast(str, primary.args[2]))
                         self.assertEqual(copy.args[0], f"session:{assignee.current_session}")
                         message = cast(str, copy.args[2])
+                        self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
                         self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
                         self.assertNotIn("Answer with", message)
 
@@ -2114,7 +2117,10 @@ addEventListener('DOMContentLoaded', async () => {
             evaluate(r"""
 (async()=>{
  document.querySelector('[data-send-undo] button').click();
- await settingsWhen(settingsDocument.body,()=>settingsNow.textContent==='Now 10 s');
+ settingsCheck(settingsNow.textContent==='Now 10 s','Undo restores the slider before the server replies.');
+ settingsCheck(!document.querySelector('[data-send-undo] button'),'Undo removes the button at the press.');
+ await settingsWhen(document.body,()=>!document.querySelector('[data-send-undo]'));
+ settingsCheck(settingsNow.textContent==='Now 10 s','The confirmed time stays at 10 s.');
  settingsCheck(settingsNow.hidden && settingsTick.hidden,'Undo restores the saved time and keeps the tick and caption hidden.');
  settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
 })();
@@ -2175,6 +2181,10 @@ addEventListener('DOMContentLoaded', async () => {
             if proof := os.environ.get("THEME_PROOF"):
                 picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
                 _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            # The page changes at the press and the save runs after it (List 3134), so wait for the saved file.
+            deadline = time.monotonic() + 5
+            while settings_page.theme(self.root) is not settings_page.Theme.CONTRAST and time.monotonic() < deadline:
+                time.sleep(0.05)
             self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
 
     def test_a_held_new_item_waits_for_undo_time_then_files_once(self) -> None:
@@ -3897,8 +3907,6 @@ addEventListener('DOMContentLoaded', async () => {
     def test_f024_question_retry_after_lost_response_reuses_one_sender_record(self) -> None:
         case = self.review_fixture()
         _ = self.enterContext(patch.object(change_page, "send_to_staff"))
-        tries = 3
-        _ = write_config_fixture(conf.path("review_links"), f"delivery_tries={tries}\ndelivery_pause_seconds=0\n")
         owner = fixture_member("producer", name="item-producer")
         remote_owner = replace(owner, doc=staff.LiveDoc("natedev", case.fixture.temporary / "remote.md"))
         members = replace(staff.local_snapshot(), rows=(remote_owner,))
@@ -3989,7 +3997,7 @@ addEventListener('DOMContentLoaded', async () => {
                                side_effect=change_page.FinalSendFailure(transport_error)) as send,
                   patch.object(case.status, "record_result_locked", side_effect=OSError("Cannot save delivery result."))):
                 check_receipt(self.new_item_http(body, finished=True))
-                self.assertEqual(send.call_count, tries)
+                send.assert_called_once()
             self.assertIsInstance(case.status.failed_delivery(first.page, first.row), change_page.NoFailedDelivery)
 
             def refuse_notice(recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
@@ -4002,12 +4010,12 @@ addEventListener('DOMContentLoaded', async () => {
             with (patch.object(change_page, "review_alert_showrunners", return_value=(showrunner,)),
                   patch.object(change_page, "send_to_staff", side_effect=refuse_notice) as send):
                 check_receipt(self.new_item_http(body, finished=True))
-            self.assertEqual(order, ["receipt"] + [owner.id] * tries + [showrunner])
+            self.assertEqual(order, ["receipt", owner.id, showrunner])
             key = change_page.review_delivery_key(first.page.review_list, first.row, first.attempt)
-            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key)] * tries)
+            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key)])
             alert = cast(str, send.call_args.args[2])
             self.assertIn(f"Recipient: {owner.id}", alert)
-            self.assertIn(f"Tries: {tries}", alert)
+            self.assertIn("Tries: 1", alert)
             self.assertIn(f"Last error: {transport_error}", alert)
 
             def lose_key_before_delivery(pending: change_page.MessageDelivery,
@@ -5442,7 +5450,6 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_native_new_item_retries_the_saved_notice_after_delivery_failure(self) -> None:
         _folder, _cache, request = self.page_bug_fixture()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         request = replace(request, request_id="r6-" + uuid4().hex)
         with patch.object(change_page, "send_to_staff", side_effect=OSError("Delivery interrupted.")) as send:
             failed = self.new_item_http(self.new_item_body(request), finished=True)
@@ -6345,7 +6352,7 @@ addEventListener('DOMContentLoaded', async () => {
                 release.set()
                 self.finish_new_item_posts()
 
-    def test_scheduled_notice_retries_and_alerts_after_the_receipt(self) -> None:
+    def test_scheduled_notice_sends_once_per_recipient_and_alerts_after_the_receipt(self) -> None:
         body, producer, showrunner, receipt = self.scheduled_notice_fixture()
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         attempts: list[tuple[str, str]] = []
@@ -6363,10 +6370,28 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(unrouted_alert, "send_message") as alert):
             reply = self.new_item_http(body, finished=True)
         self.assertEqual(reply.status, 200, reply.body)
-        self.assertEqual([recipient for recipient, _ in attempts], [producer, showrunner, producer, producer])
+        self.assertEqual([recipient for recipient, _ in attempts], [producer, showrunner])
         self.assertEqual(len({key for recipient, key in attempts if recipient == producer}), 1)
         saved = cast(dict[str, object], json.loads(receipt.read_text()))
         self.assertEqual(saved["confirmed"], [showrunner])
+        alert.assert_called_once()
+        self.assertIn(producer, cast(str, alert.call_args.args[2]))
+
+    def test_exhausted_notice_alerts_and_sends_the_other_notice(self) -> None:
+        from scripts.message.send import RELAY_FAILED
+        from scripts.review_links import delivery_stops
+
+        body, producer, showrunner, receipt = self.scheduled_notice_fixture()
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", RELAY_FAILED, ""))
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=[(failed, RELAY_FAILED), (sent, "")]) as send,
+              patch.object(delivery_stops, "record") as stop,
+              patch.object(unrouted_alert, "send_message") as alert):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual([attempt.args[0] for attempt in send.call_args_list], [producer, showrunner])
+        self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"], [showrunner])
+        stop.assert_called_once_with(1, ANY, 1)
         alert.assert_called_once()
         self.assertIn(producer, cast(str, alert.call_args.args[2]))
 
@@ -6381,7 +6406,7 @@ addEventListener('DOMContentLoaded', async () => {
                     body = json.dumps({**fields, "request_id": draft}).encode()
                     receipt = self.submission_draft_folder(draft) / "receipt.json"
                 rejected = (send_result.UnconfirmedSendOutcome(), "The notice failed.")
-                with (patch.object(unrouted_alert, "message_outcome", side_effect=[rejected, (sent, ""), rejected, rejected])
+                with (patch.object(unrouted_alert, "message_outcome", side_effect=[rejected, (sent, "")])
                       as first, patch.object(unrouted_alert, "send_message")):
                     saved = self.new_item_http(body, finished=True)
                 self.assertEqual(saved.status, 200, saved.body)
@@ -6397,7 +6422,8 @@ addEventListener('DOMContentLoaded', async () => {
                             recover_list.assert_called_once_with(
                                 restarted.store_folder, send_notice=restarted.deliver_list_notice,
                                 stopping=ANY)
-                    retry.assert_called_once_with(*first.call_args.args)
+                    self.assertEqual([call.args[0] for call in first.call_args_list], [producer, showrunner])
+                    retry.assert_called_once_with(*first.call_args_list[0].args)
                     self.assertEqual(retry.call_args.args[0], producer)
                 self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"],
                                  [showrunner, producer])
@@ -6430,7 +6456,6 @@ addEventListener('DOMContentLoaded', async () => {
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
@@ -6472,7 +6497,6 @@ addEventListener('DOMContentLoaded', async () => {
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
         assignee = case.fixture.unit.id
@@ -6516,7 +6540,6 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\npage.review.owner={showrunner.id}\nowner.default={showrunner.id}\n")
         _ = write_config_fixture(conf.path("producer_map"), f"{showrunner.id}={producer.id}\n")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         notices: list[staff.StaffId] = []

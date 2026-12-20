@@ -5,11 +5,11 @@ from typing import final
 
 from scripts.build_queue import placement
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.direct.verify_doc_test_support import VerifyDocFixture
+from scripts.direct.verify_doc_test_support import PrivateVerifyDocFixture
 
 
 @final
-class DefaultDocRoutingTests(VerifyDocFixture):
+class DefaultDocRoutingTests(PrivateVerifyDocFixture):
     def test_claude_doc_uses_the_local_staged_snapshot(self) -> None:
         workspace = self.repo
         original = workspace.rename(self.root / ".claude")

@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from collections.abc import Callable
+from contextlib import AbstractContextManager, redirect_stderr
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -225,6 +227,7 @@ class NumberedRecordsTests(unittest.TestCase):
         # The extra branch changes the stamps but points to the same commit.
         _ = self.git(doc.parent, "branch", "review")
         timeouts: list[int] = []
+        limit = conf.read_or_repository("production", missing_keys_from_repository=True).whole("record_store.git_timeout_seconds")
 
         def timeout_log(command: list[str], *, capture_output: bool, text: bool,
                         timeout: int) -> subprocess.CompletedProcess[str]:
@@ -238,9 +241,9 @@ class NumberedRecordsTests(unittest.TestCase):
             sources = record_store.DerivedSources()
             self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=sources)), (folder,))
             self.assertIn(doc.parent / ".git/refs/heads/review", sources)
-            self.assertEqual(timeouts, [5])
+            self.assertEqual(timeouts, [limit])
         self.assertEqual(output.getvalue(), f"kept history used for {doc}: Cannot read folder history for {doc}: "
-                         + "Command 'git log --all' timed out after 5 seconds\n")
+                         + f"Command 'git log --all' timed out after {limit} seconds\n")
         _ = self.commit_folder(doc, doc.parent / "new")
         with patch.object(subprocess, "run", side_effect=timeout_log), redirect_stderr(StringIO()) as output:
             with self.assertRaises(record_store.GitHistoryUnreadable):
@@ -545,3 +548,35 @@ class SourceChecksTests(unittest.TestCase):
         sources.derive([ref], lambda _moved: True)
         self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP,
                                                      folder / "record.md": record_store.MISSING_STAMP}))
+
+
+class NewestRevisionTests(unittest.TestCase):
+    def test_a_revision_reader_drops_the_result_of_an_older_revision(self) -> None:
+        # Each old revision of a changed list stayed in the console's memory (List 2921).
+        from scripts.production import change_review, proposals_table
+        from scripts.review_links import efficiency_reviews
+
+        def saved_ranges(_path: Path, _stamp: record_store.FileStamp) -> change_review.ReviewedRanges:
+            return change_review.ReviewedRanges(0, (), ())
+
+        def saved_rows(_path: Path, _stamp: record_store.FileStamp) -> tuple[efficiency_reviews.EfficiencyLedgerRow, ...]:
+            return (efficiency_reviews.EfficiencyLedgerRow(1, 0, 1, "open"),)
+
+        def saved_index(_path: Path, _name: str, _stamp: record_store.FileStamp) -> list[list[str]]:
+            return [["title", "2026-12-19"]]
+
+        readers: tuple[tuple[str, Callable[[Path, record_store.FileStamp], object], AbstractContextManager[object]], ...] = (
+            ("change review ranges", change_review._prepare_reviewed_ranges,  # pyright: ignore[reportPrivateUsage]
+             patch.object(change_review, "_saved_reviewed_ranges", saved_ranges)),
+            ("efficiency ledger", efficiency_reviews.efficiency_ledger_index,
+             patch.object(efficiency_reviews, "_saved_efficiency_rows", saved_rows)),
+            ("proposed improvements", proposals_table._indexed_proposed_improvements,  # pyright: ignore[reportPrivateUsage]
+             patch.object(record_store, "load_review_source_index", saved_index)))
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "list.md"
+        for name, read, saved in readers:
+            with self.subTest(name), saved:
+                first = read(path, (1, 1, 1, 1, 1, 1))
+                self.assertIs(read(path, (1, 1, 1, 1, 1, 1)), first)
+                held = sys.getrefcount(first)
+                _ = read(path, (2, 2, 2, 2, 2, 2))
+                self.assertEqual(sys.getrefcount(first), held - 1)

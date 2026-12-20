@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -1072,6 +1073,93 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                 page = markup.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>')
                 self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the org chart actions.")
+    def test_browser_org_chart_actions_change_at_the_press_and_roll_back_on_failure(self) -> None:
+        _ = self.add("Check the new row", list_records.ItemState.NEW, number=51)
+        for title, number in (("First queued", 52), ("Second queued", 53)):
+            queued = self.add(title, list_records.ItemState.NEW, number=number)
+            _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="nate")
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        org_markup = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
+        setup = '''<script>
+localStorage.setItem('studio-view','org-chart');
+localStorage.setItem('studio-org-person',OWNER_ID);
+const studioTestFetch=window.fetch.bind(window);
+window.orgTest={chartFails:false,save:null,pause:null};
+const refused=reason=>({ok:false,status:409,json:async()=>({reason})});
+window.fetch=(path,options)=>{
+ const url=new URL(path,location.href);
+ if(url.searchParams.has('org-chart')) return Promise.resolve(orgTest.chartFails
+  ? {ok:false,status:503,text:async()=>''} : {ok:true,text:async()=>ORG_MARKUP});
+ if(options?.method==='POST' && url.pathname==='/console/pause-actions.json')
+  return orgTest.pause.then(()=>refused('The pause failed.'));
+ if(options?.method==='POST') return orgTest.save.then(()=>refused('The queue save failed.'));
+ return studioTestFetch(path,options);
+};
+</script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c')).replace('OWNER_ID', json.dumps(OWNER.id))
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const chart=document.querySelector('[data-org-view]');
+ const until=async test=>{for(let tries=0;tries<300 && !test();tries++) await new Promise(resolve=>setTimeout(resolve,10));return test();};
+ const settle=()=>new Promise(resolve=>setTimeout(resolve,50));
+ const gate=()=>{let release;const promise=new Promise(resolve=>release=resolve);return {promise,release};};
+ const part=node=>node?.closest('[data-org-part]')?.dataset.orgPart;
+ const queued=()=>[...chart.querySelectorAll('[data-org-part="Queued"] [data-org-row]')].map(node=>node.dataset.orgRow);
+ try{
+  check(await until(()=>chart.querySelector('.org-queue [data-org-part="New"]')),'The open queue has a New row.');
+  let save=gate();orgTest.save=save.promise;
+  const id=chart.querySelector('[data-org-part="New"] [data-org-row]').dataset.orgRow;
+  const row=()=>chart.querySelector('[data-org-row="'+id+'"]');
+  row().querySelector('[data-org-action="queue-top"]').click();
+  check(part(row())==='Queued' && queued()[0]===id,'Top of queue moves the row at the press.');
+  save.release();
+  check(await until(()=>part(row())==='New'),'A failed save puts the row back.');
+  check(await until(()=>chart.querySelector('[data-org-error]')?.textContent==='The queue save failed.'),
+   'The queue head shows the save failure.');
+  await settle();
+  save=gate();orgTest.save=save.promise;
+  const order=queued();
+  chart.querySelector('[data-org-row="'+order[0]+'"] [data-org-grip]')
+   .dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+  check(queued()[1]===order[0],'ArrowDown moves the row at the press.');
+  save.release();
+  check(await until(()=>queued()[0]===order[0]),'A failed move puts the row back.');
+  await settle();
+  const pause=gate();orgTest.pause=pause.promise;
+  const control=()=>chart.querySelector('[data-pause-member="'+OWNER_ID+'"]');
+  const before=control().getAttribute('aria-checked');
+  const disabled=()=>[...chart.querySelectorAll('[data-pause-member]')].map(node=>node.disabled);
+  const enabled=disabled();
+  control().click();
+  check(control().getAttribute('aria-checked')!==before,'The switch changes at the press.');
+  check(JSON.stringify(disabled())===JSON.stringify(enabled),'A switch press disables no other switch.');
+  pause.release();
+  check(await until(()=>control().getAttribute('aria-checked')===before),'A failed pause puts the switch back.');
+  check(await until(()=>chart.querySelector('[data-org-pause-error]')?.textContent==='The pause failed.'),
+   'The chart shows the pause failure.');
+  await settle();
+  const other=[...chart.querySelectorAll('[data-org-person]')].find(node=>node.dataset.orgPerson!==OWNER_ID);
+  check(other,'The chart has a second person.');
+  orgTest.chartFails=true;
+  const owner=()=>chart.querySelector('[data-org-person="'+OWNER_ID+'"]');
+  other.click();
+  check(!chart.querySelector('.org-queue') && owner().getAttribute('aria-expanded')==='false' &&
+   other.getAttribute('aria-expanded')==='true','A queue press closes the old queue at once.');
+  check(await until(()=>chart.querySelector('.org-queue') && owner().getAttribute('aria-expanded')==='true'),
+   'A failed read opens the old queue again.');
+  check(chart.querySelector('[data-org-pause-error]')?.textContent==='The queue could not be read. Try again.',
+   'The chart shows the read failure.');
+  orgTest.chartFails=false;
+ }catch(error){failures.push(String(error));}
+ const result=parent.document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);parent.document.body.append(result);
+})();
+</script>'''.replace('OWNER_ID', json.dumps(OWNER.id))
+        self.browser_actions(markup, setup, probe)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"
@@ -1288,6 +1376,55 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         hub_sequence = sequence_section(hub_markup)
         self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
         self.assertNotIn("data-linked-items", hub_sequence.attrib)
+
+    def test_detail_reads_only_the_linked_investigation(self) -> None:
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        _ = investigation.write_record(OWNER.id, "Other work", "Read another check.", waiting_why="Work continues.")
+        item = self.add("Check the investigation")
+        key = review_items.investigation_record_key(review)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        reviews = list_page.linked_reviews(root, staff.snapshot(), {}, entry.item)
+        self.assertIn(key, reviews)
+        with patch.object(secrets, "token_hex", return_value="a" * 32):
+            expected = list_page.render_item_detail(root, entry, status=status, review_records=reviews)
+            with patch.object(investigation, "read_review_record", wraps=investigation.read_review_record) as read:
+                actual = list_page.render_item_detail(root, entry, status=status, review_records={})
+        self.assertEqual(actual, expected)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [investigation.review_record_path(OWNER.id, review.id)])
+
+    def test_missing_detail_review_skips_unrelated_list_handoffs(self) -> None:
+        _ = investigation.write_record(OWNER.id, "Other work", "Read another check.", waiting_why="Work continues.")
+        item = self.add("Missing investigation")
+        _ = the_list.link(MORTY.id, item.id, (f"investigation/{OWNER.id}/I999",), source="morty")
+        the_list.handoff_index_path().unlink(missing_ok=True)
+        saved = list_records.load(MORTY.id, item.id)
+        with patch.object(the_list, "display_list_records", side_effect=AssertionError("detail read every List item")):
+            self.assertIn("data-list-card-detail", self.render_sequence_detail(saved))
+
+    def test_detail_reuses_published_links_until_an_edit(self) -> None:
+        base = self.add("First step", number=71)
+        later = self.add("Next step", number=72)
+        other = self.add("Unrelated", number=73)
+        self.add_after(later, base.number)
+        tag = list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, other.id, tag, source="morty")
+        base = the_list.update(MORTY.id, base.id, {"description": "Read #gpuhana."}, source="morty")
+        _ = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail scanned the folder")):
+            markup = self.render_sequence_detail(base)
+        self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
+        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+
+        _ = the_list.remove_tag(MORTY.id, other.id, tag, source="morty")
+        self.add_after(later, other.number)
+        changed = self.render_sequence_detail(base)
+        self.assertNotIn(list_page.list_tag_fragment(tag.text), changed)
+        self.assertEqual(sequence_numbers(sequence_section(changed)), [[71]])
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail rescanned the folder")):
+            self.assertEqual(sequence_numbers(sequence_section(self.render_sequence_detail(other))), [[73], [72]])
 
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")
@@ -1570,7 +1707,8 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  draft.focus();draft.value='My unsent draft.';draft.dispatchEvent(new Event('input',{bubbles:true}));
  const initial=document.querySelector('[data-list]');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await wait(()=>studioResponse===200 && !initial.isConnected);
+ await wait(()=>studioResponse!==undefined);
+ check(studioResponse===304 && initial.isConnected,'The first refresh keeps the original list.');
  const words=detail().querySelector('textarea[name="words"]');
  check(words?.value==='My unsent draft.' && reads===2,
   'The first refresh keeps the draft without another detail read.');
@@ -2019,7 +2157,36 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                     self.assertEqual(saved.title, revised)
                     self.assertEqual(saved.log[-1].source, "nate")
                     self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
-                    _ = self.title_eval(browser, f"{undo}.click()")
+                    if submit == "Enter":
+                        self.assertEqual(self.title_eval(browser, f"""
+(async () => {{
+ const original=window.fetch;
+ let release;
+ const reply=new Promise(resolve=>{{release=resolve;}});
+ window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title' ? reply : original(url,options);
+ const button={undo};
+ button.click();
+ const immediate=titleText(1);
+ window.fetch=original;
+ release(Response.json({{reason:'Title refused.'}},{{status:400}}));
+ await titleWait(()=>!button.disabled);
+ return [immediate,titleText(1),button.parentElement.querySelector('span').textContent];
+}})()
+"""), [item.title, revised, "Could not restore the title."])
+                    self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const original=window.fetch;
+ let release;
+ const reply=new Promise(resolve=>{{release=resolve;}});
+ window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title'
+  ? reply.then(()=>original(url,options)) : original(url,options);
+ {undo}.click();
+ const immediate=titleText(1);
+ window.fetch=original;
+ release();
+ return immediate;
+}})()
+"""), item.title)
                     _ = self.title_eval(browser, """
  titleWait(()=>titleText(1)==='Review Studio labels' &&
                !document.querySelector('[aria-label="Undo title change"]'))
@@ -2189,12 +2356,14 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
+ await until(()=>row(40));
  check(row(40).getBoundingClientRect().top>=innerHeight,'The target starts below the viewport.');
  check(!recordIsOpen(row(40)) && !row(41),'The home page leaves both target cards closed.');
 """)
             for number, reveal in ((40, ""), (41, "&reveal=1")):
                 place = studio_page.PAGE_PATH + list_page.item_link(MORTY.id, number) + reveal
-                for address in (place, "/console/?" + urlencode({"page": "studio", "at.studio": place})):
+                for address in (place, place.replace("#", "?", 1),
+                                "/console/?" + urlencode({"page": "studio", "at.studio": place})):
                     with self.subTest(address=address):
                         self.chrome().navigate("about:blank")
                         self.chrome().navigate(origin + address)
@@ -2220,6 +2389,185 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   check(saved && item(saved)===key,'The Console records the Studio place.');
  }
 """.replace("TARGET_NUMBER", str(number)).replace("TARGET_KEY", f"{MORTY.id}/L{number}"))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_filters_and_opens_a_row_below_the_first_screen(self) -> None:
+        for number in range(1, 42):
+            kind = list_records.ItemType.BUG if number == 41 else list_records.ItemType.TASK
+            _ = self.add(f"Studio item {number}", number=number, item_type=kind)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#L41")
+            self.studio_review_check(r"""
+ await until(()=>recordIsOpen(row(41)));
+ await until(()=>row(40));
+ await paint();
+ const bounds=row(41).querySelector('.list-row').getBoundingClientRect();
+ check(bounds.top>=0 && bounds.bottom<=innerHeight,'The late link stays in view as earlier rows arrive.');
+ const bug=document.querySelector('[data-filter-row="type"] [data-filter-value="bug"]');
+ bug.click();
+ check(bug.dataset.filterCount==='1' && !row(41).hidden && row(1).hidden && row(40).hidden,
+  'The Bug filter includes the last item and hides the other rows.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_interactions_during_batch_loading(self) -> None:
+        first = self.add("Plan the sequence", number=1)
+        items = {number: self.add("20 choices" if number == 3 else f"Studio item {number}", number=number)
+                 for number in range(2, 42)}
+        self.add_after(first, 2)
+        setup = r"""
+ const gate=Promise.withResolvers();
+ const test=window.batchTest={release:gate.resolve,focusAfterQuestion,tableView,requests:[]};
+ test.addSpace=()=>{
+  recordSpaceAbove=setRecordSpace(createRecordSpace(tableView.openItem.closest('main'),true),50);
+  bindRecordScroll();
+  return recordSpaceAbove;
+ };
+ const originalFetch=window.fetch;
+ window.fetch=async(url,options)=>{
+  if(new URL(url,location.href).searchParams.has('closed-rows')) await gate.promise;
+  if(options?.headers?.['X-Studio-Rows']){
+   await gate.promise;
+   if(test.fail) return new Response('',{status:412});
+  }
+  return originalFetch(url,options);
+ };
+ const saved=new URLSearchParams(location.hash.slice(1)).get('fixture');
+ if(saved){
+  const opened=saved==='card' ? ['KEEPER/L41'] : saved==='scroll' ? [] : ['KEEPER/L4'];
+  history.replaceState({recordTable:{opened,linkedItem:'',top:300}},'');
+ }
+""".replace('KEEPER', MORTY.id)
+        script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
+        script = script.replace(' void loadStudioRows(savedStudioTop)', ' test.done=loadStudioRows(savedStudioTop)', 1)
+        script = script.replace('restorePictureDeletes();\nfunction refreshAfterNewItem', r"""
+ const refreshPage=pageRefresh.refresh;
+ pageRefresh.refresh=(...args)=>{
+  const request=refreshPage(...args);
+  test.requests.push(request);
+  return request;
+ };
+ restorePictureDeletes();
+function refreshAfterNewItem""", 1)
+        adjust = r"""
+ check(recordIsOpen(row(4)),'Studio opens the saved card.');
+ await readyDetail(row(4));
+ await paint();
+ const before=scrollY;
+ test.tableView.preserveRecordRowTop(()=>{row(1).closest('table').style.marginTop='180px';});
+ await paint();
+ check(scrollY!==before,'Studio adjusts the position of the open card.');
+"""
+        cases = {
+            "recovery": r"""
+ await openRow(row(1));
+ row(1).querySelector('[data-edit-title]').click();
+ test.fail=true;test.release();await test.done;
+ await Promise.all(test.requests);
+ check(!row(41),'The editor holds the replacement page.');
+ row(1).querySelector('.list-toggle').click();
+ await paint();
+ await Promise.all(test.requests);
+ check(row(41),'Closing the card retries the missed batch.');
+""",
+            "card": r"""
+ test.release();await test.done;
+ check(recordIsOpen(row(41)),'The saved card opens when its row arrives.');
+""",
+            "sequence": r"""
+ const detail=await openRow(row(1));
+ detail.querySelector('[data-sequence-add]').click();
+ const input=detail.querySelector('[data-link-add-input]');
+ input.value='#20';input.dispatchEvent(new Event('input',{bubbles:true}));
+ const chosen=()=>detail.querySelector('[data-link-add-number][aria-selected=true]');
+ check(chosen()?.dataset.linkAddNumber==='20','The pending exact number precedes a title match.');
+ test.release();await test.done;
+ check(chosen()?.textContent.includes('Studio item 20'),'The picker shows the complete title.');
+""",
+            "sort": r"""
+ test.release();await test.done;
+ document.querySelector('#list-sort-4').click();
+ const toggle=row(4).querySelector('.list-toggle');
+ toggle.focus();
+ const values=JSON.parse(row(3).dataset.sortValues);
+ values[4]='zzzz';row(3).dataset.sortValues=JSON.stringify(values);
+ test.tableView.apply(false);
+ check(document.activeElement===toggle,'Moving another row keeps keyboard focus.');
+""",
+            "automatic": adjust + r"""
+ test.release();await test.done;
+ check(Math.abs(scrollY-300)<2,'Studio restores the saved position after its own adjustment.');
+""",
+            "anchoring": adjust + r"""
+ const card=row(4).querySelector('.list-row');
+ const top=card.getBoundingClientRect().top,position=scrollY;
+ test.tableView.preserveRecordRowTop(()=>{
+  // Simulate browser anchoring before Studio measures the row again.
+  card.closest('table').style.marginTop='360px';
+  scrollTo({top:position+180,behavior:'instant'});
+  check(card.getBoundingClientRect().top===top,'The browser keeps the card in place.');
+ });
+ await paint();
+ check(scrollY===position+180,'The page moves with the anchor.');
+ test.release();await test.done;
+ check(Math.abs(scrollY-300)<2,'Studio restores the saved position after browser anchoring.');
+""",
+            "scroll_before_alignment": adjust + r"""
+ const space=test.addSpace();
+ check(space.getBoundingClientRect().height===50,'The spacer adds 50 pixels above the card.');
+ window.dispatchEvent(new WheelEvent('wheel',{deltaY:110}));
+ scrollTo({top:290,behavior:'instant'});
+ const card=row(4).querySelector('.list-row'),top=card.getBoundingClientRect().top;
+ test.tableView.preserveRecordRowTop(()=>{});
+ await paint();
+ check(!space.isConnected,'The scroll event releases the spacer after alignment.');
+ test.release();await test.done;
+ check(Math.abs(card.getBoundingClientRect().top-top)<2,'Studio keeps the position that the user chose.');
+""",
+            "wheel": adjust + r"""
+ window.dispatchEvent(new WheelEvent('wheel',{deltaY:60}));
+ scrollTo({top:240,behavior:'instant'});await paint();
+ test.release();await test.done;
+ check(Math.abs(scrollY-240)<2,'A user scroll after the adjustment cancels restoration.');
+""",
+            "scroll": r"""
+ scrollTo({top:120,behavior:'instant'});await paint();
+ test.release();await test.done;
+ check(Math.abs(scrollY-120)<2,'A late batch respects the new scroll position.');
+""",
+            "focus": r"""
+ const last=[...document.querySelectorAll('[data-list-item]')].at(-1);
+ const expected=Number(last.dataset.order)+2;
+ test.focusAfterQuestion(last);
+ test.release();await test.done;
+ check(document.activeElement===row(expected)?.querySelector('.list-toggle'),'Focus advances to the next pending item.');
+""",
+        }
+        closed_cases = {
+            "closed_sequence": r"""
+ const detail=await openRow(row(1));
+ detail.querySelector('[data-sequence-add]').click();
+ const input=detail.querySelector('[data-link-add-input]');
+ input.value='#20';input.dispatchEvent(new Event('input',{bubbles:true}));
+ check(!row(20) && !row(201),'Both matching rows are pending.');
+ check(detail.querySelector('[data-link-add-number="201"]'),'The prefix matches item 201.');
+ const chosen=detail.querySelector('[data-link-add-number][aria-selected=true]');
+ check(chosen?.dataset.linkAddNumber==='20','Closed item 20 precedes open item 201.');
+ check(chosen?.textContent.includes('Studio item 20'),'The picker shows the Closed title.');
+ test.release();await test.done;
+""",
+        }
+        for group in (cases, closed_cases):
+            if group is closed_cases:
+                _ = the_list.close(MORTY.id, items[20].id, "The work is complete.", source="morty")
+                _ = self.add("Another choice", number=201)
+            with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+                for name, steps in group.items():
+                    with self.subTest(case=name):
+                        self.chrome().navigate("about:blank")
+                        saved = name in ("scroll", "card", "automatic", "anchoring", "scroll_before_alignment", "wheel")
+                        self.open_studio_review_fixture(origin, "#fixture=" + name if saved else "")
+                        self.studio_review_check("const test=window.batchTest;check(!row(41),'The last row is pending.');" + steps)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_closed_link_opens_its_closed_target_on_demand(self) -> None:
@@ -2634,7 +2982,7 @@ window.fetch=()=>new Promise(resolve=>{
  };
  refreshMarkup=INITIAL_PAGE;
  await refreshPage();
- check(requestedVersions[0]===null,'The first refresh requests a full page.');
+ check(requestedVersions[0]==='W/"first"','The first refresh sends the initial page version.');
  const originalTable=document.querySelector('[data-list]'),originalRow=originalTable.querySelector('[data-number="1"]');
  Date.now=()=>Number(status.dataset.readAt)*1000+65000;
  unchanged=true;
@@ -3502,6 +3850,45 @@ window.fetch=()=>new Promise(resolve=>{
 """)
         self.assertEqual([value.text for value in list_records.load(MORTY.id, "L2").tags], ["efficiency"])
 
+    def test_close_records_works_only_for_linked_changes_without_a_verdict(self) -> None:
+        item, page, status = self.linked_change_records()
+        with status.locked():
+            slots = status.slots(page, "C1")
+            check = change_page.ValidationRequested("check-window", "Check the window.")
+            status.write_slots(page, "C1", replace(slots, validation=check))
+        path, doc = page.review_list, page.production
+        _ = change_review.record_verdict(path, "C2", "works: checked", NOW.date(), doc)
+        change_review.record_review_log(path, "C3", "not works: missing filter", doc,
+                                        feedback_request_id=change_review.LIST_VERDICT_MARK + "failed")
+        _ = change_review.withdraw_row(path, "C4", "Removed the change.", NOW, doc)
+        before = {row["#"]: row for row in change_review.review_rows(path)}
+        with patch.object(change_review, "end_row_scratch", return_value=[]) as cleanup:
+            _ = the_list.close(MORTY.id, item.id, "Done.", source="nate")
+        after = {row["#"]: row for row in change_review.review_rows(path)}
+        for key in ("C1", "C5"):
+            self.assertEqual(change_review.current_verdict(after[key]).kind, change_review.ChangeVerdictKind.WORKS)
+        for key in ("C2", "C3", "C4"):
+            self.assertEqual(after[key], before[key])
+        self.assertFalse(status.slots(page, "C1").validation_requested)
+        self.assertCountEqual([call.args[1] for call in cleanup.call_args_list], ["C1", "C5"])
+
+    def test_close_ignores_a_change_that_now_names_another_item(self) -> None:
+        item, page, _ = self.linked_change_records()
+        other = self.add("Check the filters")
+        change_review.save_item_link(page.review_list, "C1", other.id, page.production)
+        with patch.object(change_review, "end_row_scratch", return_value=[]):
+            _ = the_list.close(MORTY.id, item.id, "Done.", source="nate")
+        pending = change_review.review_snapshot(page.review_list).pending
+        self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
+
+    def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
+        item, page, _ = self.linked_change_records(self.studio_team_question())
+        before = page.review_list.read_bytes()
+        closed = the_list.close(MORTY.id, item.id, "Withdraw the question.", source=DWIGHT.name,
+                                assigned_to=the_list.ListCloseCaller(DWIGHT, True))
+        self.assertEqual(closed.state, list_records.ItemState.CLOSED)
+        self.assertEqual(page.review_list.read_bytes(), before)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_works_ends_showrunner_check(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -3749,7 +4136,7 @@ window.fetch=()=>new Promise(resolve=>{
         def backfill_production() -> None:
             self.assertFalse(saved("C4").get("Production"))
             output = cli("backfill-production", "--list", str(listing), "--write")
-            self.assertIn(f"C4: {OWNER.id}\n", output)
+            self.assertIn(f"  List {item.number} — Capture the open page: {OWNER.id}\n", output)
             self.assertEqual(saved("C4")["Production"], OWNER.id)
             self.assertRegex(card("C4"), rb'<p class="review-source">Owner: <span[^>]*>sdlc</span>')
 
@@ -3831,12 +4218,12 @@ window.fetch=()=>new Promise(resolve=>{
         publish = (*production_args, "--list", str(listing), "--repo", str(repo))
         ready = (*publish, "--merge-branch", "main")
         cases = (
-            ("C15 withdraw", command(lambda: withdrawal("Use the new filter.", OWNER.name), "sdlc/C1 withdrawn\n",
+            ("C15 withdraw", command(lambda: withdrawal("Use the new filter.", OWNER.name), f"List {item.number} — Keep the List filters and scroll position withdrawn\n",
                 "withdraw", *target("C1"), "--reason", "Use the new filter.")),
             ("C17 correct-withdraw-who", command(lambda: withdrawal("Use the new filter.", "morty"),
-                "sdlc/C1 withdrawal author set to morty\n",
+                f"List {item.number} — Keep the List filters and scroll position withdrawal author set to morty\n",
                 "correct-withdraw-who", *target("C1"), "--at", NOW.isoformat(), "--who", "morty")),
-            ("C16 reopen", command(reopened, "sdlc/C1 reopened\n",
+            ("C16 reopen", command(reopened, f"List {item.number} — Keep the List filters and scroll position reopened\n",
                 "reopen", *target("C1"), "--reason", "Check the restored filter.")),
             ("C18 edit", command(edited, "Show the selected owner",
                 "edit", *target("C2"), "--change", "Show the selected owner", "--check", "Select the owner.",

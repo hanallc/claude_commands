@@ -485,7 +485,12 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 }
 '''
 
+MIN_WINDOW_ROWS = 18
+MAX_WINDOW_ROWS = 90
+DESKTOP_ROW_HEIGHT = 84
+
 SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+          + f'const minWindowRows={MIN_WINDOW_ROWS},maxWindowRows={MAX_WINDOW_ROWS},desktopRowHeight={DESKTOP_ROW_HEIGHT};'
           + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
           + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
@@ -494,7 +499,8 @@ const encodeIdentity=value=>value.replace(/[%\r\0]/g,character=>encodeURICompone
 const staffChipId=value=>decodeURIComponent(value.slice(staffChipPrefix.length));
 const staffChipValue=id=>staffChipPrefix+encodeIdentity(id);
 let recordSpaceAbove,recordSpaceBelow,recordScrollTop,trackedRecordRow;
-const recordScrollInputs=['wheel','touchmove','keydown'];
+let userScrollPending=false,cancelRecordRestore;
+const recordScrollInputs=['wheel','touchmove','keydown','pointerdown'];
 const recordScrollKeys=new Set(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ']);
 function recordSpaceHeight(space){return space?.getBoundingClientRect().height ?? 0;}
 function setRecordSpace(space,height){
@@ -509,12 +515,15 @@ function createRecordSpace(frame,above){
  return space;
 }
 function bindRecordScroll(){
- if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow)
-  addEventListener('scroll',recordScrolled,{passive:true});
- else removeEventListener('scroll',recordScrolled);
+ const watching=recordSpaceAbove || recordSpaceBelow || trackedRecordRow || cancelRecordRestore;
+ if(watching) addEventListener('scroll',recordScrolled,{passive:true});
+ else{
+  removeEventListener('scroll',recordScrolled);
+  userScrollPending=false;
+ }
  for(const type of recordScrollInputs){
-  if(recordSpaceAbove) addEventListener(type,recordScrollAtLimit,{passive:true});
-  else removeEventListener(type,recordScrollAtLimit);
+  if(watching) addEventListener(type,recordScrollInput,{passive:true});
+  else removeEventListener(type,recordScrollInput);
  }
 }
 function stopTrackingRecordRow(){
@@ -533,14 +542,18 @@ function releaseRecordPosition(current){
  const target=Math.max(0,current-height);
  if(height && target!==window.scrollY) window.scrollTo({top:target,behavior:'instant'});
 }
-function recordScrolled(){
+function recordScrolled(event){
  const current=window.scrollY;
- if(current!==recordScrollTop) releaseRecordPosition(current);
+ // Motion checks also call this function. Only a scroll event consumes the input.
+ const userScroll=event && userScrollPending;
+ if(event) userScrollPending=false;
+ if(userScroll || current!==recordScrollTop){
+  if(event) cancelRecordRestore?.();
+  if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow) releaseRecordPosition(current);
+ }
 }
-function recordScrollAtLimit(event){
- // Input at a scroll limit can leave the scroll position unchanged.
- const {scrollHeight,clientHeight}=document.scrollingElement;
- if(window.scrollY>0 && window.scrollY<scrollHeight-clientHeight) return;
+function recordScrollInput(event){
+ if(event.type==='pointerdown' && event.clientX<document.documentElement.clientWidth) return;
  if(event.defaultPrevented || (event.type==='wheel' && (!event.deltaY || event.ctrlKey))) return;
  if(event.type==='keydown'){
   if(!recordScrollKeys.has(event.key) || event.altKey || event.metaKey) return;
@@ -548,11 +561,20 @@ function recordScrollAtLimit(event){
   if(target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])') ||
      (event.key===' ' && target?.closest('button,summary,[role="button"]'))) return;
  }
- releaseRecordPosition(window.scrollY);
+ userScrollPending=true;
+ cancelRecordRestore?.();
+ // Input at a scroll limit can leave the scroll position unchanged.
+ if(!recordSpaceAbove) return;
+ const {scrollHeight,clientHeight}=document.scrollingElement;
+ if(window.scrollY<=0 || window.scrollY>=scrollHeight-clientHeight) releaseRecordPosition(window.scrollY);
 }
 function alignRecordRowTop(row,top,remainingShrink){
  const difference=row.getBoundingClientRect().top-top;
- if(!difference && !remainingShrink && !recordSpaceBelow) return;
+ if(!difference && !remainingShrink && !recordSpaceBelow){
+  // The browser can anchor the row before it reports a user scroll.
+  if(!userScrollPending) recordScrollTop=window.scrollY;
+  return;
+ }
  const frame=row.closest('main');
  if(!frame){
   window.scrollBy({top:difference,behavior:'instant'});
@@ -599,7 +621,7 @@ function trackRecordRowDuringMotion(row,top,motions){
  });
  trackedRecordRow={row,top,observer};
  for(const {clip} of motions.values()) observer.observe(clip);
- recordScrollTop=window.scrollY;
+ if(!userScrollPending) recordScrollTop=window.scrollY;
  bindRecordScroll();
 }
 function activeChipLabels(content,selector){
@@ -775,18 +797,19 @@ const openLog=()=>recordDetails(openItem)?.querySelector('.list-log-scroll');
 // Moving or replacing the open row resets its log scroll, so hold the first visible entry for this task.
 function holdLog(){
  const log=openLog();
- if(heldLog || !log?.clientHeight || !log.scrollTop) return;
+ if(heldLog || !log?.clientHeight || !log.scrollTop) return heldLog;
  const top=log.getBoundingClientRect().top;
  const entry=[...log.querySelector('.list-log').children].find(entry=>entry.getBoundingClientRect().bottom>top);
- if(!entry) return;
+ if(!entry) return null;
  heldLog={key:openItem.dataset.key,index:entry.dataset.logIndex,offset:entry.getBoundingClientRect().top-top};
  queueMicrotask(()=>{heldLog=null;});
+ return heldLog;
 }
-function restoreLog(){
+function restoreLog(position=heldLog){
  const log=openLog();
- if(!heldLog || openItem?.dataset.key!==heldLog.key) return;
- const entry=log?.querySelector('[data-log-index="'+CSS.escape(heldLog.index)+'"]');
- if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-heldLog.offset;
+ if(!position || openItem?.dataset.key!==position.key) return;
+ const entry=log?.querySelector('[data-log-index="'+CSS.escape(position.index)+'"]');
+ if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-position.offset;
 }
 function scheduleWindow(){
  if(!options.mount || pendingFrame) return;
@@ -822,7 +845,7 @@ function drawWindow(){
  for(const [key,node] of mounted){const height=node.getBoundingClientRect().height;if(height>0) measured.set(key,height);}
  const motions=motionsByKey();
  const entries=windowEntries.filter(({data,visible})=>visible || motions.has(data.key));
- const prefix=[0],motionRanges=[],estimate=innerWidth<=960 ? 230 : 84;
+ const prefix=[0],motionRanges=[],estimate=innerWidth<=960 ? 230 : desktopRowHeight;
  for(const [at,{data}] of entries.entries()){
   const motion=motions.get(data.key);
   if(motion) motionRanges.push([at,at+1]);
@@ -841,7 +864,7 @@ function drawWindow(){
   if(outsideView(y-scrollY)) windowTop=Math.max(0,y-inset-16);
  }
  const start=Math.max(0,locate(prefix,windowTop-origin)-8);
- const end=Math.min(entries.length,start+90,Math.max(start+18,locate(prefix,windowTop-origin+innerHeight)+9));
+ const end=Math.min(entries.length,start+maxWindowRows,Math.max(start+minWindowRows,locate(prefix,windowTop-origin+innerHeight)+9));
  const focusedRow=document.activeElement?.closest('[data-list-item]');
  const focused=focusedRow?.dataset.key || options.focusKey?.();
  const ranges=[[start,end],...motionRanges];
@@ -1396,6 +1419,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  const motion=animate && !matchMedia('(prefers-reduced-motion: reduce)').matches;
  if(!motion) for(const item of rowMotion.keys()) stopMotion(item);
  const rows=options.entries ? options.entries().map(dataset=>({dataset})) : [...content.querySelectorAll('[data-list-item]')];
+ const pending=options.pendingRows?.();
+ if(pending?.size) rows.push(...pending.values());
  const hasKey=options.hasKey ?? (key=>rows.some(item=>item.dataset.key===key));
  const missingLinkedItem=linkedItem!=='' && !hasKey(linkedItem);
  if(missingLinkedItem){
@@ -1459,7 +1484,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  }else{
   const linkedSection=content.querySelector('[data-linked-item]');
   const linkedTable=linkedSection?.querySelector('table');
-  const linked=linkedTable && opened.has(linkedItem) && items.find(item=>
+  const linked=linkedTable && opened.has(linkedItem) && items.find(item=>!item.anchor &&
    item.dataset.key===linkedItem && canRevealLinked(item,active) && !matches(item,active));
   if(linked){
    // Keep the link when a refresh changes the item's filter values.
@@ -1473,24 +1498,41 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
    (!item.hidden || rowMotion.has(item)) && !matches(item,active));
   const results=linked || leavingLinked ? items.filter(item=>item!==linked && item!==leavingLinked) : items;
   const tableRows=linkedTable ? rows.filter(item=>item.parentElement===table) : rows;
-  if(results.some((item,index)=>item!==tableRows[index])) for(const item of results){
-   if(linkedTable && item.parentElement===linkedTable) stopMotion(item);
-   table.append(item);
-   const spacer=rowMotion.get(item)?.spacer;
-   if(spacer) table.append(spacer);
+  if(pending?.size) options.orderRows(results);
+  else if(results.some((item,index)=>item!==tableRows[index])){
+   const focused=document.activeElement;
+   // A sort value can move one row past many others. Start at the end nearest the moved row.
+   const first=results.findIndex((item,index)=>item!==tableRows[index]);
+   const backward=tableRows[first+1]===results[first];
+   let adjacent=backward ? null : table.tHead;
+   for(let i=0;i<results.length;i++){
+    const item=results[backward ? results.length-1-i : i];
+    if(linkedTable && item.parentElement===linkedTable) stopMotion(item);
+    const spacer=rowMotion.get(item)?.spacer;
+    const before=backward ? adjacent : adjacent.nextElementSibling;
+    if(backward ? (spacer ?? item).nextElementSibling!==before || item.parentNode!==table : item!==before){
+     table.insertBefore(item,before);
+     if(spacer) table.insertBefore(spacer,before);
+    }
+    adjacent=backward ? item : spacer ?? item;
+   }
+   if(focused?.isConnected && document.activeElement!==focused && table.contains(focused))
+    focused.focus({preventScroll:true});
   }
   if(linkedSection) linkedSection.hidden=!linked && !leavingLinked;
   items.forEach(item=>{
    const matched=matches(item,active,counts);
+   if(item.anchor){item.hidden=!matched;if(matched) count++;return;}
    const showRow=matched || item===linked,wasShown=!item.hidden;
    if(!showRow && opened.has(item.dataset.key) && options.closeHiddenItem?.(dismissMissingItem)){
     closeCard(item.dataset.key,{write:false});
     closedHiddenItem=true;
    }
    if(motion && wasShown && !showRow) animateRow(item.parentElement,item,false);
-   item.hidden=!showRow;if(matched) count++;
+   if(wasShown!==showRow) item.hidden=!showRow;
+   if(matched) count++;
    const expanded=opened.has(item.dataset.key);
-   const expansionChanged=setExpanded(item,expanded);
+   const expansionChanged=(expanded || item===openItem || recordIsOpen(item)) && setExpanded(item,expanded);
    const transition=rowMotion.get(item);
    if(motion && showRow && (!wasShown || (expansionChanged && transition))) animateRow(item.parentElement,item,true);
    else if(expansionChanged && transition) setExpanded(transition.copy,expanded);
@@ -1502,7 +1544,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   button.querySelector('[data-sort-mark]').textContent=active ? direction==='desc' ? ' ↓' : ' ↑' : '';
  });
  const empty=content.querySelector('[data-empty]');
- const missing=[...active.keys].filter(key=>!hasKey(key));
+ const missing=[...active.keys].filter(key=>!hasKey(key) && !pending?.has(key));
  let notice=content.querySelector('[data-missing-keys]');
  if(missing.length || notice || options.missingItem){
   if(!notice){
@@ -1734,7 +1776,6 @@ function resetFilters(){
  else options.firstFilter(content).focus({preventScroll:true});
 }
 function bind(){
- if(boundRoots.has(content)) return;boundRoots.add(content);
  const changePlace=(normalizeOwner=false)=>{
    apply(true,{dismissMissingItem:true,normalizeOwner});
  };
@@ -1742,7 +1783,6 @@ function bind(){
  content.querySelector('[data-clear-linked-reviews]')?.addEventListener('click',()=>{
   keys.clear();pendingFilterIds.clear();changeFilter();words().focus({preventScroll:true});
  });
- content.addEventListener('click',followRecordLink);
  filterSelection('owner').bind(value=>{
   const current=currentSelection(),next=ownerChipSelection(current,value);
   if(next===current) return;
@@ -1759,6 +1799,9 @@ function bind(){
   const selected=columns[Number(button.dataset.sort)];direction=sort===selected && direction==='asc' ? 'desc' : 'asc';
   sort=selected;changePlace();
  }));
+ if(boundRoots.has(content)) return;
+ boundRoots.add(content);
+ content.addEventListener('click',followRecordLink);
  // A drag that starts in a text field and ends on the row selects text; the release does not toggle the row.
  let pressedInField=false;
  content.addEventListener('pointerdown',event=>{

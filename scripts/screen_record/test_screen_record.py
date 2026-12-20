@@ -18,6 +18,7 @@ from typing import cast, override
 
 from scripts.lint.memory_test_support import write_config_fixture
 SCRIPT = Path(__file__).with_name("screen_record.py")
+HUNG_QUERY_ELAPSED_S = 9
 REAL_TIMEOUT = shutil.which("timeout")
 STUB_BODY = r'''
 import json
@@ -133,10 +134,27 @@ class ScreenRecordTests(unittest.TestCase):
             "PATH": str(self.stubs),
         }
 
-    def run_script(self, *arguments: str, deadline: float = 20) -> subprocess.CompletedProcess[str]:
+    def run_script(self, *arguments: str, deadline: float = 20,
+                   no_tools: bool = False) -> subprocess.CompletedProcess[str]:
         _ = (self.root / "settings.json").write_text(json.dumps(self.settings))
+        command = [sys.executable, str(SCRIPT), *arguments]
+        # Only refusals that precede all tools can run without a guardian.
+        if no_tools:
+            return subprocess.run(command, env=self.environment, capture_output=True, text=True, timeout=deadline, check=False)
+        if "xprop_hang_on" in self.settings:
+            # Start the hung query with one second left. Keep the real subprocess timeout and cleanup.
+            command = [sys.executable, "-c", f"""
+import sys, time
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv.pop(1))
+from scripts.screen_record import screen_record
+start = [time.monotonic() - {HUNG_QUERY_ELAPSED_S}]
+screen_record.time = SimpleNamespace(time=time.time, sleep=time.sleep,
+    monotonic=lambda: start.pop() if start else time.monotonic())
+sys.exit(screen_record.main())
+""", str(SCRIPT.parents[2]), *arguments]
         with launch_process(
-            [sys.executable, str(SCRIPT), *arguments],
+            command,
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -181,7 +199,7 @@ class ScreenRecordTests(unittest.TestCase):
         )
         for seconds, first, second in cases:
             with self.subTest(seconds=seconds):
-                result = self.run_script("--window", "debug 15731", *seconds)
+                result = self.run_script("--window", "debug 15731", *seconds, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(first, result.stderr)
                 self.assertIn(second, result.stderr)
@@ -192,17 +210,17 @@ class ScreenRecordTests(unittest.TestCase):
             (("--window", "debug 15731", "--name", "../x"), "--name must match"),
         ):
             with self.subTest(extra=extra):
-                result = self.run_script("--seconds", "2", *extra)
+                result = self.run_script("--seconds", "2", *extra, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1)
                 self.assert_no_effects()
         (self.stubs / "xprop").unlink()
-        result = self.run_script("--window", "debug", "--seconds", "61")
+        result = self.run_script("--window", "debug", "--seconds", "61", no_tools=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("60 s ceiling", result.stderr)
         self.assert_no_effects()
-        result = self.run_script("--window", "debug", "--seconds", "2", "--force")
+        result = self.run_script("--window", "debug", "--seconds", "2", "--force", no_tools=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assert_no_effects()
 
@@ -421,7 +439,7 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
                 start = time.monotonic()
                 result = self.run_script("--window", "debug", "--seconds", "2", deadline=14)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertLess(time.monotonic() - start, 12)
+                self.assertLess(time.monotonic() - start + HUNG_QUERY_ELAPSED_S, 12)
                 self.assertEqual(self.calls_for("ffmpeg"), [])
 
     def test_refusal_values_with_newlines_produce_one_stderr_line(self) -> None:
@@ -430,21 +448,21 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
             ("--window", "debug", "--seconds", "2", "--name", "a\nb"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_script(*arguments)
+                result = self.run_script(*arguments, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
                 self.assert_no_effects()
 
     def test_missing_tool_and_display_are_reported(self) -> None:
         (self.stubs / "xprop").unlink()
-        result = self.run_script("--window", "debug", "--seconds", "2")
+        result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("missing on PATH: xprop", result.stderr)
         self.assertEqual(self.calls_for("ffmpeg"), [])
         _ = (self.stubs / "xprop").write_text("#!" + sys.executable + "\n" + STUB_BODY)
         (self.stubs / "xprop").chmod(0o755)
         del self.environment["DISPLAY"]
-        result = self.run_script("--window", "debug", "--seconds", "2")
+        result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("DISPLAY is not set", result.stderr)
         self.assertEqual(self.calls_for("ffmpeg"), [])
@@ -475,7 +493,7 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         for key in ("recording.max_bytes", "retention.max_directory_bytes"):
             with self.subTest(key=key):
                 _ = write_config_fixture(self.config, f"{key}=0\n")
-                result = self.run_script("--window", "debug", "--seconds", "2")
+                result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
                 _ = write_config_fixture(self.config, "recording.max_bytes=500000000\n"
                                          + "retention.max_directory_bytes=2147483648\n")
                 self.assertEqual(result.returncode, 1, result.stderr)

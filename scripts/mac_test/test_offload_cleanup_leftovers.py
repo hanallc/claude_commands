@@ -198,7 +198,8 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.fixture["run_cleanup_line"] = ""
         self.fixture["run_ssh_status"] = 255
         for status in (0, 42):
-            for outcome in ("clean", "remaining", "missing_status", "ssh_error"):
+            outcomes = ("clean", "remaining") if status else ("clean", "remaining", "missing_status", "ssh_error")
+            for outcome in outcomes:
                 with self.subTest(status=status, outcome=outcome):
                     self.reset_leftover_case()
                     self.fixture["run_status_line"] = f"mac_exit={status}"

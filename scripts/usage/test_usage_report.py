@@ -198,6 +198,18 @@ class ReportFixture(OutcomeFixture):
 
 @final
 class UsageReportTests(ReportFixture):
+    def test_report_collects_once_only_when_the_default_store_is_implicit(self) -> None:
+        environment = self.default_store_environment()
+        database = Path(environment["USAGE_STATE_DIR"]) / "usage.db"
+        expected = self.expected_report("weighted")
+        for selection, calls in (([], 1), (["--db", str(database)], 0)):
+            with self.subTest(selection=selection), mock.patch.object(collect, "collect_now") as refresh:
+                argv = ["weighted", "--production-docs", str(self.production_docs), *selection]
+                result = invoke_cli(usage_report, lambda: usage_report.main(argv), argv, environment, REPOSITORY)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+                self.assertEqual(refresh.call_count, calls)
+
     def test_report_preserves_token_categories_by_job_role_family_and_host(self) -> None:
         self.clear_metric_turns()
         at = datetime.fromisoformat("2026-10-11T12:00:00+00:00")

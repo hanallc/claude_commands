@@ -35,6 +35,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup', 'probe', 'arm', 'run', 'cleanup', 'probe', 'arm', 'run', 'cleanup')
 
     def test_run_guest_uses_the_configured_fixed_folder_and_recovers_its_saved_path(self) -> None:
+        self.use_fixture_checkout()
         name = 'fixture-build'
         config = self.repo / 'config/build_folders.conf'
         write_private_build_roots(config, Path('~') / name)
@@ -98,6 +99,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_refuses_killed_registration(FixedRegistrationKillPoint.DURING_RESCUE)
 
     def test_run_guest_refuses_a_build_root_inside_its_checkout(self) -> None:
+        self.use_fixture_checkout()
         config = self.repo / 'config/build_folders.conf'
         write_private_build_roots(config, Path('~/.claude/build'))
         _ = self.git('commit', '-qam', 'configure an invalid guest build root')
@@ -165,6 +167,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertFalse(bootstrap.exists())
 
     def test_row_206_guest_reset_fails_while_the_index_lock_exists(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route(), GateRun)
         main = self.guest_home / '.claude'
         bootstrap = main / mac_linux.BOOTSTRAP_DIR
@@ -197,6 +200,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertFalse(bootstrap.exists())
 
     def test_rows_23_27_guest_placement_refusal_keeps_the_reset_revision(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route(), GateRun)
         main = self.guest_home / '.claude'
         old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
@@ -244,6 +248,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
 
     def test_guest_checks_placement_with_an_older_archived_runner(self) -> None:
+        self.use_fixture_checkout()
         runner = self.runner_repo / mac_linux.RUNNER_PATH
         source, dispatch, _ = runner.read_text(encoding='utf-8').partition("\nif __name__ == '__main__':\n")
         self.assertTrue(dispatch)
@@ -268,6 +273,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_rows_23_27_guest_checks_incoming_cargo_after_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route(), GateRun)
         main = self.guest_home / '.claude'
         bootstrap = main / mac_linux.BOOTSTRAP_DIR
@@ -289,6 +295,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertTrue((main / '.cargo/config.toml').exists())
 
     def test_rows_23_27_guest_checks_incoming_cargo_output_symlink_after_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route(), GateRun)
         main = self.guest_home / '.claude'
         old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
@@ -310,6 +317,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertIn('inside a Cargo target directory', self.not_started(result))
 
     def test_rows_23_27_guest_checks_cargo_target_env_after_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route(), GateRun)
         main = self.guest_home / '.claude'
         old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
@@ -329,12 +337,15 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(self.git_at(main, 'rev-parse', 'origin/main'), self.git('rev-parse', 'HEAD'))
 
     def test_guest_refuses_a_global_core_worktree_before_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assert_guest_refuses_git_worktree_redirect('core.worktree')
 
     def test_guest_refuses_git_work_tree_before_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assert_guest_refuses_git_worktree_redirect('GIT_WORK_TREE')
 
     def test_guest_refuses_an_include_added_to_a_linked_global_config_by_reset(self) -> None:
+        self.use_fixture_checkout()
         main = self.guest_home / '.claude'
         config = self.repo / 'guest.gitconfig'
         initial = '[user]\n\tname = Guest Fixture\n'
@@ -366,15 +377,19 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
 
     def test_guest_refuses_a_system_git_include_before_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assert_guest_refuses_git_include('include.path', 'system')
 
     def test_guest_refuses_a_global_conditional_git_include_before_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assert_guest_refuses_git_include('includeIf.gitdir:/never/a/guest/.path', 'global')
 
     def test_guest_refuses_a_worktree_conditional_git_include_before_reset(self) -> None:
+        self.use_fixture_checkout()
         self.assert_guest_refuses_git_include('includeIf.gitdir:/never/a/guest/.path', 'worktree')
 
     def test_guest_refuses_an_include_after_initializing_an_existing_git_config(self) -> None:
+        self.use_fixture_checkout()
         main = self.guest_home / '.claude'
         git = main / '.git'
         bootstrap = main / mac_linux.BOOTSTRAP_DIR
@@ -397,6 +412,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertFalse(bootstrap.exists())
 
     def test_guest_refuses_an_include_in_the_git_template_before_reset(self) -> None:
+        self.use_fixture_checkout()
         main = self.guest_home / '.claude'
         git = main / '.git'
         bootstrap = main / mac_linux.BOOTSTRAP_DIR

@@ -170,6 +170,8 @@ A permission prompt still needs nate in the session.
 
 Only the item's producer or the List producer can open the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
+For Go only, add both `--team <staff id>` and `--stops "<the step that waits>"`.
+`--stops` names the exact step that waits.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 
 ## Code review of top items

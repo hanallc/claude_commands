@@ -602,6 +602,37 @@ class MergeGatePromotionTests(MergeGateFixture):
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
         self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
 
+    def publish_settings(self, live_deny: str) -> None:
+        def settings(tui: str, deny: str, command: str) -> str:
+            return json.dumps({"permissions": {"deny": [deny]}, "tui": tui,
+                               "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}},
+                              indent=2) + "\n"
+
+        self.write(self.unit / "settings.json", settings("fullscreen", "old", "before"))
+        self.base = self.commit(self.unit, "add shared settings")
+        _ = self.git(self.main, "merge", "--ff-only", "unit-phase")
+        _ = self.git(self.main, "push", "origin", "main")
+        self.write(self.unit / "settings.json", settings("fullscreen", "new", "after"))
+        self.checkpoint = self.commit(self.unit, "change permissions and a hook")
+        _ = self.publish_for_promotion()
+        self.write(self.main / "settings.json", settings("default", live_deny, "before"))
+
+    def test_promotion_keeps_the_live_tui_and_updates_permissions_and_hooks(self) -> None:
+        self.publish_settings("old")
+        result = self.run_promote_only()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
+        diff = self.git(self.main, "diff", "HEAD", "--", "settings.json")
+        self.assertEqual([line for line in diff.splitlines() if line.startswith(("+ ", "- "))],
+                         ['-  "tui": "fullscreen",', '+  "tui": "default",'])
+
+    def test_promotion_keeps_both_changes_to_the_permissions_list(self) -> None:
+        self.publish_settings("local")
+        result = self.run_promote_only()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
+        self.assertEqual(json.loads((self.main / "settings.json").read_text())["permissions"]["deny"], ["new", "local"])
+
     def test_promote_allows_unrelated_local_edits_and_keeps_untracked_files(self) -> None:
         _ = self.publish_for_promotion()
         self.write(self.main / "subject.txt", "staged main\n")
