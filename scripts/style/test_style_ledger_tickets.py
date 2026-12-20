@@ -118,7 +118,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
             _ = copy.bulk_release("2", {ids[1]: block})
 
+        def release_in_reverse_order(copy: style_ledger.Ledger) -> None:
+            block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
+            _ = copy.bulk_release("2", dict.fromkeys(sorted(ids, reverse=True), block))
+
         self.compare_ticket_writers(ledger, ("widen", "refuse", "refuse"), exercise)
+        self.compare_ticket_writers(ledger, ("refuse",), release_in_reverse_order)
 
     def test_peer_migration_preserves_old_rows_and_accepts_multiple_peers(self) -> None:
         database = self.root / "old-peers.sqlite"
