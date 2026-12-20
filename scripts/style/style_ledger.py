@@ -5724,9 +5724,33 @@ class Ledger:
              "blocked" if isinstance(block, OuterBindingBlocked) else "unproved", block.reason),
         )
 
+    def _rust_build_checks(self, checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[list[dict[str, object]], tuple[FindingNotBuilt, ...]]:
+        results: list[dict[str, object]] = []
+        failures: list[FindingNotBuilt] = []
+        for identity, evidence in checks:
+            check = evidence.outcome
+            outcome: str | dict[str, object]
+            if isinstance(check, AppliedInCode):
+                outcome = "applied"
+            else:
+                failures.append(FindingNotBuilt(identity, check))
+                if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
+                    outcome = {"blocked": self._rust_disposition(check)}
+                else:
+                    outcome = "not_applied" if isinstance(check, RenameNotApplied) else "unchecked"
+            results.append({"identity": identity, "outcome": outcome})
+        return results, tuple(failures)
+
+    def _write_build_change(self, now: str, effect: dict[str, object]) -> None:
+        self._apply_rust_ticket("build-change", {"revision": self.revision(), "recorded_at": now, "effect": effect})
+
     def _record_build_checks(self, checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[FindingNotBuilt, ...]:
         """Record the build evidence inside the caller's transaction."""
         now = _now()
+        if checks and self._ticket_source is style_config.ReaderSource.RUST:
+            results, failures = self._rust_build_checks(checks)
+            self._write_build_change(now, {"recheck": results})
+            return failures
         not_built: list[FindingNotBuilt] = []
         for finding_id, evidence in checks:
             check = evidence.outcome
@@ -5750,11 +5774,21 @@ class Ledger:
     def record_rename_block(self, finding_id: str, block: OuterBindingBlocked | OuterBindingUnproved) -> None:
         """Record the shared proof's blocker without changing ticket membership or finding state."""
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._write_build_change(_now(), {"block": {"identity": finding_id, "disposition": self._rust_disposition(block)}})
+                return
             self._record_rename_block(finding_id, block)
 
     def record_gate_rename_refusals(self, ticket: str, refusals: Sequence[tuple[str, str]]) -> None:
         """Keep applied proof failures for the gate without changing binding admission."""
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._write_build_change(_now(), {"gate": {"ticket": ticket, "refusals": refusals}})
+                return
             _ = self._connection.execute(
                 "DELETE FROM rename_gate_refusals WHERE ticket=? AND finding_id NOT IN (SELECT value FROM json_each(?))",
                 (ticket, json.dumps([finding for finding, _ in refusals])),
@@ -6020,20 +6054,7 @@ class Ledger:
 
     def _merge_rust_ticket(self, ticket: TicketRecord, verdicts: tuple[CarriedVerdict, ...], carry: BindingCarryForward,
                            checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[FindingNotBuilt, ...]:
-        results: list[dict[str, object]] = []
-        failures: list[FindingNotBuilt] = []
-        for identity, evidence in checks:
-            check = evidence.outcome
-            outcome: str | dict[str, object]
-            if isinstance(check, AppliedInCode):
-                outcome = "applied"
-            else:
-                failures.append(FindingNotBuilt(identity, check))
-                if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
-                    outcome = {"blocked": self._rust_disposition(check)}
-                else:
-                    outcome = "not_applied" if isinstance(check, RenameNotApplied) else "unchecked"
-            results.append({"identity": identity, "outcome": outcome})
+        results, failures = self._rust_build_checks(checks)
         self._apply_rust_ticket("merge", {
             "id": ticket["id"], "checkpoint": ticket["checkpoint"], "revision": self.revision(),
             "recorded_at": _now(), "restamps": [asdict(row) for row in verdicts], "checks": results,
@@ -6041,7 +6062,7 @@ class Ledger:
                        "from_commit": self._coordinate_commit(item.finding), "line": item.line, "text": item.text}
                       for item in carry.findings],
         })
-        return tuple(failures)
+        return failures
 
     def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
                             previous: TicketReservation, actual: frozenset[str]) -> dict[str, object]:
@@ -10707,6 +10728,9 @@ class Ledger:
                     raise ChangedBeforeLock(f"{finding_id}: the finding changed while it was marked built; rerun")
                 # A person's reading was of the old build, so a new build clears it.
                 now = _now()
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._write_build_change(now, {"built": {"identity": finding_id, "person": ""}})
+                    return
                 _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (finding_id,))
                 _ = self._connection.execute("UPDATE held_findings SET state='built',person_read_by='',built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
                                              (now, now, finding_id))
@@ -10729,6 +10753,10 @@ class Ledger:
                 if ticket["state"] != "merged" or ticket["kind"] != "proposal":
                     raise LedgerError(f"{finding.finding_id}: no merged build ticket")
             now = _now()
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                identities = tuple(item.finding_id for item in findings)
+                self._write_build_change(now, {"unbuilt": {"identities": identities, "person": reading.by}})
+                return identities
             _ = self._connection.executemany(
                 "UPDATE held_findings SET build_ticket='',person_read_by=?,updated_at=? WHERE finding_id=?",
                 [(reading.by, now, finding.finding_id) for finding in findings],
@@ -10797,8 +10825,11 @@ class Ledger:
                                             + "while it was marked built; rerun")
                 now = _now()
                 for item in built:
-                    _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (item.finding_id,))
                     by = item.reading.by if isinstance(item.reading, ReadByPerson) else ""
+                    if self._ticket_source is style_config.ReaderSource.RUST:
+                        self._write_build_change(now, {"built": {"identity": item.finding_id, "person": by}})
+                        continue
+                    _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (item.finding_id,))
                     _ = self._connection.execute(
                         "UPDATE held_findings SET state='built',person_read_by=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
                         (by, now, now, item.finding_id),
@@ -10960,10 +10991,14 @@ class Ledger:
             for finding_id in sorted(refilings):
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
+                reading = refilings[finding_id]
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    person = {"by": reading.by} if isinstance(reading, ReadByPerson) else "preserve"
+                    self._write_build_change(now, {"refile": {"identity": finding_id, "person": person}})
+                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET state='filed',build_ticket='',built_at='',updated_at=? WHERE finding_id=?", (now, finding_id),
                 )
-                reading = refilings[finding_id]
                 if isinstance(reading, ReadByPerson):
                     _ = self._connection.execute(
                         "UPDATE held_findings SET person_read_by=? WHERE finding_id=?", (reading.by, finding_id),
@@ -10977,6 +11012,9 @@ class Ledger:
             for finding_id in sorted(readings):
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._write_build_change(now, {"confirm": {"identity": finding_id, "person": readings[finding_id].by}})
+                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET person_read_by=?,updated_at=? WHERE finding_id=?",
                     (readings[finding_id].by, now, finding_id),

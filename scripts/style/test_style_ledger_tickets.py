@@ -71,6 +71,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_build(self) -> None:
+        ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
+        self.assertEqual(ledger.ticket_merge("1"), ())
+        with closing(sqlite3.connect(ledger.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.mark_built(ids[0])
+            copy.mark_built(ids[0])
+            self.assertEqual(copy.recheck_merged_findings(), ())
+            self.assertEqual(copy.recheck_merged_findings(), ())
+            self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
+            copy.record_person_applied({ids[0]: style_ledger.ReadByPerson("ana")})
+            copy.return_to_filed({ids[0]: style_ledger.NotReadByPerson(), ids[1]: style_ledger.ReadByPerson("sam")})
+            with self.assertRaisesRegex(style_ledger.LedgerError, "not built"):
+                copy.return_to_filed({ids[0]: style_ledger.NotReadByPerson()})
+
+        self.compare_ticket_writers(ledger, ("build-change",) * 5, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_blocked_need(self) -> None:
         rule = self.rule("blocked")
         self.set_tip(self.initial_tip)
