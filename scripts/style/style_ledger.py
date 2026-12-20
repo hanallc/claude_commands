@@ -7719,6 +7719,11 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             owner = self._ticket(ticket)
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("candidate", {
+                    "ticket": ticket, "unit": owner["unit"], "path": path, "line": line, "idea": idea, "now": _now(),
+                })
+                return
             _ = self._connection.execute(
                 "INSERT INTO rule_candidates VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (ticket, owner["unit"], path, line, idea, _now()),
@@ -7727,7 +7732,15 @@ class Ledger:
     def drop_candidates(self, idea: str) -> int:
         """Remove every candidate with exactly this idea text. Returns how many it removed."""
         with self._connection:
-            removed = self._connection.execute("DELETE FROM rule_candidates WHERE idea=?", (idea,)).rowcount
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                reply = self._write_rust_ticket("drop-candidates", (idea,))
+                removed = reply.get("count")
+                if reply.get("status") != "removed" or type(removed) is not int or removed < 0:
+                    raise LedgerError("invalid candidate removal count")
+            else:
+                removed = self._connection.execute("DELETE FROM rule_candidates WHERE idea=?", (idea,)).rowcount
         if not removed:
             raise LedgerError(f"no rule candidate has the idea {idea!r}")
         return removed
@@ -11335,6 +11348,15 @@ class Ledger:
     def _store_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], sites: set[ListedSite]) -> None:
         """Replace the listed markers and sites of `tip`; the caller holds the transaction."""
         blobs = {rule.rule_id: rule.blob for rule in definitions}
+        ordered = sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            if not self._connection.in_transaction:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+            self._apply_rust_ticket("listed-sites", {
+                "tip": tip.commit, "pins": [(rule.rule_id, rule.blob) for rule in definitions],
+                "sites": [(site.rule, blobs[site.rule], site.path, site.line, site.text) for site in ordered],
+            })
+            return
         _ = self._connection.execute("DELETE FROM listed_rules WHERE tip=?", (tip.commit,))
         _ = self._connection.executemany(
             "INSERT INTO listed_rules(rule,rule_blob,tip) VALUES (?,?,?)",
@@ -11343,7 +11365,7 @@ class Ledger:
         _ = self._connection.executemany(
             "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES (?,?,?,?,?,?)",
             [(site.rule, blobs[site.rule], tip.commit, site.path, site.line, site.text)
-             for site in sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))],
+             for site in ordered],
         )
 
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
@@ -11689,12 +11711,22 @@ class Ledger:
             rule.rule_id: rule.blob for rule in self._catalog
             if rule.tier == "A" and style_rules.parse_frontmatter(rule.path)["mechanism"][0] == tool
         }
+        config = _config_hash(self.repo, snapshot, tool)
+        counts = json.dumps(diagnostics, sort_keys=True)
+        pins = json.dumps(rule_blobs, sort_keys=True)
         with self._connection:
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._connection.in_transaction:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                self._apply_rust_ticket("lint", {
+                    "tip": snapshot.commit, "tree": snapshot.tree, "tool": tool, "config": config,
+                    "passed": passed, "diagnostics": counts, "pins": pins,
+                })
+                return
             _ = self._connection.execute(
                 "INSERT INTO lint_runs(tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json) VALUES (?,?,?,'workspace',?,?,?,?) "
                 + "ON CONFLICT(tree,tool,scope,config_hash) DO UPDATE SET tip=excluded.tip,passed=excluded.passed,diagnostics_json=excluded.diagnostics_json,rule_blobs_json=excluded.rule_blobs_json",
-                (snapshot.commit, snapshot.tree, tool, _config_hash(self.repo, snapshot, tool), int(passed),
-                 json.dumps(diagnostics, sort_keys=True), json.dumps(rule_blobs, sort_keys=True)),
+                (snapshot.commit, snapshot.tree, tool, config, int(passed), counts, pins),
             )
 
     def _judgments(self, rule: str, path: str) -> tuple[Judgment, ...]:

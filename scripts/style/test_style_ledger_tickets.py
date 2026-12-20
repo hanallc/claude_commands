@@ -81,6 +81,52 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.execute("DROP TRIGGER fail_write")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_candidates(self) -> None:
+        ledger, _, _ = self.removed_ticket()
+        idea = "Check the name."
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            for _ in range(2):
+                for path in self.sources[:2]:
+                    copy.record_candidate("1", path, 1, idea)
+            self.assertEqual(len(copy.rule_candidates()), 2)
+            self._check_writer_rollback(copy, "DELETE ON rule_candidates", lambda: copy.drop_candidates(idea))
+            self.assertEqual(copy.drop_candidates(idea), 2)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "no rule candidate"):
+                _ = copy.drop_candidates(idea)
+            copy.record_candidate("1", self.sources[0], 2, "Another idea.")
+
+        self.compare_ticket_writers(ledger, ("candidate",) * 4 + ("drop-candidates",) * 3 + ("candidate",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_listing(self) -> None:
+        rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
+        ledger = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "INSERT ON listed_sites", lambda: copy.set_tip(self.initial_tip, "main"))
+            for _ in range(2):
+                copy.set_tip(self.initial_tip, "main")
+                self.assertIn(self.sources[0], {site.path for site in copy.listed_sites(rule)})
+
+        self.compare_ticket_writers(ledger, ("listed-sites",) * 2, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_lint(self) -> None:
+        rule = self.rule("lint", "tier: A\nmechanism: clippy\n")
+        ledger = self.ledger()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.lint_record(self.initial_tip, "clippy", False, {rule: 1})
+            self._check_writer_rollback(copy, "UPDATE ON lint_runs", lambda: copy.lint_record(self.initial_tip, "clippy", True, {}))
+            for _ in range(2):
+                copy.lint_record(self.initial_tip, "clippy", True, {})
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute("SELECT passed,diagnostics_json FROM lint_runs").fetchall(), [(1, "{}")])
+
+        self.compare_ticket_writers(ledger, ("lint",) * 4, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_record(self) -> None:
         ledger, rule, _ = self.removed_ticket()
         kept, removed = self.sources[:2]
