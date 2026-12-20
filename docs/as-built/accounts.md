@@ -1700,7 +1700,7 @@ An account move retains its ID if a profile move uses the same ID.
 The Tokens table appears below Models on the Accounts page.
 It shows each token's purpose, end date, days left, and state.
 The page uses the user's time zone and shows the renewal steps below the table.
-Each token's steps are closed by default under a **Renew `<name>`** or **Replace the token on the Mac** summary.
+Each **Renew `<name>`** section starts closed.
 A click on the summary opens the steps.
 Set a GitHub token's end date with `/tune showrunners token_expiry.<name>.ends <YYYY-MM-DD>`.
 The page warns during a reminder window and marks expired tokens as errors.
@@ -1715,25 +1715,14 @@ After publication starts, the helper replaces the credential or removes the temp
 
 ### Mac fallback token
 
-The Mac notes timer publishes `Mac fallback token.md` in the shared account notes.
-The `mac_token.account` key in `config/showrunners.conf` sets the Claude account for display and renewal.
-A blank or invalid label prompts the user to set the account.
-The relay and timer use no account probe.
-The note stores the token file's modification time and the times of relay results.
-The `note_observation_max_age_hours` key in `config/accounts.conf` sets the stale limit for the Mac fallback token note.
-The default is 24 hours. For the same token file, the write interval is half this value.
-The page marks data stale when the observation exceeds the configured age, is missing, or is in the future.
-Replacing the file starts a new record.
-The page estimates expiry as 365 days after the modification time.
-Copying the file or changing its timestamp can change this estimate.
-The table shows an active login failure until a relay succeeds.
+The `mac_token.account` key in `config/showrunners.conf` selects the numbered Claude account for renewal.
+The command refuses a blank or invalid account label.
 
 The relay puts the decoded value in its Claude child environment.
 The selected account folder remains in `CLAUDE_CONFIG_DIR`.
 The relay removes inherited credential, provider, endpoint, proxy, and TLS overrides.
 It tells Claude Code to ignore provider and endpoint overrides from settings files.
 Settings stored in the account folder can still select another credential, such as a gateway sign-in or an `apiKeyHelper`.
-The relay records the login result separately from the message delivery result.
 See https://code.claude.com/docs/en/authentication#authentication-precedence and https://code.claude.com/docs/en/network-config.
 
 
@@ -1763,12 +1752,11 @@ The command replaces `~/.config/claude/oauth-token.gpg` with one rename.
 After `setup-token` starts, the command clears the terminal screen, scrollback, and system clipboard when the command exits.
 The `pbcopy` utility clears only the system clipboard.
 If a clipboard history app or Universal Clipboard holds the token, clear it there too.
-The command publishes the new file date.
-It prints the account and estimated expiry in the user's zone.
+The command prints the account and the estimated end date in the user's time zone.
+It estimates 365 days from the encrypted file's modification time.
 
 The relay child holds `CLAUDE_CODE_OAUTH_TOKEN` in its environment.
 Any process that runs as the same user can read the variable.
-The relay has used this design since 2026-10-01.
 
 ## Account faults
 

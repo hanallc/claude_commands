@@ -33,7 +33,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
@@ -46,7 +46,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.message import send_result, send_budget, session_send
 from scripts.agents import remote, stop_results
-from scripts.whoami import mac_fallback_token, note_file, token_expiry
+from scripts.whoami import note_file, token_expiry
 
 from scripts.lib import conf, file_lock, models_registry, registry_rows  # noqa: E402
 
@@ -450,22 +450,10 @@ class PreviousClaudeExpiryDelivery(TypedDict):
     delivered_at: str
 
 
-class TokenDeliveryAttempt(TypedDict):
+class TokenExpiryAttempt(TypedDict):
     attempted_at: str
     delivered: bool
-
-
-class TokenExpiryAttempt(TokenDeliveryAttempt):
     event: str
-
-
-class PreviousMacTokenLoginClaim(TypedDict):
-    made: str
-    failure: str
-
-
-class MacTokenLoginClaim(PreviousMacTokenLoginClaim, TokenDeliveryAttempt):
-    pass
 
 
 class PendingClaudeWorkersMove(TypedDict):
@@ -481,7 +469,6 @@ class State(TypedDict):
     episodes: dict[str, Episode]
     claude_expiry: NotRequired[dict[str, ClaudeExpiryAttempt]]
     token_expiry_alerts: NotRequired[dict[str, TokenExpiryAttempt]]
-    mac_token_login_claim: NotRequired[MacTokenLoginClaim]
     codex_zero: NotRequired[dict[str, CodexZeroEpisode]]
     refusal_notices: NotRequired[dict[str, RefusalNotice]]
     pending_claude_workers_move: NotRequired[PendingClaudeWorkersMove]
@@ -499,8 +486,6 @@ class StoredState(TypedDict):
     episodes: dict[str, Episode]
     claude_expiry: NotRequired[dict[str, ClaudeExpiryAttempt | PreviousClaudeExpiryDelivery]]
     token_expiry_alerts: NotRequired[dict[str, TokenExpiryAttempt]]
-    mac_token_alerts: NotRequired[dict[str, TokenExpiryAttempt]]
-    mac_token_login_claim: NotRequired[MacTokenLoginClaim | PreviousMacTokenLoginClaim]
     codex_zero: NotRequired[dict[str, CodexZeroEpisode]]
     refusal_notices: NotRequired[dict[str, RefusalNotice]]
     pending_claude_workers_move: NotRequired[PendingClaudeWorkersMove]
@@ -533,8 +518,6 @@ def _stored_state(state: State) -> StoredState:
     saved = StoredState(episodes=state["episodes"])
     if token_attempts := state.get("token_expiry_alerts"):
         saved["token_expiry_alerts"] = token_attempts
-    if "mac_token_login_claim" in state:
-        saved["mac_token_login_claim"] = state["mac_token_login_claim"]
     if expiry_attempts := state.get("claude_expiry"):
         saved["claude_expiry"] = {label: attempt for label, attempt in expiry_attempts.items()}
     if "no_worker_mode" in state:
@@ -837,24 +820,10 @@ def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True,
             migrated = _drop_legacy_routing(saved)
             state = State(episodes={})
             state["episodes"] = {note_file.canonical_label(label): episode for label, episode in saved.get("episodes", {}).items()}
-            old_mac_prefix = token_expiry.LEGACY_MAC_EXPIRY_ID + "/"
-            token_attempts = dict(saved.get("token_expiry_alerts", {}))
-            for slot, attempt in saved.get("mac_token_alerts", {}).items():
-                if not slot.startswith(old_mac_prefix):
-                    continue
-                key = f"{token_expiry.MAC_TOKEN}/{slot.removeprefix(old_mac_prefix)}"
-                current = token_attempts.get(key)
-                if current is None or (current["event"] == attempt["event"]
-                                       and attempt["delivered"] and not current["delivered"]):
-                    token_attempts[key] = attempt
+            token_attempts = {slot: attempt for slot, attempt in saved.get("token_expiry_alerts", {}).items()
+                              if not slot.startswith("mac_fallback/")}
             if token_attempts:
                 state["token_expiry_alerts"] = token_attempts
-            if "mac_token_login_claim" in saved:
-                claim = saved["mac_token_login_claim"]
-                state["mac_token_login_claim"] = (
-                    claim if "attempted_at" in claim and "delivered" in claim else
-                    MacTokenLoginClaim(made=claim["made"], failure=claim["failure"],
-                                       attempted_at=claim["failure"], delivered=False))
             if "claude_expiry" in saved:
                 state["claude_expiry"] = {
                     note_file.canonical_label(label): ClaudeExpiryAttempt(
@@ -2039,7 +2008,7 @@ def _push_outcome(delivery: PushDelivery) -> str:
 def alert_allowed(push_id: str) -> bool:
     """False when the Alerts page switched off the alert of this push."""
     if push_id in token_expiry.ALERT_IDS:
-        return token_expiry.allowed(push_id)
+        return token_expiry.allowed()
     return switch.allowed(CLAUDE_WEEKLY_QUOTA_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
 
 
@@ -3333,23 +3302,20 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     return [f"quota Claude expiry {label} -> user: {_push_outcome(delivery)}"]
 
 
-def _token_retry_due(attempt: TokenDeliveryAttempt, now: datetime) -> bool:
+def _token_retry_due(attempt: TokenExpiryAttempt, now: datetime) -> bool:
     last = reset_time(attempt["attempted_at"])
     return not attempt["delivered"] and (not isinstance(last, note_file.KnownReset) or now >= last.value + timedelta(days=1))
 
 
-def _deliver_token_attempt(push: RenderedPush, attempt: TokenDeliveryAttempt, *,
-                           expiry_slot: str | None = None) -> list[str]:
+def _deliver_token_attempt(push: RenderedPush, attempt: TokenExpiryAttempt, *, expiry_slot: str) -> list[str]:
     delivery = tell_user(push)
     if not isinstance(delivery, PushUnconfirmed):
         with state_file() as state:
             alerts = state.get("token_expiry_alerts", {})
-            current = state.get("mac_token_login_claim") if expiry_slot is None else alerts.get(expiry_slot)
+            current = alerts.get(expiry_slot)
             if current is not None and current == attempt:
                 if isinstance(delivery, PushSent):
                     current["delivered"] = True
-                elif expiry_slot is None:
-                    _ = state.pop("mac_token_login_claim", None)
                 else:
                     del alerts[expiry_slot]
     return [f"{push.id} -> user: {_push_outcome(delivery)}"]
@@ -3366,38 +3332,6 @@ def _send_token_expiry(push: RenderedPush, slot: str, event: str, now: datetime)
     return _deliver_token_attempt(push, attempt, expiry_slot=slot)
 
 
-def _send_mac_token_login(now: datetime, zone: tzinfo) -> list[str]:
-    from scripts.notify.push_texts import render
-
-    with state_file() as state:
-        token = mac_fallback_token.read()
-        if not isinstance(token, mac_fallback_token.MacFallbackToken) or not token.recently_checked(now):
-            return []
-        failure = token.active_login_failure(now)
-        if not isinstance(failure, datetime):
-            return []
-        previous = state.get("mac_token_login_claim")
-        if previous is not None:
-            claimed_made = reset_time(previous["made"])
-            if isinstance(claimed_made, note_file.KnownReset) and claimed_made.value > token.made:
-                return []
-            if isinstance(claimed_made, note_file.KnownReset) and claimed_made.value == token.made:
-                claimed_failure = reset_time(previous["failure"])
-                if isinstance(claimed_failure, note_file.KnownReset):
-                    if failure < claimed_failure.value:
-                        return []
-                    good = token.last_good_use
-                    if not isinstance(good, datetime) or good <= claimed_failure.value:
-                        if not _token_retry_due(previous, now):
-                            return []
-                        failure = claimed_failure.value
-        claim = MacTokenLoginClaim(made=token.made.isoformat(), failure=failure.isoformat(),
-                                  attempted_at=now.isoformat(), delivered=False)
-        state["mac_token_login_claim"] = claim
-    time = failure.astimezone(zone).strftime(WEEKLY_EMPTY_FORMAT)
-    return _deliver_token_attempt(render(token_expiry.MAC_LOGIN_ID, time=time), claim)
-
-
 def token_alerts(now: datetime) -> list[str]:
     from scripts.notify.push_texts import render
 
@@ -3411,11 +3345,6 @@ def token_alerts(now: datetime) -> list[str]:
     missing = ", ".join(token.source for token in configured if isinstance(token.ends, token_expiry.EndUnavailable))
     log: list[str] = []
     zone = user_zone()
-    mac = mac_fallback_token.read()
-    if isinstance(mac, mac_fallback_token.MacFallbackToken) and mac.recently_checked(now):
-        if isinstance(mac.active_login_failure(now), datetime):
-            log += _send_mac_token_login(now, zone)
-        tokens.insert(0, (token_expiry.mac_token(mac, mac_fallback_token.Unknown.VALUE), mac.made.isoformat()))
     if missing:
         log.append(f"quota-alert: anomaly: token end dates unavailable: {missing}")
     if not tokens:
@@ -3426,7 +3355,7 @@ def token_alerts(now: datetime) -> list[str]:
         return [*log, "quota-alert: token expiry days unavailable"]
     for token, event in tokens:
         lead = token.expiry_lead(now, zone, leads)
-        end_date = token.end_date(zone)
+        end_date = token.end_date()
         if lead is not None and end_date is not None:
             push = render(token_expiry.EXPIRY_ALERT_ID, token=token.name, date=end_date.isoformat())
             log += _send_token_expiry(push, f"{token.key}/{lead}", event, now)
