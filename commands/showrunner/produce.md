@@ -61,9 +61,12 @@ State:
   `~/.claude/scripts/lib/py ~/.claude/scripts/lib/user_zone.py` prints. It is one setting for
   every production; a doc's own **User zone** line is not read.
 - `CHECKOUT` — this session's checkout, which must be on `MERGE_BRANCH`.
-- `SCRATCH` — this session's scratchpad directory, for files that only this session needs.
+- `SCRATCH` holds files that only this session needs.
+  1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py new --name showrunner` once at the start of each session.
+  2. Set `SCRATCH` to the folder path that the command prints.
+  3. Reuse that path for every `<SCRATCH>` in this session, including scheduled updates.
 - `STATE_DIR` — `~/.local/state/showrunner/<staff id>/session`, the showrunner's own state.
-  It lasts across a new session id, a restart and a reboot, which a scratchpad does not.
+  This state survives a new session ID, a restart and a reboot.
 - `WAITING_STATE_DIR` — `<STATE_DIR>/waiting_state`, the shared `--state-dir` for `ci_points.py` and stateful `waiting.py` calls.
 - `LAST_MERGED[unit]` — the shared Git ancestor of the unit branch and `MERGE_BRANCH`.
   Unit records identify each phase checkpoint. Commit subjects supply no state.
@@ -488,13 +491,13 @@ Use `/showrunner:units` when the user requests status.
 
 `update_registration.py prompt --owner <staff id>` builds the prompt at delivery.
 It reads the owner's current name and production document through staff.
-It changes no registration or scratchpad state.
+It leaves the registration and the contents of `SCRATCH` unchanged.
 The stopped timer sends no automatic report.
 
 The prompt:
 
 > Scheduled update (every <N> minutes; the user is in <zone>).
-> Use your scratchpad path for `<SCRATCH>` in this command.
+> Replace `<SCRATCH>` with the path that `scratch.py new --name showrunner` printed at session start.
 > Run `zsh ~/.claude/scripts/production/unit_status.sh <STATE_DIR>/unit_status <zone> --production <showrunner name> > <SCRATCH>/unit_status.txt`.
 > Run `/showrunner:units` for <showrunner name>.
 
