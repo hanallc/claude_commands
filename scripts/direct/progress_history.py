@@ -972,12 +972,15 @@ def dispatch_reads(record: staff.StaffSnapshot, runs: Iterable[Path], *,
 
 def _dispatch_state_paths() -> set[Path]:
     paths: set[Path] = set()
-    for root in unit_runs.run_roots(os.environ.get("ROSTER_RUN_ROOT")):
+    override = os.environ.get("ROSTER_RUN_ROOT")
+    folders = list(unit_runs.unit_folders(override))
+    for root in unit_runs.run_roots(override):
         with suppress(FileNotFoundError):
-            for folder in root.iterdir():
-                path = pass_recorder.state_path(folder)
-                if path.exists(follow_symlinks=False):
-                    paths.add(path)
+            folders.extend(root.iterdir())
+    for folder in folders:
+        path = pass_recorder.state_path(folder)
+        if path.exists(follow_symlinks=False):
+            paths.add(path)
     return paths
 
 
@@ -7512,9 +7515,9 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
         worker = membership.by_id(staff.StaffId(reference))
         if worker is None or base_kind(worker.kind) != "worker" or not isinstance(worker.parent, staff.ReportsTo):
             return NoNamedSupplier("worker alias has no current staff worker")
-        for root in unit_runs.run_roots(os.environ.get("UNIT_RUN_ROOT")):
+        for run in unit_runs.named_runs(run_id, os.environ.get("UNIT_RUN_ROOT")):
             try:
-                fields = worker_lifecycle.read_json_object(root / run_id / unit_runs.STATE_FILE)
+                fields = worker_lifecycle.read_json_object(run / unit_runs.STATE_FILE)
                 owner = unit_runs.run_owner(fields, membership)
                 if isinstance(owner, staff.StaffRow) and worker.parent == staff.ReportsTo(owner.id):
                     return NamedSupplier("codex:" + worker.current_session)
@@ -8540,7 +8543,7 @@ def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
         "pass": pass_number, "started_at": started_at, "finished_at": time.time(),
         "status": status, "raised": raised, **details,
     }
-    root = plan_history.history_root() / "review_turns" / session_dir.name
+    root = plan_history.history_root() / "review_turns" / recorder_state.run_id(session_dir)
     root.mkdir(parents=True, exist_ok=True)
     for sequence in itertools.count():
         try:

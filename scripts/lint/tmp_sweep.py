@@ -1832,7 +1832,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         for folder, guard in guarded.items():
             if folder in retired or guard not in (RunKeepReason.SESSION_WORKTREE, RunKeepReason.DIRECTOR):
                 continue
-            phases = Path(folder) / "phases"
+            phases = Path(folder) / phase_reservation.PHASES_DIR
             if not phases.is_dir() or phases.is_symlink():
                 continue
             try:
@@ -1871,7 +1871,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
                 for folder, guard in guarded.items():
                     if (live is not None and (
                             root == os.path.join(folder, RUN_TEMP_NAME) and guard is not RunKeepReason.UNREADABLE_RECORD
-                            or root == os.path.join(folder, "phases") and root in phase_parents)):
+                            or root == os.path.join(folder, phase_reservation.PHASES_DIR) and root in phase_parents)):
                         continue
                     if path == folder or path.startswith(folder + os.sep) or folder.startswith(path + os.sep):
                         reason = NO_SESSIONS if live is None else guard.value
