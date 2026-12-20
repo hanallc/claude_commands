@@ -2164,6 +2164,11 @@ class ListPageTests(ListPageFixture):
             assert isinstance(receipt.what, list_records.MarkedReadKeepingUpdates)
             self.assertEqual((receipt.time, receipt.what.through), (NOW, shown_time))
             self.assertEqual(read.unread_at, NOW)
+            log = list_page.item_log(list_page.ListRecord(row.keeper, read), NOW, staff_names.read(), frozenset()).markup
+            unread_lines = [match.group(0) for match in re.finditer(r'<li class="log-unread".*?</li>', log)]
+            self.assertEqual(len(unread_lines), 1)
+            self.assertIn("Parked", unread_lines[0])
+            self.assertIn('<span class="list-state state-needs-me log-unread-tag">Unread</span>', unread_lines[0])
 
         with self.subTest(change="park after Go clears the retained ask"):
             _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
@@ -2175,6 +2180,9 @@ class ListPageTests(ListPageFixture):
             read = list_records.load(row.keeper, identity)
             self.assertIs(read.state, list_records.ItemState.WORKING)
             self.assertTrue(the_list.question_read_kept_updates(read))
+            log = list_page.item_log(list_page.ListRecord(row.keeper, read), NOW, staff_names.read(), frozenset()).markup
+            unread_line, = [match.group(0) for match in re.finditer(r'<li class="log-unread".*?</li>', log)]
+            self.assertIn("Asked nate for a go", unread_line)
             granted = the_list.give_go(row.keeper, identity, ask.ask_id, "0" * 32, source="nate")
             self.assertIs(granted.item.unread_at, list_records.NoTimestamp.UNSET)
             parked = the_list.park(row.keeper, identity, list_records.ParkUntilDelivered.DELIVERED, source=MORTY.name)

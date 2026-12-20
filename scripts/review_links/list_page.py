@@ -777,14 +777,21 @@ def time_html(moment: datetime, today: datetime) -> str:
 
 
 def log_row(index: str, moment: datetime, body: str, today: datetime, *,
-            question: Literal["Question", "Answer"] | None = None, answerer: str = "") -> str:
-    """List 2495: an answer row names who answered: "Answer from <name>"."""
+            question: Literal["Question", "Answer"] | None = None, answerer: str = "", unread: bool = False) -> str:
+    """List 2495: an answer row names who answered: "Answer from <name>".
+
+    List 2346: an ask or park that Mark read kept unread shows an Unread tag.
+    """
     color_class = ''
     if question is not None:
         color_class = ' class="question"'
         label = f"Answer from {answerer}" if question == "Answer" and answerer else question
         body = f'<strong>{label}</strong>' + body
-    return f'<li{color_class} data-log-index="{index}">' + time_html(moment, today) + '<div>' + body + '</div></li>'
+    elif unread:
+        color_class = ' class="log-unread"'
+    tag = '<span class="list-state state-needs-me log-unread-tag">Unread</span>' if unread else ''
+    return (f'<li{color_class} data-log-index="{index}">' + time_html(moment, today) + '<div>' + body + '</div>'
+            + tag + '</li>')
 
 
 def closed_with_investigation(item: list_records.ListItem) -> bool:
@@ -836,7 +843,7 @@ def asked_words(item: list_records.ListItem) -> frozenset[str]:
 
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
-                   asked: frozenset[str] = NO_ASKED_WORDS) -> str:
+                   asked: frozenset[str] = NO_ASKED_WORDS, *, unread: bool = False) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -925,7 +932,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = item_text_html(content) + by
     else:
         return ""
-    return log_row(str(index), change.time, body, today, question=question, answerer=answerer)
+    return log_row(str(index), change.time, body, today, question=question, answerer=answerer, unread=unread)
 
 
 class ItemLog(NamedTuple):
@@ -945,6 +952,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[list_records.ItemChange] = []
     asked = asked_words(item)
+    kept_unread = ({id(change) for change in list_records.unread_changes(item)}
+                   if the_list.question_read_kept_updates(item) else set[int]())
     for index, (change, fields) in enumerate(zip(item.log, the_list.log_field_changes(item), strict=True)):
         content = change.what
         if isinstance(content, list_records.ReturnedAnswer) and content.identity in shown_filed_answers:
@@ -959,7 +968,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                 for field in ("owner", "requested_by"):
                     if fields.get(field) == item.owner:
                         fields[field] = imported_owner_name(names.members, item.reviews)
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, asked)
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, asked,
+                                    unread=id(change) in kept_unread)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -6836,6 +6846,8 @@ border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:
 .list-log dd>:last-child{margin-bottom:0}
 .list-log dl li{display:list-item;padding:0;border:0}
 .list-log>li.question{border-inline-start:3px solid var(--type-color);padding-inline-start:6px}
+.list-log>li.log-unread{grid-template-columns:130px minmax(0,1fr) auto}
+.list-log .log-unread-tag{align-self:start;font-size:11px;padding:1px 7px}
 .list-log .log-evidence{margin:0}
 .list-log .log-evidence summary{min-height:24px}
 .list-log .log-evidence div{white-space:pre-wrap}
