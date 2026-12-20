@@ -146,7 +146,7 @@ class TmpSweepCase(unittest.TestCase):
         registry.mkdir()
         environment = copies_environment(base)
         _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
-            "patterns.legacy-stable={purpose}\nprefixes.verify-copy=verify-copy.{owner}.\n"
+            "removal.mode=report\npatterns.legacy-stable={purpose}\nprefixes.verify-copy=verify-copy.{owner}.\n"
             + "prefixes.verify-hold=verify-hold.{owner}.\nnames.suffix_length=8\n"
             + "patterns.legacy-unique={purpose}{suffix}\n"
             + f"roots.build={base / 'build'}\nroots.build.natedev={base / 'build'}\n"
@@ -2198,7 +2198,50 @@ class LogTests(TmpSweepCase):
 
 
 @unittest.skipUnless(sys.platform == "linux", "the Mac uses its own removal kind")
-class PhaseDataTests(TmpSweepCase):
+class RunDataCase(TmpSweepCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, {"LINT_SWEEP_STATE_DIR": str(self.state)}))
+        _ = self.enterContext(mock.patch.object(removal_approval, "initial_user_namespace", return_value=False))
+        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
+
+    def check_proof(self, kind: removal_approval.RemovalKind, folder: Path) -> None:
+        reports: list[str] = []
+        for _index in range(3):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(tmp_sweep.run(False, self.now, self.roots(), str(self.proc)), 0)
+            report, = [line.removeprefix("removal list: ") for line in output.getvalue().splitlines()
+                       if line.startswith("removal list: ")]
+            self.assertTrue(Path(report).name.startswith("tmp_sweep-"))
+            reports.append(report)
+        first = sweep.first_run(kind)
+        assert isinstance(first, sweep.FirstRun)
+        self.assertEqual([row.path for row in first.rows], [folder])
+        empty = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY).publish()
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(sweep.prove_main([kind.value, *reports[:2], str(empty)]), 1)
+        self.assertIn(f"no {kind.value} row", errors.getvalue())
+        self.assertFalse(sweep.proof_state(kind)[1])
+        self.assertEqual(sweep.prove_main([kind.value, *reports]), 0)
+        self.assertTrue(sweep.proof_state(kind)[1])
+        self.assertTrue(folder.is_dir())
+
+    def check_bubblewrap(self, test: str) -> None:
+        sandbox = RemovalSandbox(self.tmp.parent / "sandbox")
+        sandbox.configure()
+        outside = sandbox.outside.read_bytes()
+        result = sandbox.python("-c", """
+import sys
+import unittest
+sys.path.insert(0, sys.argv.pop(1))
+unittest.main(module=None)
+""", str(LINUX_CHECKOUT), f"scripts.lint.test_tmp_sweep.{type(self).__name__}.{test}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+
+
+class PhaseDataTests(RunDataCase):
     phase: Path = Path()
     bulk: Path = Path()
     kind: removal_approval.RemovalKind = removal_approval.RemovalKind.ENDED_PHASE_DATA
@@ -2212,9 +2255,6 @@ class PhaseDataTests(TmpSweepCase):
         self.bulk = self.phase / "bulk"
         _ = write(self.bulk / "trace")
         _ = write(self.phase / "notes")
-        self.enterContext(mock.patch.dict(os.environ, {"LINT_SWEEP_STATE_DIR": str(self.state)}))
-        _ = self.enterContext(mock.patch.object(removal_approval, "initial_user_namespace", return_value=False))
-        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
 
     def test_only_bulk_gets_the_ended_phase_kind(self) -> None:
         self.recent(self.phase / "notes")
@@ -2250,25 +2290,7 @@ class PhaseDataTests(TmpSweepCase):
             self.assertTrue(any(path.startswith(str(bulk)) for path in result.kept[reason]), result.kept)
 
     def test_phase_proof_requires_three_lists_with_phase_output(self) -> None:
-        reports: list[str] = []
-        for _index in range(3):
-            with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(tmp_sweep.run(False, self.now, self.roots(), str(self.proc)), 0)
-            report, = [line.removeprefix("removal list: ") for line in output.getvalue().splitlines()
-                       if line.startswith("removal list: ")]
-            self.assertTrue(Path(report).name.startswith("tmp_sweep-"))
-            reports.append(report)
-        first = sweep.first_run(self.kind)
-        assert isinstance(first, sweep.FirstRun)
-        self.assertEqual([row.path for row in first.rows], [self.bulk])
-        empty = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY).publish()
-        with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(sweep.prove_main([self.kind.value, *reports[:2], str(empty)]), 1)
-        self.assertIn("no ended-phase-data row", errors.getvalue())
-        self.assertFalse(sweep.proof_state(self.kind)[1])
-        self.assertEqual(sweep.prove_main([self.kind.value, *reports]), 0)
-        self.assertTrue(sweep.proof_state(self.kind)[1])
-        self.assertTrue(self.bulk.is_dir())
+        self.check_proof(self.kind, self.bulk)
 
     def test_phase_data_removal_requires_proof_and_approval(self) -> None:
         _ = write_config_fixture(conf.path("build_folders"), "removal.mode=remove\n")
@@ -2292,22 +2314,91 @@ class PhaseDataTests(TmpSweepCase):
         _ = write(self.bulk / "KEEP", "check this trace")
         with (mock.patch.object(removal_proof.RemovalProof, "proved", return_value=True),
               mock.patch.object(removal_approval, "approval_fault", return_value="")):
-            reason = tmp_sweep.remove_phase_data(entry, self.now, str(self.proc))
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), self.roots())
         self.assertIn("KEEP", reason)
         self.assertTrue((self.bulk / "trace").is_file())
 
     def test_phase_data_removal_in_bubblewrap(self) -> None:
-        sandbox = RemovalSandbox(self.tmp.parent / "sandbox")
-        sandbox.configure()
-        outside = sandbox.outside.read_bytes()
-        result = sandbox.python("-c", """
-import sys
-import unittest
-sys.path.insert(0, sys.argv.pop(1))
-unittest.main(module=None)
-""", str(LINUX_CHECKOUT), "scripts.lint.test_tmp_sweep.PhaseDataTests.test_phase_data_removal_requires_proof_and_approval")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        self.check_bubblewrap("test_phase_data_removal_requires_proof_and_approval")
+
+
+class RetiredRunTests(RunDataCase):
+    kind: removal_approval.RemovalKind = removal_approval.RemovalKind.RETIRED_UNIT_RUN
+
+    def retired(self, name: str, **fields: object) -> Path:
+        run = self.unit / name
+        _ = write(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: fixture_runtime_id(name), **fields}))
+        _ = write(run / "tmp" / "trace")
+        return run
+
+    def test_one_row_for_the_whole_retired_run(self) -> None:
+        run = self.retired("retired")
+        live = self.unit / "live"
+        _ = self.run_owner(live, LIVE_SESSION)
+        _ = self.sweep()
+        self.assertEqual(list(self.plan.rows), [run])
+        row = self.plan.rows[run]
+        self.assertEqual(row.reason, tmp_sweep.RETIRED_RUN_REASON)
+        self.assertIs(sweep.row_kind(row), self.kind)
+        self.assertEqual(self.kind.words, "retired unit runs")
+
+    def test_retired_run_keep_reasons(self) -> None:
+        opened = self.retired("open", open_phases=[{"id": "work"}])
+        invalid = self.retired("invalid", open_phases="unknown")
+        busy = self.retired("busy")
+        fake_process(self.proc, 104, fds=(str(busy / "tmp/trace"),))
+        recent = self.retired("recent")
+        self.recent(recent / "tmp/trace")
+        git = self.retired("git")
+        _ = subprocess.run(["git", "init", "-q", str(git)], check=True, capture_output=True)
+        named = self.retired("named")
+        _ = self.open_run(named, ENDED_SESSION)
+        worker = self.retired("worker")
+        _ = write(named / "detached_runs/job.json", json.dumps({"status": "running", "cwd": str(worker / "tmp")}))
+        result = self.sweep()
+        for run, reason in ((opened, tmp_sweep.PHASE_OPEN), (invalid, tmp_sweep.UNREADABLE),
+                            (busy, tmp_sweep.IN_USE), (recent, tmp_sweep.RECENT),
+                            (git, tmp_sweep.GitWork.UNSAVED.value), (named, tmp_sweep.RunKeepReason.OPEN_RUN.value),
+                            (worker, tmp_sweep.WORKER_USES)):
+            self.assertNotIn(run, self.plan.rows)
+            self.assertTrue(any(path.startswith(str(run)) for path in result.kept.get(reason, [])), (run, result.kept))
+
+    def test_retired_run_proof_needs_three_matching_lists(self) -> None:
+        self.check_proof(self.kind, self.retired("retired"))
+
+    def test_retired_run_removal_requires_proof_and_approval(self) -> None:
+        run = self.retired("retired")
+        live = self.unit / "live"
+        _ = self.run_owner(live, LIVE_SESSION)
+        opened = self.retired("open", open_phases=[{"id": "work"}])
+        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=remove\n")
+        self.assertIn("retired-unit-run proof record", tmp_sweep.summary(self.sweep()))
+        self.assertIn(run, self.plan.rows)
+        record = tmp_sweep.RETIRED_RUN_RULE.path()
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _ = record.write_text(json.dumps({"removal_lists": [f"tmp_sweep-{name}.jsonl" for name in "abc"]}))
+        self.assertIn("waits for nate's approval", tmp_sweep.summary(self.sweep()))
+        self.assertIn(run, self.plan.rows)
+        self.assertTrue(run.exists())
+        _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
+        result = self.sweep()
+        self.assertFalse(run.exists(), (result.kept, result.failed))
+        self.assertTrue((live / unit_runs.STATE_FILE).exists())
+        self.assertTrue((opened / "tmp/trace").exists())
+
+    def test_staff_pointer_after_listing_keeps_the_run(self) -> None:
+        run = self.retired("retired")
+        entry = next(item for item in tmp_sweep.judge_entries(self.roots(), self.now, str(self.proc))
+                     if isinstance(item, tmp_sweep.RetiredRun))
+        _ = self.open_run(run, ENDED_SESSION)
+        with (mock.patch.object(removal_proof.RemovalProof, "proved", return_value=True),
+              mock.patch.object(removal_approval, "approval_fault", return_value="")):
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), self.roots())
+        self.assertEqual(reason, tmp_sweep.RunKeepReason.OPEN_RUN.value)
+        self.assertTrue((run / "tmp/trace").exists())
+
+    def test_retired_run_removal_in_bubblewrap(self) -> None:
+        self.check_bubblewrap("test_retired_run_removal_requires_proof_and_approval")
 
 
 class ScratchListTests(TmpSweepCase):
