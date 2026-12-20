@@ -3009,9 +3009,17 @@ class Herdr(pane_reader.HerdrReader):
                     raise HerdrFailure(f"{agent_name}: agent name is taken", "agent_name_taken")
             member_args = ["--member", member.id, member.name] if isinstance(member, session_folder.Member) else []
             helper = str(Path(nix_env.__file__).resolve())
-            self._start_in_shell(name, pane, "claude", terminal,
-                                 [helper, "exec-claude", "--prepared", *member_args, "--", program, *arguments],
-                                 deadline, restart_pane)
+            # A new pane can close before the caller sees the launch error.
+            with tempfile.TemporaryDirectory(prefix="herdr-claude-") as directory:
+                failure = Path(directory) / "trust-error"
+                command = [helper, "exec-claude", "--prepared", "--trust-error", str(failure),
+                           *member_args, "--", program, *arguments]
+                try:
+                    self._start_in_shell(name, pane, "claude", terminal, command, deadline, restart_pane)
+                except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
+                    if failure.is_file():
+                        raise HerdrFailure(failure.read_text(), "claude_trust") from error
+                    raise
 
     def _start_in_shell(self, name: str, pane: str, kind: Literal["claude", "codex"], terminal: str,
                         command: list[str], deadline: float,
@@ -3154,6 +3162,9 @@ class Herdr(pane_reader.HerdrReader):
                                 and isinstance(self.composer(pane, codex=True), ComposerInput)):
                             load.composer_ready()
         except HerdrFailure as error:
+            if error.code == "claude_trust":
+                print(error, file=sys.stderr)
+                return ClaudeTrustNotWritten(str(error))
             if codex_switch_terminal and error.code == "wrong_target":
                 raise
             screen = ""
@@ -4461,7 +4472,7 @@ def trust_claude_launch(folder: Path, config_dir: Path | ClaudeTrustFile) -> Non
             return
         reason = f"{folder}: trust anomaly: {target}: {result.error_class}"
     reason = " ".join(reason.splitlines())
-    raise HerdrFailure(reason)
+    raise HerdrFailure(reason, "claude_trust")
 
 
 def repository_root(directory: Path) -> Path:
@@ -6460,12 +6471,14 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             print(f"herdr {name}:{pane}: start incomplete: {error}; pane retained", file=sys.stderr)
             failure = AgentNotStarted(str(error)) if isinstance(error, AgentExited) else PromptNotSubmitted(str(error))
         outcome = _without_prompt_transport(opening, launched_at, failure)
+    failure_reason = ("Claude trust write failed" if isinstance(outcome, ClaudeTrustNotWritten)
+                      else outcome.reason if isinstance(outcome, PromptNotSubmitted) else "")
     if isinstance(destination, ForkTab):
         if isinstance(outcome, PromptNotSubmitted) and not isinstance(outcome, (ClaudeStartupUnconfirmed, RetainedAgentStart)):
             if client.close_terminal_pane(pane, terminal):
-                print(f"herdr {name}:{pane}: fork pane closed after start failed ({outcome.reason})", file=sys.stderr)
+                print(f"herdr {name}:{pane}: fork pane closed after start failed ({failure_reason})", file=sys.stderr)
             else:
-                print(f"herdr {name}:{pane}: fork terminal closure is unconfirmed ({outcome.reason})", file=sys.stderr)
+                print(f"herdr {name}:{pane}: fork terminal closure is unconfirmed ({failure_reason})", file=sys.stderr)
         return ForkLaunched(pane, outcome, terminal)
     if (isinstance(outcome, AgentNotStarted) and outcome.state == "not_sent"
             and not isinstance(destination, ExistingPane)):
@@ -6476,10 +6489,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             else:
                 closed = client.close_retained_pane(pane)
         except HerdrFailure as error:
-            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; pane retained ({error})", file=sys.stderr)
+            print(f"herdr {name}:{pane}: agent start failed: {failure_reason}; pane retained ({error})", file=sys.stderr)
         else:
             status = "pane closed" if closed else "pane retained"
-            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; {status}", file=sys.stderr)
+            print(f"herdr {name}:{pane}: agent start failed: {failure_reason}; {status}", file=sys.stderr)
     if (resuming_with_prompt and isinstance(outcome, PromptNotSubmitted)
             and (isinstance(destination, ExistingPane) or not isinstance(outcome, AgentNotStarted))):
         outcome = _resume_prompt_failure(outcome, pane)

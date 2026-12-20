@@ -4651,8 +4651,6 @@ class StopResumeTests(unittest.TestCase):
         result = results[0]
         self.assertIsInstance(result, stop_resume.ClaudeUp)
         assert isinstance(result, stop_resume.ClaudeUp)
-        line = accounts.move_result_line(result)
-        self.assertNotIn("copied folder trust", line)
         self.assertEqual(json.loads(target.read_text())["unrelated"], "keep")
 
 

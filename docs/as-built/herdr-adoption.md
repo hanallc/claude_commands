@@ -165,7 +165,7 @@ Every Claude launch writes trust before starting Claude. The target account does
   One anomaly line names the folder, account file, and error.
   The line excludes account settings and file contents.
 - `claude_trust` remains a reader with `Trusted`, `Untrusted`, and `UnreadableTrustFile` results.
-  `copy_claude_trust` retains its source-account behavior and uses the same JSON writer.
+  The launcher writes trust directly to the selected account. It reads no source account.
 
 ### Pane access
 
