@@ -917,6 +917,18 @@ class NativePaneSessionTests(StaffTestCase):
         self.assertFalse(herdr.codex_without_session({"foreground_processes": [
             {"pid": 998075, "argv": ["codex"]}, {"pid": 998077, "argv": ["codex"]}]}))
 
+    def test_separate_scans_report_the_same_unknown_pane_once(self) -> None:
+        client = herdr.Herdr("agents")
+        pane: dict[str, object] = {"pane_id": "w2:p2", "tab_id": "w2:t2"}
+        unknown = pane_reader.PaneSessionsUnknown("fixture registry unavailable")
+        with (patch.object(client, "_row_pane_sessions", return_value=unknown) as read,
+              redirect_stderr(io.StringIO()) as errors):
+            for _ in range(2):
+                scan = client.scan_row_panes(staff.initial_snapshot(), [pane], launches={})
+                self.assertEqual(len(scan.unknown), 1)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(errors.getvalue().count("fixture registry unavailable"), 1)
+
     def test_unknown_codex_option_does_not_appear_in_the_pane_anomaly(self) -> None:
         arguments = ["codex", "--fixture-private-option=private-value"]
         with codex_launch_evidence(self.root, arguments) as evidence:

@@ -676,7 +676,11 @@ The run record saves the caller's staff ID. The waiter starts in a separate proc
 After the waiter starts, `start` saves its identity and prints the start line.
 When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
 The cleanup process removes old records by age. It does not read the worker transcript.
-The run log records cleanup errors (List 433).
+Only the command writes stdout and stderr to the run log. The result message uses this log.
+The run record names the `.supervisor` file in `supervisor_log`.
+The waiter, stop monitor, cleanup process and finish process write diagnostics there.
+They report each unknown pane and reason once per run. Each scan still checks the pane.
+The cleanup process removes both files with the record.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.

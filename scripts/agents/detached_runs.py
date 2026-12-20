@@ -209,6 +209,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     completion_pending: bool
     worker_park_confirmed: Literal[True]
     shell_waiter: Literal[True]
+    supervisor_log: str
     finish_source_root: str
     waiter_pin: dict[str, str]
     waiter_stop_requested: Literal[True]
@@ -1529,7 +1530,7 @@ def _complete_stopped_run(path: Path, record: RunRecord) -> None:
         print(f"detached_runs: {record['run_id']}: kept the pane pass: {result.blocker}", file=sys.stderr)
 
 
-_RUN_FILES = ("{}.log", "{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
+_RUN_FILES = ("{}.log", "{}.supervisor", "{}.stop-staged", "{}.exit", "{}.command-active", "{}.signaled",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
               "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
 _RUN_LOCKS = (".{}.delivery.lock", ".{}.transport.lock", "{}.scope-stop.lock", "{}.finish-record.lock")
@@ -2125,7 +2126,7 @@ def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch:
     return [*_waiter_entry(source), "finish", str(record)]
 
 
-def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
+def _launch_supervisor(record: Path, diagnostics: IO[bytes], cwd: str, *,
                        pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = _run_environment()
@@ -2147,7 +2148,7 @@ def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
     environment[WAIT_LOCALE] = f"set:{environment['LC_ALL']}" if "LC_ALL" in environment else "unset"
     environment["LC_ALL"] = "C"
     # The workload waits for admission before it can exec the requested command.
-    return _start_waiter(record, log, cwd, environment, launch_args, source, prefix, plain, scoped, scope, pin)
+    return _start_waiter(record, diagnostics, cwd, environment, launch_args, source, prefix, plain, scoped, scope, pin)
 
 
 WAIT_LOCALE = "DETACHED_WAIT_LOCALE"
@@ -2161,11 +2162,12 @@ esac
 unset DETACHED_WAIT_LOCALE
 log=$3
 shift 3
-exec "$@" </dev/null >>"$log"
+unset DETACHED_SUPERVISOR_LOG
+exec "$@" </dev/null >>"$log" 2>&1
 """
 
 
-def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str, str], launch_args: list[str],
+def _start_waiter(record: Path, diagnostics: IO[bytes], cwd: str, environment: dict[str, str], launch_args: list[str],
                   source: Path, prefix: list[str], plain: list[str], scoped: list[str],
                   scope: process_stop.ScopeUnit, pin: verify_script_pin.VerifyScriptPin | None) -> subprocess.Popen[bytes]:
     with contextlib.ExitStack() as stack:
@@ -2181,6 +2183,7 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
             direct = [*stub, "plain", "", str(record.with_suffix(".log")), *plain]
             scoped_args = ([*prefix[:prefix.index("--") + 1], *stub, "scope", scope.slice,
                             str(record.with_suffix(".log")), *scoped] if prefix else [])
+            environment["DETACHED_SUPERVISOR_LOG"] = str(record.with_suffix(".supervisor"))
             environment["DETACHED_WAIT_REPORT"] = str(report)
             environment["DETACHED_WAIT_RELEASE"] = str(release)
             environment["DETACHED_WAIT_WATCH"] = str(watch)
@@ -2190,7 +2193,7 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
             environment["DETACHED_FINISH_COMMAND"] = shlex.join(
                 ["/bin/sh", "-c", 'cd / && exec "$@"', "finish", *_finish_launch_arguments(source, record)])
             process = subprocess.Popen(launch_args, stdin=subprocess.DEVNULL,
-                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                       stdout=diagnostics, stderr=subprocess.STDOUT, start_new_session=True,
                                        cwd=cwd, env=environment,
                                        pass_fds=(report_end.fileno(), release_end.fileno(),
                                                  watch_end.fileno(), done_end.fileno()))
@@ -2200,8 +2203,9 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
 
             monitor = subprocess.Popen(
                 ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
-                 "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
-                cwd="/", env=_run_environment(), start_new_session=True)
+                 "stop-waiter-command", str(record)], stdin=watch, stdout=diagnostics, stderr=subprocess.STDOUT,
+                cwd="/", env={**_run_environment(), "DETACHED_SUPERVISOR_LOG": environment["DETACHED_SUPERVISOR_LOG"]},
+                start_new_session=True)
             Thread(target=monitor.wait, daemon=True).start()
             _ = writer.write(b"go\n")
             return process
@@ -2256,10 +2260,10 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+def _launch_pinned_supervisor(record: Path, diagnostics: IO[bytes], cwd: str,
                               pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Accept the script copy before the workload can start."""
-    return _launch_supervisor(record, log, cwd, pin=pin)
+    return _launch_supervisor(record, diagnostics, cwd, pin=pin)
 
 
 def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None, source: Path) -> None:
@@ -2275,7 +2279,9 @@ def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None
     try:
         environment = {key: value for key, value in _run_environment().items()
                        if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
-        with log.open("ab") as stream:
+        diagnostics = log.with_suffix(".supervisor")
+        environment["DETACHED_SUPERVISOR_LOG"] = str(diagnostics)
+        with diagnostics.open("ab") as stream:
             cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                        start_new_session=True, env=environment)
         Thread(target=cleanup.wait, daemon=True).start()
@@ -2420,6 +2426,7 @@ def command_start(args: argparse.Namespace) -> int:
                 run_id += f"@{identity}"
             record_path = runs / f"{run_id}.json"
             log_path = runs / f"{run_id}.log"
+            supervisor_log = record_path.with_suffix(".supervisor")
             pin = _verify_command_pin(command)
             if isinstance(pin, verify_script_pin.VerifyScriptPin):
                 finish_source = pin.repository
@@ -2427,6 +2434,7 @@ def command_start(args: argparse.Namespace) -> int:
                 "run_id": run_id, "status": "running", "session_dir": session_dir, "worker": name,
                 "staff_id": identity, "label": label, "command": command,
                 "kind": kind.value,
+                "supervisor_log": str(supervisor_log),
                 "log": str(log_path), "started_at": time.time(), "pid": 0,
                 "director_dir": director_dir, "done_message_file": done_file,
                 "shell_waiter": True, "finish_source_root": str(finish_source),
@@ -2447,17 +2455,18 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
-            with log_path.open("ab") as log:
+            log_path.touch()
+            with supervisor_log.open("ab") as diagnostics:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
-                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
+                        supervisor = _launch_pinned_supervisor(record_path, diagnostics, cwd, pin)
                     except (OSError, PinnedSupervisorStartFailed) as error:
                         record_path.unlink(missing_ok=True)
-                        print(f"detached_runs: {error}; see {log_path}", file=sys.stderr)
+                        print(f"detached_runs: {error}; see {supervisor_log}", file=sys.stderr)
                         return PINNED_SUPERVISOR_START_FAILED
                 else:
                     try:
-                        supervisor = _launch_supervisor(record_path, log, cwd)
+                        supervisor = _launch_supervisor(record_path, diagnostics, cwd)
                     except OSError:
                         record_path.unlink(missing_ok=True)
                         raise
@@ -2470,7 +2479,7 @@ def command_start(args: argparse.Namespace) -> int:
             except (OSError, SystemExit) as error:
                 if not isinstance(pin, verify_script_pin.VerifyScriptPin):
                     raise
-                print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {log_path}",
+                print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {supervisor_log}",
                       file=sys.stderr)
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "

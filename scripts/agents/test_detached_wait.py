@@ -219,7 +219,9 @@ sleep() { exit 2; }
                 with ThreadPoolExecutor(max_workers=1) as observer:
                     with (patch.object(detached_runs, "_main_checkout", return_value=root),
                           patch.object(subprocess, "Popen", side_effect=sample_after_spawn),
-                          patch.object(detached_runs, "scope_prefix", return_value=["/bin/sh", "-c", "exit 125", "--"])):
+                          patch.object(detached_runs, "STOP_WATCH", "echo monitor >&2\n" + detached_runs.STOP_WATCH),
+                          patch.object(detached_runs, "scope_prefix",
+                                       return_value=["/bin/sh", "-c", "echo scope >&2; exit 125", "--"])):
                         self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--", *command]), 0)
                     process, = processes
                     path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
@@ -253,7 +255,10 @@ sleep() { exit 2; }
                 self.assertEqual(queued["key"], "detached-run:" + record["run_id"])
                 self.assertIn("FAIL (exit 23)", queued["text"])
                 self.assertNotIn("delivered_at", record)
-                self.assertIn("private output", path.with_suffix(".log").read_text())
+                self.assertEqual(path.with_suffix(".log").read_text(), "private output\n")
+                diagnostics = path.with_suffix(".supervisor").read_text().splitlines()
+                self.assertIn("monitor", diagnostics)
+                self.assertIn("scope", diagnostics)
 
     def measure_waiter(self, waiter: subprocess.Popen[bytes], workload: list[str]
                        ) -> tuple[int, set[str], list[tuple[str, int]]]:
@@ -461,6 +466,12 @@ wait
             self.fail(f"{error}\n{logs}\n{getattr(self, 'seen_dbg', '')}")
 
     def test_director_start_module_budget(self) -> None:
+        self.check_director_start(check_notices=False)
+
+    def test_only_command_output_reaches_the_log(self) -> None:
+        self.check_director_start(check_notices=True)
+
+    def check_director_start(self, *, check_notices: bool) -> None:
         with waiter_directory(prefix="waiter-") as directory:
             root = Path(directory)
             environment = {**os.environ, **private_run_roots(root), "BUILDLOG_SCOPE": "0"}
@@ -491,9 +502,20 @@ wait
                                + "with socket.socket(socket.AF_UNIX) as peer:\n"
                                + "    peer.connect(sys.argv[1])\n"
                                + "    peer.recv(1)\n"
+                               + "print('command output', flush=True)\n"
+                               + "print('command error', file=sys.stderr)\n"
                                + "raise SystemExit(23)", str(address)]
                     # Measure the real start. Only the finish process uses the sender fixture.
                     entry = private_waiter(root / "scripts", f"""
+if {check_notices!r} and sys.argv[1] in ('finish', 'reap'):
+    from scripts.herdr import herdr, pane_reader
+    from scripts.production import staff
+    from unittest.mock import patch
+    client = herdr.Herdr('agents')
+    print(sys.argv[1] + ' diagnostic', file=sys.stderr)
+    pane = {{'pane_id': 'w2:p2', 'tab_id': 'w2:t2'}}
+    with patch.object(client, '_row_pane_sessions', return_value=pane_reader.PaneSessionsUnknown('fixture registry unavailable')):
+        client.scan_row_panes(staff.initial_snapshot(), [pane], launches={{}})
 if sys.argv[1] == 'finish':
     from scripts.message import review_hold
     review_hold.request_kept_delivery = lambda identity: None
@@ -512,3 +534,11 @@ with open({str(SCRIPT)!r}) as source:
                 self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"]
                                        == "finished" and not path.with_suffix(".exit").exists())
                 self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 23)
+                if check_notices:
+                    self.assertEqual(path.with_suffix(".log").read_text(), "command output\ncommand error\n")
+                    saved_record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                    self.assertEqual(saved_record.get("supervisor_log"), str(path.with_suffix(".supervisor")))
+                    diagnostics = path.with_suffix(".supervisor").read_text()
+                    self.assertIn("finish diagnostic", diagnostics)
+                    self.assertIn("reap diagnostic", diagnostics)
+                    self.assertEqual(diagnostics.count("pane evidence is unknown"), 1, diagnostics)

@@ -50,7 +50,7 @@ from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.herdr import pane_launch
 from scripts.agents import member_launch, worker_lifecycle
-from scripts.lib import claude_flags, conf, models_registry, operation_deadline, script_prompts, session_folder
+from scripts.lib import claude_flags, conf, models_registry, operation_deadline, script_prompts, session_folder, unit_runs
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib import agent_scope
 from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix
@@ -1602,6 +1602,26 @@ class SubmitStarts:
 SUBMIT_UNPROVED = SubmitUnproved()
 
 
+def _report_pane_notice(message: str) -> None:
+    """Share notices across supervisor processes without sharing stale pane evidence."""
+    diagnostics = os.environ.get("DETACHED_SUPERVISOR_LOG")
+    if diagnostics:
+        try:
+            path = Path(diagnostics)
+            if path.is_file() and os.path.samestat(path.stat(), os.fstat(sys.stderr.fileno())):
+                # Each process needs its own file description for the lock.
+                with path.open("rb") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                    line = (message + "\n").encode()
+                    if line not in stream:
+                        unit_runs.report_anomaly(message)
+                        sys.stderr.flush()
+                return
+        except (OSError, ValueError):
+            pass
+    unit_runs.report_anomaly(message)
+
+
 class RestorePaneEvidenceRun(pane_reader.PaneEvidenceRun):
     """Retain classified uncertainty for the duration of a worker restore."""
 
@@ -2598,8 +2618,9 @@ class Herdr(pane_reader.HerdrReader):
                 with run.lock:
                     if notice in run.reported:
                         continue
-                    print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
-                          + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
+                    _report_pane_notice(
+                        f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
+                        + f"{' '.join(unread.reason.splitlines())}; row placement retained")
                     run.reported.add(notice)
             else:
                 for identity in sessions:
