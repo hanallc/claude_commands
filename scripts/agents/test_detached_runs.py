@@ -4578,6 +4578,41 @@ class PaneRunDeliveryTests(unittest.TestCase):
         write_text_atomic(path, json.dumps(record))
         return path
 
+    def test_run_started_after_director_stop_delivers_to_the_director(self) -> None:
+        row = self.fixture.worker("impl", family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        stopped = self.create_stopped_run(row, dispatch)
+        with (patch.object(detached_runs, "_group_is_live", return_value=False),
+              patch.object(worker_panes, "close", return_value=worker_panes.Kept("The worker still runs."))):
+            self.assertEqual(finish(stopped, 143), 0)
+        self.assertIn("Result: STOPPED", self.inputs[0][1])
+        self.assertEqual(worker_panes.worker_pass(row, self.run_dir).get("status"), "canceled")
+        self.inputs.clear()
+        self.notices.clear()
+        caller = detached_runs.PaneCaller(str(self.run_dir), row.name, row.id)
+        with (patch.object(detached_runs, "caller_from_environment", return_value=caller),
+              patch.object(detached_runs, "_launch_supervisor", return_value=SimpleNamespace(pid=DEAD_PID)),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(detached_runs.main(["start", "--kind", "other", "--label", "later check", "--", "true"]), 0)
+        later, = stopped.parent.glob(f"*@{row.id}.json")
+        self.assertEqual(detached_run_record.read_detached_record(later).get("pane_dispatch_id"), "")
+        self.assertEqual(finish(later, 0), 0)
+        self.assertFalse(self.inputs)
+        owner = send.staff_queue_key(row.id)
+        self.assertFalse(send.pending(owner))
+        saved, = send.read_queue(send.queue_path(owner))
+        deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
+        with patch.object(send, "now", return_value=deadline):
+            send.release_kept(row.id, {})
+            send.release_kept(row.id, {})
+        target, text = self.notices[0]
+        self.assertEqual(len(self.notices), 1)
+        self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
+        self.assertIn(later.stem, text)
+        self.assertIn("Result: PASS (exit 0)", text)
+        self.assertFalse(send.read_queue(send.queue_path(owner)))
+
     def stopped_diagnostic_fixture(self, *, end_worker: bool = False) -> StoppedDiagnosticFixture:
         agent = test_worker.DispatchAgent(self.fixture)
         agent.pane_commands(self)
