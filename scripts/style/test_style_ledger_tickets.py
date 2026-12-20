@@ -1310,6 +1310,48 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("hold",) * 4, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_finding_cli(self) -> None:
+        seed, rule, _ = self.removed_ticket()
+        path = self.sources[0]
+        common = ("--rule", rule, "--path", path, "--rule-blob", self.blob(rule), "--ticket", "1")
+        add = ("held", "add", *common, "--text", "site", "--kind", "rename", "--before", "old", "--after", "new")
+        record = ("record", *common, "--commit", self.initial_tip, "--worker", "judge", "--input-scope", "rule")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+
+            def command(*args: str, refusal: str = "") -> str:
+                before = self.ledger_contents(copy) if refusal else ()
+                with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                    result = self.cli(*args, success=not refusal)
+                self.assertEqual(result.returncode, 2 if refusal else 0)
+                if refusal:
+                    self.assertIn(refusal, result.stderr)
+                    self.assertEqual(self.ledger_contents(copy), before)
+                replies[-1].append((result.returncode, result.stdout, result.stderr))
+                return result.stdout.strip()
+
+            _ = command(*add, "--line", "0", refusal="positive line")
+            identity = command(*add, "--line", "1")
+            self.assertEqual(command(*add, "--line", "1"), identity)
+            _ = command(*record, "--verdict", "removed", refusal="still in the tree")
+            file = ("held", "file", "--id", identity, "--proposal")
+            waive = ("held", "waive", "--id", identity, "--ticket")
+            for _ in range(2):
+                _ = command(*record, "--verdict", "held")
+                _ = command(*file, "first.md")
+            _ = command(*file, "second.md", refusal="cannot file finding in state filed")
+            _ = command(*waive, "other", refusal="did not judge")
+            for _ in range(2):
+                _ = command(*waive, "1")
+            _ = command("held", "list", "--json")
+
+        self.compare_ticket_writers(seed, ("hold", "hold", "generation", "record", "file-held",
+                                           "generation", "record", "waive-held"), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_retry(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")
