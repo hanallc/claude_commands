@@ -4177,8 +4177,22 @@ class SendTests(SendFixture):
     def test_recovered_daemon_receipt_records_batch_arrival(self) -> None:
         self.check_codex_batch_recovery(self.producer_batch(), "lost Codex reply")
         events = self.batch_events()
-        self.assertEqual([row["event"] for row in events], ["release", "codex-queue"])
-        self.assertEqual(events[0]["key"], events[1]["key"])
+        released = [row["key"] for row in events if row["event"] == "release"]
+        self.assertEqual(len(set(released)), 2)
+        self.assertCountEqual([row["key"] for row in events if row["event"] == "codex-queue"], released)
+
+    def test_urgent_replacement_names_the_original_release(self) -> None:
+        at = self.producer_batch().timestamp()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Original report.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at, force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        urgent = review_hold.ReviewMessage("fixture", at, review_hold.URGENT_PREFIX + " Urgent report.")
+        _ = review_hold.keep_producer_message(key, urgent, urgent=True)
+        replacement = review_hold.merge_pending_urgent(key, batch)
+        first, second = self.batch_events()
+        self.assertEqual((first["key"], second["key"]), (batch.receipt, replacement.receipt))
+        self.assertEqual(second["replaces"], batch.receipt)
 
     def test_accepted_batch_keeps_the_transcript_receipt(self) -> None:
         _ = self.director_batch()
@@ -4218,8 +4232,8 @@ class SendTests(SendFixture):
 
     def test_queue_read_records_the_batch_arrival(self) -> None:
         member, receipt = self.queue_director_group_for_a_stopped_director()
-        arrival = send.now() + timedelta(minutes=2)
-        with mock.patch.object(send, "now", return_value=arrival):
+        arrival = send.now() + timedelta(minutes=2, microseconds=456789)
+        with mock.patch.object(review_hold, "time", return_value=arrival.timestamp()):
             self.assertIn("Original report.", send.pending(send.staff_queue_key(member.id)))
         events = self.batch_events()
         self.assertEqual([(row["key"], row["event"]) for row in events], [(receipt, "release"), (receipt, "queue")])
