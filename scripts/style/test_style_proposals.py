@@ -135,6 +135,29 @@ def measure_stored_filing(root: Path) -> int:
 @final
 class StyleProposalsTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_withdrawal_previews_match_and_rust_closes_the_same_decision(self) -> None:
+        with self.ledger() as ledger:
+            _ = self.hold(ledger)
+            issue, = self.file(ledger)
+            _ = self.newer_verdict(ledger, self.newer_rule_text(), "exception")
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+
+            def run(source: style_config.ReaderSource, *, dry_run: bool) -> str:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(style_proposals.run_withdrawal(writer, dry_run=dry_run), ())
+                    return output.getvalue()
+
+            before = self.written(ledger)
+            expected = run(style_config.ReaderSource.PYTHON, dry_run=True)
+            self.assertIn("totals: withdraw 1, kept 0, close 1", expected)
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=True), expected)
+            self.assertEqual(self.written(ledger), before)
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=False), expected)
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_proposal_ranks_and_sites_match_for_filed_and_unfiled_work(self) -> None:
         with self.ledger() as ledger:
             filed = self.hold(ledger, record=False)

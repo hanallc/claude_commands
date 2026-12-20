@@ -33,7 +33,7 @@ from urllib.parse import quote
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.style import rules, style_config, style_reader
-from scripts.style.style_reader import json_list, json_object, json_text
+from scripts.style.style_reader import json_integer, json_list, json_object, json_text
 from scripts.style import style_footprint
 from scripts.style import style_ledger
 from scripts.style import style_rules
@@ -597,7 +597,7 @@ class RankedWork:
     """The families with open work at each file."""
     families: Mapping[str, frozenset[rules.Family]]
 
-    _planned: Mapping[rules.Family, dict[str, RankWait]] = field(default_factory=dict, compare=False)
+    _planned: Mapping[rules.Family, dict[str, RankWait]] = field(default_factory=dict[rules.Family, dict[str, RankWait]], compare=False)
 
     def waits(self, family: rules.Family) -> dict[str, RankWait]:
         """Each file where family waits, with the highest family ranked above it that has open work there."""
@@ -736,14 +736,14 @@ def print_finding_waits(issue: Path, waits: Mapping[tuple[str, str], int]) -> No
 
 
 def _rank_family(value: object) -> rules.Family:
-    if value in (*rules.FAMILY_RANKS, "modules"):
+    if isinstance(value, str) and value in (*rules.FAMILY_RANKS, "modules"):
         return cast(rules.Family, value)
     raise style_ledger.LedgerError(f"unknown family in the ranking plan: {value!r}")
 
 
 def _rust_ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.Cell],
                       scopes: Mapping[rules.Family, PilotScope]) -> RankedWork:
-    request = {"operation": "ranking", "repo": str(ledger.repo), "ledger": str(ledger.database),
+    request: dict[str, object] = {"operation": "ranking", "repo": str(ledger.repo), "ledger": str(ledger.database),
                "ranked": rules.FAMILY_RANKS,
                "cells": [asdict(cell) for cell in cells],
                "scopes": {family: ({"kind": "crates", "crates": sorted(scope.members)} if isinstance(scope, PilotCrates)
@@ -1970,6 +1970,62 @@ def superseded_line(finding: style_ledger.HeldFinding, verdict: style_ledger.Sup
             + f"judgment {verdict.judgment_id} {verdict.verdict} under {verdict.rule_blob[:8]}")
 
 
+def _withdrawal_reason(row: Mapping[str, object]) -> style_ledger.RuleBodyChanged | style_ledger.SupersedingJudgment:
+    reason = json_object(row["reason"])
+    blob = json_text(reason["rule_blob"])
+    if reason["kind"] == "rule_body_changed":
+        return style_ledger.RuleBodyChanged(blob)
+    if reason["kind"] == "superseding_judgment":
+        verdict = json_text(reason["verdict"])
+        if verdict in ("clean", "fixed", "exception", "held", "waived"):
+            return style_ledger.SupersedingJudgment(json_integer(reason["judgment_id"]),
+                                                    cast(style_ledger.Verdict, verdict), blob)
+    raise style_ledger.LedgerError("unknown withdrawal reason")
+
+
+def _rust_withdrawal(writer: DecisionWriter, dry_run: bool) -> tuple[style_ledger.Withdrawal, WithdrawalPlan]:
+    ledger = writer.ledger
+    revision = ledger.selection_revision()
+    expected = "absent" if revision is None else {"revision": revision}
+    reply = _proposal_request({}, "finding", "--withdraw", "--repo", str(ledger.repo), "--ledger", str(ledger.database))
+    try:
+        if reply["schema"] != 1 or json_object(reply["observed"])["ledger_revision"] != expected:
+            raise style_ledger.ChangedBeforeLock("withdrawal evidence does not match this ledger")
+        withdrawn = tuple(map(json_object, json_list(reply["withdrawn"])))
+        kept = tuple(map(json_object, json_list(reply["kept"])))
+        ids = [json_text(row["finding_id"]) for row in (*withdrawn, *kept)]
+        findings = {item.finding_id: item for item in ledger.named_held(ids)} if ids else {}
+        if len(findings) != len(ids):
+            raise style_ledger.LedgerError("duplicate withdrawal evidence")
+        withdrawal = style_ledger.Withdrawal(
+            tuple(style_ledger.WithdrawnFinding(findings[json_text(row["finding_id"])], _withdrawal_reason(row))
+                  for row in withdrawn),
+            tuple(style_ledger.KeptForBuild(findings[json_text(row["finding_id"])], _withdrawal_reason(row),
+                                            json_text(row["ticket"])) for row in kept))
+        pending: dict[str, object] = {item.finding.finding_id: {
+            "issue": str(item.finding.state.proposal),
+            "reason": ({"kind": "rule_body_changed", "value": item.verdict.rule_blob}
+                       if isinstance(item.verdict, style_ledger.RuleBodyChanged)
+                       else {"kind": "exception_verdict", "value": item.verdict.judgment_id})}
+            for item in withdrawal.withdrawn if isinstance(item.finding.state, style_ledger.Filed)}
+        plan = _ledger_plan(ledger, pending, "proposal-withdrawal", "--ledger", str(ledger.database))
+        if plan["schema"] != 1 or plan["ledger_revision"] != expected:
+            raise style_ledger.ChangedBeforeLock("the ledger changed before withdrawal planning")
+        actions = WithdrawalPlan(
+            tuple(EmptiedDecisionClose(Path(json_text(row["issue"])), json_text(row["reason"]))
+                  for row in map(json_object, json_list(plan["closes"]))),
+            tuple(Path(json_text(path)) for path in json_list(plan["refreshes"])))
+    except (KeyError, style_reader.ReaderError) as error:
+        raise style_ledger.LedgerError(f"invalid withdrawal evidence: {error}") from error
+    if not dry_run:
+        # The ledger writer owns cancellation and checks the plan again under its write lock.
+        if ledger.superseded_findings(writer.definitions) != withdrawal:
+            raise style_ledger.ChangedBeforeLock("the ledger writer disagrees with the withdrawal proof")
+        if ledger.withdraw_superseded(writer.definitions) != withdrawal:
+            raise style_ledger.ChangedBeforeLock("the ledger changed during withdrawal. Rerun before updating decisions")
+    return withdrawal, actions
+
+
 def run_withdrawal(writer: DecisionWriter, *, dry_run: bool) -> tuple[Path, ...]:
     """Apply the ledger's rule-body and newer-judgment withdrawal policy, then close or refresh filed decisions.
 
@@ -1978,12 +2034,15 @@ def run_withdrawal(writer: DecisionWriter, *, dry_run: bool) -> tuple[Path, ...]
     close or refresh prints a skip line and the others go on; returns those decisions.
     """
     ledger = writer.ledger
-    withdrawal = (ledger.superseded_findings(writer.definitions) if dry_run
-                  else ledger.withdraw_superseded(writer.definitions))
-    plan = plan_withdrawal(ledger, {item.finding.finding_id: (item.finding.state.proposal,
-                   item.verdict if isinstance(item.verdict, style_ledger.RuleBodyChanged)
-                   else style_ledger.ExceptionVerdict(item.verdict.judgment_id))
-                                    for item in withdrawal.withdrawn if isinstance(item.finding.state, style_ledger.Filed)})
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        withdrawal, plan = _rust_withdrawal(writer, dry_run)
+    else:
+        withdrawal = (ledger.superseded_findings(writer.definitions) if dry_run
+                      else ledger.withdraw_superseded(writer.definitions))
+        plan = plan_withdrawal(ledger, {item.finding.finding_id: (item.finding.state.proposal,
+                       item.verdict if isinstance(item.verdict, style_ledger.RuleBodyChanged)
+                       else style_ledger.ExceptionVerdict(item.verdict.judgment_id))
+                                        for item in withdrawal.withdrawn if isinstance(item.finding.state, style_ledger.Filed)})
     for item in withdrawal.withdrawn:
         print(f"withdraw {superseded_line(item.finding, item.verdict)}")
     for kept in withdrawal.kept:
