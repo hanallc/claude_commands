@@ -335,9 +335,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(results[-2], results[-1])
             with closing(sqlite3.connect(copy.database)) as db:
                 for table in ("refill_cells", "refill_cell_ancestors", "refill_objects", "refill_results"):
-                    self.assertIsNotNone(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone())
+                    self.assertIsNotNone(cast(tuple[int] | None, db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()))
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise)
         self.assertEqual(results[:2], results[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -493,8 +493,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = style_ledger.Ledger(self.repo, path)
                 self.assertEqual(str(failure.exception), message)
                 errors = io.StringIO()
+
+                def open_fixture(*_args: object, **_options: object) -> style_ledger.Ledger:
+                    return style_ledger.Ledger(self.repo, path)
+
                 with (mock.patch.object(sys, "argv", ["style_ledger", "held", "list", "--repo", str(self.repo)]),
-                      mock.patch.object(style_ledger, "open_ledger", side_effect=lambda *a, **kw: style_ledger.Ledger(self.repo, path)),
+                      mock.patch.object(style_ledger, "open_ledger", side_effect=open_fixture),
                       redirect_stderr(errors), self.assertRaises(SystemExit) as exit_status):
                     style_ledger.main()
                 self.assertEqual(exit_status.exception.code, 2)
@@ -1008,6 +1012,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         ledger = self.ledger()
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            completed: int | None = None
             with self.assertRaisesRegex(style_ledger.LedgerError, "failed effect"), copy.selection_write():
                 with copy.selection_effect():
                     self.assertEqual(copy.next_ticket_id(), "1")

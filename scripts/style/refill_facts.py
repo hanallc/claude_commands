@@ -69,7 +69,7 @@ class RefillFacts:
                  on_derived_write: Callable[[int], None] = ignore_derived_writes,
                  writes: RefillWriteBatch | ImmediateRefillWrites = _IMMEDIATE_REFILL_WRITES) -> None:
         self.connection: sqlite3.Connection = connection
-        self.rust: bool = rust
+        self.rust: Callable[..., object] | None = self._request if rust else None
         self.object_store: str = object_store
         self.catalog: str = catalog
         self.used: dict[str, set[str]] = {}
@@ -337,7 +337,7 @@ class RefillFacts:
             return self.traits(rule, spec, inputs)
         paths = inputs.rust_paths(inputs.root)
         if spec.kind != "submodule_names":
-            inputs.prepare_text(paths)
+            inputs.prepare_text(paths, self._missing_sources)
         manifests = tuple((path, blob) for path, blob in sorted(inputs.blobs.items()) if path.split("/")[-1] == "Cargo.toml")
         cross: tuple[tuple[str, str, str], ...] = ()
         if spec.kind in {"workspace_deps", "bevy_kana_usage"}:
@@ -432,7 +432,7 @@ class RefillFacts:
 
     def traits(self, rule: str, spec: generators.CandidatesSpec, inputs: RefillInputs) -> generators.Enumeration:
         paths = inputs.rust_paths(inputs.root)
-        inputs.prepare_text(paths)
+        inputs.prepare_text(paths, self._missing_sources)
         declarations: dict[str, list[generators.Candidate]] = {}
         for path in paths:
             blob = inputs.blobs[path]
@@ -471,7 +471,7 @@ class RefillFacts:
         if not paths:
             return self.partition(rule, pattern, CandidatePartition("@empty", (("listed_membership", ".", "empty"),)),
                                   lambda: generators.Enumeration((), "pre_filter:" + pattern)).candidates
-        inputs.prepare_text(paths)
+        inputs.prepare_text(paths, self._missing_sources)
         result: list[generators.Candidate] = []
         for path in paths:
             partition = CandidatePartition(path, (("blob", path, inputs.blobs[path]), ("listed_membership", path, "present")))

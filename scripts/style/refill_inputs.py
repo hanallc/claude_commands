@@ -38,7 +38,6 @@ class ImmutableCandidateFacts(Protocol):
     failed_reads: int
     failed_blobs: set[str]
 
-    def _missing_sources(self, blobs: tuple[str, ...]) -> tuple[str, ...]: ...
     def fact(self, object_id: str, kind: str, key: str = "") -> str | UnstoredFact: ...
     def store_fact(self, object_id: str, kind: str, key: str, value: str) -> None: ...
     def tree(self, object_id: str) -> dict[str, TreeEntry] | UnstoredTree: ...
@@ -218,9 +217,14 @@ class RefillInputs:
                      and "target" not in PurePosixPath(path[len(prefix):]).parts
                      and not any(part.startswith(".") for part in PurePosixPath(path[len(prefix):]).parts))
 
-    def prepare_text(self, paths: tuple[str, ...]) -> None:
+    def prepare_text(self, paths: tuple[str, ...],
+                     missing: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None) -> None:
         unique = {self.blobs[path]: path for path in paths}
-        unread = tuple(unique[blob] for blob in self.facts._missing_sources(tuple(unique)))
+        if missing is None:
+            unread = tuple(path for blob, path in unique.items()
+                           if isinstance(self.facts.fact(blob, "source_text"), UnstoredFact))
+        else:
+            unread = tuple(unique[blob] for blob in missing(tuple(unique)))
         for path, content in self.sources(unread):
             try:
                 text = source_text(content)

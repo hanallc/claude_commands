@@ -4131,7 +4131,7 @@ class Ledger:
             return self._synced_cell_ancestors[commit]
         key = (facts.object_store, commit)
         if facts.rust:
-            witness = cast(str | None, facts._request("lookup-ancestor", *key))
+            witness = cast(str | None, facts.rust("lookup-ancestor", *key))
             stored = (witness,) if witness is not None else None
         else:
             stored = cast(tuple[str] | None, self._connection.execute(
@@ -4149,9 +4149,9 @@ class Ledger:
         def publish() -> None:
             if facts.rust:
                 if answer:
-                    _ = facts._request("save-ancestor", *key, tip)
+                    _ = facts.rust("save-ancestor", *key, tip)
                 elif stored is not None:
-                    _ = facts._request("save-removal", *key, stored[0])
+                    _ = facts.rust("save-removal", *key, stored[0])
                 return
             if answer:
                 _ = self._connection.execute(
@@ -7636,7 +7636,7 @@ class Ledger:
         facts = RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None)
         if facts.rust:
             objects = tuple(dict.fromkeys(blobs.values()))
-            counts = cast(dict[str, int], facts._request("lookup-counts", store, objects))
+            counts = cast(dict[str, int], facts.rust("lookup-counts", store, objects))
             unread = {blob: blob for blob in objects if blob not in counts}
         else:
             for blob in dict.fromkeys(blobs.values()):
@@ -7659,12 +7659,12 @@ class Ledger:
             self._refill_available_blobs.add(blob)
         if unread:
             if facts.rust:
-                lengths = cast(list[int], facts._request("lookup-lengths", tuple(texts.values())))
+                lengths = cast(list[int], facts.rust("lookup-lengths", tuple(texts.values())))
                 counts.update(zip(texts, lengths, strict=True))
             transaction = self._connection.in_transaction
             before = self._connection.total_changes
             if facts.rust:
-                _ = facts._request("save-counts", store, [(blob, counts[blob]) for blob in unread])
+                _ = facts.rust("save-counts", store, [(blob, counts[blob]) for blob in unread])
             else:
                 _ = self._connection.executemany(
                     "INSERT OR IGNORE INTO refill_objects (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)",
@@ -12116,7 +12116,7 @@ class Ledger:
                 rule_stores.append((str(identity.common_dir), *identity.object_store_identity))
         facts = self._judgment_facts()
         facts.catalog = input_identity((str(self.repo), tuple(map(str, self._rule_checkouts)), roots, rule_stores))
-        maintained = JudgmentCells(facts, "synced")
+        maintained = JudgmentCells(facts, "synced", crate)
         if self._maintain_judgments:
             facts.observe_sources()
             objects = cast(list[tuple[str]], self._connection.execute(SYNCED_CELL_OBJECTS, (facts.catalog,)).fetchall())
@@ -12165,8 +12165,6 @@ class Ledger:
                 if rule_id is not None and rule_id.endswith("#uncovered") and component.rule_id != rule_id:
                     continue
                 observed_rules.append(component.rule_id)
-                if self._maintain_judgments:
-                    maintained._load(component.rule_id, crate)
                 for path in component_paths:
                     cell_crate = path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path)
                     if crate is not None and cell_crate != crate:
@@ -12284,8 +12282,11 @@ def record_refill(repo: Path, unit: str, outcome: str) -> None:
         if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
             return
         now = _now()
-        if _split_writer(connection) is not None:
-            _ = RefillFacts(connection, "", "", rust=True)._request("save-result", unit, now, outcome)
+        writer = _split_writer(connection)
+        if writer is not None:
+            _ = connection.execute("BEGIN IMMEDIATE")
+            if writer.write("save-result", (unit, now, outcome)) != {"result": None}:
+                raise LedgerError("cargo style did not save the refill result")
             return
         _ = connection.execute(
             "INSERT INTO refill_results(unit,at,outcome) VALUES (?,?,?) "
