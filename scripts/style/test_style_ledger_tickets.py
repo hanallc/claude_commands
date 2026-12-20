@@ -1617,6 +1617,22 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_missing_outside_evidence(self) -> None:
+        ledger = self.ledger()
+        body = "fn check() {\n    let rgba = convert(2, 16);\n}\n"
+        _ = self.commit_tip(ledger, {PARENT_FILE: "pub fn keep() {}\n\n" + body})
+        _, (identity,) = self.judge_parent(ledger, ((4, "let rgba = convert(2, 16);"),), kind="restructure")
+        tip = self.commit_tip(ledger, {PARENT_FILE: "pub fn keep() {}\n", MOVED_FILE: body, TWIN_FILE: body})
+        finding, = ledger.named_held((identity,))
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_config, "reader_protocol", return_value=1),
+              closing(style_ledger.Ledger(self.repo, ledger.database)) as copy,
+              copy.git_operation("fixture"),
+              mock.patch.object(style_ledger, "_rust_outside", return_value=style_ledger.NoOutsideEvidence()),
+              self.assertRaisesRegex(style_ledger.LedgerError, "missing outside rename evidence")):
+            _ = copy.finding_sites((finding,), tip)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_missing_history(self) -> None:
         seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
         rule = seed.ticket_get("1001")["rules"][0]
