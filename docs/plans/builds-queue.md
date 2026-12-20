@@ -2822,7 +2822,7 @@ A refused or failed release gives a nonzero exit, and the caller cancels the res
 ### Phase 44bt — A build folder is held only while its step runs  · status: done
 **From the user, 2026-11-18 00:2x:** "i thought you said that those slots were only used in runnig build queue items - how can they possibly be in use?" At 00:20 EST all 7 Hana build folders on natedev were held by `copies.py run -- … verify.sh …` calls, and none ran Cargo: each took its folder first and then waited (for memory, for the natedev release, or for a Mac run). Two more Hana test runs waited for a folder. `copies.py run` takes its folder only when the step inside is admitted to run on natedev, and frees it when that step ends. Built on 44bg 4cbe61b59 (the doc verb), which is on the merge line.
 
-### Phase 44bu — No natedev row leaves the line while it waits  · status: todo
+### Phase 44bu — No natedev row leaves the line while it waits  · status: dropped (builds, 2026-12-20 12:02 +07; a later need starts from main with a new item)
 **From the 44br review, 2026-11-18.** The user's rule: "the only reason you can skip the line is if you are going to a different target and things in front of you can't". Phase 44br makes the admission walk strict for the rows it sees. The review found rows that leave the walk, so a later natedev row can start first. This phase keeps each such row in the line. Built on the 44br checkpoint.
 1. A natedev placement row with a pending probe or a temporary hold stays in the walk as a waiting row (`admission_service.py:1733`, `:2969`).
 2. A held CI row stays in the walk and keeps its place (`admission_service.py:1479`, `:2016`).
@@ -2947,7 +2947,7 @@ Work:
 7. F015 (from 44cf pass 7 and Astra /tmp/claude/astra/20261119T025153Z-1455606/review.md): a repository slot request records the showrunner as the caller (copies.py:1115, slot_wait.py:301). The producer stores the unit (for example `startup`) as the caller and keeps the showrunner (`hana`) apart. Cover both slot-request branches with a test through the real producer and the decoded page.
 8. F024-F026 (from 44cf closure pass 9, minor; each row still shows a name): a format specification such as `{job:.0s}` in a CI template can empty a required field (snapshot_codec.py:143; the validator at admission_records.py:1425 rejects format specs and conversions in name templates); with no owner template, an unusable step name hides a usable unit (build_steps.py:54, staff_names.py:87); two Swap title branches take `unregistered session` before a usable scope or owner name (memory_feed.py:1835, queue_evidence.py:19). Exact-output tests for each.
 
-### Phase 44cl — A verify call record splits each wait by its cause  · status: todo
+### Phase 44cl — A verify call record splits each wait by its cause  · status: dropped (builds, 2026-12-20 12:02 +07; a later need starts from main with a new item)
 **From bob via builds, 2026-11-18 20:2x:** in 7 days, 825 h (42%) of Hana verify call time had no recorded cause. Rank: after verify 43h and 44bw, before 44bf and 44j.
 **Sample read (impl5, 2026-11-18 20:4x, 40 calls, 62.9 h unsplit):** AWS refusal retries 29.4 h (7 calls), admission waits that ended before the final admission and are absent from step totals 17.4 h, routing and hold 6.8 h, remote start 0.35 h, unassigned 8.8 h. Slot or folder wait and local setup have no record.
 1. One record, `placement_wait_s`, for each continuous wait reason, keyed by call id and placement episode. `WaitOutput` (admission_client.py:828) writes it when the reason changes, when placement grants, and when the caller leaves. Reasons: memory, slot, folder, routing, hold, remote start. This keeps abandoned admission waits and splits waits where no Cargo step starts.
@@ -3200,7 +3200,7 @@ Base: 44cy (the landing identity). Clone /session/queue/landhold, branch builds-
 5. build_folders.conf: resources edits it in item 143 track B. Whichever merges second merges the other first.
 Tests (after the hold): the config reader tests and the hana_render tests.
 
-### Phase 44dj — A new copy never borrows from a copy that borrows  · status: todo
+### Phase 44dj — A new copy never borrows from a copy that borrows  · status: dropped (builds, 2026-12-20 12:02 +07; a later need starts from main with a new item)
 **From builds (sdlc/admin-console fault), 2026-11-19 18:35 EST.** Cloning a clone chain (dialogshot > shownid > filterrow > statecount > ... > rebuild) fails: "fatal: fetch-pack: invalid index-pack output" and "ignoring alternate object stores, nesting too deep". Git follows only a few nested alternates. Cause: `copies.initialize_git` (scripts/copies/copies.py:661) clones `--shared` from the source, so a copy of a copy borrows through a chain. Evidence: /session/admin-console/dialogfollow borrows /session/admin-console/dialogshot/.git/objects (read only; do not delete; expires 11-20 18:00).
 1. A new copy borrows only from object stores that do not borrow themselves (the root repository). Objects that exist only in an intermediate copy come in by fetch.
 2. One function finds the root stores; clone and worktree_objects use it.
