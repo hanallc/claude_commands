@@ -131,6 +131,10 @@ A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
+If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
+The worker allows up to `release_request_attempts` attempts, including the first attempt.
+It reserves one equal share of the remaining release interval for the lock waits.
+Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
 Send checks the group again if the shared lock becomes available within the remaining delivery timeout.
@@ -239,7 +243,8 @@ Exclude that old key from the count of missing arrivals.
 Codex records daemon or pane acceptance, including acceptance that a later check confirms.
 A queue read counts when the reader takes the body. A pause transfer waits for acceptance of the snapshot.
 A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
-For a direct batch relay, `keys.json` retains the session and receipt text in `batch_transport` after the pending claim ends.
+Send appends one line per event. It sets no size limit and does not rotate `batch-events.jsonl`.
+Available disk space limits the file size.
 A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
 Send reports the separate file or both write errors. The timing records do not control delivery.
 
@@ -312,7 +317,14 @@ The peer removes the counter after acceptance or the last permitted copy. It rem
 The peer retains up to `send_repeat_guard.max_keys` recent results to answer retries after a lost SSH reply.
 Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
 Send retries a kept message when the conversation lock opens or the recipient ends a turn.
-If Send misses the event, a timer retries after 1, 2 and 4 minutes, up to the batch interval.
+If Send misses the event, the timer normally retries after one minute.
+For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
+Send checks the saved receipts before it submits another copy.
+If a batch receipt check is incomplete, Send waits up to `receipt_scan_max_seconds` before it permits another submission.
+The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
+Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
+After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
+Each delay doubles up to four minutes or the batch interval, whichever is shorter.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.
