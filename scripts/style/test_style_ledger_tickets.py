@@ -1480,6 +1480,28 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_pipeline(self) -> None:
+        seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
+        replies: list[str] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            for _ in range(2):
+                copy.check_ticket_pipeline("1002")
+            with closing(sqlite3.connect(copy.database)) as db:
+                plan = cast(str, db.execute("SELECT plan FROM ticket_reservations WHERE ticket='1001'").fetchone()[0])
+                with db:
+                    _ = db.execute("UPDATE ticket_reservations SET plan=? WHERE ticket='1002'", (plan,))
+                before = self.ledger_contents(copy)
+                with self.assertRaisesRegex(style_ledger.LedgerError, "overlap:") as error:
+                    copy.check_ticket_pipeline("1002")
+                replies.append(str(error.exception))
+                self.assertEqual(self.ledger_contents(copy), before)
+            copy.tip_done(self.initial_tip)
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_paths(self) -> None:
         rule = self.rule("paths")
         seed = self.ledger()
