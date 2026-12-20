@@ -5406,6 +5406,14 @@ class Ledger:
 
     def _check_reservation_overlap(self, ticket: TicketRecord | NoBuildTicket, plan: TicketReservation, *,
                                    include_queued: bool = False, include_same_unit: bool = False) -> None:
+        if self._ticket_writer is not None and not include_queued:
+            identity, unit = ("", "") if isinstance(ticket, NoBuildTicket) else (ticket["id"], ticket["unit"])
+            overlap_row = cast(tuple[str, list[str]] | None, _decision(
+                self._ticket_writer, "reservation-overlap", identity, unit, include_same_unit or not identity,
+                list(plan.paths), list(plan.crate_roots)))
+            if overlap_row is not None:
+                raise TicketPathOverlap(frozenset(overlap_row[1]), overlap_row[0])
+            return
         for other in self.open_tickets(include_queued=include_queued):
             if not isinstance(ticket, NoBuildTicket) and (other["id"] == ticket["id"]
                     or (not (include_queued or include_same_unit) and other["unit"] == ticket["unit"])):
@@ -5418,6 +5426,8 @@ class Ledger:
                 raise TicketPathOverlap(overlap, other["id"])
 
     def _reservation_commits(self, ticket: TicketRecord, base: str) -> frozenset[str]:
+        if self._ticket_writer is not None:
+            return frozenset(cast(list[str], _decision(self._ticket_writer, "reservation-commits", base, ticket["checkpoint"])))
         row = cast(tuple[str] | None, self._connection.execute("SELECT tip FROM sync WHERE id=1").fetchone())
         return frozenset(filter(None, (base, ticket["checkpoint"], row[0] if row else "")))
 
@@ -5501,12 +5511,16 @@ class Ledger:
         """Plan queued work and require a saved plan for work that reached assignment."""
         if ticket["state"] == "queued":
             return self._plan_assignment(ticket, base or self._reservation_base(ticket))
-        row = cast(tuple[str] | None, self._connection.execute(
-            "SELECT plan FROM ticket_reservations WHERE ticket=?", (ticket["id"],),
-        ).fetchone())
-        if not row:
-            raise LedgerError(f"{ticket['id']}: missing saved reservation")
-        encoded = cast(dict[str, object], json.loads(row[0]))
+        if self._ticket_writer is not None:
+            data = cast(str, _decision(self._ticket_writer, "reservation-saved", ticket["id"]))
+        else:
+            row = cast(tuple[str] | None, self._connection.execute(
+                "SELECT plan FROM ticket_reservations WHERE ticket=?", (ticket["id"],),
+            ).fetchone())
+            if not row:
+                raise LedgerError(f"{ticket['id']}: missing saved reservation")
+            data = row[0]
+        encoded = cast(dict[str, object], json.loads(data))
         return TicketReservation(
             frozenset(ReservedPath(path, ReservationRole(role))
                       for path, role in cast(list[tuple[str, str]], encoded["paths"])),
@@ -5518,6 +5532,9 @@ class Ledger:
         )
 
     def held_findings_for_reservation(self, ticket: TicketRecord) -> tuple[HeldFinding, ...]:
+        if self._ticket_writer is not None:
+            rows = cast(list[HeldFindingRow], _decision(self._ticket_writer, "reservation-findings", ticket["finding_ids"]))
+            return tuple(self._held_from(row) for row in rows)
         findings: list[HeldFinding] = []
         for identity in ticket["finding_ids"]:
             try:
@@ -5575,10 +5592,15 @@ class Ledger:
         names: set[str] = set()
         scan_attributes = False
         moves = tuple(move for plan in plans.values() for move in plan)
+        if self._ticket_writer is not None:
+            needs = cast(list[tuple[str, str]], _decision(
+                self._ticket_writer, "reservation-needs", ticket["finding_ids"], ticket["state"] == "queued"))
+            entries.update(ReservedPath(path, ReservationRole.NEED) for _, path in needs)
         for finding in findings:
             entries.add(ReservedPath(finding.path, ReservationRole.SOURCE))
-            needs = self.finding_needs(finding.finding_id, acquired_only=ticket["state"] != "queued")
-            entries.update(ReservedPath(path, ReservationRole.NEED) for path in needs)
+            if self._ticket_writer is None:
+                acquired = self.finding_needs(finding.finding_id, acquired_only=ticket["state"] != "queued")
+                entries.update(ReservedPath(path, ReservationRole.NEED) for path in acquired)
             file_moves = plans.get(finding.finding_id, ())
             entries.update(ReservedPath(move.old, ReservationRole.SOURCE) for move in file_moves)
             destinations = self._classify_destinations(

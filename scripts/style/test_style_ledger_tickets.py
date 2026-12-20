@@ -1434,6 +1434,37 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_reservations(self) -> None:
+        first, second = self.fixed_style_units()
+        rule = self.rule("reserved")
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip, "main")
+        seed.ticket_add("1", str(first.id), "structure", "names", "crates/alpha", [], [rule])
+        seed.ticket_add("2", str(second.id), "read", "names", ".", [self.sources[0]], [rule])
+        seed.ticket_assign("1", "main")
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            held = copy.ticket_get("1")
+            self.assertTrue(copy.open_ticket_reservation(held).blocks(self.sources[0]))
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for reason in ("overlap:", "missing saved reservation"):
+                    before = self.ledger_contents(copy)
+                    result = self.cli("ticket", "assign", "--id", "2", "--branch", "main", success=False)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(reason, result.stderr)
+                    replies.append((result.returncode, result.stdout, result.stderr))
+                    self.assertEqual(self.ledger_contents(copy), before)
+                    with closing(sqlite3.connect(copy.database)) as db, db:
+                        _ = db.execute("DELETE FROM ticket_reservations WHERE ticket='1'")
+            copy.tip_done(self.initial_tip)
+
+        actions = ("berth-worktrees-table", "berth-save-worktree") * 2 + ("tip-done",)
+        self.compare_ticket_writers(seed, actions, exercise)
+        self.assertEqual(replies[:2], replies[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yields(self) -> None:
         _, named, _ = self.yield_proposal(
             (self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"),
