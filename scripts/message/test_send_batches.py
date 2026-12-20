@@ -3327,6 +3327,13 @@ class SendTests(SendFixture):
         self.assertTrue(started.is_set())
 
     def test_kept_batch_confirms_first_copy_after_three_timeouts(self) -> None:
+        self.check_late_kept_copy(final_scan=False)
+
+    def test_final_kept_scan_finds_a_receipt_between_retry_times(self) -> None:
+        self.check_late_kept_copy(final_scan=True)
+
+    def check_late_kept_copy(self, *, final_scan: bool) -> None:
+        at = send.now()
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("recipient", "Recipient")
         owner = staff.StaffId("session:recipient")
@@ -3344,8 +3351,13 @@ class SendTests(SendFixture):
             _ = send.deliver_kept(owner)
             _ = send.deliver_kept(owner)
             self.assertEqual(len(self.relayed), 3)
-            scan.side_effect = lambda item: item.get("delivery_id") == first
-            self.assertEqual(send.deliver_kept(owner), 0)
+            if final_scan:
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
+                    self.assertIsInstance(send.deliver_kept(owner), send.KeptBatchRetry)
+            arrival = at + timedelta(seconds=200 if final_scan else 0)
+            scan.side_effect = lambda item: send.now() >= arrival and item.get("delivery_id") == first
+            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=360 if final_scan else 1)):
+                self.assertEqual(send.deliver_kept(owner), 0)
         self.assertEqual(len(self.relayed), 3)
         self.assertEqual([row["entry_id"] for row in self.batch_events() if row["event"] == "relay"], [first])
         self.assertFalse(send.read_queue(send.queue_for(owner)))
