@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
@@ -177,7 +177,13 @@ def save_timer_usage(signature: str, reports: list[Report], at: datetime) -> Non
     _replace(timer_file(), json.dumps({"signature": signature, "at": at.isoformat(), "reports": encoded}) + "\n")
 
 
-def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | TimerUsageDue:
+def usage_stale_after() -> timedelta:
+    return timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+
+
+def recent_timer_usage(signature: str, now: datetime, max_age: timedelta) -> RecentTimerUsage | TimerUsageDue:
+    if max_age <= timedelta():
+        return TimerUsageDue()
     try:
         decoded = cast(object, json.loads(timer_file().read_text(encoding="utf-8")))
         if not isinstance(decoded, dict):
@@ -186,8 +192,7 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
         if saved.get("signature") != signature or not isinstance(saved.get("at"), str):
             return TimerUsageDue()
         at = datetime.fromisoformat(cast(str, saved["at"]))
-        config = conf.read_or_repository("agent_notes", missing_keys_from_repository=True)
-        if at.tzinfo is None or not 0 <= (now - at).total_seconds() < config.number("usage_reuse.max_age_seconds"):
+        if at.tzinfo is None or not timedelta() <= now - at < max_age:
             return TimerUsageDue()
         rows = saved.get("reports")
         if not isinstance(rows, list):

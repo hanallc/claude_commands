@@ -1434,7 +1434,11 @@ Each note shows its roles and live session count.
 Existing session rows remain as history and supply no current staff facts.
 Unchanged notes are not rewritten.
 Usage reads retain account identity and reading outcome; a failed read never becomes a zero-percent reading.
-The notes timer checks the age and low quota limits in `agent_notes.conf` before it reuses usage.
+The notes timer subtracts two `parts.notes.interval_seconds` intervals from the `usage_stale_minutes` limit in `config/accounts.conf`.
+It reuses a reading only while its age is below that limit after subtraction.
+A reused reading never becomes stale before the next normal pass.
+The quota part uses the full age limit.
+The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
 A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
 The timer starts one Codex app-server per numbered home on a live read.
 

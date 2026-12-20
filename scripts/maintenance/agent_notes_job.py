@@ -178,7 +178,7 @@ def _perform(part: Part) -> int:
             now = datetime.now(timezone.utc)
             selection = accounts.claude_account_selection()
             signature = agent_notes.timer_usage_signature(selection, workers, agent_accounts.numbered_codex_homes())
-            saved = usage_store.recent_timer_usage(signature, now)
+            saved = usage_store.recent_timer_usage(signature, now, usage_store.usage_stale_after())
             reports = saved.reports if isinstance(saved, usage_store.RecentTimerUsage) else []
             observed = saved.observed_at if isinstance(saved, usage_store.RecentTimerUsage) else now
             readings = quota_alert.codex_alert_pass(workers, reports, observed)

@@ -829,11 +829,11 @@ class AgentNotesTests(unittest.TestCase):
             _ = agent_notes.update_alert_pass(selection, home)
         self.assertEqual(collect.call_count, 2)
 
-    def test_timer_refreshes_at_ten_minutes(self) -> None:
+    def test_timer_reserves_two_notes_intervals_before_usage_goes_stale(self) -> None:
         selection = agent_accounts.ClaudeAccountsInUse(
             agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
         observed = self.now
-        _ = write_config_fixture(self.job_config, "usage_reuse.max_age_seconds=600\n")
+        home = self.root / ".codex"
 
         class ObservationTime(datetime):
             @classmethod
@@ -841,16 +841,19 @@ class AgentNotesTests(unittest.TestCase):
             def now(cls, tz: tzinfo | None = None) -> Self:
                 return cls.fromtimestamp(observed.timestamp(), tz)
 
-        with (patch.object(agent_notes, "live_reports", return_value=[]) as collect,
-              patch.object(five_hour, "watch", return_value=[]),
-              patch.object(agent_notes, "datetime", ObservationTime)):
-            _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
-            observed = self.now + timedelta(minutes=9, seconds=59)
-            _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
-            self.assertEqual(collect.call_count, 1)
-            observed = self.now + timedelta(minutes=10)
-            _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
-        self.assertEqual(collect.call_count, 2)
+        for minutes, interval, age, live in ((10, 120, 359, False), (10, 120, 360, True),
+                                             (8, 90, 299, False), (8, 90, 300, True),
+                                             (4, 120, 0, True), (3, 120, 0, True)):
+            with (self.subTest(minutes=minutes, interval=interval, age=age),
+                  patch.object(agent_notes, "live_reports", return_value=[]) as collect,
+                  patch.object(five_hour, "watch", return_value=[]),
+                  patch.object(agent_notes, "datetime", ObservationTime)):
+                _ = write_config_fixture(self.job_config, f"parts.notes.interval_seconds={interval}\n")
+                _ = write_config_fixture(self.job_config.with_name("accounts.conf"), f"usage_stale_minutes={minutes}\n")
+                signature = agent_notes.timer_usage_signature(selection, home, [])
+                usage_store.save_timer_usage(signature, [], observed - timedelta(seconds=age))
+                _ = agent_notes.update_alert_pass(selection, home)
+                self.assertEqual(collect.called, live)
 
     def test_timer_checks_the_selected_accounts_before_reuse(self) -> None:
         from scripts.accounts import next_moves

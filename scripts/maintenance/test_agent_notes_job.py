@@ -11,7 +11,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from typing import cast, override
@@ -128,9 +128,8 @@ class JobTests(unittest.TestCase):
         with (patch.dict(os.environ, {"HOME": str(self.root)}),
               patch.object(agent_accounts, "observe_workers_home"),
               patch.object(accounts, "claude_account_selection"),
-              patch.object(agent_notes, "timer_usage_signature"),
-              patch.object(usage_store, "recent_timer_usage", return_value=None),
-              patch.object(quota_alert, "codex_alert_pass", return_value=[]),
+              patch.object(agent_notes, "timer_usage_signature", return_value="fixture"),
+              patch.object(quota_alert, "codex_alert_pass", return_value=[]) as codex_pass,
               patch.object(agent_notes, "watch_usage", return_value=[]),
               patch.object(note_file, "read_notes", return_value=[]),
               patch.object(quota_alert, "alert", side_effect=quota_pass),
@@ -142,7 +141,11 @@ class JobTests(unittest.TestCase):
               patch.object(stop_resume, "_stop") as stop,
               patch.object(moves, "append_move") as append,
               redirect_stdout(output)):
+            _ = write_config_fixture(self.root / "accounts.conf", "usage_stale_minutes=10\n")
+            observed = datetime.now(timezone.utc) - timedelta(seconds=400)
+            usage_store.save_timer_usage("fixture", [agent_accounts.Report("Codex")], observed)
             self.assertEqual(job._perform(Part.QUOTA), 0)  # pyright: ignore[reportPrivateUsage]
+        codex_pass.assert_called_once_with(ANY, [ANY], observed)
         self.assertEqual(output.getvalue(), "moved\n")
         stop.assert_not_called()
         append.assert_not_called()

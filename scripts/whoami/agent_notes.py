@@ -68,6 +68,9 @@ from scripts.maintenance.settings import InvalidPartSchedule, Part, part_cadence
 # almost two intervals apart. A third interval covers a slow pass.
 COMPLETION_PLAN_INTERVALS = 3
 
+# The next notes pass can start almost two intervals later because it waits for the next job tick.
+NOTES_REUSE_MARGIN_INTERVALS = 2
+
 
 class StoredReading(TypedDict):
     account: str
@@ -407,6 +410,13 @@ def timer_usage_signature(selection: ClaudeAccountsInUse, workers_home: Path | N
     return hashlib.sha256(repr(signature).encode()).hexdigest()
 
 
+def notes_reuse_limit() -> timedelta:
+    cadence = part_cadence(Part.NOTES)
+    if isinstance(cadence, InvalidPartSchedule):
+        return timedelta()
+    return usage_store.usage_stale_after() - timedelta(seconds=NOTES_REUSE_MARGIN_INTERVALS * cadence.interval_seconds)
+
+
 def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome,
                       reports: list[Report], now: datetime) -> bool:
     """Check the notes and the saved reports before reuse."""
@@ -503,7 +513,8 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     homes = numbered_codex_homes()
     checked_at = datetime.now(timezone.utc)
     signature = timer_usage_signature(selection, workers_home, homes)
-    recent = usage_store.TimerUsageDue() if force_usage else usage_store.recent_timer_usage(signature, checked_at)
+    recent = (usage_store.TimerUsageDue() if force_usage else
+              usage_store.recent_timer_usage(signature, checked_at, notes_reuse_limit()))
     if isinstance(recent, usage_store.RecentTimerUsage) and urgent_usage_read(
             notes, selection, workers_home, recent.reports, checked_at):
         recent = usage_store.TimerUsageDue()
