@@ -1,6 +1,7 @@
 """Compare ticket plans on the same Git and ledger fixtures."""
 
 import io
+import json
 import subprocess
 from contextlib import redirect_stdout
 from typing import final
@@ -115,3 +116,44 @@ class TicketWorkTests(StylePlanFixture):
             with self.assertRaisesRegex(style_ledger.CheckCouldNotRun, "invalid publication plan"):
                 _ = style_plan.complete_publication(self.repo, ledger, publication)
             git.assert_called_once_with(self.repo, "rev-parse", "HEAD")
+
+    def test_widen_updates_only_the_latest_matching_dispatch_and_restores_missing_paths(self) -> None:
+        require_installed_selector()
+        ticket = self.approved_reference_ticket()
+        with self.ledger() as ledger:
+            ledger.ticket_assign(ticket, "main")
+        worker = f"style-ticket-{ticket}"
+        destination = "crates/alpha/src/extra.rs"
+        for source in style_config.ReaderSource:
+            with (self.subTest(source=source), redirect_stdout(io.StringIO()),
+                  mock.patch.object(style_config, "ticket_source", return_value=source)):
+                run = self.root / source.value
+                phase = run / "phases" / "17"
+                phase.mkdir(parents=True)
+                style_plan.widen_live_dispatch(run, ticket, (destination,))
+                self.assertFalse(list(phase.iterdir()))
+                state = {"pass": {worker: {"status": "active", "phase": {"id": "17"}}}}
+                _ = (run / "progress_history_state.json").write_text(json.dumps(state))
+                with self.assertRaisesRegex(style_ledger.LedgerError, "no path manifest"):
+                    style_plan.widen_live_dispatch(run, ticket, (destination,))
+                original = {"worker": worker, "paths": [self.sources[0]], "extra": "keep"}
+                older = phase / "dispatch_2_paths.json"
+                current = phase / "dispatch_10_paths.json"
+                other = phase / "dispatch_11_paths.json"
+                _ = older.write_text(json.dumps(original))
+                _ = current.write_text(json.dumps(original))
+                _ = other.write_text(json.dumps({**original, "worker": "other"}))
+                _ = (phase / "files").write_text("existing.rs\n")
+                paths = phase / "ticket-paths.txt"
+                for _attempt in range(2):
+                    style_plan.widen(self.repo, ticket, (destination,), "add tests", worker, session_dir=str(run))
+                    expected = [self.sources[0], destination]
+                    self.assertEqual(paths.read_text().splitlines(), expected)
+                    self.assertEqual((phase / "files").read_text().splitlines(), ["existing.rs", *expected])
+                    self.assertEqual(current.read_text(), json.dumps({**original, "paths": expected}))
+                    self.assertEqual(older.read_text(), json.dumps(original))
+                    self.assertEqual(other.read_text(), json.dumps({**original, "worker": "other"}))
+                    with mock.patch.object(style_plan, "atomic_write") as write:
+                        style_plan.widen_live_dispatch(run, ticket, (destination,))
+                        write.assert_not_called()
+                    paths.unlink()

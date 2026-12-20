@@ -1239,19 +1239,58 @@ def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: s
             print(style_ledger.widened_line(entry))
 
 
+def _rust_widen(ticket_id: str, widened: tuple[str, ...], manifests: list[Path], files: Path, paths_file: Path) -> None:
+    """Prepare all writes under the dispatch lock before changing any file."""
+    records = {int(path.name.split("_")[1]): (path, cast(dict[str, object], json.loads(path.read_text())))
+               for path in manifests}
+    reply = _ticket_work("widen", status="active", ticket=ticket_id, widened=widened,
+                         manifests=[{"round": number, "worker": row.get("worker"), "paths": row.get("paths")}
+                                    for number, (_, row) in records.items()],
+                         files=files.read_text().splitlines() if files.exists() else None,
+                         ticket_paths=paths_file.read_text() if paths_file.exists() else None)
+    if reply.get("next") == "done":
+        return
+    if reply.get("next") == "retry" and reply.get("ticket") == ticket_id:
+        raise style_ledger.LedgerError(f"{ticket_id}: active dispatch has no path manifest; rerun widen")
+
+    def paths(value: object) -> list[str]:
+        return [style_reader.json_text(entry) for entry in style_reader.json_list(value)]
+
+    writes: dict[Path, bytes] = {}
+    try:
+        if reply.get("next") != "write":
+            raise style_reader.ReaderError("unknown dispatch action")
+        if reply["files"] is not None:
+            writes[files] = ("\n".join(paths(reply["files"])) + "\n").encode()
+        if reply["manifest"] is not None:
+            update = style_reader.json_object(reply["manifest"])
+            target, manifest = records[style_reader.json_integer(update["round"])]
+            if manifest.get("worker") != f"style-ticket-{ticket_id}":
+                raise style_reader.ReaderError("dispatch belongs to another worker")
+            manifest["paths"] = paths(update["paths"])
+            writes[target] = json.dumps(manifest).encode()
+        if reply["ticket_paths"] is not None:
+            writes[paths_file] = style_reader.json_text(reply["ticket_paths"]).encode()
+    except (KeyError, style_reader.ReaderError) as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work widen: {error}") from error
+    for path, content in writes.items():
+        atomic_write(path, content)
+
+
 def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> None:
     """Add the widened paths to the active ticket's path list and dispatch manifest."""
     from scripts.direct import phase_reservation
     from scripts.lib import unit_runs
 
     record = run / unit_runs.STATE_FILE
-    if not record.is_file():
-        return
-    state = cast(dict[str, object], json.loads(record.read_text()))
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+    state = cast(dict[str, object], json.loads(record.read_text())) if record.is_file() else {}
     passes = cast(dict[str, dict[str, object]], state.get("pass", {}))
     slot = f"style-ticket-{ticket_id}"
     active = passes.get(slot, {})
     if active.get("status") != "active":
+        if rust and _ticket_work("widen", status="inactive").get("next") != "done":
+            raise style_ledger.CheckCouldNotRun("ticket-work widen: expected no changes for inactive dispatch")
         return
     phase = cast(dict[str, str], active["phase"])
     directory = phase_reservation.phase_directory(run, phase["id"])
@@ -1259,17 +1298,20 @@ def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> 
         fcntl.flock(lock, fcntl.LOCK_EX)
         manifests = sorted(directory.glob("dispatch_[0-9]*_paths.json"),
                            key=lambda path: int(path.name.split("_")[1]), reverse=True)
+        paths_file = directory / "ticket-paths.txt"
+        files = directory / phase_reservation.FILES_FILE
+        if rust:
+            _rust_widen(ticket_id, widened, manifests, files, paths_file)
+            return
         for manifest_path in manifests:
             manifest = cast(dict[str, object], json.loads(manifest_path.read_text()))
             if manifest.get("worker") == slot:
                 break
         else:
             raise style_ledger.LedgerError(f"{ticket_id}: active dispatch has no path manifest; rerun widen")
-        paths_file = directory / "ticket-paths.txt"
         previous = paths_file.read_text() if paths_file.exists() else ""
         dispatched = cast(list[str], manifest["paths"])
         updated = list(dict.fromkeys((*dispatched, *widened)))
-        files = directory / phase_reservation.FILES_FILE
         listed = files.read_text().splitlines() if files.exists() else dispatched
         phase_paths = list(dict.fromkeys((*listed, *updated)))
         if phase_paths != listed or not files.exists():
