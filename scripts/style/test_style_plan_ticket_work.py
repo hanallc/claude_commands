@@ -10,8 +10,14 @@ from typing import final
 from unittest import mock
 
 from scripts.direct import phase_reservation
-from scripts.style import style_config, style_ledger, style_plan
+from scripts.style import _rule_request, style_config, style_ledger, style_plan
 from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
+
+
+def _planner_config() -> mock.Mock:
+    """Use the simulated Rust reply in the planner. Keep the fixture ledger in Python."""
+    return mock.Mock(wraps=style_config, ReaderSource=style_config.ReaderSource,
+                     ticket_source=mock.Mock(return_value=style_config.ReaderSource.RUST))
 
 
 @final
@@ -69,7 +75,7 @@ class TicketWorkTests(StylePlanFixture):
 
     def test_malformed_verification_plan_cannot_skip_a_stage(self) -> None:
         ticket = self.verification_ticket()
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+        with (mock.patch.object(style_plan, "style_config", _planner_config()),
               mock.patch.object(style_plan, "run_verification_step") as runner,
               mock.patch.object(style_plan, "_ticket_work") as plan):
             tree = self.git("rev-parse", "HEAD^{tree}", cwd=self.unit)
@@ -204,7 +210,8 @@ class TicketWorkTests(StylePlanFixture):
             revision = ledger.selection_revision()
         reply = {"next": "rename_proofs", "revision": "absent" if revision is None else {"revision": revision},
                  "findings": {}}
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+        with (mock.patch.object(style_plan, "style_config", _planner_config()),
+              mock.patch.object(_rule_request, "in_setup", return_value=True),
               mock.patch.object(style_plan, "_ticket_work", return_value=reply)):
             status, output = self.reference_gate(ticket)
             self.assertEqual(status, 2, output)
