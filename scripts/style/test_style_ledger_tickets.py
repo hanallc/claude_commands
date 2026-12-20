@@ -583,6 +583,35 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("migrate-staff",) * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_handoff_refusals(self) -> None:
+        ledger = self.ledger()
+        tip = self.initial_tip
+        ledger.set_tip(tip, "main")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with self.assertRaisesRegex(style_ledger.LedgerError, f"unknown hand-off {tip}"):
+                copy.handoff_send(tip, "one")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "reroute requires --to"):
+                copy.handoff_reroute(tip, "")
+            copy.handoff_add(tip)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "branch point saved by reconcile"):
+                copy.handoff_merged(tip)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "send requires --to"):
+                copy.handoff_send(tip, "")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "pending; use handoff send"):
+                copy.handoff_reroute(tip, "one")
+            self._check_writer_rollback(copy, "UPDATE ON handoffs", lambda: copy.handoff_send(tip, "one"))
+            for _ in range(2):
+                copy.handoff_send(tip, "one")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot send hand-off in state sent"):
+                copy.handoff_send(tip, "two")
+            self.assertEqual(copy.reconcile("main", "main"), (f"hand-off {tip}: sent -> merged",))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot reroute hand-off in state merged"):
+                copy.handoff_reroute(tip, "two")
+
+        self.compare_ticket_writers(ledger, ("handoff",) * 5, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_handoff(self) -> None:
         ledger = self.ledger()
         tip = self.initial_tip

@@ -7198,6 +7198,9 @@ class Ledger:
     def unsynced_merges(self, proposal: Path) -> tuple[TicketRecord, ...]:
         """The merged tickets of the proposal whose checkpoint the synced commit does not hold."""
         commit = self.synced_commit()
+        if self._ticket_writer is not None:
+            candidates = cast(list[tuple[str, str]], self._decision("handoff", {"proposal": str(proposal)}))
+            return tuple(self._ticket(id) for id, checkpoint in candidates if not self._is_ancestor(checkpoint, commit))
         return tuple(ticket for ticket in self.proposal_tickets()
                      if ticket["state"] == "merged" and proposal in self.ticket_proposals(ticket["id"])
                      and not self._is_ancestor(ticket["checkpoint"], commit))
@@ -7275,6 +7278,11 @@ class Ledger:
         checkpoint = _git(self.repo, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if self._ticket_writer is not None:
+                change = {"send": (checkpoint, to)}
+                if self._decision("handoff", change):
+                    self._write_handoff({"send": (checkpoint, to)})
+                return
             rows = cast(list[tuple[str, str]], self._connection.execute("SELECT state,sent_to FROM handoffs WHERE checkpoint=?", (checkpoint,)).fetchall())
             if not rows:
                 raise LedgerError(f"unknown hand-off {checkpoint}")
@@ -7285,17 +7293,19 @@ class Ledger:
                 raise LedgerError(f"{checkpoint}: cannot send hand-off in state {state}")
             if not to:
                 raise LedgerError("hand-off send requires --to")
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                self._write_handoff({"send": (checkpoint, to)})
-                return
             _ = self._connection.execute("UPDATE handoffs SET state='sent',sent_to=?,updated_at=? WHERE checkpoint=?", (to, _now(), checkpoint))
 
     def handoff_reroute(self, checkpoint: str, to: str) -> None:
         checkpoint = _git(self.repo, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
-        if not to:
+        if self._ticket_writer is None and not to:
             raise LedgerError("hand-off reroute requires --to")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if self._ticket_writer is not None:
+                change = {"reroute": (checkpoint, to)}
+                if self._decision("handoff", change):
+                    self._write_handoff({"reroute": (checkpoint, to)})
+                return
             rows = cast(list[tuple[str, str]], self._connection.execute(
                 "SELECT state,sent_to FROM handoffs WHERE checkpoint=?", (checkpoint,),
             ).fetchall())
@@ -7306,16 +7316,21 @@ class Ledger:
                 hint = "; use handoff send" if state == "pending" else ""
                 raise LedgerError(f"{checkpoint}: cannot reroute hand-off in state {state}{hint}")
             if sent_to != to:
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    self._write_handoff({"reroute": (checkpoint, to)})
-                    return
                 _ = self._connection.execute(
                     "UPDATE handoffs SET sent_to=?,updated_at=? WHERE checkpoint=?", (to, _now(), checkpoint),
                 )
 
     def _first_merge(self, checkpoint: str, branch_point: str) -> str:
         branch_tip = pushed_branch_point_tip(self.repo, branch_point)
-        for commit in _git(self.repo, "rev-list", "--first-parent", "--reverse", "--merges", branch_tip).splitlines():
+        merges = _git(self.repo, "rev-list", "--first-parent", "--reverse", "--merges", branch_tip).splitlines()
+        if self._ticket_writer is not None:
+            evidence: list[tuple[str, bool]] = []
+            for commit in merges:
+                evidence.append((commit, self._is_ancestor(checkpoint, commit)))
+                if evidence[-1][1]:
+                    break
+            return style_reader.json_text(self._decision("handoff", {"first": (branch_tip, evidence)}))
+        for commit in merges:
             if self._is_ancestor(checkpoint, commit):
                 return commit
         # A fast-forward has no merge commit; its containing branch-point tip is the evidence.
@@ -7323,25 +7338,42 @@ class Ledger:
 
     def handoff_merged(self, checkpoint: str, merge_commit: str = "") -> None:
         checkpoint = _git(self.repo, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
-        existing = cast(list[tuple[str]], self._connection.execute("SELECT state FROM handoffs WHERE checkpoint=?", (checkpoint,)).fetchall())
-        if not existing:
-            raise LedgerError(f"unknown hand-off {checkpoint}")
-        branches = cast(list[tuple[str]], self._connection.execute("SELECT branch_point FROM reconciliation WHERE id=1").fetchall())
-        if branches:
-            branch_point = branches[0][0]
+        if self._ticket_writer is not None:
+            branch_point = style_reader.json_text(self._decision("handoff", {"branch": checkpoint}))
         else:
-            raise LedgerError("hand-off merge requires a branch point saved by reconcile")
+            existing = cast(list[tuple[str]], self._connection.execute("SELECT state FROM handoffs WHERE checkpoint=?", (checkpoint,)).fetchall())
+            if not existing:
+                raise LedgerError(f"unknown hand-off {checkpoint}")
+            branches = cast(list[tuple[str]], self._connection.execute("SELECT branch_point FROM reconciliation WHERE id=1").fetchall())
+            if branches:
+                branch_point = branches[0][0]
+            else:
+                raise LedgerError("hand-off merge requires a branch point saved by reconcile")
         branch_tip = pushed_branch_point_tip(self.repo, branch_point)
-        if not self._is_ancestor(checkpoint, branch_tip):
-            raise LedgerError(f"{checkpoint}: hand-off is not merged into {branch_point}")
-        if merge_commit:
-            actual_merge = _git(self.repo, "rev-parse", "--verify", f"{merge_commit}^{{commit}}")
-            if not self._is_ancestor(checkpoint, actual_merge) or not self._is_ancestor(actual_merge, branch_tip):
-                raise LedgerError(f"{checkpoint}: {merge_commit} is not merge evidence on {branch_point}")
+        if self._ticket_writer is not None:
+            contained = self._is_ancestor(checkpoint, branch_tip)
+            _ = self._decision("handoff", {"evidence": (checkpoint, branch_point, contained, None)})
+            if merge_commit:
+                actual_merge = _git(self.repo, "rev-parse", "--verify", f"{merge_commit}^{{commit}}")
+                valid = self._is_ancestor(checkpoint, actual_merge) and self._is_ancestor(actual_merge, branch_tip)
+                _ = self._decision("handoff", {"evidence": (checkpoint, branch_point, contained, (merge_commit, valid))})
+            else:
+                actual_merge = self._first_merge(checkpoint, branch_point)
         else:
-            actual_merge = self._first_merge(checkpoint, branch_point)
+            if not self._is_ancestor(checkpoint, branch_tip):
+                raise LedgerError(f"{checkpoint}: hand-off is not merged into {branch_point}")
+            if merge_commit:
+                actual_merge = _git(self.repo, "rev-parse", "--verify", f"{merge_commit}^{{commit}}")
+                if not self._is_ancestor(checkpoint, actual_merge) or not self._is_ancestor(actual_merge, branch_tip):
+                    raise LedgerError(f"{checkpoint}: {merge_commit} is not merge evidence on {branch_point}")
+            else:
+                actual_merge = self._first_merge(checkpoint, branch_point)
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if self._ticket_writer is not None:
+                if self._decision("handoff", {"merge": checkpoint}):
+                    self._merge_handoff(checkpoint, actual_merge)
+                return
             rows = cast(list[tuple[str]], self._connection.execute("SELECT state FROM handoffs WHERE checkpoint=?", (checkpoint,)).fetchall())
             if not rows:
                 raise LedgerError(f"unknown hand-off {checkpoint}")
@@ -11291,8 +11323,12 @@ class Ledger:
             present = _git_bytes(self.repo, "show-ref", "--verify", "--quiet", style_branch, answers=GitExitAnswers(frozenset({0, 1})))
             style_tip = branch_tip if present.returncode == 1 else _git(self.repo, "rev-parse", "--verify", f"{style_branch}^{{commit}}")
         changes: list[str] = []
-        sync = cast(list[tuple[str, str]], self._connection.execute("SELECT tip,style_branch FROM sync WHERE id=1").fetchall())
-        if not sync or sync[0][1] != style_branch:
+        if self._ticket_writer is not None:
+            needs_sync = self._decision("handoff", {"sync": style_branch}) is True
+        else:
+            sync = cast(list[tuple[str, str]], self._connection.execute("SELECT tip,style_branch FROM sync WHERE id=1").fetchall())
+            needs_sync = not sync or sync[0][1] != style_branch
+        if needs_sync:
             with self.git_operation(f"reconcile {style_branch}"):
                 self.set_tip(style_tip, style_branch)
             changes.append(f"style branch {style_branch}")
@@ -11302,47 +11338,71 @@ class Ledger:
             else:
                 _ = self._connection.execute("INSERT INTO reconciliation VALUES (1,?) ON CONFLICT(id) DO UPDATE SET branch_point=excluded.branch_point", (branch_point,))
         with self.git_operation(f"reconcile {style_branch}"):
-            for handoff in self.pending_handoffs():
-                checkpoint = handoff["checkpoint"]
+            pending = (cast(list[tuple[str, str]], self._decision("handoff", "pending")) if self._ticket_writer is not None
+                       else [(item["checkpoint"], item["state"]) for item in self.pending_handoffs()])
+            for checkpoint, previous in pending:
                 if self._is_ancestor(checkpoint, branch_tip):
                     with self._connection:
                         self._merge_handoff(checkpoint, self._first_merge(checkpoint, branch_point))
-                    changes.append(f"hand-off {checkpoint}: {handoff['state']} -> merged")
-        tickets = cast(list[tuple[str, str, str, str]], self._connection.execute(
-            "SELECT id,branch,state,checkpoint FROM tickets WHERE state IN ('assigned','checkpointed') "
-            + "ORDER BY state,unit,length(id),id",
-        ).fetchall())
+                    changes.append(f"hand-off {checkpoint}: {previous} -> merged")
+        if self._ticket_writer is not None:
+            tickets = cast(list[tuple[str, str, str, str]], self._decision("handoff", "tickets"))
+        else:
+            tickets = cast(list[tuple[str, str, str, str]], self._connection.execute(
+                "SELECT id,branch,state,checkpoint FROM tickets WHERE state IN ('assigned','checkpointed') "
+                + "ORDER BY state,unit,length(id),id",
+            ).fetchall())
         with self.git_operation(f"reconcile {style_branch}"):
             predecessors = {id: self._ticket_merge_predecessors(self._ticket(id)) for id, _, _, _ in tickets}
-            tickets.sort(key=lambda row: len(predecessors[row[0]]))
+            if self._ticket_writer is not None:
+                by_id = {row[0]: row for row in tickets}
+                order = cast(list[str], self._decision("handoff", {"order": (list(by_id), predecessors)}))
+                tickets = [by_id[id] for id in order]
+            else:
+                tickets.sort(key=lambda row: len(predecessors[row[0]]))
         pending_merges: set[str] = set()
         for id, branch, state, checkpoint in tickets:
             with self.git_operation(f"ticket {id} reconcile"):
-                contained = state == "checkpointed" and self._is_ancestor(checkpoint, style_tip)
-                if contained:
-                    if not pending_merges.isdisjoint(predecessors[id]):
-                        pending_merges.add(id)
-                        continue
+                if state == "assigned":
+                    result = _git_bytes(self.repo, "show-ref", "--verify", "--quiet", branch, answers=GitExitAnswers(frozenset({0, 1})))
+                    evidence = result.returncode == 0
+                else:
+                    evidence = self._is_ancestor(checkpoint, style_tip)
+                if self._ticket_writer is not None:
+                    action, line = cast(tuple[str, str], self._decision("handoff", {"ticket": (
+                        id, state, evidence, sorted(pending_merges), predecessors[id])}))
+                elif state == "assigned":
+                    action, line = ("keep" if evidence else "drop"), f"ticket {id}: assigned -> dropped"
+                elif evidence:
+                    action = "merge" if pending_merges.isdisjoint(predecessors[id]) else "defer"
+                    line = f"ticket {id}: checkpointed -> merged"
+                else:
+                    continue
+                if action == "defer":
+                    pending_merges.add(id)
+                elif action == "drop":
+                    self.ticket_drop(id)
+                    changes.append(line)
+                elif action == "merge":
                     not_built = self.ticket_merge(id)
                     if isinstance(not_built, HeldReservationRelease):
                         pending_merges.add(id)
                         changes.append(not_built.line)
                         continue
-                    changes.append(f"ticket {id}: checkpointed -> merged")
+                    changes.append(line)
                     if isinstance(not_built, MergedWithPendingHolderRelease):
                         changes.append(not_built.line)
                         not_built = not_built.not_built
                     changes.extend(not_built_line(self.repo, item) for item in not_built)
-                elif state == "assigned":
-                    result = _git_bytes(self.repo, "show-ref", "--verify", "--quiet", branch, answers=GitExitAnswers(frozenset({0, 1})))
-                    if result.returncode == 1:
-                        self.ticket_drop(id)
-                        changes.append(f"ticket {id}: assigned -> dropped")
         changes.extend(release.line for release in self.release_merged_reservations())
         # Dropped tickets keep their saved records until release is confirmed.
-        held = cast(list[tuple[str]], self._connection.execute(
-            "SELECT id FROM tickets WHERE state='dropped' AND reservation_session_dir!='' ORDER BY id").fetchall())
-        for (id,) in held:
+        if self._ticket_writer is not None:
+            release_ids = cast(list[str], self._decision("handoff", "release"))
+        else:
+            held = cast(list[tuple[str]], self._connection.execute(
+                "SELECT id FROM tickets WHERE state='dropped' AND reservation_session_dir!='' ORDER BY id").fetchall())
+            release_ids = [id for (id,) in held]
+        for id in release_ids:
             with self.git_operation(f"ticket {id} reconcile"):
                 release = self.release_held_reservation(id)
             if release is not None:
