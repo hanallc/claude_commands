@@ -210,12 +210,13 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.record(rule, path, self.initial_tip, "fixed", ticket="1")
         self.write(path, "pub fn renamed() -> u32 { 1 }\n")
         checkpoint = self.commit("Rename the function")
-        publication = style_ledger.PendingPublication("1", "main", self.initial_tip, checkpoint, (path,), str(self.root), "7")
+        branch = "refs/heads/main"
+        publication = style_ledger.PendingPublication("1", branch, self.initial_tip, checkpoint, (path,), str(self.root), "7")
 
         def exercise(copy: style_ledger.Ledger) -> None:
             ticket, = copy.ticket_open(owner)
             copy.prepare_publication("1", publication, ticket, copy.open_ticket_reservation(ticket))
-            self.assertEqual(copy.pending_publication("main"), publication)
+            self.assertEqual(copy.pending_publication(branch), publication)
             copy.ticket_checkpoint("1", checkpoint, str(self.root), "7")
             copy.ticket_checkpoint("1", checkpoint)
             copy.finish_publication(publication)
