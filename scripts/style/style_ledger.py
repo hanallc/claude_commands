@@ -8281,20 +8281,6 @@ class Ledger:
                     )
 
     def record_candidate(self, ticket: str, path: str, line: int, idea: str) -> None:
-        if self._ticket_snapshot_available():
-            def record() -> None:
-                reply = self._ticket_read("candidates", decision={"record_candidate": {
-                    "ticket": ticket, "path": path, "line": line, "idea": idea,
-                }})
-                candidate = json_object(reply["candidate"])
-                with self._connection:
-                    _ = self._connection.execute("BEGIN IMMEDIATE")
-                    if (reply["revision"] != {"revision": self.revision()}
-                            or self._ticket(ticket)["unit"] != candidate["unit"]):
-                        raise ChangedBeforeLock("the candidate owner changed before the write")
-                    self._apply_rust_ticket("candidate", {**candidate, "now": _now()})
-
-            return retry_on_change(record)
         path = self._path(path)
         if line < 1 or not idea.strip() or len(idea.splitlines()) != 1:
             raise LedgerError("candidate requires a positive line and one line of text")
