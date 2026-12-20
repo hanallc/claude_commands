@@ -4587,7 +4587,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_run_after_failed_assignment_still_reaches_the_director(self) -> None:
         self.check_result_after_stop(change_phase=False, fail_start=True)
 
-    def check_result_after_stop(self, *, change_phase: bool, fail_start: bool = False) -> None:
+    def test_run_before_assignment_acceptance_still_reaches_the_director(self) -> None:
+        self.check_result_after_stop(change_phase=False, pending_start=True)
+
+    def check_result_after_stop(self, *, change_phase: bool, fail_start: bool = False, pending_start: bool = False) -> None:
         row = self.fixture.worker("impl", family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
@@ -4618,6 +4621,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         if fail_start:
             progress_history.fail_dispatch_start(self.run_dir, row.name, start_pass())
+        pending_pass = start_pass() if pending_start else ""
         self.inputs.clear()
         self.notices.clear()
         caller = detached_runs.PaneCaller(str(self.run_dir), row.name, row.id)
@@ -4638,8 +4642,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn(later.stem, text)
         self.assertIn("Result: PASS (exit 0)", text)
         self.assertFalse(send.read_queue(send.queue_path(owner)))
-        new_pass = start_pass()
+        new_pass = pending_pass or start_pass()
         progress_history.confirm_assignment_submission(self.run_dir, new_pass, new_pass)
+        accepted = progress_history.active_dispatch(row.id, self.run_dir)
+        assert isinstance(accepted, progress_history.ActiveDispatch)
+        self.assertFalse(accepted.after_stop)
         progress_history.complete_dispatch(self.run_dir, row.name, new_pass)
         self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch())
 

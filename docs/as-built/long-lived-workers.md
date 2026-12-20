@@ -800,9 +800,9 @@ A stop that runs before the retry uses the usual cancellation rules if the park 
 The stop reads this confirmation under the worker lock.
 The sender restores a confirmed parked pane and requests delivery before it closes the pass.
 The worker can still act on the stop message after the recorder closes the pass.
-If the worker starts a run before its next pass, the run record saves `after_stop`.
+If the worker starts a run before it accepts another assignment, the run record saves `after_stop`.
 The queue keeps that result for the director. Neither the worker nor the `pending` command receives it.
-The recorder keeps the stop across phase changes until the worker starts another pass.
+The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
 The sender sends the result to the director immediately, even if another pass has started.
 If delivery fails, the usual retry deadline applies.
 A worker that stops its own command keeps its pass active.

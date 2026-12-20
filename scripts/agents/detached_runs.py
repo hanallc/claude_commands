@@ -2592,14 +2592,15 @@ def command_start(args: argparse.Namespace) -> int:
                 from scripts.direct import progress_history
 
                 dispatch = progress_history.active_dispatch(identity, Path(session_dir))
-                if isinstance(dispatch, progress_history.ActiveDispatch):
-                    record["pane_dispatch_id"] = dispatch.instance_id
-                elif isinstance(dispatch, progress_history.NoActiveDispatch):
-                    record["pane_dispatch_id"] = ""
-                    if dispatch.after_stop:
-                        record["after_stop"] = True
-                else:
+                if isinstance(dispatch, progress_history.ActiveDispatchUnavailable):
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
+                elif dispatch.after_stop:
+                    record["pane_dispatch_id"] = ""
+                    record["after_stop"] = True
+                elif isinstance(dispatch, progress_history.ActiveDispatch):
+                    record["pane_dispatch_id"] = dispatch.instance_id
+                else:
+                    record["pane_dispatch_id"] = ""
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
             try:
