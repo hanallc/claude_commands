@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
@@ -10,6 +12,8 @@ from pathlib import Path
 from typing import final, override
 from unittest import mock
 
+from scripts.style.ledger_test_support import LedgerTestCase
+from scripts.style import style_admin, style_ledger
 from scripts.style import rules, style_config, style_reader, style_rules
 
 
@@ -191,3 +195,57 @@ class RuleComparisons(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pre_filter must be a scalar"):
                 _ = style_rules.read_pre_filter(changed)
             self.assertEqual(starts.call_count, 2)
+
+
+@final
+@unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+class RuleAdminComparisons(LedgerTestCase):
+    def compare_change(self, *, delete: bool = False, conflict: bool = False) -> None:
+        outputs: list[tuple[str, dict[Path, bytes]]] = []
+        original = (self.rule_dir / "old.md").read_text() if delete else "[[old]]\n"
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            root = self.rule_dir.parent if delete else self.root / source.value
+            directory = root / "rust"
+            history = root / ".history"
+            directory.mkdir(parents=True, exist_ok=True)
+            history.mkdir(exist_ok=True)
+            _ = (directory / "old.md").write_text(original)
+            _ = (directory / "related.md").write_text(
+                '---\nsee_also:\n  - "[[old|near]]"\n  - "[[other]]"\n---\n[[old]] [[old|alias]]\n')
+            if conflict:
+                _ = (directory / "new.md").write_text("original")
+            _ = (history / "run.jsonl").write_text(
+                '{"reviewed_units":[{"guideline_id":"rust/old.md"}]}\n'
+                '{"reviewed_units":[{"guideline_id":"rust/other.md"},{"guideline_id":"rust/old.md"}]}\n')
+            out = io.StringIO()
+            with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                  mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                  mock.patch.object(style_admin, "NATE_STYLE_DIR", root),
+                  mock.patch.object(style_admin, "RUST_STYLE_DIR", directory),
+                  mock.patch.object(style_admin, "HISTORY_DIR", history),
+                  contextlib.redirect_stdout(out)):
+                if conflict:
+                    with self.assertRaisesRegex(SystemExit, "Target style file already exists") as error:
+                        style_admin.run_rename("old", "new")
+                    print(error.exception)
+                elif delete:
+                    style_admin.run_delete("old")
+                    style_admin.run_delete("old")
+                else:
+                    style_admin.run_rename("old", "new")
+                    style_admin.run_rename("old", "new")
+            outputs.append((out.getvalue(), {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}))
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_rename_links(self) -> None:
+        self.compare_change()
+
+    def test_existing_target(self) -> None:
+        self.compare_change(conflict=True)
+
+    def test_delete_with_open_finding(self) -> None:
+        rule = self.rule("old")
+        ledger = self.ledger()
+        finding = ledger.hold(rule, self.sources[0], 1, "fn old() {}", "rename", "old", "new", self.blob(rule), "36001")
+        self.compare_change(delete=True)
+        self.assertIn(finding, ledger.held_findings(style_ledger.AllHeldFindings()))

@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path
 from typing import cast
 
+from scripts.style import _rule_request, style_config
+from scripts.style.style_reader import json_integer, json_list, json_object, json_text
 from scripts.style.style_rules import HISTORY_DIR, NATE_STYLE_DIR, HistoryRow
 
 RUST_STYLE_DIR = NATE_STYLE_DIR / "rust"
@@ -209,7 +211,64 @@ def update_markdown_wikilinks_for_delete(stem: str) -> int:
     return updated
 
 
+def _publish_change(name: str, change: str | dict[str, str]) -> None:
+    files = {str(path): load_jsonl(path) for path in sorted(HISTORY_DIR.glob("*.jsonl"))}
+    history = {path: [[unit.get("guideline_id", "") for unit in row.get("reviewed_units", [])]
+                      for row in rows] for path, rows in files.items()}
+    plan = _rule_request.read("rule_change", directory=str(RUST_STYLE_DIR), name=name, change=change,
+                              markdown={str(path): path.read_text() for path in NATE_STYLE_DIR.rglob("*.md")},
+                              history=history)
+    if "refusal" in plan:
+        raise SystemExit(json_text(plan["refusal"]))
+    old = json_text(plan["old"])
+    source = RUST_STYLE_DIR / old
+    action = json_object(plan["action"])
+    front = json_object(plan["front"])
+    for path, text in front.items():
+        replace_text(Path(path), json_text(text))
+    if "delete" in action:
+        source.unlink(missing_ok=True)
+    elif action["move"]:
+        _ = source.rename(RUST_STYLE_DIR / json_text(action["new"]))
+    edits = json_object(plan["history"])
+    entries = removed = 0
+    for path, edit in edits.items():
+        rows = files[path]
+        changes = json_object(edit)
+        affected: set[int] = set()
+        for pair in reversed(json_list(changes["units"])):
+            run, unit = map(json_integer, json_list(pair))
+            affected.add(run)
+            reviewed = rows[run]["reviewed_units"]
+            if "delete" in action:
+                del reviewed[unit]
+            else:
+                reviewed[unit]["guideline_id"] = json_text(action["replacement"])
+            entries += 1
+        for index in reversed(json_list(changes["runs"])):
+            del rows[json_integer(index)]
+            removed += int(json_integer(index) in affected)
+        write_jsonl(Path(path), rows)
+    links = json_object(plan["links"])
+    for path, text in links.items():
+        replace_text(Path(path), json_text(text))
+    if "delete" in action:
+        print(f"Deleted: {old}")
+        print(f".history files updated: {len(edits)}")
+        print(f".history entries removed: {entries}")
+        print(f"Run records removed: {removed}")
+        print(f"see_also frontmatter cleaned: {len(front)} file(s), {json_integer(plan['references'])} reference(s)")
+        print(f"Obsidian files updated: {len(links)}")
+    else:
+        print(f"Renamed: {old} -> {json_text(action['new'])}")
+        print(f".history files updated: {len(edits)}")
+        print(f".history entries updated: {entries}")
+        print(f"Obsidian files updated: {len(links)} (covers see_also frontmatter)")
+
+
 def run_rename(old_name: str, new_name: str) -> None:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return _publish_change(old_name, {"rename": new_name})
     old_name = (resolve_source_name(old_name) if (RUST_STYLE_DIR / old_name).exists()
                 or (RUST_STYLE_DIR / ensure_md_suffix(old_name)).exists() else ensure_md_suffix(old_name))
     new_name = ensure_md_suffix(new_name)
@@ -234,6 +293,8 @@ def run_rename(old_name: str, new_name: str) -> None:
 
 
 def run_delete(style_name: str) -> None:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return _publish_change(style_name, "delete")
     style_name = (resolve_source_name(style_name) if (RUST_STYLE_DIR / style_name).exists()
                   or (RUST_STYLE_DIR / ensure_md_suffix(style_name)).exists() else ensure_md_suffix(style_name))
     source = RUST_STYLE_DIR / style_name
