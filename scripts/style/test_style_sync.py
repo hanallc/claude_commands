@@ -1166,6 +1166,37 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         return original + f"\n\nworktree {copy}\nHEAD {self.tip}\ndetached"
 
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_cleanup_reader_failures_keep_the_folder_and_continue(self) -> None:
+        binary = Path(os.environ["STYLE_TEST_FINDING_BINARY"])
+        for case in ("missing", "early", "failed"):
+            with self.subTest(case=case):
+                directory = self.stale_dir("first", 321, registered=False)
+                other = self.stale_dir("second", 322, registered=False)
+                reader = self.root / case
+                if case != "missing":
+                    payload = json.dumps({"owner": 321, "repo": str(self.repo)})
+                    _ = reader.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nsys.stdin.readline()\n"
+                                          + (f"print({payload!r}, flush=True)\n" if case == "early" else "sys.exit(1)\n"))
+                    reader.chmod(0o700)
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_reader, "reader_binary", side_effect=[reader, binary]),
+                      mock.patch.object(style_sync, "probe", return_value=False),
+                      redirect_stdout(io.StringIO()) as report):
+                    style_sync.sweep_stale_lint_dirs()
+                self.assertTrue(directory.exists())
+                self.assertFalse(other.exists(), report.getvalue())
+                self.assertEqual(len(report.getvalue().splitlines()), 2, report.getvalue())
+                self.assertIn(str(directory), report.getvalue().splitlines()[0])
+                self.assertIn(f"removed stale lint checkout {other}", report.getvalue())
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_reader, "reader_binary", return_value=reader),
+                      redirect_stdout(io.StringIO()) as report):
+                    self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+                self.assertEqual(len(report.getvalue().splitlines()), 1)
+                self.assertTrue(directory.exists())
+                self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_cleanup_decisions_match(self) -> None:
         def run() -> object:
             directory = self.stale_dir("trial", 321, registered=True)
@@ -1183,6 +1214,12 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                 _ = (extra / "gitdir").write_text(str(marker))
             elif case == "missing":
                 (registration / "gitdir").rename(registration / "saved")
+            link = registration / "gitdir"
+            saved_link = link.read_bytes() if case == "moved" else b""
+            if case == "moved":
+                with (mock.patch.object(style_sync, "_remove_lint_registration", side_effect=Refusal("interrupt")),
+                      redirect_stdout(io.StringIO())):
+                    self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
             delete = build_folders.CheckedRemovalTree.remove
 
             def interrupt(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
@@ -1191,12 +1228,24 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                     raise OSError("interrupted")
 
             out = io.StringIO()
-            with redirect_stdout(out), mock.patch.object(build_folders.CheckedRemovalTree, "remove", interrupt):
+            remove = style_sync._remove_lint_registration  # pyright: ignore[reportPrivateUsage]
+
+            def move_before_remove(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                                   entry: style_sync.LintRegistration, *, saved_identity: object) -> None:
+                if case == "moved":
+                    _ = link.write_text("elsewhere")
+                remove(path, parent, entry, saved_identity=saved_identity)
+
+            with (redirect_stdout(out), mock.patch.object(build_folders.CheckedRemovalTree, "remove", interrupt),
+                  mock.patch.object(style_sync, "_remove_lint_registration", move_before_remove)):
                 removed = style_sync.remove_lint_dir(self.repo, directory)
             self.assertEqual(removed, case == "normal", out.getvalue())
             files = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*")
                      if path.is_file() and not path.name.endswith(".lock") and path.parent == checkout}
             first = removed, out.getvalue(), files, registration.exists(), scratch.removal_mark(checkout).exists()
+            if case == "moved":
+                self.assertIn("Git registration could not be removed", out.getvalue())
+                _ = link.write_bytes(saved_link)
             if case == "duplicate":
                 (extra / "gitdir").unlink()
                 extra.rmdir()
@@ -1214,7 +1263,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
             self.assertFalse(directory.exists())
             return first, out.getvalue(), registration.exists()
 
-        for case in ("normal", "modified", "duplicate", "missing", "wrong marker", "interrupted"):
+        for case in ("normal", "modified", "duplicate", "missing", "wrong marker", "interrupted", "moved"):
             with self.subTest(case=case):
                 self.compare_lint(run)
 

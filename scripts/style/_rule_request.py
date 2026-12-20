@@ -81,8 +81,11 @@ def read(operation: str, **inputs: object) -> dict[str, object]:
 
 def _exchange(process: subprocess.Popen[str], request: str) -> str:
     assert process.stdin is not None and process.stdout is not None
-    print(request, file=process.stdin, flush=True)
-    output = process.stdout.readline()
+    try:
+        print(request, file=process.stdin, flush=True)
+        output = process.stdout.readline()
+    except OSError as error:
+        raise style_reader.ReaderError(str(error)) from error
     if not output:
         raise style_reader.ReaderError("ticket-work closed the rule stream")
     return output

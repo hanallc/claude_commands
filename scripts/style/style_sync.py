@@ -348,8 +348,8 @@ def _cleanup(path: Path, review: str, **facts: object) -> bool:
                 "folder", "candidate", "complete", "stable", "recovery", "unlink")):
             raise Refusal(f"{path}: missing cleanup decision")
         return reply["allowed"] is True
-    except (style_reader.ReaderError, OSError, ValueError) as error:
-        raise Refusal(f"{path}: {error}") from error
+    except (OSError, ValueError) as error:
+        raise style_reader.ReaderError(f"{path}: {error}") from error
 
 
 def _identity(info: os.stat_result) -> tuple[int, int]:
@@ -538,8 +538,7 @@ def _remove_lint_registration(checkout: Path, worktrees: build_folders.Authorize
     entry = registration.entry
 
     def still_registered() -> bool:
-        if lint_dir.use_supervisor():
-            return _selected_entry(entry, checkout, saved_identity, info, duplicate=False)
+        # The locked path check is part of the removal itself.
         try:
             return _registration_names_checkout(entry, checkout)
         except FileNotFoundError:
@@ -644,18 +643,23 @@ def _finish_lint_checkout(checkout: Path, parent: build_folders.AuthorizedRemova
 
 def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | None = None) -> bool:
     """Remove the lint checkout and its registration through checked descriptors."""
-    with _rule_request.session() if lint_dir.use_supervisor() else nullcontext():
+    if not lint_dir.use_supervisor() or _rule_request.in_setup():
         return _remove_lint_dir(repo, directory, expected)
+    try:
+        with _rule_request.session():
+            return _remove_lint_dir(repo, directory, expected)
+    except (style_reader.ReaderError, OSError, ValueError) as error:
+        return _kept_lint_dir(directory, error)
+
+
+def _kept_lint_dir(directory: Path, error: Exception) -> bool:
+    print(f"style_sync: kept {directory} for the next lint run; worktree registration: "
+          + " ".join(str(error).splitlines()))
+    return False
 
 
 def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | None) -> bool:
     rust = lint_dir.use_supervisor()
-
-    def kept(error: Exception) -> bool:
-        print(f"style_sync: kept {directory} for the next lint run; worktree registration: "
-              + " ".join(str(error).splitlines()))
-        return False
-
     with ExitStack() as opened:
         try:
             authority = opened.enter_context(build_folders.authorized_removal_parent(directory))
@@ -712,7 +716,7 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                         reviewed = _review_lint_checkout(tree)
 
         except (Refusal, OSError, ValueError, scratch.ScratchError) as error:
-            return kept(error)
+            return _kept_lint_dir(directory, error)
 
         def prepare() -> bool:
             try:
@@ -843,7 +847,7 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                         _finish_lint_checkout(checkout, parent, clear_registration)
                 return True
             except (Refusal, OSError, ValueError, scratch.ScratchError) as error:
-                return kept(error)
+                return _kept_lint_dir(directory, error)
 
         return build_folders.remove_build_folder(directory, parent=authority, expected=status, prepare=prepare)
 
@@ -853,10 +857,6 @@ def remove_if_stale(directory: Path) -> None:
     try:
         status = directory.lstat()
         if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
-            return
-        if lint_dir.use_supervisor() and not _cleanup(directory, "folder", owner=status.st_uid, user=os.getuid(),
-                                                     directory=stat.S_ISDIR(status.st_mode), expected=_identity(status),
-                                                     current=_identity(status)):
             return
         owner_record = OwnerRecord.read(directory)
         if lint_run_running(directory, owner_record):
@@ -878,16 +878,22 @@ def sweep_stale_lint_dirs() -> None:
     A dir without a readable owner record, or whose owner or verifier group runs, stays: a reused id
     keeps a dir, it never removes a running checkout. A failure prints one line and the run continues.
     """
-    with _rule_request.session() if lint_dir.use_supervisor() else nullcontext():
-        _sweep_lint_dirs()
-
-
-def _sweep_lint_dirs() -> None:
-    for directory in sorted(lint_temp_parent().glob(f"{lint_prefix()}*")):
+    readers = ExitStack()
+    try:
+        for directory in sorted(lint_temp_parent().glob(f"{lint_prefix()}*")):
+            try:
+                if lint_dir.use_supervisor() and not _rule_request.in_setup():
+                    readers.enter_context(_rule_request.session())
+                remove_if_stale(directory)
+            except Exception as error:
+                with suppress(OSError, style_reader.ReaderError):
+                    readers.close()
+                print(f"style_sync: sweep {directory}: " + " ".join(str(error).splitlines()))
+    finally:
         try:
-            remove_if_stale(directory)
-        except Exception as error:
-            print(f"style_sync: sweep {directory}: " + " ".join(str(error).splitlines()))
+            readers.close()
+        except (OSError, style_reader.ReaderError) as error:
+            print("style_sync: sweep: " + " ".join(str(error).splitlines()))
 
 
 def gate_owner(repo: Path) -> str:
@@ -907,6 +913,7 @@ def lint(repo: Path, checkout: Path, tip: str) -> int:
     common_dir = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
     if common_dir != Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve():
         raise Refusal("--repo and --checkout must belong to the same repository")
+    sweep_stale_lint_dirs()
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
         with _rule_request.session():
             return _workspace_lint(repo, checkout, tip, common_dir)
@@ -914,7 +921,6 @@ def lint(repo: Path, checkout: Path, tip: str) -> int:
 
 
 def _workspace_lint(repo: Path, checkout: Path, tip: str, common_dir: Path) -> int:
-    sweep_stale_lint_dirs()
     with lint_session(common_dir, checkout.resolve(), tip, gate_owner(repo)) as session:
         result = verify_lint(session)
     print(result["output"], end="")
