@@ -62,8 +62,11 @@ class _GateTable:
                  contains: dict[str, frozenset[str]] | None = None,
                  table: Mapping[_Key, tuple[_Observation, ...]] | None = None,
                  subset_run_limit: int = 30,
-                 scope: frozenset[str] = _SCOPE) -> None:
+                 scope: frozenset[str] = _SCOPE,
+                 confirmed: bool = False) -> None:
         self.rows = rows
+        # Each failure failed again alone in its run, as a fail fast gate reports it (List 2714).
+        self.confirmed = confirmed
         self.bad = bad or {}
         self.needs = needs or {}
         self.contains = {row: (contains or {}).get(row, frozenset()) for row in rows}
@@ -110,6 +113,8 @@ class _GateTable:
                 bisect.Failed(frozenset(record.failures)) if record.failures else bisect.Passed()
             ) for record in observation.commands},
             retried=observation.retried,
+            confirmed=frozenset((record.command, name) for record in observation.commands
+                                for name in record.failures) if self.confirmed else frozenset(),
         )
         return gate
 
@@ -315,6 +320,33 @@ class MergeBisectTests(unittest.TestCase):
         self.assertEqual(plan.parts, (("A",), ("B",), ("C",), ("D",)))
         # The one-at-a-time path decides a red row on the present tip before a publication moves it.
         self.assertEqual(bisect.next_action(plan), confirms[0])
+
+    def test_a_row_that_failed_again_alone_in_its_run_goes_back_with_no_second_run(self) -> None:
+        # List 2714 way B: the fail fast gate ran the failed module again alone, so the row goes back at once.
+        rows = ("A", "B", "C", "D")
+        fixture = _GateTable(rows, bad={"A": "X"}, confirmed=True)
+        plan, _, _ = fixture.finish_search(fixture.start())
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED,
+                       D=bisect.Outcome.MERGED)
+        self.assertEqual(sum(record.run.rows == ("A",) for record in fixture.runs), 1)
+        loaded = bisect.Plan.from_json(_json_round_trip(plan.to_json()))
+        self.assertEqual(loaded, plan)
+        self.assertTrue(any(observation.gate.confirmed for observation in loaded.gates))
+        self.assertEqual(self._states(plan, "X"), {"EXPLAINED"})
+        self._no_extra_attempts(fixture)
+
+    def test_a_descendant_goes_back_with_its_ancestor_in_the_level_search(self) -> None:
+        # dwight 12-20 (List 2714): B holds the earlier pending row A; A fails two times and goes back.
+        rows = ("A", "B", "C", "D")
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                fixture = _GateTable(rows, contains={"B": frozenset({"A"})}, bad={"A": "X"}, confirmed=confirmed)
+                plan, _, _ = fixture.finish_search(fixture.start())
+                self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.HELD_WITH_ANCESTOR,
+                               C=bisect.Outcome.MERGED, D=bisect.Outcome.MERGED)
+                self.assertIsNone(plan.hold)
+                self.assertEqual(sum(record.run.rows == ("A",) for record in fixture.runs), 1 if confirmed else 2)
+                self._no_extra_attempts(fixture)
 
     def test_a_red_row_waits_for_green_main_before_it_goes_back(self) -> None:
         fixture = _GateTable(("A", "B"), bad={"A": "X"})

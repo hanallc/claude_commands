@@ -515,6 +515,7 @@ def verify_retry_names(output: str) -> frozenset[str]:
 
 # The gate starts its headings at column 0 and indents module output.
 GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(?P<status>-?\d+) ---$", re.MULTILINE)
+GATE_RED_ALONE = re.compile(r"^--- (\S+) rerun alone exit=(?P<status>-?\d+) ---$", re.MULTILINE)
 GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=-?\d+ ---$", re.MULTILINE)
 
 
@@ -785,6 +786,8 @@ class CommandRun(NamedTuple):
     step: CheckpointTestStep
     result: merge_bisect.CommandResult
     retried: frozenset[str] = frozenset()
+    # The red modules that failed again alone in the same run (way B, List 2714).
+    confirmed: frozenset[str] = frozenset()
 
 
 RUST_BUILD_ERROR = re.compile(
@@ -936,7 +939,10 @@ def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkou
         # Each red module passed when it ran again alone. The group merges whole and files each module at once.
         return CommandRun(step, merge_bisect.PASSED, retried)
     if gate:
-        return CommandRun(step, _gate_failure(step, result, checkout, merge_head, retried), retried)
+        failure = _gate_failure(step, result, checkout, merge_head, retried)
+        alone = frozenset(match[1] for match in GATE_RED_ALONE.finditer(output) if match["status"] != "0")
+        names = failure.names if isinstance(failure, merge_bisect.Failed) else frozenset[str]()
+        return CommandRun(step, failure, retried, names & alone)
     names = _nextest_failures(output) - retried
     if names:
         return CommandRun(step, merge_bisect.Failed(names), retried)

@@ -177,6 +177,18 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         self.assertEqual(result.results, {command: merge_bisect.Failed(frozenset({"lib/test_red.py"}))})
         self.assertEqual(result.retried, frozenset({(command, "lib/test_retry.py")}))
 
+    def test_module_that_failed_again_alone_is_confirmed(self) -> None:
+        # List 2714 way B: a module red again alone in the same run is stable at once. A red module with no rerun is not.
+        command, = self._gate_commands((1, "--- lib/test_red.py first run exit=1 ---\n"
+                                            + "--- lib/test_red.py rerun alone exit=1 ---\n"
+                                            + "--- lib/test_other.py exit=1 ---\n"))
+
+        result = self._tree_result((), commands=(command.args,))
+
+        self.assertEqual(result.results, {command: merge_bisect.Failed(frozenset({"lib/test_red.py",
+                                                                                   "lib/test_other.py"}))})
+        self.assertEqual(result.confirmed, frozenset({(command, "lib/test_red.py")}))
+
     def test_missing_import_in_a_retried_module_does_not_mask_a_red_module(self) -> None:
         output = ("--- lib/test_retry.py passed on rerun alone; first run exit=1 ---\n"
                   "Traceback (most recent call last):\n"

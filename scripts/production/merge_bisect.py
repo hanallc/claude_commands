@@ -81,11 +81,13 @@ class GateResult:
     results: Mapping[CommandId, CommandResult]
     retried: frozenset[Failure] = frozenset()
     no_verdict: NoVerdict | None = None
+    # A failure that failed again alone in the same run: stable at once (way B, List 2714).
+    confirmed: frozenset[Failure] = frozenset()
 
     def __post_init__(self) -> None:
         if len(set(self.selected)) != len(self.selected) or set(self.selected) != set(self.results):
             raise ValueError("Each selected command must have one result.")
-        if any(command not in self.selected for command, _ in self.retried):
+        if any(command not in self.selected for command, _ in (*self.retried, *self.confirmed)):
             raise ValueError("A retry must name a selected command.")
         if self.complete and (not self.commit or not self.tree):
             raise ValueError("A complete gate must name its commit and tree.")
@@ -588,6 +590,7 @@ class _History:
         self.executed_runs = frozenset(entry.run_id for entry in plan.ledger)
         self.conflicts = {(conflict.base_commit, conflict.row_commits): conflict for conflict in plan.conflicts}
         self.retried: set[tuple[str, CommandId, str]] = set()
+        self.confirmed: set[tuple[str, CommandId, str]] = set()
         unusable = set[str]()
         for observation in plan.gates:
             run, gate = observation.run, observation.gate
@@ -601,6 +604,8 @@ class _History:
                 if self.executed(observation):
                     self.by_selection[gate.tree, frozenset(gate.selected)] = gate
             self.retried.update((gate.tree, command, name) for command, name in gate.retried)
+            if observation.run_id not in unusable:
+                self.confirmed.update((gate.tree, command, name) for command, name in gate.confirmed)
         for entry in plan.ledger:
             key = entry.tree, entry.command
             self.counts[key] = self.counts.get(key, 0) + 1
@@ -621,9 +626,11 @@ class _History:
         return any(isinstance(entry.result, Passed) for entry in self.commands.get((tree, command), ()))
 
     def stable(self, tree: str, command: CommandId, name: str) -> bool:
-        return not self.intermittent(tree, command, name) and sum(
-            isinstance(entry.result, Failed) and name in entry.result.names
-            for entry in self.commands.get((tree, command), ())) == 2
+        """Tell if a failure failed two times: in two runs, or again alone in one run (way B, List 2714)."""
+        failures = sum(isinstance(entry.result, Failed) and name in entry.result.names
+                       for entry in self.commands.get((tree, command), ()))
+        return not self.intermittent(tree, command, name) and (
+            failures == 2 or failures == 1 and (tree, command, name) in self.confirmed)
 
     def can_retry(self, gate: GateResult) -> bool:
         return all(self.attempts(gate.tree, command) < 2 for command in gate.selected)
@@ -883,7 +890,9 @@ def _advance_search(plan: Plan, history: _History) -> Plan:
 def _search_action(plan: Plan, history: _History) -> Plan:
     runs = _search_starts(plan, history)
     if not runs:
-        raise ValueError("The search level waits with no run to start.")
+        # Each caller has a run with no result, so this does not occur. If it does, the group holds by name and
+        # its rows go back to be sent again; other merge groups continue (dwight 12-20, List 2714).
+        return replace(plan, hold=Hold.UNSETTLED)
     return replace(plan, action=runs[0])
 
 
@@ -928,7 +937,8 @@ def _end_level(plan: Plan, history: _History,
             greens.append(rows)
         elif isinstance(gate, _Observation) and gate.gate.green:
             # A green that a reused result gave cannot publish: the parts publish one at a time.
-            return _one_at_a_time(plan)
+            # Keep the decisions of this loop (dwight 12-20, List 2714).
+            return _one_at_a_time(decided)
         elif len(rows) > 1:
             parts.extend(_split(rows))
         elif isinstance(gate, MergeConflict) and gate.row == first:
@@ -938,6 +948,9 @@ def _end_level(plan: Plan, history: _History,
         elif _other_pending(plan, first, run):
             # The run also holds a pending row of another part: the row runs again on the next level.
             parts.append(rows)
+        elif (decision := _row_decision(decided, history, first, run, gate)) is not None:
+            # Way B (List 2714): a failure that failed again alone in the run sends the row back at once.
+            decided = _record_decision(decided, decision)
         else:
             confirms.append((first, run))
     for row, run in plan.confirms:
@@ -1170,6 +1183,7 @@ class _GateJSON(TypedDict):
     selected: list[_CommandJSON]
     results: list[_VerdictJSON]
     retried: list[_FailureJSON]
+    confirmed: NotRequired[list[_FailureJSON]]
     no_verdict: str | None
     recheck_tree: str | None
 
@@ -1296,7 +1310,7 @@ def _observation_json(observation: _Observation) -> _GateJSON:
             "scope": sorted(observation.scope), "commit": gate.commit, "tree": gate.tree,
             "selected": [_command_json(command) for command in gate.selected],
             "results": [_verdict_json(gate.results[command]) for command in gate.selected],
-            "retried": _failure_json(gate.retried),
+            "retried": _failure_json(gate.retried), "confirmed": _failure_json(gate.confirmed),
             "no_verdict": gate.no_verdict.reason if gate.no_verdict is not None else None,
             "recheck_tree": observation.recheck_tree}
 
@@ -1306,7 +1320,8 @@ def _observation(data: _GateJSON) -> _Observation:
     selected = tuple(_command(command) for command in data["selected"])
     results = dict(zip(selected, (_verdict(result) for result in data["results"]), strict=True))
     gate = GateResult(data["commit"], data["tree"], selected, results, _failures(data["retried"]),
-                      NoVerdict(unavailable) if unavailable is not None else None)
+                      NoVerdict(unavailable) if unavailable is not None else None,
+                      _failures(data.get("confirmed", [])))
     return _Observation(data["run_id"], _read_run(data["run"]), data["main"], frozenset(data["scope"]),
                         gate, data["recheck_tree"])
 

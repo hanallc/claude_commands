@@ -3613,6 +3613,7 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
         return _group_no_verdict("The planner did not authorize a new gate.", tip, tree)
     results: dict[merge_bisect.CommandId, merge_bisect.CommandResult] = {}
     retried: set[tuple[merge_bisect.CommandId, str]] = set()
+    confirmed: set[tuple[merge_bisect.CommandId, str]] = set()
     for command, step in by_command.items():
         try:
             item = item_for_step(step) if item_for_step is not None else None
@@ -3626,10 +3627,12 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
         else:
             results[command] = run.result
             retried.update((command, name) for name in run.retried)
+            confirmed.update((command, name) for name in run.confirmed)
             if isinstance(run.result, merge_bisect.Failed):
                 # Fail fast (List 2714): the first red command ends the run. It holds only the commands that ran.
                 break
-    return merge_bisect.GateResult(tip, tree, tuple(results), results, frozenset(retried))
+    return merge_bisect.GateResult(tip, tree, tuple(results), results, frozenset(retried),
+                                   confirmed=frozenset(confirmed))
 
 
 def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,

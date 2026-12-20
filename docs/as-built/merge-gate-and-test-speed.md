@@ -1490,13 +1490,15 @@ The planner finds a red row one level at a time (List 2714):
 4. A red part splits. Its halves make the next level, on the new tip.
 5. Two or more green parts are carried. Their joint run runs beside the next level, and each run of the next level holds them.
 6. A green joint run publishes the carried parts at the end of that level. A red joint run ends the level search: the pending rows publish one part at a time, each on the tip before it.
-7. A red row alone runs again on the same tree beside the next level. Two failures send it back with its stable failures.
+7. A red row alone goes back at once when its gate ran the failed module again alone and it failed again (way B). Its failure is stable.
+8. Another red row alone (a Rust failure, or a module with no rerun alone) runs again on the same tree beside the next level. Two failures send it back with its stable failures.
 
 A group run stops at its first red command (fail fast). Its result holds only the commands that ran.
 Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
 
 The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
 Each live run uses a retained checkout in the merge unit's folder on /build. A publication waits until the live runs end.
+At a publication, only second runs of red rows can be live. The longest wait is one gate run.
 
 Publish each green part before continuing the bisect:
 

@@ -1107,6 +1107,7 @@ class _EvidenceJSON(TypedDict):
     selected: list[_CommandJSON]
     results: list[_ResultJSON]
     retried: list[tuple[_CommandJSON, str]]
+    confirmed: NotRequired[list[tuple[_CommandJSON, str]]]
     no_verdict: str | None
 
 
@@ -1252,6 +1253,7 @@ def _evidence_json(run: Evidence) -> _EvidenceJSON:
         "commit": gate.commit, "tree": gate.tree, "selected": [_command_json(command) for command in gate.selected],
         "results": [_result_json(gate.results[command]) for command in gate.selected],
         "retried": [(_command_json(command), name) for command, name in sorted(gate.retried)],
+        "confirmed": [(_command_json(command), name) for command, name in sorted(gate.confirmed)],
         "no_verdict": gate.no_verdict.reason if gate.no_verdict is not None else None,
     }
 
@@ -1264,6 +1266,7 @@ def _evidence(data: _EvidenceJSON) -> Evidence:
         data["commit"], data["tree"], selected, results,
         frozenset((_command(command), name) for command, name in data["retried"]),
         bisect.NoVerdict(unavailable) if unavailable is not None else None,
+        frozenset((_command(command), name) for command, name in data.get("confirmed", [])),
     )
     return Evidence(data["subset_id"], data["base_commit"], bisect.Purpose(data["purpose"]), gate)
 
