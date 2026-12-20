@@ -583,7 +583,8 @@ class TurnEndTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[2] / "config"
         for config in ("detached_runs.conf", "postmaster.conf", "codex_daemon.conf"):
             _ = shutil.copyfile(source / config, self.case.fixture.root / "conf" / config)
-        for case in ("done", "result", "retry-close", "role-change", "held-lock", "stage-one"):
+        for case in ("done", "result", "retry-close", "role-change", "held-lock", "stage-one", "during-close", "retry-finish",
+                     "lock-timeout", "orphan-timeout", "finish-deadline", "orphan-deadline"):
             with self.subTest(park=case):
                 self.check_parked_pass(case)
 
@@ -616,6 +617,10 @@ class TurnEndTests(unittest.TestCase):
                 self.case.agent.without_done = not done
                 self.case.agent.complete(pane)
                 self.case.agent.without_done = False
+                if case == "during-close":
+                    self.finish_with_worker_lock(row, pane, path, during_close=True)
+                    self.assertEqual(progress_history.active_dispatch(row.id, run), active)
+                    return
                 if case == "retry-close":
                     close = self.case.fixture.world.close_terminal_pane
 
@@ -656,15 +661,38 @@ class TurnEndTests(unittest.TestCase):
         if case == "role-change":
             _ = write_registry(registry, {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'}}, update=True)
         atomic_file.write_text_atomic(path.with_suffix(".exit"), "0\n")
-        with ExitStack() as stack, patch.object(review_hold, "request_kept_delivery") as sender:
-            if case == "held-lock":
-                hold = stack.enter_context(worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(name)))
-                self.assertIsInstance(hold, worker_panes.WorkerLockHold)
-            self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+        if case == "held-lock":
+            self.finish_with_worker_lock(row, pane, path, during_close=False)
+            self.assertEqual(progress_history.active_dispatch(row.id, run), active)
+            return
+        if case in ("lock-timeout", "orphan-timeout", "finish-deadline", "orphan-deadline"):
+            self.check_result_timeout(case, row, path, pane, launches)
+            if case.endswith("-deadline"):
+                return
+        with patch.object(review_hold, "request_kept_delivery") as sender:
+            if case == "retry-finish":
+                with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                    self.assertEqual(detached_runs.main(["finish", str(path)]), detached_runs.FINISH_RETRY)
+                self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
+                sender.assert_not_called()
+                self.assertNotIn(pane, self.case.fixture.world.locations)
+            if case == "orphan-timeout":
+                self.assertIs(worker.restore(self.case.fixture.parent.id, only=frozenset({row.id})), worker.ExitCode.OK)
+            else:
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+            if case in ("retry-finish", "lock-timeout"):
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
         sender.assert_called_once_with(row.id)
         entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
         self.assertIn("The final type check passed.", entry["text"])
-        if case in ("stage-one", "held-lock"):
+        if case in ("lock-timeout", "orphan-timeout"):
+            with patch.object(send, "send", return_value=send.Result("sent", "fixture")) as transport:
+                _ = send.deliver_kept(row.id)
+                _ = send.deliver_kept(row.id)
+            transport.assert_called_once()
+            self.assertEqual(cast(send.Options, transport.call_args.args[0]).text, entry["text"])
+            self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(row.id))), [])
+        if case == "stage-one":
             self.assertEqual(len(self.case.fixture.world.launches), launches)
             return
         self.assertEqual(len(self.case.fixture.world.launches), launches + 1)
@@ -673,6 +701,113 @@ class TurnEndTests(unittest.TestCase):
             family, arguments, _ = self.case.fixture.world.requests[-1]
             self.assertEqual((family, arguments[arguments.index("--model"):]),
                              (original_family, original_args[original_args.index("--model"):]))
+
+    def check_result_timeout(self, case: str, row: staff.StaffRow, path: Path, pane: str, launches: int) -> None:
+        from scripts.lib.process_stop import run_file_lock
+
+        _ = write_config_fixture(self.case.fixture.root / "conf/staff.conf", "operation_lock_seconds=0.1\n")
+        orphan = case.startswith("orphan-")
+        attempts = 2 if case == "finish-deadline" else 1
+        guard = LauncherHangGuard(f"worker lock timeout during {case}")
+        queue = send.queue_path(send.staff_queue_key(row.id))
+        world = self.case.fixture.world
+        # Hold the private inbox so the test controls the release timer.
+        with (patch.object(review_hold, "message_state_directory", return_value=self.case.fixture.root / "message-state"),
+              run_file_lock(path, review_hold.release_inbox() / "owner") as owner,
+              ThreadPoolExecutor(max_workers=1) as pool, redirect_stderr(io.StringIO()) as errors,
+              worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold):
+            self.assertTrue(owner)
+            self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+            for attempt in range(attempts):
+                if orphan:
+                    pool.submit(detached_runs.reap_orphan, path).result(timeout=guard.remaining())
+                else:
+                    result = pool.submit(detached_runs.main, ["finish", str(path)])
+                    self.assertEqual(result.result(timeout=guard.remaining()), detached_runs.FINISH_RETRY)
+                for lock in (path.with_name(f".{path.stem}.transport.lock"), path.with_suffix(".finish-record.lock")):
+                    with run_file_lock(path, lock, blocking=False) as free:
+                        self.assertTrue(free)
+                queued, = send.read_queue(queue)
+                self.assertIn("The final type check passed.", queued["text"])
+                self.assertNotIn(pane, world.locations)
+                self.assertEqual(len(world.launches), launches)
+                self.assertTrue(send.take_kept_request(row.id), attempt)
+            prefix = "cannot send the result: " if orphan else ""
+            self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: {path.stem}: {prefix}worker lock timed out"] * attempts)
+            if case.endswith("-deadline"):
+                entry, = send.read_queue(queue)
+                deadline = datetime.fromtimestamp(entry.get("kept_notice_at", 0), timezone.utc)
+                with patch.object(send, "now", return_value=deadline):
+                    send.release_kept(row.id, {})
+                    send.release_kept(row.id, {})
+                notices = [text for text in self.case.agent.notices if f"Detached run: {path.stem}\n" in text]
+                self.assertEqual(len(notices), 1)
+                self.assertIn("The final type check passed.", notices[0])
+                saved, = send.read_queue(queue)
+                self.assertEqual(saved["key"], entry["key"])
+                self.assertTrue(saved.get("result_director_accepted"))
+                self.assertFalse(send.active_kept(saved))
+                self.assertEqual(len(world.launches), launches)
+
+    def finish_with_worker_lock(self, row: staff.StaffRow, pane: str, path: Path, *, during_close: bool) -> None:
+        world = self.case.fixture.world
+        launches = len(world.launches)
+        close = world.close_terminal_pane
+        acquire = worker_panes.worker_lock
+        from scripts.lib.process_stop import run_file_lock
+        parker = current_thread()
+        saved, contested = Event(), Event()
+        guard = LauncherHangGuard("finish during worker close")
+        results: list[Future[int]] = []
+
+        @contextmanager
+        def observe_transport(record: Path, lock_path: Path, *, blocking: bool = True,
+                              create: bool = True) -> Generator[bool]:
+            if blocking and lock_path.name == f".{path.stem}.transport.lock":
+                saved.set()
+            with run_file_lock(record, lock_path, blocking=blocking, create=create) as held:
+                yield held
+
+        def finish_at_close(target: str, terminal: str) -> bool:
+            self.assertEqual(target, pane)
+            atomic_file.write_text_atomic(path.with_suffix(".exit"), "0\n")
+            results.append(pool.submit(detached_runs.main, ["finish", str(path)]))
+            self.assertTrue(saved.wait(guard.remaining()))
+            self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
+            return close(target, terminal)
+
+        @contextmanager
+        def observe_worker(parent: staff.StaffId, name: staff.WorkerName, *, blocking: bool = False,
+                           deadline: float = worker_lifecycle.NO_LOCK_DEADLINE
+                           ) -> Generator[worker_panes.WorkerLockHold | worker_panes.Kept]:
+            finishing = current_thread() is not parker
+            if finishing and blocking:
+                contested.set()
+            with acquire(parent, name, blocking=blocking, deadline=deadline) as hold:
+                if finishing and isinstance(hold, worker_panes.Kept):
+                    contested.set()
+                yield hold
+                if not finishing and results:
+                    self.assertTrue(contested.wait(guard.remaining()))
+                    self.assertNotIn(pane, world.locations)
+                    self.assertEqual(len(world.launches), launches)
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(review_hold, "request_kept_delivery") as sender,
+              patch.object(world, "close_terminal_pane", side_effect=finish_at_close),
+              patch.object(detached_runs, "run_file_lock", observe_transport),
+              patch.object(worker_panes, "worker_lock", observe_worker)):
+            if during_close:
+                self.assertEqual(self.case.finish(row.name), turn_end.TurnOutcome.WAITING_ON_RUNS)
+            else:
+                with worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
+                    self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+                    results.append(pool.submit(detached_runs.main, ["finish", str(path)]))
+            self.assertEqual(results[0].result(guard.remaining()), 0)
+        self.assertEqual(len(world.launches), launches + 1)
+        sender.assert_called_once_with(row.id)
+        entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+        self.assertIn("The final type check passed.", entry["text"])
 
     def test_result_for_a_canceled_parked_pass_does_not_restore_the_worker(self) -> None:
         row, path, record = self.parked_worker_with_run()

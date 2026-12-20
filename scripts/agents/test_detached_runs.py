@@ -4362,6 +4362,45 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(row.id))))
         self.assertEqual(self.inputs, [])
 
+    def test_worker_timeout_removes_the_verify_pin_before_the_next_finish(self) -> None:
+        row = self.fixture.worker("impl", family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+        self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
+        source = self.fixture.root / "installed"
+        pin = self.fixture.root / "verify-scripts.fixture"
+        pin.mkdir()
+        DetachedRunsTests.stamp_pin(pin, source)
+        (pin / ".detached").touch()
+        record = self.record(row)
+        record.update(pane_dispatch_id=dispatch, finish_source_root=str(source),
+                      waiter_pin=verify_script_pin.VerifyScriptPin(pin, source, "a" * 40).environment())
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        path.with_suffix(".signaled").touch()
+        _ = write_config_fixture(self.fixture.root / "conf/staff.conf", "operation_lock_seconds=0.1\n")
+        with (worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold,
+              patch.object(review_hold, "request_kept_delivery") as request):
+            self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+            self.assertEqual(finish(path, 143), detached_runs.FINISH_RETRY)
+            self.assertFalse(path.with_suffix(".exit").exists())
+            self.assertFalse(path.with_suffix(".signaled").exists())
+            self.assertFalse(pin.exists())
+            saved = detached_run_record.read_detached_record(path)
+            self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 143))
+            self.assertTrue(saved.get("waiter_stop_requested"))
+            request.assert_called_once_with(row.id)
+
+        # Another restore opened the pane before the launcher repeated finish.
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        self.assertTrue(worker.clear_result_park(row, worker_panes.ParkWaitingPass(self.run_dir, dispatch, dispatch)))
+        self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+        _ = send.deliver_kept(row.id)
+        _ = send.deliver_kept(row.id)
+        (recipient, text), = self.inputs
+        self.assertEqual(recipient, row.id)
+        self.assertIn("Detached run: pane-result", text)
+
     def test_finish_sends_one_ordinary_message_to_the_worker(self) -> None:
         self.check_one_send("open")
 
@@ -4396,9 +4435,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(queued["key"], "detached-run:before-done")
             send_result(path, record)
 
-        with (patch.object(detached_runs, "_send_result", new=complete_before_send),
-              patch.object(send, "send", wraps=send.send) as sender):
-            self.assertEqual(finish(path, 23), 0)
+        with patch.object(send, "send", wraps=send.send) as sender:
+            with patch.object(detached_runs, "_send_result", new=complete_before_send):
+                self.assertEqual(finish(path, 23), 0)
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
         calls = [cast(send.Options, call.args[0]) for call in sender.call_args_list]
