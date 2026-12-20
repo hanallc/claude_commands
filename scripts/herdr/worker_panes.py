@@ -2397,6 +2397,19 @@ def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSna
     return environment
 
 
+def wake_worker_results(hold: WorkerLockHold, identity: StaffId) -> None:
+    """The sender checks the dispatch under the same lock after startup."""
+    def wake() -> None:
+        from scripts.message import send
+
+        try:
+            send.resume_run_results(identity)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"Worker {identity} retains its queued results: {error}", file=sys.stderr)
+
+    hold.defer_until_unlock(("run-results", identity), wake)
+
+
 @herdr.pane_evidence_run()
 def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | WorkerRoleUnavailable, *,
                     account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection = ConfiguredWorkerAccount.CURRENT,
@@ -2501,6 +2514,8 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
                                        recorder_lock=recorder_lock, berth_session=berth_session, binding=binding)
+                if isinstance(result, OpenWorker) and existing is not None:
+                    wake_worker_results(held, result.row.id)
                 if isinstance(result, OpenWorker) and result.row.role != staff.KnownWorkerRole(role):
                     return replace(result, row=staff.set_worker_role(result.row.id, staff.KnownWorkerRole(role)))
                 return result

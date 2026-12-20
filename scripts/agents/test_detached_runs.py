@@ -4029,6 +4029,64 @@ class PaneRunDeliveryTests(unittest.TestCase):
             pass_recorder.DispatchDelivery(str(prompt), dispatch, str(reply)))
         return dispatch, reply
 
+    def test_parked_result_follows_only_its_linked_dispatch_after_a_move(self) -> None:
+        row = self.fixture.worker("impl", family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        record = self.record(row, "moved")
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch, worker_park_confirmed=True)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        with patch.object(review_hold, "request_kept_delivery"):
+            self.assertEqual(finish(path, 23), 0)
+        queue = send.queue_path(send.staff_queue_key(row.id))
+        queued, = send.read_queue(queue)
+        deadline = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
+        retries: dict[staff.StaffId, float] = {}
+        with (patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO())):
+            send.release_kept(row.id, retries)
+            send.release_kept(row.id, retries)
+        self.assertNotIn(row.id, retries)
+        self.assertFalse(self.inputs)
+        self.assertFalse(send.pending(send.staff_queue_key(row.id)))
+        saved, = send.read_queue(queue)
+        self.assertFalse(send.active_kept(saved))
+        moved = self.run_dir.rename(self.fixture.root / "moved-run")
+        passed = worker_panes.worker_pass(row, moved)
+        ownership = detached_runs.result_pass_ownership
+        self.assertEqual(ownership(record, row, moved, passed), detached_runs.ResultPassOwnership.OTHER_PASS)
+        progress_history._link_dispatch_state(row.id, moved)
+        self.assertEqual(ownership(record, row, moved, passed), detached_runs.ResultPassOwnership.CURRENT)
+        self.assertEqual(ownership(record, row, moved, dict(passed, instance_id="other")),
+                         detached_runs.ResultPassOwnership.OTHER_PASS)
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            worker_panes.wake_worker_results(hold, row.id)
+            self.assertFalse(self.inputs)
+        send.resume_run_results(row.id)
+        (target, text), = self.inputs
+        self.assertEqual(target, row.id)
+        self.assertIn(f"Log: {moved / detached_runs.DETACHED_RUNS_DIR / 'moved.log'}", text)
+        self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(row.id))))
+
+    def test_another_pass_cannot_take_a_finished_worker_result(self) -> None:
+        row = self.fixture.worker("impl", family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        record = self.record(row, "old")
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch, worker_park_confirmed=True)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        with patch.object(review_hold, "request_kept_delivery"):
+            self.assertEqual(finish(path, 23), 0)
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        other, _ = self.begin_pane_pass(row)
+        self.assertNotEqual(other, dispatch)
+        send.release_kept(row.id, {}, ready=True)
+        self.assertEqual(self.inputs, [])
+        self.assertFalse(send.pending(send.staff_queue_key(row.id)))
+        saved, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+        self.assertIn("Detached run: old", saved["text"])
+
     def test_finish_sends_one_ordinary_message_to_the_worker(self) -> None:
         self.check_one_send("open")
 

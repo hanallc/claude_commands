@@ -4003,6 +4003,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         failed(row, resumed.reason, notice=f"anomaly: {name}: {resumed.reason}")
                         continue
                     resume_sent = True
+                    worker_panes.wake_worker_results(hold, row.id)
                     _ = cleanup.pop_all()
                     if (mode is RestoreMode.DIRECT and isinstance(plan.step, UnsubmittedAssignment)
                             and isinstance(report, RestoreReport)):

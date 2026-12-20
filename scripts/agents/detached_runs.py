@@ -1479,7 +1479,12 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     from scripts.message import send
 
     _remove_command_temp(path, record)
-    send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
+    dispatch = record.get("pane_dispatch_id")
+    if dispatch:
+        send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text,
+                              result_pass=dispatch if isinstance(dispatch, str) else "")
+    else:
+        send.queue_run_result(staff.StaffId(record["staff_id"]), record["run_id"], text)
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -1658,6 +1663,12 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                 continue
             if _is_run_record(current):
                 record = cast(RunRecord, with_confirmed_detached_stop(path, current))
+                if record.get("pane_dispatch_id"):
+                    from scripts.message import send
+
+                    queue = send.queue_path(send.staff_queue_key(staff.StaffId(record["staff_id"])))
+                    if any(item["key"] == "detached-run:" + run_id for item in send.read_queue(queue)):
+                        continue
                 if requests := record.get("hold_stop_requests"):
                     try:
                         _preserve_hold_stop_confirmations(requests)
@@ -2715,13 +2726,23 @@ class ResultPassOwnership(Enum):
     UNKNOWN = "the result's pass ownership is unknown"
 
 
-def result_pass_ownership(record: RunRecord, worker: staff.StaffRow, run: Path,
+def result_pass_ownership(record: CommandRunRecord, worker: staff.StaffRow, run: Path,
                           passed: dict[str, object]) -> ResultPassOwnership:
     """Use the same ownership decision for submission and restore."""
-    if record["staff_id"] != worker.id or Path(record["session_dir"]).resolve() != run.resolve():
+    if record["staff_id"] != worker.id:
         return ResultPassOwnership.OTHER_PASS
     instance = passed.get("instance_id")
     linked = record.get("pane_dispatch_id")
+    if Path(record["session_dir"]).resolve() != run.resolve():
+        from scripts.direct import progress_history
+        from scripts.herdr import worker_panes
+
+        current = progress_history.recorded_dispatch_run(worker.id)
+        if (not isinstance(linked, str) or not linked or linked != instance
+                or not isinstance(current, progress_history.RecordedDispatchRun)
+                or current.directory.resolve() != run.resolve()
+                or worker_panes.worker_pass(worker, run).get("instance_id") != linked):
+            return ResultPassOwnership.OTHER_PASS
     if isinstance(linked, str):
         if linked == "":
             return ResultPassOwnership.OUTSIDE_PASS
@@ -2826,7 +2847,7 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
-    run = Path(record["session_dir"])
+    run = path.parent.parent
     parent = membership.parent_of(member)
     if parent is None:
         return "the worker has no parent"
@@ -2888,10 +2909,10 @@ def _send_result(path: Path, record: RunRecord) -> None:
                         print(f"detached_runs: {path.stem}: {reason}", file=sys.stderr)
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
-        try:
-            review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
-        except (Exception, SystemExit) as error:
-            print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
+    try:
+        review_hold.request_kept_delivery(staff.StaffId(record["staff_id"]))
+    except (Exception, SystemExit) as error:
+        print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
     if _cancels_pass(record):
         _complete_stopped_run(path, record)
 
