@@ -7929,9 +7929,42 @@ class Ledger:
         """Use the held-verdict rule to select live findings for a cell."""
         return tuple(finding_id for finding_id, state in self._cell_finding_states(rule, path, commit, live=True))
 
+    def _holding_inputs(self, writer: style_reader.TicketWriter, definition: Rule, path: str,
+                        tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
+        rule = definition.rule_id
+        ids = self._open_cell_finding_ids(rule, path, tip.commit)
+        if not ids:
+            return ()
+        pins = cast(list[tuple[str]], self._connection.execute(
+            "WITH live AS (SELECT ticket,rule_blob FROM held_findings WHERE finding_id IN (SELECT value FROM json_each(?))) "
+            "SELECT rule_blob FROM live UNION SELECT rule_blob FROM active_judgments WHERE rule=? AND ticket IN (SELECT ticket FROM live)",
+            (json.dumps(ids), rule)).fetchall())
+        identities = rule_catalog.historical_identities({rule_blob, *(pin for pin, in pins)}, definition)
+        rows = cast(list[tuple[str, tuple[str, str, str, str, str] | None]],
+                    _decision(writer, "finding-inputs", rule, ids, identities, rule_blob))
+        scope = _cell_scope(definition, path, tip)
+        contradictions: list[str] = []
+        for identity, evidence in rows:
+            if evidence is not None:
+                fingerprint, commit, stored, declared, reads = evidence
+                row = Judgment(rule_blob, fingerprint, commit, "held", CellInputScope(stored),
+                               DeclaredInputScope(declared), _read_files(reads))
+                if self._judgment_inputs_match(row, tip, scope, path, None):
+                    contradictions.append(identity)
+            else:
+                anchor = self.finding_anchor(self._held(identity))
+                if isinstance(anchor, FindingAnchor):
+                    original = self._tip(anchor.commit)
+                    if (_finding_cell(definition, anchor.path, original) == path
+                            and self._fingerprint(original, scope, path) == self._fingerprint(tip, scope, path)):
+                        contradictions.append(identity)
+        return tuple(contradictions)
+
     def _same_input_open_findings(self, rule: str, path: str, tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
         """Prove that a live finding and a clean judgment read the same rule and cell inputs."""
         definition = self._component_rule(rule)
+        if self._ticket_writer is not None:
+            return self._holding_inputs(self._ticket_writer, definition, path, tip, rule_blob)
         scope = _cell_scope(definition, path, tip)
         contradictions: list[str] = []
         for finding_id in self._open_cell_finding_ids(rule, path, tip.commit):
@@ -8119,6 +8152,7 @@ class Ledger:
                 raise LedgerError("decline requires a person or the ledger")
 
         def attempt() -> dict[str, DeclineOutcome]:
+            revision = self.revision() if self._ticket_writer is not None else None
             findings = tuple(self._held(finding_id) for finding_id in ids)
             # A newer verdict withdrew a withdrawn finding, so a decline does not make it waived.
             if self._ticket_writer is not None:
@@ -8163,10 +8197,19 @@ class Ledger:
                     cells.setdefault((finding.rule, _finding_cell(definition, finding.path, tip)), (definition, []))[1].append(finding)
             held_by_others = still_held() & cells.keys()
             reads = {cell: self.newest_held_judgment(*cell) for cell in cells}
-            decisions = {cell: self.decline_outcome(reads[cell], cell[1], definition, tip, members, cell in held_by_others)
-                         for cell, (definition, members) in cells.items()}
+            if self._ticket_writer is not None and cells:
+                requests = [{"rule": rule, "path": path, "scope": _cell_scope(definition, path, tip),
+                             "members": [finding.rule_blob for finding in members], "shared": (rule, path) in held_by_others}
+                            for (rule, path), (definition, members) in cells.items()]
+                result = self._ticket_coverage(decline={"cells": requests})
+                decisions = {cell: self._decline_result(reads[cell], answer)
+                             for cell, answer in zip(cells, cast(list[str], result["decisions"]), strict=True)}
+            else:
+                decisions = {cell: self.decline_outcome(reads[cell], cell[1], definition, tip, members, cell in held_by_others)
+                             for cell, (definition, members) in cells.items()}
             with self._write_transaction(immediate=True):
-                if (tuple(self._held(finding_id) for finding_id in ids) != findings or self.synced_commit() != commit
+                if ((revision is not None and self.revision() != revision)
+                        or tuple(self._held(finding_id) for finding_id in ids) != findings or self.synced_commit() != commit
                         or still_held() & cells.keys() != held_by_others
                         or any(self.newest_held_judgment(*cell) != read for cell, read in reads.items())):
                     raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
@@ -8217,6 +8260,19 @@ class Ledger:
             ).fetchone())[0]
         inputs = Judgment(row[6], row[8], row[3], "held", CellInputScope(row[7]), DeclaredInputScope(row[9]), _read_files(row[10]))
         return NewestHeldJudgment(row[0], HeldJudgment(*row[1:7]), inputs, newest)
+
+    @staticmethod
+    def _decline_result(read: NewestHeldJudgment | NoHeldJudgment, answer: str) -> DeclineOutcome:
+        if isinstance(read, NoHeldJudgment):
+            if answer == "missing":
+                return read
+        elif answer == "changed":
+            return InputChangedSinceJudged()
+        elif answer == "held":
+            return CellStillHeld(read.judgment)
+        elif answer == "waived":
+            return CellWaived(read.judgment)
+        raise ChangedBeforeLock("the held judgment changed during decline")
 
     def decline_outcome(self, held: NewestHeldJudgment | NoHeldJudgment, path: str, definition: Rule, tip: RepositoryTip,
                         members: list[HeldFinding], held_by_others: bool) -> DeclineOutcome:
@@ -12418,6 +12474,9 @@ class Ledger:
                                            selection=selection)
             except (OSError, ValueError, style_reader.ReaderError) as error:
                 raise LedgerError(str(error)) from error
+            if "git_failure" in reply:
+                action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
+                raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
             expected = "absent" if revision is None else {"revision": revision}
             if reply["ledger_revision"] != expected or self.selection_revision() != revision:
                 raise ChangedBeforeLock("the ledger changed during coverage")

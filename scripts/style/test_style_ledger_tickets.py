@@ -1474,6 +1474,37 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("replace-held",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_open_inputs(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        path = self.sources[0]
+        identity = self.hold_finding(rule, 1, ticket="1")
+        self.record(rule, path, base, "held", ticket="1")
+        self.write(path, "pub fn changed() {}")
+        changed = self.commit("Change a held input")
+        seed.set_tip(changed, "main")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for commit in (base, base, changed, changed):
+                    result = self.cli("record", "--rule", rule, "--ticket", "27001", "--rule-blob", self.blob(rule), "--path", path,
+                                      "--commit", commit, "--verdict", "clean", "--worker", "judge",
+                                      "--input-scope", "rule", success=commit == changed)
+                    self.assertEqual(result.returncode, 2 if commit == base else 0)
+                    if commit == base:
+                        self.assertIn(identity, result.stderr)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            def decline() -> dict[str, style_ledger.DeclineOutcome]:
+                return copy.decline_findings((identity,), "Keep", style_ledger.WaiveByPerson("ana"))
+
+            self._check_writer_rollback(copy, "UPDATE ON held_findings", decline)
+            self.assertIsInstance(decline()[identity], style_ledger.InputChangedSinceJudged)
+
+        self.compare_ticket_writers(seed, ("generation",) * 2 + ("generation", "record") * 2 + ("waive-held",) * 2, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_decline_cells(self) -> None:
         self.set_tip(self.initial_tip)
         ledger = self.ledger()
