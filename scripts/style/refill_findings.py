@@ -164,6 +164,9 @@ class FindingResults:
 
     def prepare_footprints(self, available: Callable[[tuple[str, ...]], bool]) -> None:
         """Verify the source objects for the footprint observation together."""
+        if self.facts.rust:
+            _ = available(tuple(cast(list[str], self.facts.rust("lookup-footprint-objects", self.facts.catalog))))
+            return
         rows = cast(list[tuple[str]], self.facts.connection.execute(
             "SELECT DISTINCT objects.value FROM refill_findings f,json_each(f.objects) objects "
             + "WHERE f.catalog=? AND f.view LIKE 'footprint:%'", (self.facts.catalog,)).fetchall())
@@ -187,11 +190,16 @@ class FindingResults:
     def _load(self, finding: str, view: str, identity: object,
               available: Callable[[tuple[str, ...]], bool],
               approved: Callable[[Path], bool], result: str) -> StoredFindingProof | UnstoredFact:
-        row = cast(tuple[str, str, str] | None, self.facts.connection.execute(
-            f"SELECT {result},f.objects,f.approvals FROM refill_findings f "
-            + "JOIN refill_finding_results r ON r.digest=f.result "
-            + "WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
-            (self.key(finding, view), input_identity((FINDING_RESULT_VERSION, identity)))).fetchone())
+        key = self.key(finding, view)
+        fingerprint = input_identity((FINDING_RESULT_VERSION, identity))
+        if self.facts.rust and view.startswith("footprint:"):
+            row = cast(tuple[str, str, str] | None, self.facts.rust("lookup-footprint", key, fingerprint))
+        else:
+            row = cast(tuple[str, str, str] | None, self.facts.connection.execute(
+                f"SELECT {result},f.objects,f.approvals FROM refill_findings f "
+                + "JOIN refill_finding_results r ON r.digest=f.result "
+                + "WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
+                (key, fingerprint)).fetchone())
         if row is None:
             return UnstoredFact()
         objects = tuple(cast(list[str], json.loads(row[1])))
@@ -209,19 +217,23 @@ class FindingResults:
         encoded = encode_proof(result)
         digest = hashlib.sha256(encoded.encode()).hexdigest()
         def publish() -> None:
-            if versions != self.facts.source_versions():
+            footprint_writer = self.facts.rust if view.startswith("footprint:") else None
+            if not footprint_writer and versions != self.facts.source_versions():
                 return
             connection = self.facts.connection
-            previous = cast(tuple[str] | None, connection.execute(
-                "SELECT result FROM refill_findings WHERE consumer_key=?", (key,)).fetchone())
-            # A proof is stored once by its digest, so a dirty mark or an unchanged recomputation rewrites no proof.
-            _ = connection.execute("INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)", (digest, encoded))
             row: dict[str, object] = {
                 "consumer_key": key, "catalog": self.facts.catalog, "finding_id": finding, "view": view,
                 "input_identity": input_identity((FINDING_RESULT_VERSION, identity)), "dirty_version": 0,
                 "result": digest, "objects": json.dumps(objects), "approvals": json.dumps(approvals, ensure_ascii=False),
                 "crate": crate, "old_name": old_name, "new_name": new_name, "owner": owner,
                 "footprint": json.dumps(footprint, ensure_ascii=False)}
+            if footprint_writer:
+                _ = footprint_writer("save-footprint", {"versions": versions, "values": row, "edges": edges}, encoded)
+                return
+            previous = cast(tuple[str] | None, connection.execute(
+                "SELECT result FROM refill_findings WHERE consumer_key=?", (key,)).fetchone())
+            # A proof is stored once by its digest, so a dirty mark or an unchanged recomputation rewrites no proof.
+            _ = connection.execute("INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)", (digest, encoded))
             if view == "built":
                 # An update of a built row's dirty_version fires refill_built_endpoint_dirty; a replacement does not.
                 _ = connection.execute(f"INSERT OR REPLACE INTO refill_findings ({','.join(row)}) VALUES "

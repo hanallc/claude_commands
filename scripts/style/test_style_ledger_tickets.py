@@ -312,6 +312,31 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(seed, ("listed-sites", "set-tip") * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_footprints(self) -> None:
+        seed, _, held = self.site_fixture(source="fn work() {}\n", line=1, before="work")
+        finding = replace(held, before="crate::work", after="crate::task")
+        tip = self.commit_tip(seed, {"docs/reference.md": "crate::work\n"})
+        seed.finding_need(finding.finding_id, self.sources[2])
+        results: list[tuple[str, ...]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(tip)
+
+            def read() -> tuple[str, ...]:
+                edits = style_plan.EditedFiles(self.repo, copy, style_plan.NoUnitBranch())
+                edits.prepare((finding,))
+                return edits.of(finding)
+
+            self._check_writer_rollback(copy, "INSERT ON refill_findings", read)
+            results.extend((read(), read()))
+            self.assertIn("docs/reference.md", results[-1])
+            self.assertIn(self.sources[2], results[-1])
+            self.assertEqual(results[-1], results[-2])
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(results[:2], results[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_cell_reads(self) -> None:
         seed = self.ledger()
         results: list[list[tuple[refill_cells.CellState, str]]] = []

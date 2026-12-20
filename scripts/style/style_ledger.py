@@ -3870,6 +3870,11 @@ class Ledger:
         return self._finding_results().source_fact(kind, blob, calculate, decode)
 
     def _finding_edges(self, finding: HeldFinding, *, built: bool = False) -> tuple[tuple[str, str, str], ...]:
+        if self._ticket_writer is not None:
+            return self._search_edges([{
+                "finding": finding.finding_id, "ticket": finding.ticket, "rule_blob": finding.rule_blob,
+                "build_tickets": [finding.build_ticket.ticket] if isinstance(finding.build_ticket, BuildTicket) else [],
+                "built": built, "rule": finding.rule}])
         edges = [("held_findings", finding.finding_id, ""), ("tickets", finding.ticket, ""),
                  ("rule_texts", finding.rule_blob, "")]
         if isinstance(finding.build_ticket, BuildTicket):
@@ -3880,8 +3885,13 @@ class Ledger:
         edges.extend(self._search_edges())
         return tuple(dict.fromkeys(edges))
 
-    def _search_edges(self) -> tuple[tuple[str, str, str], ...]:
+    def _search_edges(self, sources: Sequence[dict[str, object]] = ()) -> tuple[tuple[str, str, str], ...]:
         """One reference to each search domain that the current finding read."""
+        if self._ticket_writer is not None:
+            request = self._finding_results().facts.rust
+            assert request is not None
+            rows = cast(list[tuple[str, str, str]], request("lookup-footprint-edges", sources, tuple(self._finding_searches)))
+            return tuple((kind, key, version) for kind, key, version in rows)
         return tuple(("search_domain", group, commit) for group, commit in sorted(self._finding_searches))
 
     @contextmanager
@@ -3944,7 +3954,7 @@ class Ledger:
                 objects = tuple(sorted(self._finding_objects))
                 searches = self._search_edges()
             if self._judgment_objects_available(objects):
-                edges = (("finding_needs_membership", finding.finding_id, ""), *searches)
+                edges = searches if results.facts.rust else (("finding_needs_membership", finding.finding_id, ""), *searches)
                 results.store(finding.finding_id, "footprint:" + view, identity, result, versions,
                               edges, objects, (), footprint=result.files)
                 # A calculated footprint commits its queued writes now; the selection does not hold them in memory.
@@ -4715,13 +4725,18 @@ class Ledger:
                 unjudged.append(UnjudgedTicketCell(rule, path))
         return tuple(unjudged)
 
-    def finding_needs(self, finding_id: str, *, acquired_only: bool = False) -> tuple[str, ...]:
+    def finding_needs(self, finding_id: str, *, acquired_only: bool = False, _computed: tuple[str, ...] = ()) -> tuple[str, ...]:
         """Return paths the finding needs for selection and yield, or the paths it holds for edits."""
+        if self._ticket_writer is not None and not acquired_only and self._maintaining_findings:
+            request = self._finding_results().facts.rust
+            assert request is not None
+            return tuple(cast(list[str], request("lookup-footprint-paths", finding_id, _computed)))
         query = "SELECT path FROM finding_needs WHERE finding_id=:id"
         if not acquired_only:
             query += " UNION SELECT path FROM blocked_finding_needs WHERE finding_id=:id"
         rows = cast(list[tuple[str]], self._connection.execute(query + " ORDER BY path", {"id": finding_id}).fetchall())
-        return tuple(path for path, in rows)
+        needs = tuple(path for path, in rows)
+        return tuple(dict.fromkeys((*_computed, *needs))) if _computed else needs
 
     def finding_need(self, finding_id: str, path: str) -> None:
         """Record an edit path and acquire it if the finding's assigned ticket can hold it."""
