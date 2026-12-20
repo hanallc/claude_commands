@@ -61,6 +61,18 @@ def phase_name(directory: Path) -> str:
     return next((phase for phase, name in recorder_state.work_names(run).items() if name == folder), directory.name)
 
 
+def current_path(run: Path, saved: str) -> str:
+    """Return the present path of a work file of this run. The history keeps the path from before a unit move."""
+    parts = Path(saved).parts
+    if not session_folder.is_unit_folder(run) or (run_id := recorder_state.run_id(run)) not in parts:
+        return saved
+    match parts[parts.index(run_id) + 1:]:
+        case (folder, phase, *rest) if folder == PHASES_DIR and (name := recorder_state.work_names(run).get(phase)):
+            return str(run.parent.joinpath(name, *rest))
+        case _:
+            return saved
+
+
 def work_directories(run: Path) -> tuple[Path, ...]:
     """List the phase folders of a run that exist."""
     if not session_folder.is_unit_folder(run):

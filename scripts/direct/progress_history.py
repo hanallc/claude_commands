@@ -8327,6 +8327,16 @@ def _finish_phase_with_wait_lock(
     _close_active_activity(session_dir, state, phase, "interrupted", "", now)
     _ = _clear_armed_review(session_dir, state, phase, "phase ended", now)
     status = pass_recorder.arg_string(args, "status")
+    _record_phase_finish(state, phase, status, finished_at, paused, now)
+    state["phase"] = phase
+    _write_state(session_dir, state)
+    return InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys(interrupted)))
+
+
+def _record_phase_finish(state: dict[str, object], phase: dict[str, object], status: str, finished_at: float,
+                         paused: float, now: float) -> None:
+    """Append the finish event and take the phase out of the open phases of `state`."""
+    started_at = pass_recorder.number(phase.get("started_at"), finished_at)
     event = pass_recorder.record_event(state, "phase_finished", finished_at, phase_record=phase)
     event["contract_revision"] = _contract_revision()
     event["status"] = status
@@ -8337,9 +8347,123 @@ def _finish_phase_with_wait_lock(
     phase["status"] = status
     phase["finished_at"] = finished_at
     state[OPEN_PHASES_KEY] = [record for record in recorder_state.open_phases(state) if record is not phase]
-    state["phase"] = phase
-    _write_state(session_dir, state)
-    return InterruptedWorkerPasses(session_dir, tuple(dict.fromkeys(interrupted)))
+
+
+@dataclass(frozen=True)
+class OldPhase:
+    """An open phase with no event since a given time. `use` says what still uses it, or is empty."""
+
+    id: str
+    instance: str
+    last_event: float
+    item: str
+    commit: str
+    repository: str
+    use: str
+
+
+def old_phases(session_dir: Path, before: float) -> list[OldPhase]:
+    """List the open phases of a run that had no event since `before`. Change nothing."""
+    state = _read_state(session_dir)
+    return _old_phases(session_dir, state, _run_events(state, record=staff.StaffSnapshot(())), before)
+
+
+def _old_phases(session_dir: Path, state: dict[str, object], events: list[dict[str, object]],
+                before: float) -> list[OldPhase]:
+    last: dict[str, float] = {}
+    commits: dict[str, dict[str, object]] = {}
+    for event in events:
+        instance = pass_recorder.string(event.get("phase_instance_id"))
+        last[instance] = max(last.get(instance, 0), pass_recorder.number(event.get("timestamp_epoch")))
+        if event.get("event_type") == "checkpoint":
+            commits[instance] = event
+    waits = [*_waits_by_id(events).values(), *(wait for wait in _waits_by_id(_external_wait_events()).values()
+                                               if wait.get("run_id") == state.get("run_id"))]
+    waiting = {wait.get(key) for wait in waits if wait.get("event_type") == "wait_started"
+               for key in ("phase_instance_id", "target_work")} - {None, ""}
+    opened = recorder_state.open_phases(state)
+    newest = max((pass_recorder.number(phase.get("started_at")) for phase in opened), default=0)
+    found: list[OldPhase] = []
+    for phase in opened:
+        phase_id, instance = pass_recorder.string(phase.get("id")), pass_recorder.string(phase.get("instance_id"))
+        last_event = max(last.get(instance, 0), pass_recorder.number(phase.get("started_at")))
+        if not instance or last_event >= before:
+            continue
+        if pass_recorder.number(phase.get("started_at")) == newest:
+            use = "it is the newest open phase"
+        elif pass_recorder.phase_passes(state, instance):
+            use = "a worker pass is open"
+        elif waiting & {instance, phase_id}:
+            use = "a wait is open"
+        else:
+            use = _claim_use(session_dir, phase_id)
+        prompt = phase_paths.phase_directory(session_dir, phase_id) / "implementation_prompt.md"
+        commit = commits.get(instance, {})
+        found.append(OldPhase(phase_id, instance, last_event, recorded_work(state, phase, prompt).item,
+                              pass_recorder.string(commit.get("checkpoint_commit")), _existing_folder(
+                                  commit.get("checkpoint_repository"), commit.get("working_dir"), state.get("working_dir")), use))
+    return found
+
+
+def _existing_folder(*paths: object) -> str:
+    """Return the first of these folders that exists. The worktree of old work can be gone."""
+    return next((path for path in paths if isinstance(path, str) and path and Path(path).is_dir()), "")
+
+
+def _claim_use(session_dir: Path, phase_id: str) -> str:
+    from scripts.direct import phase_reservation
+
+    try:
+        return "it holds a file claim" if phase_reservation.holds_claim(
+            phase_paths.phase_directory(session_dir, phase_id)) else ""
+    except (OSError, ValueError) as error:
+        return f"its claim record cannot be read: {error}"
+
+
+def end_old_phases(session_dir: Path, ends: Mapping[str, str], before: float) -> list[OldPhase]:
+    """End the old phases that `ends` names by instance. A phase that has a new event or a new use stays open.
+
+    An empty reason completes the phase. A reason drops it. The phase times end at its last event.
+    The work record ends now, so the work folder stays for its full time.
+    """
+    from scripts.direct import phase_reservation
+
+    ended: list[OldPhase] = []
+    with _recorder_lock(session_dir) as lock:
+        worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_EX)
+        with _external_wait_lock():
+            state = _read_state(session_dir)
+            events = _run_events(state)
+            waits = [*_waits_by_id(events).values(), *(wait for wait in _waits_by_id(_external_wait_events()).values()
+                                                       if wait.get("run_id") == state.get("run_id"))]
+            now = pass_recorder.now_epoch()
+            for old in _old_phases(session_dir, state, events, before):
+                phase = next(record for record in recorder_state.open_phases(state) if record.get("instance_id") == old.instance)
+                if old.instance not in ends or old.use:
+                    continue
+                reason = ends[old.instance]
+                _close_active_activity(session_dir, state, phase, "interrupted", "", now, old.last_event)
+                _ = _clear_armed_review(session_dir, state, phase, "phase ended", now)
+                paused = _paused_seconds(waits, old.instance, pass_recorder.number(phase.get("started_at")), old.last_event, now)
+                _record_phase_finish(state, phase, "stopped" if reason else "completed", old.last_event, paused, now)
+                if reason:
+                    _record_phase_drop(state, phase, reason)
+                _write_state(session_dir, state)
+                ended.append(old)
+        for old in ended:
+            _write_work_end(session_dir, old.id, now)
+            if not ends[old.instance] and isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
+                phase_reservation.finish_completed(phase_paths.phase_directory(session_dir, old.id))
+        if ended:
+            _refresh_phase_table(session_dir)
+    return ended
+
+
+def _record_phase_drop(state: dict[str, object], phase: dict[str, object], reason: str) -> None:
+    event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(), phase_record=phase)
+    event["reason"] = reason
+    _append_event(state, event)
+    _checkpoint_file(state, event)
 
 
 def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
@@ -8368,11 +8492,7 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
     if previous is not None and previous.get("reason") == reason:
         _checkpoint_file(state, previous)
     else:
-        event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(),
-                                           phase_record=phase.phase_record())
-        event["reason"] = reason
-        _append_event(state, event)
-        _checkpoint_file(state, event)
+        _record_phase_drop(state, phase.phase_record(), reason)
         _refresh_phase_table(session_dir)
     _write_work_end(session_dir, phase_id, pass_recorder.now_epoch())
     if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun) and not getattr(args, "ledger_release", False):

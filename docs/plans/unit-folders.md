@@ -330,9 +330,53 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** Tests stop the move after each step, then run it again. A copy of one real unit moves and gives the same board. The affected gate passes.
 
-### Phase 8 — Remove the run level code  · status: todo
+### Phase 8 — End old phases that nobody ended  · status: built, the daily call waits for the first list
 
-**Depends on:** Phase 7
+**Depends on:** Phase 4
+
+#### Work Order
+
+**Goal:** Each open phase is live work, or it has an end. So each work folder comes to its removal time.
+
+On 2026-12-20, 44 units had about 2,600 open phases. About 2,060 of them had no event in 7 days, and most of those have no item and no commit.
+
+**Spec:**
+- One function decides for one open phase. The command `end_old_phases.py <unit> [--dry-run]` calls it for one unit, and `--all` calls it for each unit.
+- After sdlc accepts the first list, a small second change lets the daily sweep call it, before the sweep lists the ended work.
+- The function looks only at an old phase: it had no event in the last `work_folder.keep_days` days, it is not the newest open phase of its unit, and no pass, wait or file claim uses it. Each other phase stays open.
+- A running command does not keep a phase open. The folder removal checks the processes itself.
+- The first answer that fits an old phase counts:
+  1. Its item is open or Delivered, or the List cannot find it: it stays open. The item ends it later.
+  2. Its last commit is not on the main branch, or git cannot tell: it stays open, and the list shows it to the showrunner. The showrunner merges the work or drops it.
+  3. Its item is Closed, or its last commit is on the main branch: it ends as completed.
+  4. It has no item and no commit: it ends as dropped, with the reason "no work in 7 days".
+- The end time is the time of this step. So its folder stays for `keep_days` more days.
+- `worker.py restore` and `worker.py list` print the present path of a reply from before a unit move.
+- The step removes no file. A phase that starts again clears its end.
+- The time of the last event, not the end time, goes into the phase times, so the reports of phase length do not change.
+- The first list shows each phase, its unit and its answer. The step ends nothing before sdlc accepts this list.
+- The units that still use the old tree move after this step. Then they make no folder for old work.
+
+**Files:**
+- `scripts/direct/end_old_phases.py` — new; the answer and the command
+- `scripts/direct/test_end_old_phases.py` — new
+- `scripts/direct/progress_history.py` — end a phase with the time of its last event
+- `scripts/direct/phase_paths.py`, `scripts/production/worker.py` — the present path of a saved reply
+- `scripts/lint/tmp_sweep.py` — the second change: call the step and show its list
+- `docs/as-built/build-folders.md` — the rule
+
+**Workers:** 1 writer: one rule and its two callers, so nothing splits
+- `impl` — every file
+
+**State:** The recorder state, the history file and `work.json`. A rerun changes nothing more.
+
+**Constraints from prior phases:** Phase 3 writes the end. Phase 4 lists ended work and keeps the folder of an open phase.
+
+**Acceptance gate:** Tests cover each answer and each use that keeps a phase open. The first list of all units ends no phase. The affected gate passes.
+
+### Phase 9 — Remove the run level code  · status: todo
+
+**Depends on:** Phases 7, 8
 
 #### Work Order
 
