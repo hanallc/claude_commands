@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 from typing import cast, final
 from unittest import mock
-from scripts.style import approved_renames, rules
+from scripts.style import _rule_request, approved_renames, rules
 from scripts.style import refill_cells, refill_facts, refill_findings, refill_inputs
 from scripts.style import style_config
 from scripts.style import style_ledger
@@ -611,6 +611,42 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(db.execute("SELECT passed,diagnostics_json FROM lint_runs").fetchall(), [(1, "{}")])
 
         self.compare_ticket_writers(ledger, ("lint",) * 4, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_coverage_retries_revision_changes(self) -> None:
+        self._use_reader_protocol()
+        rule = self.rule("revision")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+        read = _rule_request.read
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              closing(style_ledger.open_ledger(self.repo)) as ledger, closing(sqlite3.connect(ledger.database)) as peer):
+            attempts = 0
+
+            def change(operation: str, **inputs: object) -> dict[str, object]:
+                nonlocal attempts
+                reply = read(operation, **inputs)
+                if operation == "ticket_coverage":
+                    attempts += 1
+                    with peer:
+                        _ = peer.execute("DELETE FROM judgments WHERE rule=?", (rule,))
+                return reply
+
+            with mock.patch.object(_rule_request, "read", side_effect=change):
+                counts, = ledger.rule_counts(style_ledger.WholeRepository())
+                self.assertEqual((counts.current, counts.open), (0, len(self.sources)))
+                self.assertEqual(attempts, 2)
+
+            def conflict(operation: str, **inputs: object) -> dict[str, object]:
+                reply = read(operation, **inputs)
+                if operation == "ticket_coverage":
+                    with peer:
+                        _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                return reply
+
+            with mock.patch.object(_rule_request, "read", side_effect=conflict):
+                with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "ledger changed during coverage"):
+                    _ = tuple(ledger.cells())
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_coverage_cli(self) -> None:

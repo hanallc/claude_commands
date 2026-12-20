@@ -12393,16 +12393,21 @@ class Ledger:
 
     def _ticket_coverage(self, **selection: object) -> _TicketCoverage:
         checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
-        revision = self.selection_revision()
-        try:
-            reply = _rule_request.read("ticket_coverage", repo=str(self.repo), ledger=str(self.database),
-                                       checkout=str(checkout), global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
-                                       selection=selection)
-        except (OSError, ValueError, style_reader.ReaderError) as error:
-            raise LedgerError(str(error)) from error
-        expected = "absent" if revision is None else {"revision": revision}
-        if reply["ledger_revision"] != expected or self.selection_revision() != revision:
-            raise ChangedBeforeLock("the ledger changed during coverage")
+
+        def attempt() -> dict[str, object]:
+            revision = self.selection_revision()
+            try:
+                reply = _rule_request.read("ticket_coverage", repo=str(self.repo), ledger=str(self.database),
+                                           checkout=str(checkout), global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
+                                           selection=selection)
+            except (OSError, ValueError, style_reader.ReaderError) as error:
+                raise LedgerError(str(error)) from error
+            expected = "absent" if revision is None else {"revision": revision}
+            if reply["ledger_revision"] != expected or self.selection_revision() != revision:
+                raise ChangedBeforeLock("the ledger changed during coverage")
+            return reply
+
+        reply = retry_on_change(attempt)
         self._catalog = rule_catalog.load_rules(checkout, coverage=reply)
         rows = cast(list[tuple[str, str, _CoverageReads]], reply["reads"])
         return _TicketCoverage(style_reader.json_object(reply["result"]),
