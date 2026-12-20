@@ -243,7 +243,8 @@ A row without a run produces no health check.
   The dated review `docs/direct_footprint_review.md` also retains the name. The check: `git grep -niwE 'delegates?' -- scripts commands docs ':!docs/plans'`; any hit outside that list breaks the rule.
 
 - **Run folders and staff.** A new run goes in its director's session folder, `/session/<name>/run/<run id>/`
-  (user decision 8, 2026-11-15); before the session root exists it goes in `/tmp/claude/unit/<run id>/`.
+  (user decision 8, 2026-11-15).
+  Without that session folder, `prepare_session.sh` exits 2 and starts no run.
   Each `run` folder in a session folder is a run root, so a run keeps its id.
   `scripts/lib/unit_runs.py` reads all run roots at each call, the former `delegate` root included.
   The director's staff row stores the open run in `run`.
