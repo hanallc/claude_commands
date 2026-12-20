@@ -72,6 +72,34 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_list(self) -> None:
+        _, _, ids = self.decision_findings()
+        ledger = self.ledger()
+        outputs: list[list[str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            actor = style_ledger.WaiveByPerson("ana")
+            pages: list[str] = []
+            for _ in range(2):
+                copy.waive_held(ids[0], actor)
+                for options in ((), ("--json",), ("--state", "waived", "--json"), ("--state", "filed")):
+                    output = io.StringIO()
+                    arguments = ["style_ledger", "held", "list", "--repo", str(self.repo), *options]
+                    with (mock.patch.object(sys, "argv", arguments), redirect_stdout(output),
+                          mock.patch.object(style_ledger, "open_ledger", return_value=style_ledger.Ledger(self.repo, copy.database))):
+                        style_ledger.main()
+                    pages.append(output.getvalue())
+            self.assertEqual(pages[:4], pages[4:])
+            self.assertIn(ids[0], pages[2])
+            self.assertNotIn(ids[1], pages[2])
+            self.assertIn(ids[1], pages[3])
+            self.assertNotIn(ids[0], pages[3])
+            outputs.append(pages)
+
+        self.compare_ticket_writers(ledger, ("waive-held", "waive-held"), exercise)
+        self.assertEqual(outputs[0], outputs[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_follow(self) -> None:
         ledger = self.ledger()
         identity = self.renamed_parent(ledger)
