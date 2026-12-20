@@ -11,6 +11,7 @@ from typing import TypedDict, cast
 
 from scripts.copies import copies
 from scripts.production.production_doc import Refusal
+from scripts.style import _rule_request, style_config, style_reader
 
 OWNER_FILE = "owner.json"
 # The verifier records its group before it starts verify.sh.
@@ -19,6 +20,33 @@ VERIFIER_FILE = "verifier.pgid"
 # either reads the group (and keeps the dir) or this check stops the wrapper before verify.sh starts.
 VERIFIER_WRAPPER = ('printf %s "$$" > "$1.part" && mv "$1.part" "$1" && kill -0 "$2" 2>/dev/null'
                     ' && shift 2 && exec "$@"')
+
+
+def use_supervisor() -> bool:
+    return style_config.ticket_source() is style_config.ReaderSource.RUST
+
+
+def supervise(event: str, **facts: object) -> dict[str, object]:
+    with _rule_request.session():
+        reply = _rule_request.read("lint_supervision", event=event, **facts)
+    if "refusal" in reply:
+        reason = style_reader.json_text(reply["refusal"])
+        if event in ("owner", "group"):
+            raise ValueError(reason)
+        raise Refusal(reason)
+    return reply
+
+
+def verifier_group(directory: Path) -> int:
+    path = directory / VERIFIER_FILE
+    if not use_supervisor():
+        return int(path.read_text())
+    reply = supervise("group", path=str(path))
+    if reply.get("missing"):
+        raise FileNotFoundError(path)
+    if "invalid" in reply:
+        return int(style_reader.json_text(reply["invalid"]))
+    return style_reader.json_integer(reply["group"])
 
 
 def lint_prefix() -> str:
@@ -48,6 +76,9 @@ class OwnerRecord:
 
     @staticmethod
     def read(directory: Path) -> OwnerRecord:
+        if use_supervisor():
+            record = supervise("owner", path=str(directory / OWNER_FILE))
+            return OwnerRecord(cast(int, record["owner"]), Path(style_reader.json_text(record["repo"])))
         payload = cast(object, json.loads((directory / OWNER_FILE).read_text()))
         if not isinstance(payload, dict):
             raise ValueError("owner record is not an object")
@@ -77,6 +108,8 @@ class LintPreparationFailed(TypedDict):
 def target_identity(path: Path) -> tuple[int, int]:
     """Identify a real target directory by device and inode."""
     status = path.lstat()
-    if not stat.S_ISDIR(status.st_mode):
+    if use_supervisor():
+        _ = supervise("target", path=str(path), directory=stat.S_ISDIR(status.st_mode))
+    elif not stat.S_ISDIR(status.st_mode):
         raise Refusal(f"{path}: expected a real target directory")
     return status.st_dev, status.st_ino

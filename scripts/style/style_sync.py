@@ -35,7 +35,7 @@ from scripts.message import send_result, send_budget, session_send
 from scripts.production import showrunners
 from scripts.style import style_ledger
 from scripts.style import rules as rule_catalog
-from scripts.style import _rule_request, style_config, style_reader
+from scripts.style import _rule_request, lint_dir, style_config, style_reader
 from scripts.style import style_plan
 from scripts.style.lint_dir import VERIFIER_FILE, LintCompleted, LintPreparationFailed, OwnerRecord, git, lint_prefix
 from scripts.style.unit_files import changed_files
@@ -259,6 +259,17 @@ def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
 
 def probe(send: Callable[[int, int], None], target: int) -> bool:
     """Signal 0 only checks; another user's process or an out-of-range id counts as running."""
+    if lint_dir.use_supervisor():
+        try:
+            send(target, 0)
+            outcome = "present"
+        except ProcessLookupError:
+            outcome = "missing"
+        except PermissionError:
+            outcome = "denied"
+        except OverflowError:
+            outcome = "overflow"
+        return lint_dir.supervise("probe", outcome=outcome)["running"] is True
     try:
         send(target, 0)
     except ProcessLookupError:
@@ -273,6 +284,12 @@ def lint_run_running(directory: Path, owner_record: OwnerRecord) -> bool:
     # Order: owner dead first, then read verifier.pgid, then the caller deletes (see VERIFIER_WRAPPER).
     if probe(os.kill, owner_record.owner):
         return True
+    if lint_dir.use_supervisor():
+        try:
+            group = lint_dir.verifier_group(directory)
+        except FileNotFoundError:
+            return False
+        return probe(process_group.send_process_group, group)
     verifier_file = directory / VERIFIER_FILE
     if not verifier_file.exists():
         return False
@@ -312,6 +329,16 @@ def lint_session(common_dir: Path, checkout: Path, tip: str, owner: str) -> Gene
 
 def verify_lint(session: LintSession) -> LintCompleted:
     reply = session.read()
+    if lint_dir.use_supervisor():
+        with _rule_request.session():
+            answer = lint_dir.supervise("reply", line=reply, started=False)
+            if answer.get("start"):
+                session.start()
+                reply = session.read()
+                answer = lint_dir.supervise("reply", line=reply, started=True)
+            if answer.get("malformed"):
+                return cast(LintCompleted, json.loads(reply))
+            return cast(LintCompleted, answer["result"])
     if reply == "ready\n":
         session.start()
         reply = session.read()

@@ -33,6 +33,9 @@ def _stream() -> Iterator[subprocess.Popen[str]]:
 @contextmanager
 def session() -> Iterator[None]:
     """Share one ticket reader across the operations of one command."""
+    if _setup.get() is not None:
+        yield
+        return
     with _stream() as process:
         token = _setup.set(process)
         try:
