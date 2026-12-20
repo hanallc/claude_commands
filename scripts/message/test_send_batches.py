@@ -3371,14 +3371,17 @@ class SendTests(SendFixture):
             write_text_atomic(path, json.dumps(args))
             os.utime(path, (100 + index, 100 + index))
         elapsed = 0.0
+        next_started = Event()
         budgets: list[tuple[str, float]] = []
 
         def release(key: review_hold.BatchRecipientKey, **_options: object) -> send.Result:
             nonlocal elapsed
             budgets.append((key.value, operation_deadline.remaining()))
             if key.value == "slow":
+                self.assertTrue(next_started.wait(2))
                 elapsed += limit
                 operation_deadline.check()
+            next_started.set()
             return send.Result("sent", "Delivered.")
 
         with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
@@ -3391,9 +3394,9 @@ class SendTests(SendFixture):
             second.assert_not_called()
         self.assertEqual(set(deferred), {folder / "0.json", folder / "1.json"})
         self.assertTrue(all(path.exists() for path in deferred))
-        self.assertEqual(budgets, [("slow", limit), ("next", limit)])
+        self.assertCountEqual(budgets, [("slow", limit), ("next", limit)])
         rows = [(row["to"], row["wait_seconds"]) for row in self.log() if row["summary"] == "Release inbox wait"]
-        self.assertEqual(rows, [("slow", 3), ("next", limit + 1)])
+        self.assertCountEqual(rows, [("slow", 3), ("next", 1)])
 
     def test_locked_timer_renewal_preserves_the_request_and_releases_the_next_recipient(self) -> None:
         folder = review_hold.release_inbox()

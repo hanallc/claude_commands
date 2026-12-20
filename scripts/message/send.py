@@ -595,6 +595,8 @@ class KeyHandoff(TypedDict):
 
 
 class DirectorRetry(TypedDict):
+    earlier: NotRequired[list[RelayTranscriptReceipt]]
+    submitted: NotRequired[bool]
     receipt: RelayTranscriptReceipt
     retry_at: float
 
@@ -4041,7 +4043,8 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         attempt = message.claude_attempt
         director = isinstance(attempt, ClaudeDeliveryAttempt) and attempt.director_group
         if director and isinstance(result, (UncertainRelayDelivery, RelayTransportFailure)):
-            save_director_retry(state, message.key, message.to.removeprefix(SESSION_PREFIX), message.to, marker, entry_id)
+            save_director_retry(state, message.key, message.to.removeprefix(SESSION_PREFIX), message.to, marker,
+                                entry_id, submitted=isinstance(result, UncertainRelayDelivery))
         if isinstance(result, UncertainRelayDelivery) and not director:
             if reservation["stage"] != "relay-unconfirmed":
                 reservation = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=entry_id,
@@ -8802,13 +8805,32 @@ def director_attempt_receipt(key: str, session: str, address: str, attempt: Pend
 
 
 def save_director_retry(state: KeyState, key: str, session: str, address: str, attempt: PendingDelivery,
-                        entry_id: str) -> None:
-    # Allow one immediate retry. Limit later copies to one per retry interval.
+                        entry_id: str, *, submitted: bool = True) -> None:
+    # Allow one immediate retry. Keep the receipts of submitted copies across transport failures.
+    previous = state.get("director_retry")
     retry_at = 0.0
-    if "director_retry" in state:
+    earlier: list[RelayTranscriptReceipt] = []
+    if previous:
         retry_at = datetime.fromisoformat(attempt["started"]).timestamp() + review_hold.batch_retry_seconds()
+        earlier = previous.get("earlier", [])
+        if previous.get("submitted", True):
+            earlier = [previous["receipt"], *earlier]
     state["director_retry"] = DirectorRetry(
-        receipt=director_attempt_receipt(key, session, address, attempt, entry_id), retry_at=retry_at)
+        receipt=director_attempt_receipt(key, session, address, attempt, entry_id), retry_at=retry_at,
+        submitted=submitted, earlier=earlier)
+
+
+def confirm_director_copy(key: str, retry: DirectorRetry) -> bool:
+    receipts = [retry["receipt"], *retry.get("earlier", [])]
+    deadline = shared_deadline(time.monotonic() + delivery_timeout(), 2)
+    for index, receipt in enumerate(receipts):
+        with operation_deadline.within(shared_deadline(deadline, len(receipts) - index)):
+            found = director_relay_transcript_received(receipt)
+        if found is True:
+            record_once(key)
+            record_batch_confirmation(key, receipt)
+            return True
+    return False
 
 
 def shared_deadline(deadline: float, remaining: int) -> float:
@@ -10509,9 +10531,7 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
     if retry and not at_limit:
         if now().timestamp() < retry["retry_at"]:
             return DirectorRelayLimitReached(DIRECTOR_RELAY_EXPIRED)
-        if director_relay_transcript_received(retry["receipt"]) is True:
-            record_batch_confirmation(batch.receipt, retry["receipt"])
-            record_once(batch.receipt)
+        if confirm_director_copy(batch.receipt, retry):
             return RepeatAccepted(ONCE_ACCEPTED)
     return once_relay_status(batch.receipt, require_readable=True, director=(session, owner, state),
                              director_kind=director_kind, completion=completion)
@@ -10585,9 +10605,7 @@ def deliver_director_batch(mailbox: ConversationRecipient, receipt: str, text: s
         result = send(options)
         if isinstance(result, UncertainRelayDelivery) and record_copy([receipt], recipient) >= limit:
             retry = read_key_states(require_readable=True).get(receipt, {"last": {}}).get("director_retry")
-            if retry and director_relay_transcript_received(retry["receipt"]) is True:
-                record_batch_confirmation(receipt, retry["receipt"])
-                record_once(receipt)
+            if retry and confirm_director_copy(receipt, retry):
                 return Result("skipped", ONCE_ACCEPTED)
             return DeliveryLimitReached("kept", result.detail)
         return result
@@ -11028,6 +11046,9 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     result = prior
                 elif isinstance(prior, RepeatAccepted) or not remaining.messages:
                     result = Result("skipped", ONCE_ACCEPTED)
+                elif batch.scan_started is not None:
+                    # Only receipt checks can follow the final copy, even if the director moves.
+                    result = DeliveryLimitReached("kept", DIRECTOR_RELAY_EXPIRED)
                 else:
                     completion.close()
                     generation = review_hold.director_batch_generation(key)
@@ -11056,8 +11077,12 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                             result = deliver_to_retirement_supervisor(
                                 retired, batch.receipt, review_hold.director_batch_text(remaining.messages))
                 if isinstance(result, DeliveryLimitReached):
-                    review_hold.settle_producer_batch(key, batch, now().timestamp(),
-                        review_hold.BatchSettlement.UNCERTAIN, schedule=schedule)
+                    checked_at = now().timestamp()
+                    limit = conf.read("send").value("receipt_scan_max_seconds", conf.positive_whole, default=300)
+                    expired = batch.scan_started is not None and checked_at >= batch.scan_started + limit
+                    settlement = (review_hold.BatchSettlement.UNCERTAIN if expired or archived is not None or not schedule
+                                  else review_hold.BatchSettlement.INCOMPLETE)
+                    review_hold.settle_producer_batch(key, batch, checked_at, settlement, schedule=schedule)
                     released = result
                     continue
                 if isinstance(result, DirectorBatchUndeliverable):
@@ -13901,28 +13926,55 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
     return result
 
 
+def release_owner(key: review_hold.BatchRecipientKey) -> str:
+    if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+        with suppress(*review_hold.BATCH_READ_ERRORS):
+            owner = review_hold.reservation_snapshot(key).director_owner
+            if not isinstance(owner, review_hold.NoDirectorBatchOwner):
+                return owner
+    return key.value
+
+
+def run_release_groups(groups: dict[str, list[Callable[[], None]]]) -> None:
+    """Give each recipient one ordered list and preserve the caller's operation deadline."""
+    until = worker_lifecycle.effective_deadline()
+
+    def release(tasks: list[Callable[[], None]]) -> None:
+        with operation_deadline.within(until):
+            for task in tasks:
+                task()
+
+    if len(groups) < 2:
+        for tasks in groups.values():
+            release(tasks)
+        return
+    with ThreadPoolExecutor() as pool:
+        jobs = [pool.submit(copy_context().run, release, tasks) for tasks in groups.values()]
+        for job in jobs:
+            job.result()
+
+
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
                             respect_deadlines: bool = False, pending: set[Path] | None = None) -> dict[staff.StaffId, float]:
+    groups: dict[str, list[Callable[[], None]]] = {}
     mailboxes: set[staff.StaffId] = set()
     for path in (STATE / "unresolved-replies").glob("*.jsonl"):
-        identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
-        if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
-            continue
-        _ = take_kept_request(identity)
-        release_kept(identity, retries)
+        mailboxes.add(staff.StaffId(RELAY_REPLY_PREFIX + path.stem))
     socket_mailboxes: set[staff.StaffId] = set()
     for watch in (STATE / "postmaster" / "outbox").glob("*.watch"):
         mailboxes.add(staff.StaffId(POSTMASTER_CHECK + watch.stem))
     notices = restore_kept_notices(mailboxes, socket_mailboxes=socket_mailboxes)
-    for identity in sorted(mailboxes):
-        if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
-            continue
-        ready = take_kept_request(identity) or (not respect_deadlines and identity not in socket_mailboxes)
-        release_kept(identity, retries, ready=ready)
-        # The scan can remove a row or find that its sender needs no notice.
+
+    def mailbox(identity: staff.StaffId) -> None:
+        ready = take_kept_request(identity)
+        if identity.startswith(RELAY_REPLY_PREFIX):
+            release_kept(identity, retries)
+        else:
+            release_kept(identity, retries, ready=ready or (not respect_deadlines and identity not in socket_mailboxes))
         if identity in notices:
             notices[identity] = 0.0
-    for key in review_hold.batches_without_timers():
+
+    def batch(key: review_hold.BatchRecipientKey) -> None:
         try:
             with recipient_release_budget():
                 acquired = review_hold.wait_for_release_turn(key)
@@ -13931,7 +13983,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
                     result = release_producer_batch(key, worker=True)
                     result = retry_busy_message_state(key, result)
                     if not isinstance(result, DirectorBatchLockBusy) and result.outcome in ("sent", "queued", "skipped", "kept"):
-                        continue
+                        return
                 report_overdue_messages(key)
                 review_hold.renew_release_timer(key)
             if not acquired:
@@ -13941,6 +13993,14 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
             log_busy_reservations(key, "The recipient reached its release time limit.")
         except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
             report_release_error(key.value, f"release scan: {key.value}: {error}")
+
+    for identity in sorted(mailboxes):
+        if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
+            continue
+        groups[identity] = [partial(mailbox, identity)]
+    for key in review_hold.batches_without_timers():
+        groups.setdefault(release_owner(key), []).append(partial(batch, key))
+    run_release_groups(groups)
     return notices
 
 
@@ -14078,6 +14138,40 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
         if version is not None:
             deferred[path] = DeferredRelease(version, time.monotonic() + interval)
 
+    groups: dict[str, list[Callable[[], None]]] = {}
+
+    def dispatch(key: review_hold.BatchRecipientKey, args: list[str], request: Path, info: tuple[int, int]) -> None:
+        try:
+            deadline = deadlines.setdefault(key.value, time.monotonic() + interval)
+            if time.monotonic() >= deadline:
+                deferred[request] = DeferredRelease(info, time.monotonic() + interval)
+                return
+            try:
+                current = request.stat()
+            except FileNotFoundError:
+                return
+            if (current.st_mtime_ns, current.st_ino) != info:
+                return
+            request.unlink()
+            log_release_wait(key.value, None, f"{args[0]}: {request.name}", None, inbox_ns=info[0])
+            try:
+                with recipient_release_budget(deadline):
+                    if args[0] == "deliver-kept":
+                        identity = staff.StaffId(key.value)
+                        if not identity.startswith((RELAY_REPLY_PREFIX, POSTMASTER_CHECK)):
+                            notices.add(identity)
+                        release_kept(identity, retries, ready=len(args) == 2)
+                    else:
+                        with review_hold.defer_timer_retries(defer):
+                            release_inbox_batch(key, args, owner_unit)
+            except TimeoutError:
+                defer(request, json.dumps(args))
+                log_busy_reservations(key, "The recipient reached its release time limit.")
+        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as error:
+            if failed is not None and isinstance(error, OSError):
+                failed[request] = info
+            report_release_error(request.name, f"release request: {request}: {error}")
+
     requests = release_requests(folder, failed, deferred)
     for request, info in sorted(requests, key=lambda pair: (0, 0) if isinstance(pair[1], OSError) else pair[1]):
         if isinstance(info, OSError):
@@ -14108,29 +14202,12 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
                 report_release_error(request.name, f"invalid release request saved at {saved}: {error}")
                 continue
-            deadline = deadlines.setdefault(key.value, time.monotonic() + interval)
-            if time.monotonic() >= deadline:
-                deferred[request] = DeferredRelease(info, time.monotonic() + interval)
-                continue
-            request.unlink()
-            log_release_wait(key.value, None, f"{args[0]}: {request.name}", None, inbox_ns=info[0])
-            try:
-                with recipient_release_budget(deadline):
-                    if args[0] == "deliver-kept":
-                        identity = staff.StaffId(key.value)
-                        if not identity.startswith((RELAY_REPLY_PREFIX, POSTMASTER_CHECK)):
-                            notices.add(identity)
-                        release_kept(identity, retries, ready=len(args) == 2)
-                    else:
-                        with review_hold.defer_timer_retries(defer):
-                            release_inbox_batch(key, args, owner_unit)
-            except TimeoutError:
-                defer(request, json.dumps(args))
-                log_busy_reservations(key, "The recipient reached its release time limit.")
+            groups.setdefault(release_owner(key), []).append(partial(dispatch, key, args, request, info))
         except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as error:
             if failed is not None and isinstance(error, OSError):
                 failed[request] = info
             report_release_error(request.name, f"release request: {request}: {error}")
+    run_release_groups(groups)
     if rescan:
         # A request can arrive after the first scan. Keep each deferred request for its retry.
         notices.update(release_waiting_batches(retries, respect_deadlines=True, pending=set(deferred)))

@@ -4241,7 +4241,7 @@ class SendTests(SendFixture):
 
     def test_director_group_records_three_unconfirmed_copies_without_a_push(self) -> None:
         at = self.director_batch()
-        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3\nreceipt_scan_max_seconds=30")
         self.assertEqual(self.send_director("Original report.").outcome, "kept")
         key = review_hold.BatchRecipientKey.director("recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")

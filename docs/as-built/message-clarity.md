@@ -122,9 +122,10 @@ One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
 At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
-It processes one mailbox at a time in the same process, even without a release request.
-It then tries each saved group without an active timer.
-It waits for each conversation in turn for up to `director_batch_retry_seconds`.
+It includes each saved group without an active timer in the startup scan.
+The worker groups startup tasks and inbox requests by recipient. Director groups use the saved staff ID when available.
+Each recipient keeps its request order. Different recipients share a thread pool with the Python default worker limit.
+A single recipient needs no extra thread. Each conversation wait lasts up to `director_batch_retry_seconds`.
 The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
 A busy producer without a timer gets a new timer after the first bounded wait.
@@ -329,7 +330,10 @@ An idle Codex thread needs no new turn for the timer to submit the queued messag
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.
 At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
-Send records a director group as possibly delivered at the limit.
+At the copy limit, Send keeps the director group for receipt checks only.
+Each retry checks the saved receipts from newest to oldest. A match confirms acceptance and records the matching relay entry.
+If no receipt matches within `receipt_scan_max_seconds`, Send records the group as possibly delivered.
+A release without a retry timer records the uncertain result immediately.
 A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
 Each holder checks the mark after it releases the conversation lock.
