@@ -3303,6 +3303,54 @@ class SendTests(SendFixture):
         self.assertEqual(row["next_retry"], (fired + timedelta(seconds=review_hold.batch_retry_seconds())).isoformat())
         self.assertEqual(row["detail"], "busy")
 
+    def test_new_request_starts_during_a_slow_release(self) -> None:
+        folder = review_hold.release_inbox()
+        started = Event()
+        write_text_atomic(folder / "slow.json", json.dumps(["release-producer-batch", "slow", "timer"]))
+
+        def transport(key: review_hold.BatchRecipientKey, unit: str) -> send.Result:
+            if key.value == "slow":
+                write_text_atomic(folder / "new.json", json.dumps(["release-producer-batch", "new", unit]))
+                with (folder / "wake").open("wb") as wake:
+                    _ = wake.write(b"x")
+                self.assertTrue(started.wait(2))
+            else:
+                started.set()
+            return send.Result("sent", "Delivered.")
+
+        with (mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
+              mock.patch.object(review_hold, "renew_release_timer"),
+              mock.patch.object(send.selectors.DefaultSelector, "select", return_value=[]),
+              mock.patch.object(send, "release_batch_from_timer", side_effect=transport),
+              (folder / "lock").open("wb") as lock):
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        self.assertTrue(started.is_set())
+
+    def test_kept_batch_confirms_first_copy_after_three_timeouts(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.session("recipient", "Recipient")
+        owner = staff.StaffId("session:recipient")
+        key = "producer-batch:late"
+        message = send.Message(owner, "send.py", "Group", "Report.", key, review_batch=True, once_per_key=True)
+        self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(send, "relay_transcript_received", return_value=False) as scan,
+              redirect_stderr(io.StringIO())):
+            send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
+            _ = send.deliver_kept(owner)
+            row, = send.read_queue(send.queue_for(owner))
+            receipt = row["kept_receipt"]
+            first = send.pending_deliveries(send.read_key_states()[receipt])[owner]["postmaster"]["entry_id"]
+            _ = send.deliver_kept(owner)
+            _ = send.deliver_kept(owner)
+            self.assertEqual(len(self.relayed), 3)
+            scan.side_effect = lambda item: item.get("delivery_id") == first
+            self.assertEqual(send.deliver_kept(owner), 0)
+        self.assertEqual(len(self.relayed), 3)
+        self.assertEqual([row["entry_id"] for row in self.batch_events() if row["event"] == "relay"], [first])
+        self.assertFalse(send.read_queue(send.queue_for(owner)))
+        self.assertNotIn(receipt, send.read_key_states())
+
     def test_unrelated_releases_start_while_the_first_transport_stalls(self) -> None:
         folder = review_hold.release_inbox()
         started = {name: Event() for name in ("slow", "second", "third")}
