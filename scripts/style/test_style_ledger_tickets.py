@@ -523,6 +523,39 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(results[:2], results[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_line_counts(self) -> None:
+        paths = ("first.txt", "same.txt", "empty.txt", "third.txt")
+        for path, text in zip(paths, ("a\r\nb\rc\u2028", "a\r\nb\rc\u2028", "", "z\x85x"), strict=True):
+            self.write(path, text)
+        _ = (self.repo / "bad.txt").write_bytes(b"valid\n\xff")
+        tip = self.commit("Include duplicate blobs and invalid UTF-8")
+        seed = self.ledger()
+        failures: list[tuple[str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(tip)
+            with self.assertRaises(UnicodeDecodeError) as invalid:
+                _ = copy.line_counts(tip, (*paths, "bad.txt"))
+            self.assertEqual(invalid.exception.start, 6)
+
+            def count() -> None:
+                with copy.selection_write(), copy.selection_effect():
+                    _ = copy.line_counts(tip, paths)
+
+            self._check_writer_rollback(copy, "INSERT ON refill_objects", count)
+            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request:
+                for _ in range(2):
+                    self.assertEqual(copy.line_counts(tip, paths), dict(zip(paths, (3, 3, 0, 2), strict=True)))
+                calls = [call for call in request.call_args_list if call.args[0] == "line_counts"]
+                self.assertEqual(len(calls), int(style_config.ticket_source() is style_config.ReaderSource.RUST))
+            with self.assertRaises(style_ledger.GitReadFailed) as missing:
+                _ = copy.line_counts(tip, ("missing.txt",))
+            failures.append((str(invalid.exception), str(missing.exception)))
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(failures[0], failures[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refill_cells(self) -> None:
         rule = self.rule("refill")
         self.set_tip(self.initial_tip)

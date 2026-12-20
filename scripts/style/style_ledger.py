@@ -7836,18 +7836,23 @@ class Ledger:
                 else:
                     counts[blob] = row[0]
         required = {blob: blob for blob in blobs.values() if blob not in self._refill_available_blobs or blob in unread}
-        texts: dict[str, str] = {}
-        for blob, content in blob_contents(self.repo, required) if required else ():
-            if blob in unread:
-                if facts.rust:
-                    texts[blob] = content.decode()
-                else:
+        if facts.rust and required:
+            reply = _rule_request.read("line_counts", repo=str(self.repo), blobs=list(required), cached=sorted(counts))
+            if "status" in reply:
+                raise GitReadFailed(("git", "-C", str(self.repo), "cat-file", "--batch"),
+                                    style_reader.json_integer(reply["status"]), style_reader.json_text(reply["stderr"]))
+            if "invalid_utf8" in reply:
+                # Preserve the original bytes, offset and reason in UnicodeDecodeError.
+                _ = bytes(cast(list[int], reply["invalid_utf8"])).decode()
+                raise LedgerError("invalid UTF-8 refusal for a readable blob")
+            counts.update(cast(dict[str, int], reply["counts"]))
+            self._refill_available_blobs.update(required)
+        elif required:
+            for blob, content in blob_contents(self.repo, required):
+                if blob in unread:
                     counts[blob] = len(content.decode().replace("\r\n", "\n").replace("\r", "\n").splitlines())
-            self._refill_available_blobs.add(blob)
+                self._refill_available_blobs.add(blob)
         if unread:
-            if facts.rust:
-                lengths = cast(list[int], facts.rust("lookup-lengths", tuple(texts.values())))
-                counts.update(zip(texts, lengths, strict=True))
             transaction = self._connection.in_transaction
             before = self._connection.total_changes
             if facts.rust:
