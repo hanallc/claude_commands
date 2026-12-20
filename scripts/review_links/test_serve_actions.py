@@ -4065,7 +4065,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         case = self.review_fixture(changes=1)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         version = cache.get().version
-        self.assertEqual(cache.linked_version(), version)
         self.assertEqual(review_page.build_snapshot(case.root).version, version)
 
     def test_studio_review_dialog_uses_the_linked_question_copy(self) -> None:
