@@ -216,6 +216,7 @@ class ValidatedRuleHistory:
     def __init__(self, repo: Path, *, source: style_config.ReaderSource = style_config.ReaderSource.PYTHON) -> None:
         self.identities: dict[tuple[str, RuleOrigin], str] = {}
         self.lock = threading.Lock()
+        self._repo: Path = repo
         self._read: Callable[[str, Rule], str] = self._rust_identity
         self._close: Callable[[], None] = lambda: None
         if source is style_config.ReaderSource.PYTHON:
@@ -225,10 +226,10 @@ class ValidatedRuleHistory:
     def close(self) -> None:
         self._close()
 
-    @staticmethod
-    def _rust_identity(blob: str, rule: Rule) -> str:
-        reply = _rule_request.read("rule_evaluation", evaluation="history", path=str(rule.path), origin=rule.origin,
-                                   blob=rule.blob, identity=rule.judgment_identity, judged=blob, compared=blob)
+    def _rust_identity(self, blob: str, rule: Rule) -> str:
+        store = RuleRepositoryIdentity.at(self._repo).object_store_identity
+        reply = _rule_request.read("rule_evaluation", evaluation="pin", path=str(rule.path), origin=rule.origin,
+                                   root=str(self._repo), store=store, blob=blob)
         return json_text(reply["identity"])
 
     @staticmethod
