@@ -71,6 +71,30 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(snapshots[0], snapshots[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_replace(self) -> None:
+        rule = self.rule("replace")
+        self.set_tip(self.initial_tip)
+        ledger = self.ledger()
+        ledger.ticket_add("1", ticket_owner_id("read"), "read", "names", "crates/alpha", [self.sources[0]], [rule])
+        ledger.ticket_assign("1", "main")
+        identity = self.hold_finding(rule, 1, ticket="1")
+        ledger.waive_held(identity, style_ledger.WaiveByUnit("1"))
+        self.record(rule, self.sources[0], self.initial_tip, "waived", ticket="1")
+        proposal = self.root / "issue.md"
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self.assertEqual(copy.replace_held(identity, "correct").after, "correct")
+            self.assertEqual(copy.latest_held_judgments(), {(rule, self.sources[0]): self.initial_tip})
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot replace"):
+                _ = copy.replace_held(identity, "different")
+            copy.file_held(identity, proposal)
+            copy.file_held(identity, proposal)
+            finding, = copy.named_held((identity,))
+            self.assertEqual((finding.state, finding.after), (style_ledger.Filed(proposal), "correct"))
+
+        self.compare_ticket_writers(ledger, ("replace-held", "file-held"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_hold(self) -> None:
         rule = self.rule("hold")
         ledger = self.ledger()

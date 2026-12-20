@@ -7938,6 +7938,11 @@ class Ledger:
                 return
             if not isinstance(finding.state, Unfiled):
                 raise LedgerError(f"{finding_id}: cannot file finding in state {held_state_name(finding.state)}")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("file-held", {
+                    "identity": finding_id, "proposal": str(proposal), "recorded_at": _now(), "revision": self.revision(),
+                })
+                return
             _ = self._connection.execute("UPDATE held_findings SET state='filed',proposal=?,updated_at=? WHERE finding_id=?", (str(proposal), _now(), finding_id))
 
     def _withdrawal_candidates(self, definitions: Mapping[str, Rule]) -> tuple[tuple[HeldFinding, Rule], ...]:
@@ -10841,16 +10846,19 @@ class Ledger:
         findings = {finding.finding_id: finding for finding in (self._named_finding(name, identities) for name in names)}
         return tuple(findings[finding_id] for finding_id in sorted(findings))
 
+    def _restore_cells(self, findings: tuple[HeldFinding, ...]) -> list[tuple[str, str]]:
+        tip = self._synced_tip()
+        return sorted({(item.rule, _finding_cell(self._component_rule(item.rule), item.path, tip)) for item in findings})
+
     def _restore_held_findings(self, findings: tuple[HeldFinding, ...], detail: str) -> None:
         """Restore findings and newest waived cell judgments under the caller's write lock."""
-        tip = self._synced_tip()
-        cells = {(finding.rule, _finding_cell(self._component_rule(finding.rule), finding.path, tip)) for finding in findings}
+        cells = self._restore_cells(findings)
         now = _now()
         _ = self._connection.executemany(
             "UPDATE held_findings SET state='unfiled',proposal='',build_ticket='',moved_from='',built_at='',updated_at=? WHERE finding_id=?",
             [(now, finding.finding_id) for finding in findings],
         )
-        for rule, path in sorted(cells):
+        for rule, path in cells:
             newest = cast(list[tuple[int, Verdict]], self._connection.execute(
                 "SELECT id,verdict FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1", (rule, path),
             ).fetchall())
@@ -10876,10 +10884,17 @@ class Ledger:
             detail = f"replaced waived finding {finding_id}"
             if isinstance(person, WaiveUndoneBy):
                 detail += f"; unwaived by {person.by}"
-            self._restore_held_findings((finding,), detail)
-            _ = self._connection.execute("UPDATE held_findings SET after=?,person_read_by='' WHERE finding_id=?", (after, finding_id))
-            if isinstance(person, WaiveUndoneBy):
-                _ = self._connection.execute("UPDATE held_findings SET unwaived_by=? WHERE finding_id=?", (person.by, finding_id))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("replace-held", {
+                    "identity": finding_id, "after": after, "person": person.by if isinstance(person, WaiveUndoneBy) else "",
+                    "restore": {"cells": self._restore_cells((finding,)), "revision": self.revision(),
+                                "recorded_at": _now(), "detail": detail},
+                })
+            else:
+                self._restore_held_findings((finding,), detail)
+                _ = self._connection.execute("UPDATE held_findings SET after=?,person_read_by='' WHERE finding_id=?", (after, finding_id))
+                if isinstance(person, WaiveUndoneBy):
+                    _ = self._connection.execute("UPDATE held_findings SET unwaived_by=? WHERE finding_id=?", (person.by, finding_id))
             self._check_ticket_pipelines()
         return self._held(finding_id)
 
