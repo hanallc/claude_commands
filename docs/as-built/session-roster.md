@@ -494,17 +494,21 @@ The receipt records that ID, the conversation, the start time and the encoded bo
 Only an uncertain write needs a transcript search.
 The worker reads the live transcript backwards to the send time. A compressed archive gives no proof.
 The release worker checks each receipt separately. A matching later user entry confirms delivery.
-The worker logs a `sent` event and removes the copy.
+If one transcript entry matches several old receipts without delivery IDs, the worker marks all those receipts as ambiguous.
+Each message stays in recovery. A later retry cannot use that entry as proof.
+For a confirmed receipt, the worker logs a `sent` event and removes the copy.
 For a move, the retry timer allows `receipt_scan_max_seconds` for the session to resume.
 Other sends keep their normal retry schedule.
 If the receipt is missing, the worker keeps one delay notice until the send path accepts it.
-A busy lock defers the notice and the message retry to the next timer.
-The worker then retries the message through the same queue.
+The worker retries the message before it sends the notice.
+If the sender cannot receive the notice or a lock blocks it, the recovery reader takes the notice.
 The first write counts toward `delivery_copy_limit` (default three).
 If the sender has no address, the notice goes to the duty holder.
 At the limit, the director or the recovery reader takes the message.
 A `kept` event records that transfer. It does not confirm delivery to the original recipient.
 For a pending postmaster claim, the release timer checks the result by entry ID with or without a message key.
+The ten-minute cleanup preserves each pending watch, claim and result until the worker handles the receipt.
+A missing watch gives no proof of completion.
 A late delivery receipt adds a final `sent` event. The check never sends another copy.
 A peer receipt can confirm delivery after a reader receives a notice.
 The log marks these updates with `kept_event`. They do not add send attempts or Review Asks.

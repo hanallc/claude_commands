@@ -2003,6 +2003,82 @@ class SendTests(SendFixture):
         with mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
             self.assertEqual([send.relay_transcript_received(row["initial_receipt"]) for row in rows], [True, False])
 
+    def test_two_old_receipts_cannot_share_one_transcript_entry(self) -> None:
+        self.session("recipient", "Recipient")
+        address = staff.StaffId("session:recipient")
+        message = send.Message(address, "session:writer", "", "Report.", None)
+        at = send.now()
+        transcript = self.root / "recipient.jsonl"
+        _ = transcript.write_text(relay_transcript(send.agent_text(message, via_relay=True), at + timedelta(seconds=2)))
+        for start in (at, at + timedelta(seconds=1)):
+            receipt = send.relay_body_receipt(message, "recipient", start.isoformat())
+            send.enqueue(message, "timeout", start, recipient=send.StableRecipient(address),
+                         kept_after_busy=True, attempted=True, initial_receipt=receipt)
+        with (mock.patch.object(sessions, "transcript_locations", return_value=[transcript]),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "send_delay_notice"),
+              mock.patch.object(send, "_send_kept", return_value=send.Result("sent", "accepted")) as retry):
+            self.assertEqual(send.deliver_kept(address), 0)
+            self.assertEqual(send.deliver_kept(address), 0)
+        self.assertEqual(retry.call_count, 2)
+
+    def test_gone_sender_cannot_block_the_recipient_retry(self) -> None:
+        self.session("recipient", "Recipient")
+        identity = staff.StaffId("session:recipient")
+        reader = self.staff_rows["id-1"]
+        self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+        options = local_options(["--to", identity, "--from", "session:gone", "--text", "Report."])
+        original = send.send
+
+        def refuse_notice(request: send.Options) -> send.Result:
+            if request.to == "session:gone":
+                return send.Result("refused", "The sender is gone.")
+            return original(request)
+
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(send, "relay_transcript_received", return_value=False),
+              mock.patch.object(send, "send", side_effect=refuse_notice)):
+            self.assertEqual(send.send(options).outcome, "kept")
+            self.outcome = send.Result("sent", "accepted")
+            self.assertEqual(send.deliver_kept(identity), 0)
+            self.assertEqual(send.deliver_kept(identity), 0)
+        self.assertEqual([item.text for item in self.relayed], ["Report."] * 2)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("Report.", notice["text"])
+        self.assertIn("session:gone", notice["text"])
+
+    def test_postmaster_cleanup_preserves_a_late_receipt_until_release(self) -> None:
+        clock = self.postmaster_clock()
+        self.session("recipient", "Recipient")
+        self.session("worker", "Postmaster")
+        self.postmaster_heartbeat(clock)
+        self.postmaster_mod(clock, [], receipt_delay=postmaster.wait_seconds() + postmaster.claim_grace_seconds() + 1)
+        root = self.root / "postmaster"
+        with (mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"])):
+            self.assertEqual(self.send("--to", "session:recipient", "--from", "Sender", "--text", "Report.").outcome, "failed")
+        clock.elapsed += 2
+        clock.after_sleep()
+        watch, = (root / "outbox").glob("*.watch")
+        identity = staff.StaffId(send.POSTMASTER_CHECK + watch.stem)
+        result = root / "results" / (watch.stem + ".json")
+        claim = root / "claimed" / result.name
+        for path in (watch, result, claim):
+            os.utime(path, (clock.time(), clock.time()))
+        clock.elapsed += 601
+        postmaster._collect(root)
+        self.assertTrue(watch.exists() and result.exists() and claim.exists())
+        self.assertTrue(send.check_postmaster_result(identity))
+        self.assertEqual(self.log()[-1]["outcome"], "sent")
+        self.assertFalse(watch.exists())
+        postmaster._collect(root)
+        self.assertFalse(result.exists() or claim.exists())
+
+    def test_missing_postmaster_watch_is_not_a_completed_check(self) -> None:
+        identity = staff.StaffId(send.POSTMASTER_CHECK + "f" * 32)
+        self.assertFalse(send.check_postmaster_result(identity))
+
     def test_body_receipt_skips_archives_and_stops_at_send_time(self) -> None:
         at = datetime.now(timezone.utc)
         message = send.Message("recipient", "writer", "", "Report.", None, delivery_id="unique")
@@ -2016,22 +2092,22 @@ class SendTests(SendFixture):
               mock.patch.object(send.transcripts, "open_transcript", side_effect=AssertionError("archive decode"))):
             self.assertFalse(send.relay_transcript_received(receipt))
 
-    def test_busy_notice_lock_keeps_the_message_until_notice_acceptance(self) -> None:
+    def test_busy_notice_lock_gives_the_notice_to_the_reader_without_delaying_delivery(self) -> None:
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "timeout")
         identity = staff.StaffId("session:recipient")
         options = local_options(["--to", identity, "--from", "session:writer", "--text", "Report."])
         with (mock.patch.object(review_hold, "request_kept_delivery"),
               mock.patch.object(send, "relay_transcript_received", return_value=False),
-              mock.patch.object(send, "send_delay_notice", side_effect=[review_hold.DirectorReleaseLockBusy(), None]) as notice):
+              mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
+              mock.patch.object(send, "send_delay_notice", side_effect=review_hold.DirectorReleaseLockBusy()) as notice):
             self.assertEqual(send.send(options).outcome, "kept")
             self.outcome = send.Result("sent", "accepted")
-            self.assertEqual(send.deliver_kept(identity), 3)
-            self.assertEqual(len(self.relayed), 1)
             self.assertEqual(send.deliver_kept(identity), 0)
             self.assertEqual(send.deliver_kept(identity), 0)
-        self.assertEqual(notice.call_count, 2)
-        self.assertEqual(notice.call_args_list[0], notice.call_args_list[1])
+        notice.assert_called_once()
+        saved, = send.read_queue(send.queue_path("staff:id-1"))
+        self.assertIn("session:writer", saved["text"])
         self.assertEqual(len(self.relayed), 2)
         self.assertEqual(self.log()[-1]["outcome"], "sent")
 

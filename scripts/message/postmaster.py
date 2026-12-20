@@ -300,7 +300,10 @@ def _prune(root: Path, folder: str, seconds: float) -> None:
         try:
             if path.stat().st_mtime >= cutoff:
                 continue
-            if folder in {"claimed", "results"} and (root / "outbox" / path.name).exists():
+            if folder == "outbox" and path.suffix == ".watch":
+                continue
+            if folder in {"claimed", "results"} and (
+                    (root / "outbox" / path.name).exists() or (root / "outbox" / (path.stem + ".watch")).exists()):
                 continue
             _ = _remove(path)
         except OSError:
