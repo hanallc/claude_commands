@@ -117,3 +117,17 @@ class RuleComparisons(unittest.TestCase):
                                  for pin in [*pins, current.blob, "invalid"]]))
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[1][1], [True, True, False, False, False])
+
+    def test_malformed_quotes(self) -> None:
+        path = self.root / "quoted.md"
+        for value in ("'unclosed", '"unclosed', "'closed' tail", r'"é\q"', r'"bad\u12z4"', '"raw\ttab"',
+                      "['one', 'two]", '["bad" tail]', '"trailing\\"'):
+            with self.subTest(value=value):
+                _ = path.write_text(f"---\npre_filter: {value}\n---\n")
+                messages: list[str] = []
+                for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                    with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                          self.assertRaises(ValueError) as error):
+                        _ = style_rules.parse_frontmatter(path)
+                    messages.append(str(error.exception))
+                self.assertEqual(messages[0], messages[1])
