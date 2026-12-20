@@ -1596,6 +1596,7 @@ The `_claims`, `_validation`, `_conflicts` and `_carried` parts check groups.
 `test_merge_checkpoint_rerun.py` checks publisher records and review recovery.
 The `_interrupt`, `_handoff`, `_groups`, `_publication` and `_return` parts check recovery after interruption.
 `checkpoint_run_test_support.py` supplies shared fixtures for these tests and the fast-track tests.
+The fast-track `check-gate` process imports the queue and recovery fixtures from `fast_track_check_test_support.py`.
 
 Findings-ledger tests remain in `scripts/direct/test_findings.py`, with `findings_test_support.py` restoring one private fixture seed at the same path for each case. Commands execute the real CLI in-process with a fresh module namespace, so every invocation rereads configuration and all ledger, event, parser and locking code stays active. Stable-ID persistence across invocations and unusable-configuration cases retain real Python subprocesses. All original test bodies and assertions are retained.
 
