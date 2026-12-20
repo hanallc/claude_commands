@@ -1159,7 +1159,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_rename_batch(self) -> None:
         seed, _, _, ids, commit = self.checkpointed_decision_ticket()
-        replies: list[dict[str, style_ledger.AppliedCheck]] = []
+        replies: list[dict[str, approved_renames.AppliedCheck]] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
             findings = tuple(copy.named_held(ids))
@@ -1167,7 +1167,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 before = self.ledger_contents(copy)
                 answers = copy.proposal_applied_check(findings, commit)
                 self.assertEqual(tuple(answers), tuple(item.finding_id for item in findings))
-                self.assertTrue(all(isinstance(answer, style_ledger.AppliedInCode) for answer in answers.values()))
+                self.assertTrue(all(isinstance(answer, approved_renames.AppliedInCode) for answer in answers.values()))
                 self.assertEqual(self.ledger_contents(copy), before)
                 replies.append(answers)
             self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(commit))
