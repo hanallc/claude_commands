@@ -627,6 +627,15 @@ class StudioPage:
     def previous(self) -> PreviousStudioRender | NoPreviousStudioRender:
         return self.history[0] if self.history else NoPreviousStudioRender.FIRST_RENDER
 
+    def shows_item(self, key: str) -> bool:
+        """Check the full table, including rows that the browser loads after the first paint."""
+        marker = f'<tbody data-list-item data-key="{record_table.identity_attribute(key)}"'.encode()
+        start = self.body.find(marker)
+        if start < 0:
+            return False
+        row = _ROW_START.match(self.body, start)
+        return row is not None and not row[0].endswith(b' hidden>')
+
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
         return self.inputs.same(inputs) and all(stamp(path) == saved for path, saved in self.stamps.items())
 

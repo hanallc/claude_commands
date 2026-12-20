@@ -1329,6 +1329,12 @@ class SendTests(SendFixture):
             self.assertEqual((entry["from"], entry["to"], entry["outcome"], entry["text"]),
                              ("test", "session:bogus", outcome, text))
 
+    def test_log_keeps_the_summary_of_a_one_line_push(self) -> None:
+        line = "codex2 has 2% left; codex1 next"
+        send.log(send.Message("user", "quota_alert", line, "", None), send.Result("sent", "to the user"), send.now())
+        entry = self.log()[-1]
+        self.assertEqual((entry["to"], entry["summary"], entry["text"]), ("user", line, ""))
+
     def test_ack_cli_persists_acknowledgement_without_loading_session_discovery(self) -> None:
         program = r'''import importlib.abc, runpy, sys
 class NoDiscovery(importlib.abc.MetaPathFinder):
