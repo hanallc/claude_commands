@@ -480,6 +480,7 @@ wait
                     "delivery": "failed: fixture failure", "finished_at": "2001-01-01T00:00:00Z",
                 }
                 write_text_atomic(old_path, json.dumps(old))
+                old_path.with_suffix(".supervisor").touch()
                 done = root / "success-only"
                 with socket.socket(socket.AF_UNIX) as ready:
                     address = root / "module-finish"
@@ -491,9 +492,19 @@ wait
                                + "with socket.socket(socket.AF_UNIX) as peer:\n"
                                + "    peer.connect(sys.argv[1])\n"
                                + "    peer.recv(1)\n"
+                               + "print('command output', flush=True)\n"
+                               + "print('command error', file=sys.stderr)\n"
                                + "raise SystemExit(23)", str(address)]
                     # Measure the real start. Only the finish process uses the sender fixture.
                     entry = private_waiter(root / "scripts", f"""
+if sys.argv[1] in ("finish", "reap"):
+    from scripts.herdr import herdr
+    from scripts.production import staff
+    from unittest.mock import patch
+    client = herdr.Herdr("agents")
+    print(sys.argv[1] + " diagnostic", flush=True)
+    with patch.object(client, "result", side_effect=OSError("fixture read failed")):
+        client.scan_row_panes(staff.initial_snapshot(), [{{"pane_id": "p1", "tab_id": "t1"}}], launches={{}})
 if sys.argv[1] == 'finish':
     from scripts.message import review_hold
     review_hold.request_kept_delivery = lambda identity: None
@@ -512,3 +523,9 @@ with open({str(SCRIPT)!r}) as source:
                 self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"]
                                        == "finished" and not path.with_suffix(".exit").exists())
                 self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 23)
+                self.assertEqual(path.with_suffix(".log").read_text(), "command output\ncommand error\n")
+                diagnostics = path.with_suffix(".supervisor").read_text()
+                self.assertIn("finish diagnostic", diagnostics)
+                self.assertIn("reap diagnostic", diagnostics)
+                self.assertIn("pane evidence is unknown", diagnostics)
+                self.assertFalse(old_path.with_suffix(".supervisor").exists())
