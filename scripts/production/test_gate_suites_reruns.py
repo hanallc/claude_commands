@@ -264,6 +264,34 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertTrue(all(event["suite"] == "hooks" for event in events[-2:]))
         self.assertEqual(sum(event["event"] == "start" for event in events), self.module_count + 1)
 
+    def test_fail_fast_ends_the_run_when_a_module_fails_again_alone(self) -> None:
+        # List 2714: a merge search run ends at its first module that fails twice.
+        self.write(self.state / "fail-always-hooks", "always")
+        machine = gate.WholeMachine(rerun_failed_modules=True)
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout, full=True, machine=machine, selected=gate.ALL_MODULES,
+                                  max_running_jobs=1, fail_fast=True)
+        self.assertFalse(run.passed, output.getvalue())
+        stop = next(line for line in output.getvalue().splitlines() if line.startswith("Fail fast: "))
+        self.assertEqual(stop.split(";")[0], "Fail fast: hooks/test_first.py failed")
+        not_started = int(stop.split("; ")[1].split()[0])
+        hooks = [job for job in run.executions if job.suite == "hooks"]
+        self.assertEqual([job.returncode for job in hooks], [1, 1])
+        self.assertEqual(len(run.executions) + not_started, self.module_count + 1)
+
+    def test_fail_fast_goes_on_after_a_module_passes_alone(self) -> None:
+        self.write(self.state / "fail-first-hooks", "once")
+        machine = gate.WholeMachine(rerun_failed_modules=True)
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout, full=True, machine=machine, selected=gate.ALL_MODULES,
+                                  max_running_jobs=1, fail_fast=True)
+        self.assertTrue(run.passed, output.getvalue())
+        self.assertNotIn("Fail fast: ", output.getvalue())
+        self.assertEqual(len(run.executions), self.module_count + 1)
+        first, second = (index for index, job in enumerate(run.executions) if job.suite == "hooks")
+        # The failed module runs again alone before the other modules go on.
+        self.assertEqual(second, first + 1)
+
     @gate_suites("hooks")
     def test_whole_machine_memory_stop_reports_red_without_a_rerun(self) -> None:
         machine = gate.WholeMachine(rerun_failed_modules=True, module_memory_stop=gate.BoxModuleMemoryStop(8))

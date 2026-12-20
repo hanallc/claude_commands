@@ -586,6 +586,11 @@ def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
     return [*command, *(word for name in sorted(names) for word in ("-E", f"test(={name})"))]
 
 
+def fail_fast(step: CheckpointTestStep) -> CheckpointTestStep:
+    """End a gate step at its first module that fails again alone (List 2714). Other commands stay as they are."""
+    return step._replace(command=[*step.command, "--fail-fast"]) if runs_gate(step.command) else step
+
+
 def narrowed(red: RedStep) -> CheckpointTestStep:
     """Return the red command limited to its red names, or the whole command when it names none."""
     return red.step._replace(command=only_tests(red.step.command, red.names)) if red.names else red.step

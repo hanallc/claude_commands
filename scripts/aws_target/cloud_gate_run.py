@@ -1184,6 +1184,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                                       'selection_tree': selected.tree if isinstance(selected, gate.TreeSelection) else 'all'}
         if isinstance(selected, gate.TreeSelection) and selected.imports:
             identity['imports'] = list(selected.imports)
+        if gate.GATE_FAIL_FAST.get():
+            identity['fail_fast'] = True
         if isinstance(dispatch, AssignedCloudGate):
             shared = claim_aws_gate_request(dispatch, identity, service)
             if shared is not None:
@@ -1403,6 +1405,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                     request['gate_job'] = state['gate_job']
                 request['mode'] = mode.value
                 request['full'] = full
+                request['fail_fast'] = identity.get('fail_fast') is True
                 if isinstance(command_job, StepJob) and command_job.step == 'test-modules' and not request.get('imports'):
                     request['named_modules'] = True
                     request['split'] = True

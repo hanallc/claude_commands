@@ -3619,14 +3619,18 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
             with copies.export_item(item) if item is not None else nullcontext():
                 # A land group tests a merge: mark its gates as merge test runs (List 1670).
                 with checkpoint_gate.merge_test_run():
-                    (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
-                                                            retry_failed_steps=False, merge_head=tip, run_to_end=True)
+                    (run,) = checkpoint_gate.run_test_steps(production, (checkpoint_gate.fail_fast(step),), frozenset(),
+                                                            frozenset(), log, retry_failed_steps=False, merge_head=tip,
+                                                            run_to_end=True)
         except (checkpoint_gate.Stop, OSError, ValueError) as error:
             results[command] = merge_bisect.NoVerdict(str(error))
         else:
             results[command] = run.result
             retried.update((command, name) for name in run.retried)
-    return merge_bisect.GateResult(tip, tree, selected, results, frozenset(retried))
+            if isinstance(run.result, merge_bisect.Failed):
+                # Fail fast (List 2714): the first red command ends the run. It holds only the commands that ran.
+                break
+    return merge_bisect.GateResult(tip, tree, tuple(results), results, frozenset(retried))
 
 
 def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,

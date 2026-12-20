@@ -404,6 +404,8 @@ class FixtureTest(unittest.TestCase):
         attempt.write_text("ran")
         if (state / ("fail-first-" + suite)).exists() and first_run:
             self.fail("fixture first run in " + suite + "/" + module.name)
+        if (state / ("fail-always-" + suite)).exists():
+            self.fail("fixture failure in " + suite + "/" + module.name)
         if not first_run:
             print("fixture rerun in " + suite + "/" + module.name)
         if (state / "leak-child").exists() and suite == "hooks":

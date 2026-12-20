@@ -1214,6 +1214,13 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A second failure prints both outputs in attempt order.
   Suite verdicts and `GateRun` use the final status.
   Suite wall times and total time include reruns.
+- **Fail fast** (`--fail-fast`, List 2714). A merge group run passes this flag to each gate step.
+  When a test module fails in the parallel pass, the gate starts no new module.
+  When the running jobs end, the failed modules run again alone.
+  A module that fails again alone stops the run. The gate prints `Fail fast: <modules> failed; N modules did not start`.
+  A stopped run is a complete red verdict. The modules that did not start have no result.
+  When every rerun passes, the held modules start and the run continues.
+  The local and cloud routes pass the flag. The cloud request carries `fail_fast`.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
   `run_suites` reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
@@ -1484,6 +1491,9 @@ The planner finds a red row one level at a time (List 2714):
 5. Two or more green parts are carried. Their joint run runs beside the next level, and each run of the next level holds them.
 6. A green joint run publishes the carried parts at the end of that level. A red joint run ends the level search: the pending rows publish one part at a time, each on the tip before it.
 7. A red row alone runs again on the same tree beside the next level. Two failures send it back with its stable failures.
+
+A group run stops at its first red command (fail fast). Its result holds only the commands that ran.
+Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
 
 The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
 Each live run uses a retained checkout in the merge unit's folder on /build. A publication waits until the live runs end.

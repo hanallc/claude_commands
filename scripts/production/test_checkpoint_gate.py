@@ -103,6 +103,12 @@ class CheckpointGateTests(unittest.TestCase):
         self.assertEqual(checkpoint_gate.red_names(command, output), names)
         self.assertEqual(checkpoint_gate.only_tests(command, names), [*command, "--module", "lib/test_gate.py"])
 
+    def test_fail_fast_marks_only_a_gate_step(self) -> None:
+        gate = checkpoint_gate.CheckpointTestStep("tests", list(GATE), Path("."))
+        other = checkpoint_gate.CheckpointTestStep("package demo", ["./verify.sh", "test", "demo"], Path("."))
+        self.assertEqual(checkpoint_gate.fail_fast(gate).command, [*GATE, "--fail-fast"])
+        self.assertEqual(checkpoint_gate.fail_fast(other), other)
+
     def test_batch_probe_keeps_the_outside_daily_limit_words(self) -> None:
         words = "nate: linus merge runs may break the cap"
         gate = ["env", "HERDR_BIN=/nonexistent/herdr", *GATE[:2], "--checkout", ".", "--tests-only"]

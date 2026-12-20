@@ -95,7 +95,9 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         _ = self.enterContext(patch.object(checkpoint_gate, "run_test_command", side_effect=launch))
 
         def assert_launches() -> None:
-            self.assertEqual(calls, [(command, self.tree_checkout) for command in commands])
+            # Fail fast (List 2714): each gate command gets the flag, and a red command ends the run.
+            launched = [((*command, "--fail-fast"), self.tree_checkout) for command in commands]
+            self.assertEqual(calls, launched[:len(calls)])
 
         self.addCleanup(assert_launches)
         return tuple(merge_bisect.CommandId(".", command) for command in commands)
@@ -188,15 +190,14 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
         self.assertEqual(result.results, {command: merge_bisect.Failed(frozenset({"lib/test_red.py"}))})
         self.assertEqual(result.retried, frozenset({(command, "lib/test_retry.py")}))
 
-    def test_two_failed_commands_report_their_own_failures(self) -> None:
+    def test_first_failed_command_ends_the_run(self) -> None:
         first, second = self._gate_commands((1, "--- lib/test_first.py exit=1 ---\n"),
                                             (1, "--- lib/test_second.py exit=1 ---\n"))
 
         result = self._tree_result((), commands=(first.args, second.args))
 
-        self.assertEqual(result.selected, (first, second))
-        self.assertEqual(result.results, {first: merge_bisect.Failed(frozenset({"lib/test_first.py"})),
-                                          second: merge_bisect.Failed(frozenset({"lib/test_second.py"}))})
+        self.assertEqual(result.selected, (first,))
+        self.assertEqual(result.results, {first: merge_bisect.Failed(frozenset({"lib/test_first.py"}))})
 
     def test_placement_stop_has_no_verdict(self) -> None:
         command, = self._gate_commands((GATE_PRELAUNCH_REFUSED_STATUS, "REFUSED: no runner\n"))
