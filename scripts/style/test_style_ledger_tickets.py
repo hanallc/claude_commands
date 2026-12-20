@@ -1516,13 +1516,13 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     _ = db.execute("UPDATE tickets SET state='dropped',checkpoint=? WHERE id='1003'", (missing,))
                     _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1002','1003')")
                 before = self.ledger_contents(copy)
-                with self.assertRaises(style_ledger.GitReadFailed):
+                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed):
                     copy.check_ticket_pipeline("1002")
                 self.assertEqual(self.ledger_contents(copy), before)
                 with db:
                     _ = db.execute("UPDATE tickets SET state='checkpointed' WHERE id='1003'")
                 before = self.ledger_contents(copy)
-                with self.assertRaises(style_ledger.GitReadFailed):
+                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed):
                     _ = copy.ticket_merge("1001")
                 self.assertEqual(self.ledger_contents(copy), before)
             copy.tip_done(self.initial_tip)
