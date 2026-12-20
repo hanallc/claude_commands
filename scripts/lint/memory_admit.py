@@ -165,7 +165,7 @@ from scripts.build_queue.admission_records import (
     StartsAlone,
     StepMemory,
     TestPhaseNeed,
-    TestPhaseNeedFilters,
+    TestPhaseNeedHistoryFilters,
     TestPhaseNeedForm,
     TestPhaseStarted,
     TokenWaitersOnly,
@@ -710,8 +710,8 @@ def _need_record(basis: NeedBasis | BasisNotRecorded | TestPhaseNeed | NoTestPha
         record: dict[str, object] = {"kind": "test_phase_need", "bytes": basis.bytes, "runs": basis.runs,
                                      "width": basis.width, "recorded_width": basis.recorded_width, "form": basis.form,
                                      "margin": basis.margin}
-        if basis.filters == "any_filter":
-            record["filters"] = basis.filters
+        if basis.history_filters == "any_filter_set":
+            record["history_filters"] = basis.history_filters
         return record
     if isinstance(basis, NoTestPhaseNeed):
         return {"kind": "no_test_phase_need", "reason": basis.reason}
@@ -755,14 +755,14 @@ def _read_need_record(raw: object) -> NeedBasis | BasisNotRecorded | TestPhaseNe
         numbers = [row.get(name) for name in ("bytes", "runs", "width", "recorded_width")]
         if (all(type(number) is int and number > 0 for number in numbers)
                 and row.get("form") in ("same_width", "wider_unscaled", "scaled_up")
-                and row.get("filters", "same_filters") in ("same_filters", "any_filter")):
+                and row.get("history_filters", "same_filter_set") in ("same_filter_set", "any_filter_set")):
             margin = row.get("margin")
             if type(margin) is not float or not math.isfinite(margin) or margin < 1.0:
                 return NoTestPhaseNeed("not_recorded")
             return TestPhaseNeed(cast(int, numbers[0]), cast(int, numbers[1]),
                                  cast(int, numbers[2]), cast(int, numbers[3]),
                                  cast(TestPhaseNeedForm, row["form"]), margin,
-                                 filters=cast(TestPhaseNeedFilters, row.get("filters", "same_filters")))
+                                 history_filters=cast(TestPhaseNeedHistoryFilters, row.get("history_filters", "same_filter_set")))
         return BasisNotRecorded()
     if kind in ("measured", "buildlog", "pooled", "fallback"):
         return kind
@@ -890,11 +890,11 @@ def test_phase_need_from_rows(rows: Iterable[Mapping[str, object]],
         any_filter_by_width.setdefault(recorded_width, []).append(peak)
         if sorted(step_estimator.history_arguments(item.get("filters"))) == filters:
             by_width.setdefault(recorded_width, []).append(peak)
-    history_filters: TestPhaseNeedFilters = "same_filters"
+    history_filters: TestPhaseNeedHistoryFilters = "same_filter_set"
     if not by_width:
         if not any_filter_by_width:
             return NoTestPhaseNeed("no_history")
-        by_width, history_filters = any_filter_by_width, "any_filter"
+        by_width, history_filters = any_filter_by_width, "any_filter_set"
     form: TestPhaseNeedForm
     if width in by_width:
         recorded_width, form = width, "same_width"
@@ -903,12 +903,12 @@ def test_phase_need_from_rows(rows: Iterable[Mapping[str, object]],
     else:
         recorded_width, form = max(by_width), "scaled_up"
     peaks = by_width[recorded_width]
-    need = (progress.ranked_peak(peaks, 1, share_percent=share_percent) if history_filters == "same_filters"
+    need = (progress.ranked_peak(peaks, 1, share_percent=share_percent) if history_filters == "same_filter_set"
             else max(peaks))
     if form == "scaled_up":
         need = (need * width + recorded_width - 1) // recorded_width
     return TestPhaseNeed(max(FILTERED_FLOOR, need), len(peaks), width, recorded_width, form, margin,
-                         filters=history_filters)
+                         history_filters=history_filters)
 
 
 def test_phase_need(row: Mapping[str, object], host: str, now: datetime, root: Path, *,

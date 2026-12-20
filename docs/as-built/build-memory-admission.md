@@ -1520,7 +1520,7 @@ A width update selects history again at the recorded width.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
 When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
 It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
-The need record then carries `"filters": "any_filter"`. A record without the field means `same_filters`.
+The need record then carries `"history_filters": "any_filter_set"`. A record without the field means `same_filter_set`: the exact filter set has history.
 With no row of the repository, scope and package, the run keeps the full step estimate.
 `test_phase_margin=1.2` has range `1..`. Missing or invalid values use `TEST_PHASE_MARGIN_FALLBACK`, which is 1.2.
 The config reader resolves the margin once. Each reservation retains its selected margin.
