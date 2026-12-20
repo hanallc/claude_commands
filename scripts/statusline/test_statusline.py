@@ -1913,5 +1913,40 @@ class FooterRefreshTests(unittest.TestCase):
         self.eventually(self.state("two", 1), "two 1")
 
 
+
+class StatusLineRunTests(unittest.TestCase):
+    """List 2924: the provider runs statusline.sh without the subprocess module."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.key: str = ""
+
+    def run_shell(self, script: str, timeout: int = 5) -> codex_footer.Finished:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "statusline.sh").write_text(script, encoding="utf-8")
+        key_read, key_write = os.pipe()
+        self.addCleanup(os.close, key_read)
+        with (patch.object(codex_footer, "STATUSLINE", str(folder)),
+              patch.object(codex_footer, "render_timeout", return_value=timeout)):
+            try:
+                return codex_footer.run_status_line(str(folder), {"PATH": os.environ["PATH"], "KEY": str(key_write)},
+                                                    "payload", key_write)
+            finally:
+                os.close(key_write)
+                self.key = os.read(key_read, 100).decode()
+
+    def test_the_shell_reads_the_payload_in_the_folder_and_writes_the_key(self) -> None:
+        result = self.run_shell('read -r line; echo "$line $(basename "$PWD")"; echo key >&"$KEY"; echo note >&2; exit 3')
+        self.assertEqual(result.returncode, 3)
+        self.assertRegex(result.stdout, r"^payload tmp\w+\n$")
+        self.assertEqual(self.key, "key\n")
+
+    def test_a_shell_past_its_time_limit_stops(self) -> None:
+        start = time.monotonic()
+        with self.assertRaises(codex_footer.RenderFailed):
+            _ = self.run_shell("exec sleep 30", timeout=1)
+        self.assertLess(time.monotonic() - start, 5)
+
+
 if __name__ == "__main__":
     _ = unittest.main()

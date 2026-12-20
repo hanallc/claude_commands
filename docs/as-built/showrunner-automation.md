@@ -1264,7 +1264,8 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  The provider holds only the standard library and `render_cache.py`, about 14 MB (List 2924).
+  The provider holds only the standard library and `render_cache.py`, about 14.7 MB (List 2924).
+  It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
   `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
   The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
   When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
