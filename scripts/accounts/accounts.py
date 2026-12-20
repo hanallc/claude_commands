@@ -4283,6 +4283,12 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
 
 
+def stage_group_completion(startup: moves.HandMoveWait, transition: GroupTransition, scope: ExitStack) -> None:
+    """Publish the owner before the watcher releases the selection lock."""
+    _stage_group_startup(startup, transition.move_id, move_origin_fields(transition.origin)["cause"])
+    _ = scope.push(partial(_finish_group_startup, startup))
+
+
 def _stage_group_startup(startup: moves.HandMoveWait, selection_id: str, cause: moves.MoveCause) -> None:
     with moves.group_admission_lock(startup.group):
         local = role_map.is_role_map_host()
