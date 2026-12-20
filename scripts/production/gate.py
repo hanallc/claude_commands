@@ -4132,15 +4132,14 @@ def assign_nightly_red(unit: str, identity: str = "") -> int:
     return 0
 
 
-def _nightly_fix_unit(members: staff.StaffSnapshot, unit: str = "") -> staff.StaffRow:
+def _nightly_fix_unit(members: staff.StaffSnapshot) -> staff.StaffRow:
     from scripts.copies import copies
     from scripts.production import staff
 
-    if not unit:
-        try:
-            unit = copies.fallback_owner("verify")
-        except copies.CopyError as error:
-            raise GateRefused(str(error)) from error
+    try:
+        unit = copies.fallback_owner("verify")
+    except copies.CopyError as error:
+        raise GateRefused(str(error)) from error
     row = members.by_id(staff.StaffId(unit))
     if row is None or row.kind != "unit":
         raise GateRefused(f"{unit} is not a unit in staff")
@@ -4158,13 +4157,17 @@ def check_nightly_reds() -> tuple[bool, bool]:
             cancellation.check()
             try:
                 result = _read_main_nightly_red(path)
-                if result is None:
+                if result is None or result.origin is not NightlyResultOrigin.NIGHTLY:
                     continue
                 if isinstance(result.assignment, NightlyFixUnassigned):
                     delivered = _assign_nightly_fix(directory, result, _nightly_fix_unit(staff.snapshot()))
                 elif isinstance(result.received, NightlyNoticePending):
-                    unit = _nightly_fix_unit(staff.snapshot(), result.assignment.unit)
-                    delivered = _deliver_nightly_fix(directory, result, unit, result.received.text)
+                    members = staff.snapshot()
+                    unit = members.by_id(staff.StaffId(result.assignment.unit))
+                    if unit is None or unit.kind != "unit":
+                        delivered = _assign_nightly_fix(directory, result, _nightly_fix_unit(members))
+                    else:
+                        delivered = _deliver_nightly_fix(directory, result, unit, result.received.text)
                 else:
                     continue
                 changed = True
@@ -4769,11 +4772,13 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
         failures += (run.time_limit_report,)
     result = NightlyRedResult(identity, args.merge_branch, tree, now.isoformat(), failures,
                               nightly_type_summary(run), _NIGHTLY_TESTS_NOT_DUE, origin=NightlyResultOrigin.NIGHTLY)
-    items = _nightly_diagnostics([line for job in type_failures for line in job.output.splitlines()], repo)
     details: list[str] = []
     assigned = ""
     with nightly_red_lock(wait=True) if daily else nullcontext() as directory:
+        if directory is not None:
+            save_nightly_red(directory, result)
         try:
+            items = _nightly_diagnostics([line for job in type_failures for line in job.output.splitlines()], repo)
             members = staff.snapshot()
             by_unit, unknown = _nightly_authors(repo, commit, staff.StaffId(owner), members, items)
             target: tuple[staff.StaffRow, list[NightlyUnitDiagnostic]] | None = None
@@ -4785,8 +4790,6 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
                 else:
                     target = _nightly_fix_unit(members), unknown
         except (GateRefused, OSError, ValueError, staff.StaffRefused) as error:
-            if directory is not None:
-                save_nightly_red(directory, result)
             print(f"Nightly result {identity}: {error}", file=sys.stderr)
             details.append(str(error))
         else:

@@ -978,10 +978,12 @@ A failed result sends no phone push.
 
 Herdr upkeep runs `gate.py nightly-check` every 120 seconds, even if a Herdr step fails.
 If staff data or the verify unit is unavailable, the gate saves the result without an assignment.
-The next check assigns the verify unit from the saved result and retries any pending notices.
+The next check assigns the verify unit to scheduled results without an assignment.
+It retries pending notices for scheduled checks.
+If the assigned unit left staff before delivery, the check assigns the fix to the verify unit.
 If assignment or delivery fails, the check reports the error and returns 1.
 The next check tries again.
-The check skips other branches and manual type checks.
+The check skips other branches, manual type checks and old full runs.
 The separate `main-red` alerts use the `nightly_assign_minutes` interval.
 
 Use `gate.py nightly-assigned --result ID --unit UNIT` to move a fix to another unit.

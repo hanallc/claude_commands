@@ -650,11 +650,52 @@ class NightlyPushTests(unittest.TestCase):
             self.assertEqual(send.call_args_list, [send.call_args] * 3)
             push.assert_not_called()
 
+    def test_stop_during_blame_leaves_a_result_for_verify(self) -> None:
+        run, _ = self.type_failure()
+        with (self.execution(run) as sent, mock.patch.object(nightly_run, "send_push") as push,
+              mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as send):
+            with mock.patch.object(gate, "checked_git", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                args = gate.GateArguments(merge_branch="main")
+                with mock.patch.object(named_machines, "in_service", return_value=True):
+                    gate.report_nightly_red(args, self.root, self.commit, self.tree, run, "sdlc", types_only=True)
+            path, = (self.root / "state/nightly-red").glob("*.json")
+            self.assertIsInstance(gate.read_nightly_red(path).assignment, gate.NightlyFixUnassigned)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            saved = gate.read_nightly_red(path)
+            assert isinstance(saved.assignment, gate.NightlyFixAssigned)
+            self.assertEqual(saved.assignment.unit, self.fixer.id)
+            send.assert_called_once()
+            sent.assert_not_called()
+            push.assert_not_called()
+
+    def test_pending_notice_moves_to_verify_when_the_unit_leaves_staff(self) -> None:
+        now = datetime.now(UTC).isoformat()
+        result = gate.NightlyRedResult("pending", "main", self.tree, now, ("runner failed",), "failed",
+            "not part of this check", gate.NightlyNoticePending("Tell the old unit."),
+            gate.NightlyFixAssigned("departed", now), origin=gate.NightlyResultOrigin.NIGHTLY)
+        with gate.nightly_red_lock() as directory:
+            gate.save_nightly_red(directory, result)
+        path = directory / "pending.json"
+        with (self.execution(gate.GateRun((), 0, 0)) as sent,
+              mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as send):
+            with mock.patch.object(copies, "fallback_owner", return_value="missing"):
+                self.assertEqual(gate.main(["nightly-check"]), 1)
+                self.assertEqual(gate.read_nightly_red(path), result)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            saved = gate.read_nightly_red(path)
+            assert isinstance(saved.assignment, gate.NightlyFixAssigned)
+            self.assertEqual(saved.assignment.unit, self.fixer.id)
+            self.assertIsInstance(saved.received, gate.NightlyNoticeReceived)
+            send.assert_called_once()
+            self.assertIn("assigned the fix for nightly result pending to fixes", cast(str, send.call_args.args[2]))
+            sent.assert_not_called()
+
     def test_runner_failure_goes_to_verify_even_if_staff_was_unreadable(self) -> None:
         for unavailable in (False, True):
             with (self.subTest(unavailable=unavailable), tempfile.TemporaryDirectory() as directory,
                   mock.patch.dict(os.environ, {"GATE_STATE_DIR": directory}),
                   self.execution(GateRefused("runner failed")) as sent,
+                  mock.patch.object(nightly_run, "send_push") as push,
                   mock.patch.object(copies, "fallback_owner", return_value=self.fixer.id) as fallback,
                   mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as send):
                 with mock.patch.object(staff, "snapshot", side_effect=OSError("staff offline")) if unavailable else nullcontext():
@@ -672,6 +713,7 @@ class NightlyPushTests(unittest.TestCase):
                 send.assert_called_once()
                 self.assertIn("runner failed", cast(str, send.call_args.args[2]))
                 sent.assert_not_called()
+                push.assert_not_called()
 
     def test_old_assigned_result_stays_quiet_and_old_unassigned_result_never_pushes(self) -> None:
         finished = (datetime.now(UTC) - timedelta(days=1)).isoformat()
@@ -683,6 +725,8 @@ class NightlyPushTests(unittest.TestCase):
                        "delivery": {"after": finished}, "assignment": {} if name == "unassigned" else
                        {"unit": self.fixer.id, "at": finished}}
                 _ = (directory / f"{name}.json").write_text(json.dumps(row))
+            full = gate.NightlyRedResult("full", "main", self.tree, finished, ("test failed",), "passed", "failed")
+            gate.save_nightly_red(directory, full)
         old = directory / "assigned.json"
         original = old.read_bytes()
         with (self.execution(gate.GateRun((), 0, 0)) as sent,
@@ -694,6 +738,9 @@ class NightlyPushTests(unittest.TestCase):
             self.assertIn("result unassigned", cast(str, send.call_args.args[2]))
             self.assertIn("basedpyright fixture.py", cast(str, send.call_args.args[2]))
             self.assertEqual(old.read_bytes(), original)
+            self.assertEqual(gate.read_nightly_red(directory / "full.json"), full)
+            self.assertEqual(gate.main(["nightly-assigned", "--result", "full", "--unit", str(self.fixer.id)]), 0)
+            self.assertIsInstance(gate.read_nightly_red(directory / "full.json").assignment, gate.NightlyFixAssigned)
             sent.assert_not_called()
             push.assert_not_called()
 
