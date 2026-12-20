@@ -3077,6 +3077,27 @@ the_list.fire_scheduled(timedelta(minutes=2))
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual((saved.latest_status, saved.next_step), (status, step))
 
+    def test_the_save_of_another_caller_keeps_the_one_refusal(self) -> None:
+        """List 2474: the refusal of a caller stays after another caller saves the same field."""
+        item = self.add()
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                code, _, errors = self.command("update", "--id", item.id, "--next-step", "Check it.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            reader.return_value = review.QuestionAccepted("Check the page.")
+            self.assertEqual(self.command("update", "--source", "nate", "--id", item.id,
+                                          "--next-step", "Check the page."), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+            reader.return_value = refused
+            step = "Check the page again."
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                self.assertEqual(self.command("update", "--id", item.id, "--next-step", step), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+        self.assertEqual(list_records.load(MORTY.id, item.id).next_step, step)
+
     def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
         """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
         rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")

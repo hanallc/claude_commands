@@ -2799,7 +2799,7 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
     log = path.with_name("bump-gate.log")
     parent = request.parent_production
     record: checkpoint_gate.BumpGateRecord = {
-        "tip": tip, "checkpoint": request.commit,
+        "tip": tip, "checkpoint": request.commit, "destination": request.production.name,
         "production_doc": str(parent.doc), "name": parent.name,
         "owner_id": str(parent.owner.id), "unit_id": str(request.unit.staff_id),
         "merge_branch": request.production.merge_branch, "checkout": str(request.production.checkout),
@@ -6100,7 +6100,7 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
 def _notify_bump_owner(request: MergeRequest, head: str, tip: str) -> None:
     label = f"{request.unit.name} {request.phase}"
     try:
-        if row := land_queue.pending_bump():
+        if row := land_queue.pending_bump(request.production.name):
             label = row["label"]
     except (OSError, ValueError, KeyError) as error:
         print(f"bump notice: cannot read the row label for {label}: {error}", flush=True)
@@ -6502,7 +6502,7 @@ def main() -> int:
                 production = requests[0].production
                 owners = [f"{item.unit.name} {item.phase}" for item in requests]
                 with (merge_lock(production.checkout, production.name),
-                      land_runs.landing([item.commit for item in requests], owners)):
+                      land_runs.landing([item.commit for item in requests], owners, destination=production.name)):
                     return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
             checkpoint_gate.report("input", "failed", str(error))
@@ -6551,7 +6551,7 @@ def main() -> int:
                 if bump is not None:
                     bump.check_target(request.production.name, request.production.merge_branch)
                 with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
-                      land_runs.landing([request.commit], owners)):
+                      land_runs.landing([request.commit], owners, destination=request.production.name)):
                     if bump is None:
                         return run_single(request)
                     status = run_single(request, bump=bump)

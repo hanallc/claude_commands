@@ -35,6 +35,7 @@ class LandRecord(TypedDict):
     start: str
     commits: list[str]
     owners: NotRequired[list[str]]
+    destination: NotRequired[str]
     group_id: NotRequired[str]
 
 
@@ -71,7 +72,8 @@ def results_path() -> Path:
 
 
 @contextmanager
-def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str = "") -> Generator[None]:
+def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str = "",
+            destination: str = "") -> Generator[None]:
     """Record the commits of this land, and the "unit phase" that owns each, while the caller runs it."""
     identity = process_start(os.getpid())
     if not isinstance(identity, Started):
@@ -80,6 +82,8 @@ def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str
     path = lands_dir() / f"{os.getpid()}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     record: LandRecord = {"pid": os.getpid(), "start": identity.start, "commits": list(commits), "owners": list(owners)}
+    if destination:
+        record["destination"] = destination
     if group_id:
         record["group_id"] = group_id
     write_text_atomic(path, json.dumps(record) + "\n")
@@ -100,7 +104,7 @@ def _read_land(path: Path) -> LandRecord | None:
     pid, start = row.get("pid"), row.get("start")
     commits, owners = row.get("commits"), row.get("owners", [])
     if (type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start
-            or not isinstance(row.get("group_id", ""), str)
+            or not isinstance(row.get("group_id", ""), str) or not isinstance(row.get("destination", ""), str)
             or not isinstance(commits, list) or not isinstance(owners, list)):
         return None
     if (all(isinstance(commit, str) for commit in cast(list[object], commits))
@@ -212,10 +216,12 @@ def running_land_records(*, clean: bool = False) -> tuple[LandRecord, ...]:
     return tuple(records)
 
 
-def running_lands() -> dict[str, str]:
+def running_lands(*, destination: str = "") -> dict[str, str]:
     """Read the commits and owners of live lands. Remove the records of lands that ended."""
     commits: dict[str, str] = {}
     for record in running_land_records(clean=True):
+        if destination and record.get("destination") != destination:
+            continue
         owners = record.get("owners", [])
         commits.update((commit, owners[index] if index < len(owners) else "")
                        for index, commit in enumerate(record["commits"]))

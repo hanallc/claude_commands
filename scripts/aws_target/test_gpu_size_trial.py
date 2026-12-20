@@ -292,16 +292,31 @@ elif name == 'cargo':
                  'sizes': str(sizes)}
         tools = self.root / 'guest-tools'
         tools.mkdir()
-        fake = r"""import datetime, json, os, shutil, signal, subprocess, sys, time, tomllib
-from pathlib import Path
-name = Path(sys.argv[0]).name
+        fake = r"""import os, sys
+
+name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 progress_mode = os.environ.get('FIXTURE_PROGRESS_MODE', '')
 archive_mode = os.environ.get('FIXTURE_ARCHIVE_MODE')
-uploaded_result = Path(os.environ['FIXTURE_FINISHED'])
-child_ack = Path(os.environ['FIXTURE_CHILD_ACK'])
+finished_path = os.environ['FIXTURE_FINISHED']
+ack_path = os.environ['FIXTURE_CHILD_ACK']
+version = args == ['nextest', '--version']
+
+if name == 'curl' or (name == 'cargo' and not version):
+    import json, time
+    from pathlib import Path
+
+    uploaded_result = Path(finished_path)
+    child_ack = Path(ack_path)
+
+def copy_file(source, destination):
+    import shutil
+
+    shutil.copyfile(source, destination)
 
 def report_test_start(at):
+    import datetime, tomllib
+
     config = tomllib.loads(Path(args[args.index('--config-file') + 1]).read_text())
     profile = args[args.index('--profile') + 1] if '--profile' in args else 'default'
     junit = config['profile'][profile]['junit']
@@ -349,7 +364,7 @@ elif name == 'curl':
     elif '-o' in args and '-T' not in args:
         source = Path(destination)
         assert int(args[args.index('--max-filesize') + 1]) == 15
-        shutil.copyfile(source, args[args.index('-o') + 1])
+        copy_file(source, args[args.index('-o') + 1])
     else:
         assert '-T' in args
         source = Path(args[args.index('-T') + 1])
@@ -379,9 +394,9 @@ elif name == 'curl':
             elif archive_mode == 'size mismatch':
                 Path(destination).write_bytes(b'truncated')
             else:
-                shutil.copyfile(source, destination)
+                copy_file(source, destination)
         else:
-            shutil.copyfile(source, args[-1])
+            copy_file(source, args[-1])
             if source.name == 'finished.json':
                 if progress_mode == 'lingering stderr':
                     while not child_ack.exists():
@@ -390,9 +405,12 @@ elif name == 'curl':
         template = args[args.index('--write-out') + 1]
         print(template.replace('%{response_code}', str(status)).replace('%{http_code}', str(status)), end='')
 elif name == 'cargo':
-    if args == ['nextest', '--version']:
+    if version:
         print(os.environ['FIXTURE_NEXTEST_VERSION'])
     else:
+        if args[:2] == ['nextest', 'run']:
+            import signal, subprocess
+
         assert 'CARGO_BUILD_JOBS' not in os.environ
         target = Path(os.environ['CARGO_TARGET_DIR'])
         with (target.parent / 'cargo-invocations').open('a') as log:

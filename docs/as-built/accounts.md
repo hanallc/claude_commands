@@ -1570,9 +1570,19 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
-**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+The Accounts page shows one card and one dialog entry per selection ID.
+A batch without a selection ID keeps its own card.
+The card starts at the first batch start and stays live while any batch runs.
+It ends at the last batch end.
 
-Older retries without an original batch ID stay on separate lines.
+The page counts each member once. It uses the latest member timestamp across all batches.
+A later observation on the same account preserves the resume message receipt.
+The card and dialog read the delivery result from the saved move record.
+They count each running session once, whether the receipt arrives on time or late.
+Only an unknown delivery result adds a message to the attention table.
+
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+Older retries without an original batch ID or selection ID stay on separate lines.
 The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
 The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
 
@@ -1580,7 +1590,7 @@ A later success replaces the failed count and line. An older session read cannot
 
 For a group, the card uses the previous completed selection with the same cause, group and machine.
 It excludes the current selection, retries, stopped batches and batches whose writer died.
-Only batches that ended before this move started qualify.
+Only batches that ended by the start of this move qualify.
 Each batch needs two or more successful results at distinct times.
 The card counts members already on the target and excludes later recoveries.
 It divides the span from the first success to the last by the number of gaps.
@@ -1589,7 +1599,7 @@ It averages those values with equal weight for each batch.
 Each member adds one average gap to the time budget.
 Without a sample, the whole group gets `move.start_default_seconds` from `config/accounts.conf`.
 The card divides this budget equally among the members.
-It shows the smaller of the unfinished members’ share and the budget minus the batch age.
+It shows the smaller of the unfinished members’ share and the budget minus the time since the first batch started.
 It rounds up to seconds and shows minutes and seconds above 90 seconds.
 When the budget expires, the card shows **Taking longer than expected** until all members finish.
 
