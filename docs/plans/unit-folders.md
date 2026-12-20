@@ -167,7 +167,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 
 **Acceptance gate:** Tests cover a List item, a plan phase with and without a number, a style ticket, a merge group and other work. The affected gate passes.
 
-### Phase 4 — The cleanup lists ended work  · status: todo
+### Phase 4 — The cleanup lists ended work  · status: built
 
 **Depends on:** Phase 3
 
@@ -183,18 +183,22 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
   1. The work ended. With an item: the item is Closed, and the time is its close time. With no item: `end` has a time.
   2. `keep_days` passed after that time.
   3. No open phase, process, worker, running command or file claim uses the folder. An open phase keeps its folder also when its item is Closed.
-  4. The folder has no `KEEP` file.
+  4. The folder has no `KEEP` file and no `bulk/KEEP` file.
   5. Git work in the folder is saved (the check that the sweep has today).
 - A folder with an unreadable record or an item that the List cannot find stays, and the sweep reports it. A folder with no `work.json` is outside this kind.
 - Add one `RemovalKind`, `ended-work-folder`, with its proof rule, beside `ended-phase-data`. `first-run`, `prove` and `approve` then work for it. It covers all kinds of work.
-- The sweep finds each work folder below a session folder by its `work.json`. `session_sweep.py` and the bulk rule of `tmp_sweep.py` use `unit_runs` and `phase_paths` for both trees.
-- By hand: name the work, for example `L5692`. The command finds it from the `item` or `id` field. The exact list and the log stay as today.
+- The sweep finds each work folder in both trees by its `work.json`. The bulk rule of `tmp_sweep.py` uses `unit_runs` and `phase_paths` for both trees. `session_sweep.py` needs no change: it judges only session folders.
+- A run with a worker that has no recorded end keeps all its work folders.
+- A retired run stays one row, so its work folders get no row of their own.
+- By hand: `tmp_sweep.py --work L5692` names the work. The command finds it from the `item` or `id` field and removes nothing. The exact list and the log stay as today.
 - Send the first list to bob for nate. Run `prove` only after nate's yes and three clean trial lists.
 
 **Files:**
 - `config/work_folder.conf` — new
 - `config/README.md` — the new key
-- `scripts/lint/tmp_sweep.py` — the rule and its list
+- `scripts/lint/ended_work.py` — new; the end of the work from the record and the List
+- `scripts/lint/tmp_sweep.py` — the list, the uses that keep a folder and the command by hand
+- `scripts/direct/phase_reservation.py` — `holds_claim`
 - `scripts/lint/sweep.py` — the kind
 - `scripts/lib/removal_approval.py` — the kind
 - `scripts/lint/test_tmp_sweep.py` — each keep reason
