@@ -7930,7 +7930,7 @@ class StopResumeTests(unittest.TestCase):
         text, actual_key = cast(tuple[RenderedPush, str], push.call_args.args)
         self.assertEqual(actual_key, f"resume-ended:{failure.id}")
         self.assertEqual(text.title, "alpha did not start on claude3")
-        self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
+        self.assertEqual(text.message, "Action: On natedev, in a terminal, run: agents resume alpha --to claude3")
         self.start.assert_not_called()
 
     def test_restart_failure_reuses_the_send_key_for_the_same_session_and_account(self) -> None:
@@ -8177,7 +8177,7 @@ class StopResumeTests(unittest.TestCase):
         push.assert_called_once()
         text = cast(RenderedPush, push.call_args.args[0])
         self.assertEqual(text.title, "alpha did not start on claude3")
-        self.assertEqual(text.message, f"Action: In the natedev session, run: /agents resume {identity} --to claude3")
+        self.assertEqual(text.message, f"Action: On natedev, in a terminal, run: agents resume {identity} --to claude3")
 
     def test_named_probe_reports_rounded_time_account_retry_and_shutdown_sender(self) -> None:
         from scripts.production import showrunners
@@ -8214,12 +8214,13 @@ class StopResumeTests(unittest.TestCase):
         push.assert_called_once()
         text = cast(RenderedPush, push.call_args.args[0])
         self.assertEqual(text.title, "A session did not start on claude3")
-        self.assertEqual(text.message, "Action: In the natedev session, run: "
-                         + "/agents resume 019b3a40-4250-7000-8000-000000000102 --to claude3")
+        self.assertEqual(text.message, "Action: On natedev, in a terminal, run: "
+                         + "agents resume 019b3a40-4250-7000-8000-000000000102 --to claude3")
 
     def test_restart_failure_push_command_parses_a_dash_name_and_account_with_space(self) -> None:
-        push = render("shutdown.restart_failed", session="--help", identity=self.entry["session_id"], account="claude 4")
-        arguments = shlex.split(push.message.partition("/agents ")[2])
+        push = render("shutdown.restart_failed", session="--help", identity=self.entry["session_id"], account="claude 4",
+                      machine="natedev")
+        arguments = shlex.split(push.message.partition("run: agents ")[2])
         with patch.object(shutdown, "_lifecycle", return_value=0) as lifecycle:
             self.assertEqual(shutdown.main(arguments), 0)
         lifecycle.assert_called_once()

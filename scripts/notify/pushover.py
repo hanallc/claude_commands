@@ -772,11 +772,12 @@ def _update_kept_restart_failure(action: UserAction, body: str) -> push_texts.Re
     prefix = "After your restart request, "
     if not body.startswith(prefix):
         return None
-    session, found, _ = body[len(prefix):].partition(f" on Claude account {account} did not restart on ")
+    session, found, machine = body[len(prefix):].partition(f" on Claude account {account} did not restart on ")
     if not found or re.match(r"(?:one|[0-9]+) sessions?\b", session, re.IGNORECASE):
         return None
     try:
-        return push_texts.render(RESTART_FAILED_TEXT_ID, session=session, account=account, identity="")
+        return push_texts.render(RESTART_FAILED_TEXT_ID, session=session, account=account, identity="",
+                                 machine=machine.removesuffix("."))
     except ValueError:
         return None
 

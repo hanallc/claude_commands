@@ -457,26 +457,26 @@ class PushTextTests(unittest.TestCase):
                 title, arguments = expected[example.name]
                 self.assertEqual(push.title, title)
                 self.assertLessEqual(len(push.title), 44)
-                self.assertEqual(push.message, f"Action: In the natedev session, run: /agents resume {arguments}")
+                self.assertEqual(push.message, f"Action: On {values['machine']}, in a terminal, run: agents resume {arguments}")
                 self.assertEqual(push.body, "")
                 self.assertEqual(push.values, values)
 
         push = push_texts.render_entry(entry, entry.examples[0].values | {"session": "migration review"})
         self.assertEqual(push.title, "migration review did not start on claude4")
-        self.assertEqual(push.action, ActionRequired("In the natedev session, run: /agents resume 'migration review' --to claude4"))
+        self.assertEqual(push.action, ActionRequired("On natedev, in a terminal, run: agents resume 'migration review' --to claude4"))
 
     def test_failed_restart_keeps_the_full_account_and_session_in_the_command(self) -> None:
         account = "claude123456789012345678901234"
         identity = "019b3a40-4250-7000-8000-000000000103"
-        push = push_texts.render("shutdown.restart_failed", session="", identity=identity, account=account)
+        push = push_texts.render("shutdown.restart_failed", session="", identity=identity, account=account, machine="mac")
         self.assertEqual(push.title, "A session did not start on claude1234567890…")
         self.assertLessEqual(len(push.title), 44)
-        self.assertEqual(push.action, ActionRequired(f"In the natedev session, run: /agents resume {identity} --to {account}"))
+        self.assertEqual(push.action, ActionRequired(f"On mac, in a terminal, run: agents resume {identity} --to {account}"))
         push = push_texts.render("shutdown.restart_failed", session="account-migration--verification",
-                                 identity=identity, account="claude3")
+                                 identity=identity, account="claude3", machine="natedev")
         self.assertEqual(push.title, "account-migration… did not start on claude3")
-        push = push_texts.render("shutdown.restart_failed", session="--help", identity=identity, account="claude 4")
-        self.assertEqual(push.action, ActionRequired("In the natedev session, run: /agents resume --to 'claude 4' -- --help"))
+        push = push_texts.render("shutdown.restart_failed", session="--help", identity=identity, account="claude 4", machine="natedev")
+        self.assertEqual(push.action, ActionRequired("On natedev, in a terminal, run: agents resume --to 'claude 4' -- --help"))
 
     def test_every_catalog_example_keeps_email_addresses_out_of_pushes(self) -> None:
         for entry in push_texts.catalog():

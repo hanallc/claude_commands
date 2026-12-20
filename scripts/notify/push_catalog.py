@@ -92,7 +92,7 @@ _RESTART_FAILED_SUFFIX = " did not start on "
 
 def restart_failed_values(given: dict[str, str]) -> TemplateValues:
     """Fit the session name in the title and keep the full resume argument."""
-    required = {"session", "identity", "account"}
+    required = {"session", "identity", "account", "machine"}
     extra = given.keys() - required - {"reference"}
     missing = required - given.keys()
     if missing or extra:
@@ -111,7 +111,7 @@ def restart_failed_values(given: dict[str, str]) -> TemplateValues:
         title_session = title_session[:title_room - 1].rstrip(" -_./:\t–—") + "…"
     target = [f"--to={account}"] if account.startswith("-") else ["--to", account]
     command = [*target, "--", reference] if reference.startswith("-") else [reference, *target]
-    return TemplateValues({"session": title_session, "account": title_account,
+    return TemplateValues({"session": title_session, "account": title_account, "machine": given["machine"],
                            "resume_arguments": shlex.join(command)}, dict(given))
 
 
@@ -416,14 +416,14 @@ ENTRIES = (
         (PushExample("typical", {"producer": SAMPLE_AGENT, "agent": SAMPLE_AGENT}),),
         purpose="An unattended permission prompt refused a delegate call."),
     PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
-        ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
+        ActionTemplate("On {machine}, in a terminal, run: agents resume {resume_arguments}"),
         "",
         (PushExample("typical", {"session": SAMPLE_AGENT, "identity": "019b3a40-4250-7000-8000-000000000101",
-             "account": "claude4"}),
+             "account": "claude4", "machine": "natedev"}),
          PushExample("one_long_name", {"session": f"{SAMPLE_AGENT}-account-migration-verification", "identity": "019b3a40-4250-7000-8000-000000000102",
-             "account": "claude3"}),
+             "account": "claude3", "machine": "mac"}),
          PushExample("unnamed", {"session": "", "identity": "019b3a40-4250-7000-8000-000000000103",
-             "account": "codex2"})),
+             "account": "codex2", "machine": "natedev"})),
         purpose="A session resume failed and needs a retry.",
         expand_values=restart_failed_values),
     PushText("quota.claude_next_move", "quota_alert", "note", "{account} has {remaining} left with no move",

@@ -1122,7 +1122,7 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(silence.read_kept(), [])
         self.assertEqual(len(posted), 1)
         self.assertEqual(posted[0]["title"], ["trunk did not start on claude4"])
-        action = "Action: In the natedev session, run: /agents resume trunk --to claude4"
+        action = "Action: On natedev, in a terminal, run: agents resume trunk --to claude4"
         self.assertEqual(posted[0]["message"], [footed(action, "shutdown", "shutdown.restart_failed")])
 
     def test_decision_template_reviews_agent_values_at_each_send(self) -> None:

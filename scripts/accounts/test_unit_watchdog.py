@@ -1874,7 +1874,7 @@ class UnitWatchdogTests(unittest.TestCase):
             saved, = outage["restart_notices"].values()
             self.assertEqual(key, f"resume-ended:{saved.get('failure_id')}")
             self.assertEqual(text.title, "alpha did not start on claude3")
-            self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
+            self.assertEqual(text.message, "Action: On natedev, in a terminal, run: agents resume alpha --to claude3")
             _ = self.pass_at(4, exited=unit_watchdog.ExitRecovery("alpha", {**notice, "generation": "later"}))
             push.assert_called_once()
             first = shutdown_failures.active("alpha", "claude3")

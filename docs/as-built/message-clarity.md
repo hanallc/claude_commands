@@ -762,7 +762,8 @@ New escalate holds retain their registered template and values.
   The title uses an ellipsis when it shortens a long name or account.
   The title fits 44 characters.
   An unnamed session appears as `A session` in the title.
-  The action is `In the natedev session, run: /agents resume {session} --to {account}`.
+  The action is `On {machine}, in a terminal, run: agents resume {session} --to {account}`.
+  `{machine}` names the machine that ran the restart.
   The command uses the full name when it is unique.
   The command uses the session ID when the name is missing or shared.
   The push has no body.
