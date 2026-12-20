@@ -14,7 +14,7 @@ from unittest import mock
 
 from scripts.style.ledger_test_support import LedgerTestCase
 from scripts.style import style_admin, style_ledger
-from scripts.style import rules, style_config, style_reader, style_rules
+from scripts.style import _rule_request, rules, style_config, style_reader, style_rules
 
 
 @final
@@ -25,6 +25,8 @@ class RuleComparisons(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_reader", None))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_lifetime", self.enterContext(contextlib.ExitStack())))
         _ = self.enterContext(mock.patch.object(style_reader, "reader_binary",
                                                 return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])))
 
@@ -134,7 +136,7 @@ class RuleComparisons(unittest.TestCase):
 
     def test_distinct_historical_pins_share_validation_across_reads(self) -> None:
         current, pins = self.history_fixture()
-        for index in range(32):
+        for index in range(50 - len(pins)):
             content = f"---\ntier: C\nfamily: names\ntags: [tag{index}]\n---\n# Old\n"
             pins.append(subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
                                        text=True, input=content, capture_output=True, check=True).stdout.strip())
@@ -145,7 +147,8 @@ class RuleComparisons(unittest.TestCase):
               mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
             for _ in range(2):
                 self.assertEqual([rules.historical_judgment_identity(pin, current) for pin in pins], expected)
-            self.assertEqual(starts.call_count, len(set(pins)))
+            self.assertEqual(len(set(pins)), 50)
+            self.assertEqual(starts.call_count, 1)
 
     def test_history(self) -> None:
         current, pins = self.history_fixture()
