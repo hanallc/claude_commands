@@ -4599,6 +4599,14 @@ class Ledger:
             if cast(list[tuple[str, str]], self._connection.execute(
                     "SELECT id,unit FROM tickets ORDER BY created_at,id").fetchall()) != tickets:
                 raise LedgerError("tickets changed; rerun the migration")
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._apply_rust_ticket("migrate-staff", {
+                    "revision": self.revision(), "owners": list(owners.items()), "identities": list(identities.items()),
+                    "batches": [(identities.get(ticket, ticket), batches[batch])
+                                for batch, members in groups.items() for ticket in members],
+                    "highest": highest,
+                })
+                return (*changes, str(self.database))
             tables = cast(list[tuple[str]], self._connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'",
             ).fetchall())

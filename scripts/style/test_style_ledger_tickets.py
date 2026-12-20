@@ -71,6 +71,40 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                         if line.startswith("INSERT INTO") and '"ledger_revision"' not in line))
         self.assertEqual(snapshots[0], snapshots[1])
 
+    def _check_writer_rollback(self, ledger: style_ledger.Ledger, event: str, operation: Callable[[], object]) -> None:
+        with closing(sqlite3.connect(ledger.database)) as db:
+            _ = db.execute(f"CREATE TRIGGER fail_write BEFORE {event} BEGIN SELECT RAISE(ABORT,'fixture failure'); END")
+            before = tuple(db.iterdump())
+            with self.assertRaisesRegex((sqlite3.Error, style_ledger.LedgerError), "fixture failure"):
+                _ = operation()
+            self.assertEqual(tuple(db.iterdump()), before)
+            _ = db.execute("DROP TRIGGER fail_write")
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_staff(self) -> None:
+        first = self.fixed_style_units()[0]
+        rule = self.rule("read")
+        ledger = self.ledger()
+        ledger.ticket_add("14", str(first.id), "read", "names", "crates/alpha", list(self.sources[:2]), [rule])
+        ledger.record_candidate("14", self.sources[0], 1, "Check the name.")
+        with closing(sqlite3.connect(ledger.database)) as db, db:
+            for table, key in (("tickets", "id"), ("rule_candidates", "ticket")):
+                _ = db.execute(f"UPDATE {table} SET {key}='old-unit-1',unit=?", (first.name,))
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            reference = copy.database.with_suffix(".json")
+            _ = reference.write_text('["old-unit-1"]')
+            self._check_writer_rollback(copy, "UPDATE ON ticket_counter",
+                                        lambda: copy.migrate_staff_ids(references=(reference,)))
+            self.assertEqual(copy.migrate_staff_ids(references=(reference,)), (str(copy.database),))
+            identity, = cast(list[str], json.loads(reference.read_text()))
+            self.assertEqual(copy.ticket_get(identity)["unit"], str(first.id))
+            before = self.ledger_contents(copy)
+            self.assertEqual(copy.migrate_staff_ids(references=(reference,)), ())
+            self.assertEqual(self.ledger_contents(copy), before)
+
+        self.compare_ticket_writers(ledger, ("migrate-staff",) * 2, exercise)
+
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_handoff(self) -> None:
         ledger = self.ledger()
