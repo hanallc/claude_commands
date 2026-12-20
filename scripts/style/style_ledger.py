@@ -9761,6 +9761,8 @@ class Ledger:
                                   tip: RepositoryTip, changed: frozenset[str],
                                   proof: OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence | None,
                                   ) -> OutsideRenameNotProven:
+        if isinstance(proof, NoOutsideEvidence):
+            raise LedgerError(f"{finding.finding_id}: missing outside rename evidence")
         evidence = proof or self._outside_rename(finding, read, old_file, old, tip, changed)
         if isinstance(evidence, OutsideRenameNotProven):
             return evidence
