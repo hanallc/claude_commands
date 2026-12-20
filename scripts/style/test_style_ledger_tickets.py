@@ -88,6 +88,38 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("assign", "base", "reservation", "drop", "recover"), exercise)
 
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_yields(self) -> None:
+        _, named, _ = self.yield_proposal(
+            (self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"),
+            companions=((self.sources[1], "type", "u8", "u16"),),
+        )
+        ledger = self.ledger()
+
+        def yield_path(copy: style_ledger.Ledger) -> None:
+            self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
+            self.assertEqual(copy.ticket_yield("7001", self.sources[2]), ())
+
+        def yield_named(copy: style_ledger.Ledger) -> None:
+            self.assertEqual(copy.ticket_yield_findings("7001", (named,)), (style_ledger.YieldedFinding(named, "named"),))
+            self.assertEqual(copy.ticket_yield_findings("7001", (named,)), ())
+
+        self.compare_ticket_writers(ledger, ("yield-path", "reservation"), yield_path)
+        self.compare_ticket_writers(ledger, ("yield-findings", "reservation"), yield_named)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_widen_and_release(self) -> None:
+        ledger, _, ids = self.refusal_ticket()
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            extra = ("crates/alpha/src/new.rs",)
+            _ = copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset[str]())
+            _ = copy.ticket_refuse("2", (ids[0],), "holder", "unrelated")
+            block = style_ledger.OuterBindingUnproved("missing anchor", 22, "another binding")
+            _ = copy.bulk_release("2", {ids[1]: block})
+
+        self.compare_ticket_writers(ledger, ("widen", "refuse", "refuse"), exercise)
+
     def test_peer_migration_preserves_old_rows_and_accepts_multiple_peers(self) -> None:
         database = self.root / "old-peers.sqlite"
         with closing(sqlite3.connect(database)) as connection, connection:

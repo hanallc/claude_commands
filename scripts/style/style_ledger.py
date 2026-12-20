@@ -4717,6 +4717,13 @@ class Ledger:
                                      + members, (_now(), ids))
         _ = self._connection.execute("DELETE FROM blocked_finding_needs WHERE " + members, (ids,))
 
+    def _rust_ticket_edit(self, ticket: TicketRecord, action: str, now: str, edit: dict[str, object],
+                          plan: TicketReservation | None = None) -> None:
+        self._apply_rust_ticket(action, {
+            "id": ticket["id"], "revision": self.revision(), "recorded_at": now,
+            "edit": {"action": action, **edit}, "plan": self._reservation_json(plan) if plan else None,
+        })
+
     @_ticket_operation("yield")
     def ticket_yield(self, id: str, path: str) -> tuple[str, ...]:
         """Give up the assigned ticket's work on path, and return the proposal findings that the yield frees.
@@ -4757,13 +4764,16 @@ class Ledger:
                 if isinstance(read, FindingYield) and (current["base"] or self.synced_commit()) != read.read_commit:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
                 now = _now()
-                _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
-                _ = self._connection.execute(
-                    "DELETE FROM held_findings WHERE ticket=? AND path=? AND state='unfiled'", (id, path),
-                )
-                if freed:
-                    self._release_yielded_findings(ticket, frozenset(freed), now)
-                _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._rust_ticket_edit(ticket, "yield-path", now, {"path": path}, self.open_ticket_reservation(ticket))
+                else:
+                    _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
+                    _ = self._connection.execute(
+                        "DELETE FROM held_findings WHERE ticket=? AND path=? AND state='unfiled'", (id, path),
+                    )
+                    if freed:
+                        self._release_yielded_findings(ticket, frozenset(freed), now)
+                    _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
                 self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
             return freed
 
@@ -4799,7 +4809,7 @@ class Ledger:
             _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
             findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
             needs = tuple(self.finding_needs(finding.finding_id) for finding in findings)
-            yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
+            paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 current = self._ticket(id)
@@ -4813,21 +4823,25 @@ class Ledger:
                 if len(yielded) == len(findings):
                     raise LedgerError(f"{id}: the yield frees every finding; drop the ticket with style_ledger.py ticket drop")
                 now = _now()
-                freed = frozenset(item.finding_id for item in yielded)
-                self._release_yielded_findings(ticket, freed, now)
-                kept = tuple(finding for finding in findings if finding.finding_id not in freed)
-                kept_issues = {str(finding.state.proposal) for finding in kept if isinstance(finding.state, Filed)}
-                self._keep_yield_decisions(ticket, kept_issues)
-                kept_rules = {finding.rule for finding in kept}
-                _ = self._connection.execute(
-                    "UPDATE tickets SET rules=?,rule_blobs=? WHERE id=?",
-                    (json.dumps([rule for rule in ticket["rules"] if rule in kept_rules]),
-                     json.dumps({rule: blob for rule, blob in ticket["rule_blobs"].items() if rule in kept_rules}), id),
-                )
-                _ = self._connection.executemany(
-                    "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
-                    [(id, item.finding_id, item.reason, now) for item in yielded],
-                )
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    self._rust_ticket_edit(ticket, "yield-findings", now, {"named": named, "paths": paths},
+                                           self.open_ticket_reservation(ticket))
+                else:
+                    freed = frozenset(item.finding_id for item in yielded)
+                    self._release_yielded_findings(ticket, freed, now)
+                    kept = tuple(finding for finding in findings if finding.finding_id not in freed)
+                    kept_issues = {str(finding.state.proposal) for finding in kept if isinstance(finding.state, Filed)}
+                    self._keep_yield_decisions(ticket, kept_issues)
+                    kept_rules = {finding.rule for finding in kept}
+                    _ = self._connection.execute(
+                        "UPDATE tickets SET rules=?,rule_blobs=? WHERE id=?",
+                        (json.dumps([rule for rule in ticket["rules"] if rule in kept_rules]),
+                         json.dumps({rule: blob for rule, blob in ticket["rule_blobs"].items() if rule in kept_rules}), id),
+                    )
+                    _ = self._connection.executemany(
+                        "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
+                        [(id, item.finding_id, item.reason, now) for item in yielded],
+                    )
                 self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
             return yielded
 
@@ -4855,7 +4869,7 @@ class Ledger:
             _ = self._connection.execute("UPDATE tickets SET proposal=? WHERE id=?", (min(kept), ticket["id"]))
 
     def _finding_yield_closure(self, base: str, tip: str, named: tuple[str, ...],
-                               findings: tuple[HeldFinding, ...]) -> tuple[YieldedFinding, ...]:
+                               findings: tuple[HeldFinding, ...]) -> tuple[dict[str, tuple[str, ...]], tuple[YieldedFinding, ...]]:
         # Load the planner here because its footprint reader depends on the ledger.
         planner = import_module("scripts.style.style_plan")
         edit_paths = cast(Callable[[Ledger, str, str, tuple[HeldFinding, ...]], dict[str, tuple[str, ...]]],
@@ -4873,7 +4887,7 @@ class Ledger:
                     if identity not in reasons:
                         reasons[identity] = f"coupled through {path}"
                         pending.append(identity)
-        return tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
+        return paths, tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
 
     def bulk_refusals(self, ticket: str) -> tuple[BulkRefusal, ...]:
         rows = cast(list[tuple[str, str, str, str]], self._connection.execute(
@@ -4963,8 +4977,13 @@ class Ledger:
             if not isinstance(approved_renames.refactor_rename(finding.kind, finding.before, finding.after,
                                              finding.line, finding.text), BindingRename):
                 continue
-            source = self._file_at(_git(self.repo, "rev-parse", "HEAD"), finding.path)
-            check = self.local_rename_admission(finding, finding.path, source.decode(errors="replace") if isinstance(source, bytes) else approved_renames.CurrentRenameSourceUnavailable())
+            head = _git(self.repo, "rev-parse", "HEAD")
+            if self._use_finding_reader():
+                check = self._held_built_check(finding, head).admission
+            else:
+                source = self._file_at(head, finding.path)
+                check = self.local_rename_admission(finding, finding.path, source.decode(errors="replace")
+                                                    if isinstance(source, bytes) else approved_renames.CurrentRenameSourceUnavailable())
             if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
                 blocks[identity] = check
         with self._connection:
@@ -4983,23 +5002,38 @@ class Ledger:
                 if (identity not in ticket["finding_ids"] or finding.build_ticket != BuildTicket(id)
                         or not isinstance(finding.state, Filed | Waived)):
                     raise LedgerError(f"{identity}: finding does not belong to ticket {id}")
+            decision_rules: dict[str, str] = {}
             if keep_decisions:
                 remaining = self.named_held(tuple(identity for identity in ticket["finding_ids"] if identity not in pending))
                 for issue in self.ticket_proposals(id):
                     rule = Issue(issue, frontmatter(issue)).value("style_rule")
+                    decision_rules[str(issue)] = rule
                     if not any(isinstance(finding.state, Filed) and finding.state.proposal == issue
                                and base_rule(finding.rule) == rule for finding in remaining):
                         raise LedgerError(f"{id}: refusal leaves issue {issue} without a finding of its rule {rule}")
             now = _now()
-            for identity, reason in pending.items():
-                if identity in blocks:
-                    self._record_rename_block(identity, blocks[identity])
-                _ = self._connection.execute("INSERT INTO bulk_refusals VALUES (?,?,?,?)", (identity, id, reason, now))
-                _ = self._connection.execute(
-                    "UPDATE held_findings SET build_ticket='',updated_at=? WHERE finding_id=?", (now, identity),
-                )
-            _ = self._connection.execute("UPDATE tickets SET finding_ids=?,updated_at=? WHERE id=?",
-                                         (json.dumps([identity for identity in ticket["finding_ids"] if identity not in pending]), now, id))
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                entries: list[dict[str, object]] = []
+                for identity, reason in pending.items():
+                    block = blocks.get(identity)
+                    entries.append({"identity": identity, "reason": reason, "disposition": None if block is None else {
+                        "name": block.name if isinstance(block, OuterBindingBlocked) else "",
+                        "line": block.line, "text": block.text, "reason": block.reason,
+                        "kind": "blocked" if isinstance(block, OuterBindingBlocked) else "unproved",
+                    }})
+                self._rust_ticket_edit(ticket, "refuse", now, {
+                    "entries": entries, "decision_rules": decision_rules if keep_decisions else None,
+                })
+            else:
+                for identity, reason in pending.items():
+                    if identity in blocks:
+                        self._record_rename_block(identity, blocks[identity])
+                    _ = self._connection.execute("INSERT INTO bulk_refusals VALUES (?,?,?,?)", (identity, id, reason, now))
+                    _ = self._connection.execute(
+                        "UPDATE held_findings SET build_ticket='',updated_at=? WHERE finding_id=?", (now, identity),
+                    )
+                _ = self._connection.execute("UPDATE tickets SET finding_ids=?,updated_at=? WHERE id=?",
+                                             (json.dumps([identity for identity in ticket["finding_ids"] if identity not in pending]), now, id))
         self._binding_proofs = {key: proof for key, proof in self._binding_proofs.items() if key[0] != id}
         return self.bulk_refusals(id)
 
@@ -5195,13 +5229,22 @@ class Ledger:
                 return ticket["widened"]
             self._check_widen_overlap(id, frozenset(added))
             now = _now()
-            _ = self._connection.executemany(
-                "INSERT INTO ticket_widened_paths VALUES (?,?,?,?,?)",
-                [(id, path, reason, by, now) for path in added],
-            )
+            plan = None
             if ticket["state"] in ("assigned", "checkpointed"):
-                plan = self.open_ticket_reservation(ticket)
-                self._save_reservation(id, replace(plan, entries=plan.entries | self._widened_entries(self._ticket(id))))
+                previous_plan = self.open_ticket_reservation(ticket)
+                extra = frozenset(ReservedPath(path, ReservationRole.WIDENED) for path in added)
+                plan = replace(previous_plan, entries=previous_plan.entries | self._widened_entries(ticket) | extra)
+            if self._ticket_source is style_config.ReaderSource.RUST:
+                self._rust_ticket_edit(ticket, "widen", now, {
+                    "paths": added, "reason": reason, "by": by, "approved": True, "allowed": sorted(allowed),
+                }, plan)
+            else:
+                _ = self._connection.executemany(
+                    "INSERT INTO ticket_widened_paths VALUES (?,?,?,?,?)",
+                    [(id, path, reason, by, now) for path in added],
+                )
+                if plan is not None:
+                    self._save_reservation(id, plan)
             self._check_ticket_pipelines(ticket["unit"])
             return self._ticket(id)["widened"]
 
