@@ -653,6 +653,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = db.execute(f"UPDATE {table} SET {key}='old-unit-1',unit=?", (first.name,))
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            resolver = type(copy.staff_resolver())
+            with (mock.patch.object(resolver, "unit_worktree", return_value=staff.PresentWorktree("remote", self.repo)),
+                  mock.patch.object(resolver, "unit_config", return_value=None),
+                  self.assertRaisesRegex(style_ledger.LedgerError, "migrate references on remote")):
+                _ = copy.migrate_staff_ids()
             reference = copy.database.with_suffix(".json")
             _ = reference.write_text('["old-unit-1"]')
             self._check_writer_rollback(copy, "UPDATE ON ticket_counter",
@@ -662,6 +667,17 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.ticket_get(identity)["unit"], str(first.id))
             before = self.ledger_contents(copy)
             self.assertEqual(copy.migrate_staff_ids(references=(reference,)), ())
+            self.assertEqual(self.ledger_contents(copy), before)
+
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("DELETE FROM rule_candidates")
+                _ = db.execute("UPDATE tickets SET id=?", (str(2**70),))
+            self.assertEqual(copy.migrate_staff_ids(), ())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE tickets SET unit=?", (first.name,))
+            before = self.ledger_contents(copy)
+            with self.assertRaises(OverflowError):
+                _ = copy.migrate_staff_ids()
             self.assertEqual(self.ledger_contents(copy), before)
 
         self.compare_ticket_writers(ledger, ("migrate-staff",) * 2, exercise)

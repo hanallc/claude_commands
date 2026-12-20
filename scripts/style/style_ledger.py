@@ -4584,8 +4584,9 @@ class Ledger:
         if writer is not None:
             tickets = cast(list[tuple[str, str]], _decision(writer, "staff-tickets"))
             owners = self._migration_owners()
-            changed, pairs, updates, highest = cast(tuple[bool, list[tuple[str, str]], list[tuple[str, str]], int],
+            changed, pairs, updates, number = cast(tuple[bool, list[tuple[str, str]], list[tuple[str, str]], str],
                                                    _decision(writer, "staff-plan", tickets, owners))
+            highest = int(number)
             if not changed:
                 return ()
             identities = dict(pairs)
@@ -4690,6 +4691,8 @@ class Ledger:
             _ = self._connection.execute("PRAGMA defer_foreign_keys=ON")
             if writer is not None:
                 _ = _decision(writer, "staff-current", tickets)
+                if highest > 2**63 - 1:
+                    raise OverflowError("Python int too large to convert to SQLite INTEGER")
                 self._apply_rust_ticket("migrate-staff", {
                     "revision": self.revision(), "owners": list(owners.items()), "identities": list(identities.items()),
                     "batches": updates, "highest": highest,
