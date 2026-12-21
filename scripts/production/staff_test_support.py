@@ -647,7 +647,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
     """Use private staff and registry paths in this process and its fixture children."""
     environment["STAFF_FILE"] = str(path)
     root = (message_root or path.parent).resolve()
-    state = Path(environment.get("XDG_STATE_HOME") or os.environ.get("XDG_STATE_HOME") or root / "state")
+    state = Path(environment.get("XDG_STATE_HOME") or os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     if not state.resolve().is_relative_to(root):
         state = root / "state"
     if not (state / "message/releases").resolve().is_relative_to(root):
@@ -1229,7 +1229,7 @@ def guard_unread_notices(root: Path) -> Generator[None]:
     inbox = review_hold.release_inbox
     request = review_hold.release_request
     save = send.save_failed_message
-    queue = send.queue_path
+    queue = send.queue_reader_notice
     private_home = Path.home().resolve().is_relative_to(root)
 
     def check(path: Path, route: str) -> None:
@@ -1261,20 +1261,20 @@ def guard_unread_notices(root: Path) -> Generator[None]:
     def checked_save(target: str, sender: str, body: str, reason: str, receipt: str) -> send.Result:
         if send.save_failed_message is checked_save:
             check_notice(send.STATE / "undelivered-messages" / f"{send.text_hash(receipt)}.jsonl")
-            check(send.STATE / "queue", "unread notice")
+            check(send.queue_path(send.staff_queue_key(send.PENDING_READER)), "unread notice")
         return save(target, sender, body, reason, receipt)
 
-    def checked_queue(key: str) -> Path:
-        path = queue(key)
-        if send.queue_path is checked_queue:
-            check_notice(path)
-        return path
+    def checked_queue(reader: staff.StaffRow, membership: staff.StaffSnapshot, key: str, target: str,
+                      sender: str, reason: str, body: str) -> send.Result:
+        if send.queue_reader_notice is checked_queue:
+            check_notice(send.queue_path(send.staff_queue_key(reader.id)))
+        return queue(reader, membership, key, target, sender, reason, body)
 
     # Only the innermost fixture checks paths. Restore its caller's writers on exit.
     with (mock.patch.object(review_hold, "release_inbox", checked_inbox),
           mock.patch.object(review_hold, "release_request", checked_request),
           mock.patch.object(send, "save_failed_message", checked_save),
-          mock.patch.object(send, "queue_path", checked_queue)):
+          mock.patch.object(send, "queue_reader_notice", checked_queue)):
         try:
             yield
         finally:
