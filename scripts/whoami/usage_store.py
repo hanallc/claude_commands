@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
 
+from scripts.lib import conf
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
 from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
 from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
@@ -176,7 +177,13 @@ def save_timer_usage(signature: str, reports: list[Report], at: datetime) -> Non
     _replace(timer_file(), json.dumps({"signature": signature, "at": at.isoformat(), "reports": encoded}) + "\n")
 
 
-def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | TimerUsageDue:
+def usage_stale_after() -> timedelta:
+    return timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+
+
+def recent_timer_usage(signature: str, now: datetime, max_age: timedelta) -> RecentTimerUsage | TimerUsageDue:
+    if max_age <= timedelta():
+        return TimerUsageDue()
     try:
         decoded = cast(object, json.loads(timer_file().read_text(encoding="utf-8")))
         if not isinstance(decoded, dict):
@@ -185,7 +192,7 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
         if saved.get("signature") != signature or not isinstance(saved.get("at"), str):
             return TimerUsageDue()
         at = datetime.fromisoformat(cast(str, saved["at"]))
-        if at.tzinfo is None or not timedelta(0) <= now - at < timedelta(minutes=10):
+        if at.tzinfo is None or not timedelta() <= now - at < max_age:
             return TimerUsageDue()
         rows = saved.get("reports")
         if not isinstance(rows, list):

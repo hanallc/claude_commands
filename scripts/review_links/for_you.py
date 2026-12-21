@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
@@ -27,7 +27,7 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.lib.user_zone import user_zone
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import (
     change_routing, list_exchange, record_store, refused_actions, staff, update_registration,
 )
@@ -251,6 +251,26 @@ def action_row(record: UserAction, requester: str, *, requesters: Requesters | N
                      item=record.item, requesters=requesters)
 
 
+OLD_REQUEST_AGE = timedelta(days=1)
+
+
+@dataclass(frozen=True)
+class RequestTime:
+    moment: datetime
+    label: str
+
+
+def requested_at(row: ForYouRow, zone: tzinfo) -> RequestTime | None:
+    """Use the original request time even after an update."""
+    moment = row.request_time(zone)
+    if moment is None:
+        return None
+    try:
+        return RequestTime(moment, shown_time(moment, zone, labeled=True))
+    except OverflowError:
+        return None
+
+
 def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> review_items.ReviewItem:
     """Place one action in the shared Review table."""
     requester = row.requester_reference or row.requested_by
@@ -445,6 +465,17 @@ def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.Ques
     return deliveries
 
 
+def _unreadable_studio_item(identity: str, error: Exception) -> UnavailableSource:
+    """Name the List item and the damage, with no file path."""
+    if isinstance(error, OSError):
+        detail = error.strerror or ""
+    else:
+        first_line = str(error).partition("\n")[0]
+        detail = re.sub(rf"^{re.escape(identity)}: (?:invalid [^:]+: )?", "", first_line).rstrip(".")
+    source = f"Studio: List item {identity} could not be read"
+    return UnavailableSource(f"{source}: {detail}" if detail else source, str(error), partial=True)
+
+
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
                            requesters: Requesters | None, question_headers_only: bool = False) -> list[ForYouRow]:
@@ -461,7 +492,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                         # TEMPORARY: removed in List 2973 phase 4
                         if question_headers_only else update_registration.read_question_record(path, owner))
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
-            unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
+            unavailable.append(
+                _unreadable_studio_item(path.stem, error)
+                if path.stem.startswith("L") and update_registration.list_question_path(path)
+                else UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
             continue
         if "permission_refusals" not in question.item:
             continue
@@ -478,8 +512,14 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         if stored := question.item.get("studio_filing_error", ""):
             reason = (update_registration.StudioFilingReason(stored) if stored in update_registration.StudioFilingReason
                       else update_registration.StudioFilingReason.SAVE_ITEM)
+        identity = ""
         try:
+            route = the_list.exchange_reservation(key)
+            if isinstance(route, the_list.ExchangeDestination):
+                identity = f"L{route.destination.number}"
             saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
+            # A later failure is in the filing receipt, not in the item.
+            identity = ""
             if saved is not None:
                 destination, item = saved
                 if (item.state is list_records.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
@@ -494,7 +534,8 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                         destination.keeper, destination.number, only_item=True)
         except (OSError, ValueError) as error:
             reason = update_registration.studio_filing_reason(error, reading=True)
-            unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
+            unavailable.append(_unreadable_studio_item(identity, error) if identity
+                               else UnavailableSource("Studio", "The question link could not be read."))
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",

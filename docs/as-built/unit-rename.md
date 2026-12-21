@@ -139,7 +139,8 @@ Staff supplies the new folder for runs, panes, recovery, and resume.
 The managed move record supplies the new path for a saved launch folder.
 Claude transcripts and Codex threads keep their native IDs.
 The managed move renames Claude transcript and session temp folders to the project name for the new checkout.
-The temp roots are `<session root>/<shown name>/claude-<uid>` and `/tmp/claude-<uid>`.
+The temp roots are `<session root>/<shown name>/unit/tmp/claude-<uid>` and `/tmp/claude-<uid>`.
+A session that started before List 5699 has its temp root at `<session root>/<shown name>/claude-<uid>`.
 Each temp folder retains its session IDs, scratchpads, and task output.
 A unit rename keeps the session temp root for the shown name at its original path.
 Before the first rename, the move checks all destinations and checks for live sessions that can use the folders.

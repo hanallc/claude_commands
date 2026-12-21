@@ -2743,15 +2743,19 @@ def record_history_limit_stop(request: dict[str, object], launch: dict[str, obje
 
 
 def validate_run_modules(run: gate_routes.GateRun, request: dict[str, object]) -> None:
-    """Accept each requested module once, and one type check only when the request names type_dirs."""
-    with_imports = bool(request.get('imports'))
-    gate_routes.validate_import_job(run, expected=with_imports)
+    """Only a failed test in a fail-fast run permits missing modules or a missing import check."""
     tests = [job for job in run.jobs if job.kind is gate_routes.GateJobKind.TEST_MODULE]
     checks = [job for job in run.jobs if job.kind is gate_routes.GateJobKind.TYPE_CHECK]
-    modules = ['scripts/' + job.suite + '/' + job.module for job in tests]
+    allow_missing = request.get('fail_fast') is True and any(job.returncode for job in tests)
+    with_imports = bool(request.get('imports')) and (
+        not allow_missing or any(job.kind is gate_routes.GateJobKind.IMPORT_CHECK for job in run.jobs))
+    gate_routes.validate_import_job(run, expected=with_imports)
+    modules = {'scripts/' + job.suite + '/' + job.module for job in tests}
+    requested = set(cast(list[str], request['modules']))
     if (len(tests) + len(checks) + int(with_imports) != len(run.jobs)
             or len(checks) > (1 if request.get('type_dirs') else 0)
-            or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
+            or len(modules) != len(tests) or not modules <= requested
+            or (not allow_missing and modules != requested)):
         raise ValueError('The result has a different module list')
 
 

@@ -23,7 +23,8 @@ from typing import ClassVar, TypedDict, cast, override
 from scripts.production import update_registration
 registration = update_registration
 from scripts.production import showrunners as showrunners
-from scripts.production import production_admission, staff, unit_names
+from scripts.production import staff, unit_names
+from scripts.production.admission_test_support import write_legacy_receipt
 from scripts.production.production_doc import read_production as read_production
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.lib.atomic_file import write_text_atomic
@@ -196,7 +197,7 @@ class RegistrationFixture(unittest.TestCase):
 
     def capture_fixture_admission(self) -> None:
         with mock.patch.dict(os.environ, self.env, clear=True):
-            _ = production_admission.capture_rollout_inventory([self.owner_id])
+            write_legacy_receipt(self.owner_id)
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         process = subprocess.run(["git", *args], cwd=cwd or self.checkout, env=self.env if self.env else None,

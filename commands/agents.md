@@ -20,6 +20,7 @@ Use the `agents` program.
 - Use `agents resume --production SHOWRUNNER` to resume its units.
 - `agents resume NAME [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
   Resume the parent of a paused tree to resume its members.
+  A Codex showrunner or unit resumes on the current `workers` account, also when `--to` names a different account.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
@@ -148,8 +149,11 @@ A stop dry run prints the selected session and workers without stopping them.
 An exited director starts through the shared resume path.
 Stop does not save or restore composer drafts.
 Resume restores the saved folder and environment.
-Codex uses the `workers` account. Claude units, showrunners, and producers use their group accounts.
-Other Claude sessions use the units account; `--to ACCOUNT` overrides the account.
+Codex uses the `workers` account. For a Codex showrunner or unit, `--to ACCOUNT` does not change this.
+Claude units, showrunners, and producers use their group accounts.
+For a Claude unit, showrunner or producer, `--to ACCOUNT` selects a different account. The member keeps it until its group moves.
+A registered session without a role uses the account of its saved folder. Other Claude sessions use the units account.
+For these sessions, `--to ACCOUNT` overrides the account.
 The default reason is `resumed by name`.
 Retired units do not appear in active status or the board.
 Resume refuses a retired unit and gives the command to remove its record.

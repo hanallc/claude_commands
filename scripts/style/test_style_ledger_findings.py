@@ -8,14 +8,18 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import unittest
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from typing import cast, final
+from typing import Literal, cast, final
 from unittest import mock
+from scripts.lib import build_folders
 from scripts.style import style_ledger
 from scripts.style import rules
 from scripts.style.approved_renames import AppliedInCode, Folder, NoAppliedCheck, NoOuterBindingBlock, RenameNotApplied
@@ -1170,7 +1174,69 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertIsInstance(ledger.named_held((finding,))[0].state, style_ledger.Unfiled)
         self.assertEqual(ledger.latest_held_judgments(), {(rule, self.sources[0]): self.initial_tip})
 
+    def _preview_capture(self) -> Path:
+        build = self.root / "build"
+        build.mkdir()
+        _ = self.enterContext(build_folders.use_build_root(build))
+        return build / "sample/sample-style/ledger-capture"
+
+    def test_preview_ledger_keeps_both_copies_in_the_style_build_folder(self) -> None:
+        capture = self._preview_capture()
+        temporary = self.root / "style-split-test"
+        temporary.mkdir()
+        source = self.ledger().database
+        copy = shutil.copyfile
+        staged: list[Path] = []
+
+        def record_copy(live: Path, private: Path) -> Path:
+            if live == source:
+                staged.append(private)
+            return copy(live, private)
+
+        with (mock.patch.dict(os.environ, TMPDIR=str(temporary)), mock.patch.object(tempfile, "tempdir", str(temporary)),
+              mock.patch.object(shutil, "copyfile", side_effect=record_copy),
+              style_ledger.preview_ledger(self.repo) as ledger):
+            folder = ledger.database.parent
+            self.assertEqual(folder.parent, capture)
+            self.assertTrue(ledger.database.is_file())
+            staging, = staged
+            self.assertEqual(staging.parent.parent, folder)
+            self.assertFalse(staging.parent.exists())
+        self.assertFalse(folder.exists())
+
+    def test_preview_ledger_removes_the_folder_after_an_exception(self) -> None:
+        capture = self._preview_capture()
+        folder = capture / "style-ledger-preview"
+        with self.assertRaisesRegex(RuntimeError, "preview failed"):
+            with style_ledger.preview_ledger(self.repo) as ledger:
+                self.assertEqual(ledger.database.parent, folder)
+                raise RuntimeError("preview failed")
+        self.assertFalse(folder.exists())
+
+    def test_preview_ledger_removes_only_the_ended_run(self) -> None:
+        capture = self._preview_capture()
+        capture.mkdir(parents=True)
+        snapshot = capture / "snapshot-rust"
+        snapshot.mkdir()
+        ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True)
+        with build_folders.tool_folder("style-ledger-preview", capture) as live:
+            marker = live / "keep"
+            marker.touch()
+            spec = build_folders.BuildFolderSpec(kind="tool", parent=capture, purpose="style-ledger-preview",
+                                                suffix="-3", suffix_length=0, owner_pid=int(ended.stdout))
+            with build_folders.temporary_build_folder(spec, keep_on_exit=lambda: True) as leftover:
+                stale = leftover / "old"
+                stale.touch()
+            self.assertTrue(stale.exists())
+            with style_ledger.preview_ledger(self.repo) as ledger:
+                self.assertFalse(stale.exists())
+                self.assertEqual(ledger.database.parent, capture / "style-ledger-preview-2")
+            self.assertFalse(leftover.exists())
+            self.assertTrue(marker.exists())
+            self.assertTrue(snapshot.is_dir())
+
     def test_preview_ledger_migrates_and_changes_only_a_temporary_copy(self) -> None:
+        _ = self._preview_capture()
         rule = self.rule("preview")
         database = self.root / "state/sample/ledger.sqlite"
         database.parent.mkdir(parents=True)
@@ -1202,6 +1268,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertEqual(state, ("filed",))
 
     def test_preview_ledger_does_not_create_missing_state(self) -> None:
+        _ = self._preview_capture()
         state = self.root / "state"
         with style_ledger.preview_ledger(self.repo) as ledger:
             self.assertEqual(ledger.proposal_tickets(), ())
@@ -1619,64 +1686,97 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     case.doCleanups()
 
     def test_unfold_returns_findings_that_an_old_fold_took_without_moving_them_into_its_file(self) -> None:
-        for mode in ("cli", "backup"):
-            with self.subTest(mode=mode):
-                case = StyleLedgerFindingsTests()
-                case.setUp()
-                try:
-                    rule = case.rule("test-unfold", "tier: D\nfamily: modules\ninput_scope: file\n")
-                    root = "crates/alpha/src/"
-                    case.write(root + "lib.rs", "#[cfg(test)] mod widget_tests;\n#[cfg(test)] mod split_tests;\n")
-                    for name in ("widget_tests", "split_tests"):
-                        case.write(root + name + ".rs", "fn moved_fixture() {}\n")
-                    _ = case.commit("Declare two sibling test modules")
-                    ledger = case.ledger()
-                    split = "Replace {0}.rs with a {0}/ directory. {0}/mod.rs keeps the shared fixtures."
-                    moved, elsewhere, filed = case.legacy_test_file_findings(ledger, rule, root + "widget_tests.rs", (
-                        (1, "item_1", "Separate test item.", f"Move item_1 into the inline tests module in {root}lib.rs."),
-                        (2, "item_2", "Separate test item.", "Move item_2 into the inline tests in crates/alpha/src/owner.rs."),
-                        (3, "item_3", "Separate test item.", split.format("widget_tests"))), "")
-                    alone, = case.legacy_test_file_findings(
-                        ledger, rule, root + "split_tests.rs", ((1, "item_1", "Split the file.", split.format("split_tests")),), "")
-                    issue = case.root / "decision.md"
-                    with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                        _ = connection.execute("UPDATE held_findings SET state='filed',proposal=? WHERE finding_id=?",
-                                               (str(issue), filed.finding_id))
-                    # The fold before this fix took every finding on the file.
-                    with mock.patch.object(style_ledger, "moves_into_test_file_destination", return_value=True):
-                        folds = {group.path: group for group in ledger.fold_test_files()}
-                    kept, emptied = folds[root + "widget_tests.rs"], folds[root + "split_tests.rs"]
-                    before = case.held_rows(ledger.database)
-                    if mode == "cli":
-                        result = case.cli("held", "unfold-test-files")
-                        backup = ledger.database.with_name("ledger.before-unfold-test-files.sqlite")
-                        self.assertEqual(result.stdout, f"{rule}: restored unfiled 2, restored filed 1, folds kept 1, "
-                                         + f"folds withdrawn 1\nverified; deleted the backup {backup}\n")
-                        self.assertFalse(backup.exists())
-                        self.assertEqual(case.cli("held", "unfold-test-files").stdout,
-                                         f"{rule}: restored unfiled 0, restored filed 0, folds kept 1, folds withdrawn 0\nunchanged\n")
-                    else:
-                        with mock.patch.object(Path, "unlink", autospec=True) as unlink:
-                            unfolded = ledger.unfold_test_files()
-                        assert not isinstance(unfolded.backup, style_ledger.NoUnfoldBackup)
-                        unlink.assert_called_once_with(unfolded.backup)
-                        # The copy holds the ledger as it was before the writes.
-                        self.assertEqual(case.held_rows(unfolded.backup), before)
-                    returned = (replace(elsewhere, state=style_ledger.Unfiled()), replace(filed, state=style_ledger.Filed(issue)),
-                                replace(alone, state=style_ledger.Unfiled()))
-                    self.assertEqual(set(ledger.named_held(finding.finding_id for finding in returned)), set(returned))
-                    still, = ledger.named_held((moved.finding_id,))
-                    self.assertEqual(still.state, style_ledger.Withdrawn(style_ledger.NoDecision(), style_ledger.DuplicateOf(kept.finding_id)))
-                    whole, = ledger.named_held((kept.finding_id,))
-                    gone, = ledger.named_held((emptied.finding_id,))
-                    self.assertEqual(whole.state, style_ledger.Filed(issue))
-                    assert isinstance(gone.state, style_ledger.Withdrawn) and isinstance(gone.state.by, style_ledger.FoldUndone)
-                    self.assertEqual(style_ledger.withdrawn_line(gone.state.by),
-                                     f"fold undone at {gone.state.by.at}; its item findings returned")
-                    # The fixed fold does not take the returned findings again.
-                    self.assertEqual(ledger.fold_test_files(), ())
-                finally:
-                    case.doCleanups()
+        self._check_unfold("direct")
+
+    def test_unfold_cli_reports_verified_then_unchanged(self) -> None:
+        self._check_unfold("cli")
+
+    def test_unfold_rolls_back_both_tables_when_verification_fails(self) -> None:
+        self._check_unfold("rollback")
+
+    def _check_unfold(self, mode: Literal["cli", "direct", "rollback"]) -> None:
+        rule = self.rule("test-unfold", "tier: D\nfamily: modules\ninput_scope: file\n")
+        root = "crates/alpha/src/"
+        self.write(root + "lib.rs", "#[cfg(test)] mod widget_tests;\n#[cfg(test)] mod split_tests;\n")
+        for name in ("widget_tests", "split_tests"):
+            self.write(root + name + ".rs", "fn moved_fixture() {}\n")
+        _ = self.commit("Declare two sibling test modules")
+        ledger = self.ledger()
+        split = "Replace {0}.rs with a {0}/ directory. {0}/mod.rs keeps the shared fixtures."
+        moved, elsewhere, filed = self.legacy_test_file_findings(ledger, rule, root + "widget_tests.rs", (
+            (1, "item_1", "Separate test item.", f"Move item_1 into the inline tests module in {root}lib.rs."),
+            (2, "item_2", "Separate test item.", "Move item_2 into the inline tests in crates/alpha/src/owner.rs."),
+            (3, "item_3", "Separate test item.", split.format("widget_tests"))), "")
+        alone, = self.legacy_test_file_findings(
+            ledger, rule, root + "split_tests.rs", ((1, "item_1", "Split the file.", split.format("split_tests")),), "")
+        issue = self.root / "decision.md"
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE held_findings SET state='filed',proposal=? WHERE finding_id=?",
+                                   (str(issue), filed.finding_id))
+        # The fold before this fix took every finding on the file.
+        with mock.patch.object(style_ledger, "moves_into_test_file_destination", return_value=True):
+            folds = {group.path: group for group in ledger.fold_test_files()}
+        kept, emptied = folds[root + "widget_tests.rs"], folds[root + "split_tests.rs"]
+        build = self.root / "build"
+        build.mkdir()
+        _ = self.enterContext(build_folders.use_build_root(build))
+        if mode == "rollback":
+            def withdrawals() -> list[tuple[object, ...]]:
+                with closing(sqlite3.connect(ledger.database)) as reader:
+                    return cast(list[tuple[object, ...]], reader.execute(
+                        "SELECT * FROM fold_withdrawals ORDER BY finding_id").fetchall())
+
+            before = self.held_rows(ledger.database)
+            prior_withdrawals = withdrawals()
+            # Report the original work again when verification checks for remaining changes.
+            read_plan = cast(Callable[[], style_ledger.UnfoldPlan], getattr(ledger, "_unfold_plan"))
+            with mock.patch.object(ledger, "_unfold_plan", return_value=read_plan()) as plan:
+                with self.assertRaises(style_ledger.LedgerError) as failure:
+                    _ = ledger.unfold_test_files()
+            self.assertEqual(plan.call_count, 2)
+            with self.subTest(table="held_findings"):
+                self.assertEqual(self.held_rows(ledger.database), before)
+            with self.subTest(table="fold_withdrawals"):
+                self.assertEqual(withdrawals(), prior_withdrawals)
+            self.assertEqual(str(failure.exception),
+                             "held unfold-test-files did not verify. SQLite rolled back the writes. The ledger did not change.")
+            return
+
+        def files() -> set[Path]:
+            return set(ledger.database.parent.iterdir()) | set(build.rglob("*"))
+
+        initial = files()
+        if mode == "cli":
+            result = self.cli("held", "unfold-test-files")
+            self.assertEqual(result.stdout, f"{rule}: restored unfiled 2, restored filed 1, folds kept 1, "
+                             + "folds withdrawn 1\nverified\n")
+            self.assertEqual(files(), initial)
+            self.assertEqual(self.cli("held", "unfold-test-files").stdout,
+                             f"{rule}: restored unfiled 0, restored filed 0, folds kept 1, folds withdrawn 0\nunchanged\n")
+        else:
+            with mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                unfolded = ledger.unfold_test_files()
+                connect.assert_not_called()
+            self.assertEqual(unfolded.rules, (style_ledger.UnfoldedRule(rule, 2, 1, 1, 1),))
+            self.assertEqual(unfolded.status, "verified")
+            self.assertEqual(files(), initial)
+            again = ledger.unfold_test_files()
+            self.assertEqual(again.rules, (style_ledger.UnfoldedRule(rule, 0, 0, 1, 0),))
+            self.assertEqual(again.status, "unchanged")
+        self.assertEqual(files(), initial)
+        returned = (replace(elsewhere, state=style_ledger.Unfiled()), replace(filed, state=style_ledger.Filed(issue)),
+                    replace(alone, state=style_ledger.Unfiled()))
+        self.assertEqual(set(ledger.named_held(finding.finding_id for finding in returned)), set(returned))
+        still, = ledger.named_held((moved.finding_id,))
+        self.assertEqual(still.state, style_ledger.Withdrawn(style_ledger.NoDecision(), style_ledger.DuplicateOf(kept.finding_id)))
+        whole, = ledger.named_held((kept.finding_id,))
+        gone, = ledger.named_held((emptied.finding_id,))
+        self.assertEqual(whole.state, style_ledger.Filed(issue))
+        assert isinstance(gone.state, style_ledger.Withdrawn) and isinstance(gone.state.by, style_ledger.FoldUndone)
+        self.assertEqual(style_ledger.withdrawn_line(gone.state.by),
+                         f"fold undone at {gone.state.by.at}; its item findings returned")
+        # The fixed fold does not take the returned findings again.
+        self.assertEqual(ledger.fold_test_files(), ())
 
     def test_a_new_test_file_anchor_gets_a_new_aggregate_after_the_old_one_is_built(self) -> None:
         rule = self.rule("test-move-anchors", "tier: D\nfamily: modules\ninput_scope: file\n")

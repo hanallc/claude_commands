@@ -469,6 +469,33 @@ class CompletionApplied(StrEnum):
     APPLIED = "completion actions applied"
 
 
+def _unsent_dispatch(run: Path, passed: dict[str, object], reply: Path) -> bool:
+    """The compaction helper saves a separate error reply only before prompt submission."""
+    from scripts.direct import pass_record
+
+    delivery = pass_record.dispatch_delivery(passed)
+    state = pass_record.assignment_delivery_state(passed, delivery.completion_id)
+    if state in (pass_record.AssignmentDeliveryState.ACCEPTED, pass_record.AssignmentDeliveryState.STARTED):
+        return False
+    if delivery.reply_file:
+        target = Path(delivery.reply_file)
+        return reply == target.with_name(target.stem + "_dispatch_error" + target.suffix)
+    return reply == run / f"compact-{text(passed.get('instance_id'))}_dispatch_error.txt"
+
+
+def _repair_command(run: Path, phase: str, *, completed: bool, unsent: bool,
+                    failure: str = "The fix worker failed after submission.") -> list[str]:
+    """Refund only a failure before submission."""
+    command = [PYTHON, str(SCRIPTS / "findings.py"), "landed" if completed else "abandon",
+               "--session-dir", str(run), "--phase", phase]
+    if not completed:
+        if unsent:
+            command += ["--reason", "The fix prompt was not submitted."]
+        else:
+            command += ["--edits-landed", "--reason", failure]
+    return command
+
+
 def complete_herdr(run: Path, row: staff.StaffRow, passed: dict[str, object],
                    actions: progress_history.CompletionActions, reply: Path, *,
                    owner: staff.StaffRow, completed: bool = True) -> CompletionApplied | CompletionFailed:
@@ -502,7 +529,8 @@ def complete_herdr(run: Path, row: staff.StaffRow, passed: dict[str, object],
     failure = ""
     if actions.resolve_fix:
         env = dict(os.environ, UNIT_RUN_DIR=str(run), UNIT_TEAM_ROLE=text(passed.get("team_slot")), UNIT_PASS_OWNER="launcher")
-        ledger = [PYTHON, str(SCRIPTS / "findings.py"), "landed", "--session-dir", str(run), "--phase", phase_id]
+        ledger = _repair_command(run, phase_id, completed=completed,
+                                 unsent=not completed and _unsent_dispatch(run, passed, reply))
         result = call(ledger, env, capture=True, check=False)
         if result.returncode:
             command = shlex.join(["env", f"UNIT_TEAM_ROLE={env['UNIT_TEAM_ROLE']}", "UNIT_PASS_OWNER=launcher", *ledger])
@@ -542,10 +570,10 @@ def finish_herdr_recording(run: Path, instance: str, actions: progress_history.C
 
 
 def finish_repair(dispatch: AssignmentResult, code: int) -> bool:
-    ledger = [PYTHON, str(SCRIPTS / "findings.py"), "landed" if code == 0 else "abandon",
-              "--session-dir", str(dispatch.run), "--phase", dispatch.phase]
-    if code:
-        ledger += ["--edits-landed", "--reason", f"the fix worker exited with code {code}"]
+    from scripts.production.worker_codes import ExitCode
+
+    ledger = _repair_command(dispatch.run, dispatch.phase, completed=code == 0, unsent=code == ExitCode.REFUSED,
+                             failure=f"the fix worker exited with code {code}")
     failed = call(ledger, dispatch.env, check=False).returncode != 0
     commands = [ledger]
     if dispatch.pass_open and (code or failed):

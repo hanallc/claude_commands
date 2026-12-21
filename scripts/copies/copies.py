@@ -3030,7 +3030,8 @@ def owner_clone_paths(owner: str, *, include_removals: bool = False) -> Iterator
     selected = copy_owner(checked_owner(owner))
     directories = [copy_record.root()]
     if (root := session_folder.session_root()) is not None:
-        directories.extend(directory for directory in root.iterdir() if directory.is_dir() and not directory.is_symlink())
+        sessions = [directory for directory in root.iterdir() if directory.is_dir() and not directory.is_symlink()]
+        directories.extend((*sessions, *map(session_folder.temp_folder, sessions)))
     suffix = floor_claims.MIRROR_REMOVAL_SUFFIX
     for directory in directories:
         pattern = clone_owner_prefix(selected.name) + "*" if isinstance(selected, RoleCopyOwner) else "clone-*.*"

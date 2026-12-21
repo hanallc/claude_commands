@@ -1001,16 +1001,11 @@ class UnfoldPlan:
 
 
 @dataclass(frozen=True)
-class NoUnfoldBackup:
-    """No fold needed a change, so the command wrote nothing and copied nothing."""
-
-
-@dataclass(frozen=True)
 class UnfoldedTestFiles:
-    """The per-rule counts, and the ledger copy made before the writes; it was deleted after verification."""
+    """The counts for each rule and the result of the transaction."""
 
     rules: tuple[UnfoldedRule, ...]
-    backup: Path | NoUnfoldBackup
+    status: Literal["unchanged", "verified"]
 
 
 @dataclass(frozen=True)
@@ -6762,7 +6757,7 @@ class Ledger:
                     + "FROM ticket_berth_claims c "
                     + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
                     + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
-        runs = {Path(directory).parent.parent for _, _, directory, _ in claims if directory}
+        runs = {phase_reservation.run_directory(Path(directory)) for _, _, directory, _ in claims if directory}
         if saved:
             runs.add(Path(saved))
         if pending_phase:
@@ -6796,8 +6791,8 @@ class Ledger:
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
             if folder is not None and any(
-                    phase_reservation.phase_directory_name(phase_id) == folder.name
-                    for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
+                    phase_reservation.phase_directory_name(phase_id) == phase_reservation.phase_name(folder)
+                    for phase_id in recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))):
                 raise LedgerError(f"ticket {id}: phase {folder} is still open")
             release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name, keep_work=True)
             if release.still_held:
@@ -8940,18 +8935,12 @@ class Ledger:
                           tuple(map(text, json_list(reply["withdrawn"]))), counts)
 
     def unfold_test_files(self) -> UnfoldedTestFiles:
-        """Return wrongly folded item findings to their decisions; copy the ledger first and verify after the writes."""
-        backup = self.database.with_name(self.database.stem + ".before-unfold-test-files" + self.database.suffix)
+        """Return findings to their decisions and verify all changes before the commit."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             plan = self._read_unfold(locked=True)
             if not plan.restored and not plan.withdrawn:
-                return UnfoldedTestFiles(plan.rules, NoUnfoldBackup())
-            # A second reader copies the committed ledger; this connection holds the write lock and has not written.
-            with (closing(sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True,
-                                          timeout=BUSY_TIMEOUT_SECONDS)) as source,
-                  closing(sqlite3.connect(backup, timeout=BUSY_TIMEOUT_SECONDS)) as copy):
-                source.backup(copy)
+                return UnfoldedTestFiles(plan.rules, "unchanged")
             now = _now()
             # The row keeps its proposal, so a finding filed before the fold returns to the same decision.
             if self._ticket_source is style_config.ReaderSource.RUST:
@@ -8968,16 +8957,15 @@ class Ledger:
                                                  [(now, fold_id) for fold_id in plan.withdrawn])
                 _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
                                                  [(fold_id, now) for fold_id in plan.withdrawn])
-        after = self._read_unfold()
-        returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
-        if (after.restored or after.withdrawn
-                or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
-                                      and isinstance(original.state.proposal, Path) else Unfiled)
-                       for finding, original in zip(returned, plan.restored, strict=True))
-                or any(not isinstance(self._held(fold_id).state, Withdrawn) for fold_id in plan.withdrawn)):
-            raise LedgerError(f"held unfold-test-files did not verify; the ledger before it is {backup}")
-        backup.unlink()
-        return UnfoldedTestFiles(plan.rules, backup)
+            after = self._unfold_plan()
+            returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
+            if (after.restored or after.withdrawn
+                    or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
+                                          and isinstance(original.state.proposal, Path) else Unfiled)
+                           for finding, original in zip(returned, plan.restored, strict=True))
+                    or any(not isinstance(self._held(fold_id).state, Withdrawn) for fold_id in plan.withdrawn)):
+                raise LedgerError("held unfold-test-files did not verify. SQLite rolled back the writes. The ledger did not change.")
+        return UnfoldedTestFiles(plan.rules, "verified")
 
     def fold_test_files(self) -> tuple[FoldedTestFile, ...]:
         """Fold pending sibling test file moves in one transaction and retain their item rows as duplicates."""
@@ -13774,14 +13762,44 @@ class LedgerLocation:
     common_directory: Path | UnresolvedGitCommonDirectory = field(default=_UNRESOLVED_GIT_COMMON_DIRECTORY, compare=False)
 
 
+# The tables that save a run or phase folder while a ticket waits for a later step, each with its query.
+_SAVED_RUN_PATHS = (
+    (frozenset({"tickets"}), "SELECT id,reservation_session_dir FROM tickets WHERE reservation_session_dir!=''"),
+    (frozenset({"ticket_publications"}), "SELECT ticket,session_dir FROM ticket_publications WHERE session_dir!=''"),
+    (frozenset({"pending_ticket_drops"}),
+     "SELECT ticket,run FROM pending_ticket_drops UNION SELECT ticket,phase_run FROM pending_ticket_drops"),
+    (frozenset({"ticket_berth_claims", "ticket_berth_claim_work"}),
+     "SELECT c.ticket,w.directory FROM ticket_berth_claims c JOIN ticket_berth_claim_work w USING(reservation) WHERE c.released=0"),
+)
+
+
+def _state_directory() -> Path:
+    return Path(os.environ.get("STYLE_LEDGER_STATE_DIR", str(Path.home() / ".local/state/style"))).expanduser()
+
+
 def ledger_location(repo: Path) -> LedgerLocation:
     repo = repo.expanduser().resolve()
     root, common_directory = _git(repo, "rev-parse", "--path-format=absolute",
                                  "--show-toplevel", "--git-common-dir").splitlines()
     repo, common = Path(root), Path(common_directory)
     main_repo = common.parent
-    state = Path(os.environ.get("STYLE_LEDGER_STATE_DIR", str(Path.home() / ".local/state/style"))).expanduser()
-    return LedgerLocation(repo, state / main_repo.name / "ledger.sqlite", common)
+    return LedgerLocation(repo, _state_directory() / main_repo.name / "ledger.sqlite", common)
+
+
+def tickets_naming_run(run: Path) -> list[str]:
+    """List the tickets of every ledger that save a path in this run folder for a later step."""
+    inside = f"{run}/"
+    tickets: set[str] = set()
+    for database in sorted(_state_directory().glob("*/ledger.sqlite")):
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=BUSY_TIMEOUT_SECONDS)) as connection:
+            tables = {name for (name,) in cast(list[tuple[str]], connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table'").fetchall())}
+            for needed, query in _SAVED_RUN_PATHS:
+                if needed <= tables:
+                    rows = cast(list[tuple[str, str]], connection.execute(query).fetchall())
+                    tickets.update(ticket for ticket, path in rows if f"{path}/".startswith(inside))
+    return sorted(tickets)
 
 
 def open_ledger(repo: Path, *, access: LedgerAccess = LedgerAccess.READ_WRITE,
@@ -14020,7 +14038,17 @@ def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO
     from scripts.lib import build_folders
 
     location = ledger_location(repo)
-    with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-ledger-preview-")) as directory:
+    repository = location.database.parent.name
+    capture = build_folders.unit_folder(repository, f"{repository}-style") / "ledger-capture"
+    tool = "style-ledger-preview"
+    with build_folders.tool_folder(tool, capture) as directory:
+        # The maker stops at the first free name. Later numbers can still hold stopped previews.
+        for candidate in capture.glob(f"{tool}-*"):
+            if candidate != directory and candidate.name.removeprefix(f"{tool}-").isdecimal():
+                _ = build_folders.remove_build_folder(
+                    candidate, wait=False,
+                    prepare_locked=lambda lease: lease.owner_state() is build_folders.LeaseOwnerState.ENDED,
+                )
         database = directory / "ledger.sqlite"
         if location.database.exists():
             backup_ledger(location.database, database)
@@ -14465,8 +14493,7 @@ def main() -> None:
                     unfolded = ledger.unfold_test_files()
                     for item in unfolded.rules:
                         print(unfolded_line(item))
-                    print("unchanged" if isinstance(unfolded.backup, NoUnfoldBackup)
-                          else f"verified; deleted the backup {unfolded.backup}")
+                    print(unfolded.status)
                 elif args.action == "recheck-merged":
                     for item in ledger.recheck_merged_findings():
                         print(not_built_line(ledger.repo, item))

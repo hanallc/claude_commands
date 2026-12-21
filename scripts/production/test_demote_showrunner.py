@@ -1032,6 +1032,24 @@ class ProfileDemotionTests(unittest.TestCase):
         finally:
             case.doCleanups()
 
+    def test_test_showrunner_checks_the_test_account_before_stop_and_uses_it_for_resume(self) -> None:
+        with self.fixture() as case:
+            target = case.root / "test-account"
+
+            def select(role: str, *, resume: bool, test_role: bool = False) -> accounts.NamedAccount:
+                self.assertEqual((role, resume), ("unit", True))
+                case.events.append("select test" if test_role else "select live")
+                return accounts.NamedAccount("claude2", target) if test_role else accounts.NamedAccount("claude1", case.root / "live")
+
+            case.account.side_effect = select
+            case.start.side_effect = None
+            case.start.return_value = 0
+            code, output, error = case.run_command()
+            self.assertEqual(code, 0, output + error)
+            args = cast(list[str], case.start.call_args.args[0])
+            self.assertEqual(args[args.index("--config-dir") + 1], str(target))
+            self.assertLess(case.events.index("select test"), case.events.index("stop"))
+
     def test_group_profile_changes_recover_as_one_operation(self) -> None:
         for direction, stop_at in (("demote", "registry"), ("demote", "staff"), ("restore", "registry"),
                                    ("restore", "staff"), ("demote", "collision"), ("restore", "later edit"),

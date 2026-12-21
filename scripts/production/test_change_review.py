@@ -4954,7 +4954,7 @@ class ActionTest(unittest.TestCase):
                         target = change_review.LinkedVerdictTarget(KEEPER_ID, separate, "list-" + "d" * 32,
                                                                     fault_words="The panel is missing.")
                         cleanup = replace(change_review.PendingVerdictCleanup.for_row(root, self.path, row),
-                                          verdict="not works", list_target=target, require_git_commit=False)
+                                          verdict="not works", list_target=target)
                         saved = change_review.save_verdict(self.path, row, "not works", PRODUCTION, cleanup=cleanup)
                         self.assertIsInstance(saved, change_review.VerdictSaved)
                         change_page.apply_saved_linked_verdict(cleanup, change_page.DeliveryStatus(root))
@@ -7327,6 +7327,23 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(set(log.read_text().splitlines()), {"held"})
 
+    def test_normal_verdict_uses_one_git_commit_attempt(self) -> None:
+        _ = change_review.append_rows(self.path, pictured_changes([GRID]), date(2026, 10, 15),
+                                      "216c4e1d", PRODUCTION, record=staff.snapshot())
+        calls: list[str] = []
+        invoke = cast(Callable[..., object], subprocess.run)
+
+        def measure(command: list[str], **options: object) -> object:
+            if command[0] == "git":
+                calls.append(command[-1] if len(command) < 5 else command[4])
+            return invoke(command, **options)
+
+        with mock.patch.object(subprocess, "run", new=measure):
+            result = change_review.save_verdict(self.path, "C1", "works", PRODUCTION)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        self.assertEqual(self.last()[0], "change-review: hana verdict C1")
+        self.assertLessEqual(len(calls), 12, calls)
+
     def test_a_verdict_commits_the_list(self) -> None:
         for row, held in (("C1", False), ("C2", True)):
             with self.subTest(held=held):
@@ -7341,6 +7358,9 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                     self.assertIn(f"change review: {self.path} written but not committed: ", error)
                     self.assertEqual(len(error.splitlines()), 1)
                     lock.unlink()
+                    root = change_routing.review_root()
+                    intent = change_review.PendingVerdictCleanup.for_row(root, self.path, row).intent
+                    self.assertEqual(change_review.PendingVerdictCleanup.load(intent).work, change_review.VerdictWork.COMMIT)
                     code, output, error = run(*command)
                     self.assertEqual(code, 0)
                     self.assertIn("already has this verdict", output)

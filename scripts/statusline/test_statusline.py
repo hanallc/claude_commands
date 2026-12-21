@@ -16,7 +16,7 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 from pathlib import Path
 from collections.abc import Callable, Iterator
 from typing import cast, final, override
@@ -1837,6 +1837,130 @@ class RebuildRowTests(unittest.TestCase):
                         self.assertEqual(ANSI.sub("", result.stdout).splitlines()[-1], expected[source])
                         self.assertEqual(result.stderr, "")
                         self.assertEqual(cache.stat().st_mtime_ns, built)
+
+
+
+class FooterRefreshTests(unittest.TestCase):
+    """L5670: a slow or failed render never holds the Codex reply or removes the last good footer."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.footers: codex_footer.FooterRefresh = codex_footer.FooterRefresh()
+        self.released: Event = Event()
+        self.failures: int = 0
+
+    @override
+    def setUp(self) -> None:
+        self.addCleanup(self.released.set)
+        waits = codex_footer.Waits(reply=0.05, first=0.5, retry=0.2)
+        _ = self.enterContext(patch.object(codex_footer, "reply_waits", return_value=waits))
+        _ = self.enterContext(patch.object(codex_footer, "render", side_effect=self.render))
+
+    def render(self, state: dict[str, object]) -> dict[str, object]:
+        """Give one footer for each thread and usage; a stalled state waits for the test to release it."""
+        if state.get("stall"):
+            _ = self.released.wait(10)
+        if self.failures:
+            self.failures -= 1
+            raise codex_footer.RenderFailed(1)
+        thread = cast(dict[str, object], state["thread"])
+        return {"type": "text", "children": [f"{thread['id']} {state.get('usage')}"]}
+
+    @staticmethod
+    def state(thread: str, usage: int, *, stall: bool = False) -> dict[str, object]:
+        return {"thread": {"id": thread}, "usage": usage, "stall": stall}
+
+    def timed_read(self, state: dict[str, object]) -> tuple[object, float]:
+        start = time.monotonic()
+        tree = self.footers.read(state)
+        return cast(list[object], tree["children"])[0], time.monotonic() - start
+
+    def eventually(self, state: dict[str, object], shown: str) -> None:
+        """Read again, as Codex does, until the footer shows the new text."""
+        deadline = time.monotonic() + 5
+        while self.timed_read(state)[0] != shown:
+            self.assertLess(time.monotonic(), deadline, shown)
+
+    def test_a_stalled_render_gives_the_last_good_footer_at_once_and_recovers(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        shown, seconds = self.timed_read(self.state("one", 2, stall=True))
+        self.assertEqual(shown, "one 1")
+        self.assertLess(seconds, 0.4)
+        self.released.set()
+        self.eventually(self.state("one", 2), "one 2")
+
+    def test_a_cold_start_waits_for_the_first_footer_only_up_to_the_first_wait(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        cold = codex_footer.FooterRefresh()
+        with patch.object(self, "footers", cold):
+            shown, seconds = self.timed_read(self.state("two", 1, stall=True))
+            self.assertEqual(shown, "Status line unavailable")
+            self.assertLess(seconds, 1)
+            self.released.set()
+            self.eventually(self.state("two", 1), "two 1")
+
+    def test_a_failed_render_keeps_the_last_good_footer_and_retries_after_the_delay(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        self.failures = 1
+        self.assertEqual(self.timed_read(self.state("one", 2))[0], "one 1")
+        self.eventually(self.state("one", 2), "one 2")
+
+    def test_a_footer_older_than_its_minute_ends_its_first_row_with_a_gray_age(self) -> None:
+        row: dict[str, object] = {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on"]}
+        tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [row, "second row"]}
+        self.assertIs(codex_footer.aged(tree, 59), tree)
+        mark = {"type": "text", "props": {"color": codex_footer.AGE_COLOR}, "children": [" | 3 min old"]}
+        self.assertEqual(codex_footer.aged(tree, 200), {"type": "col", "props": {"gap": 0}, "children": [
+            {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on", mark]}, "second row"]})
+        self.assertEqual(row["children"], ["code-on"])
+        self.assertEqual(codex_footer.age_text(2 * 3600 + 5), "2 h old")
+        # A stalled render gives the old footer with its age.
+        reader = codex_footer.footer_reader(codex_footer.footer_payload(self.state("one", 1)))
+        self.footers.good = (reader, tree, time.monotonic() - 200)
+        self.footers.retry_at = time.monotonic() + 10
+        self.assertEqual(self.footers.read(self.state("one", 2, stall=True)), codex_footer.aged(tree, 200))
+
+    def test_a_new_thread_never_shows_the_footer_of_the_previous_thread(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        shown, _ = self.timed_read(self.state("two", 1, stall=True))
+        self.assertEqual(shown, "Status line unavailable")
+        self.released.set()
+        self.eventually(self.state("two", 1), "two 1")
+
+
+
+class StatusLineRunTests(unittest.TestCase):
+    """List 2924: the provider runs statusline.sh without the subprocess module."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.key: str = ""
+
+    def run_shell(self, script: str, timeout: int = 5) -> codex_footer.Finished:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "statusline.sh").write_text(script, encoding="utf-8")
+        key_read, key_write = os.pipe()
+        self.addCleanup(os.close, key_read)
+        with (patch.object(codex_footer, "STATUSLINE", str(folder)),
+              patch.object(codex_footer, "render_timeout", return_value=timeout)):
+            try:
+                return codex_footer.run_status_line(str(folder), {"PATH": os.environ["PATH"], "KEY": str(key_write)},
+                                                    "payload", key_write)
+            finally:
+                os.close(key_write)
+                self.key = os.read(key_read, 100).decode()
+
+    def test_the_shell_reads_the_payload_in_the_folder_and_writes_the_key(self) -> None:
+        result = self.run_shell('read -r line; echo "$line $(basename "$PWD")"; echo key >&"$KEY"; echo note >&2; exit 3')
+        self.assertEqual(result.returncode, 3)
+        self.assertRegex(result.stdout, r"^payload tmp\w+\n$")
+        self.assertEqual(self.key, "key\n")
+
+    def test_a_shell_past_its_time_limit_stops(self) -> None:
+        start = time.monotonic()
+        with self.assertRaises(codex_footer.RenderFailed):
+            _ = self.run_shell("exec sleep 30", timeout=1)
+        self.assertLess(time.monotonic() - start, 5)
 
 
 if __name__ == "__main__":

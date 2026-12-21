@@ -11,6 +11,7 @@ import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime
 from errno import EACCES, EAGAIN
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
@@ -230,6 +231,21 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("Type in the hana tab.", legacy)
         self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', auto)
 
+    def test_requested_time_turns_gold_at_24_hours(self) -> None:
+        row = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
+                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+        zone = ZoneInfo("America/New_York")
+        boundary = datetime.fromisoformat("2026-11-20T01:00:00+00:00").timestamp()
+        with patch("time.time", return_value=boundary - 60):
+            recent = for_you_page.card(row, zone=zone)
+        with patch("time.time", return_value=boundary):
+            old = for_you_page.card(row, zone=zone)
+        with patch("time.time", return_value=boundary + 60):
+            self.assertEqual(old, for_you_page.card(row, zone=zone))
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>'
+        self.assertIn(f"<dt>Requested</dt><dd>{stamp}</dd>", recent)
+        self.assertIn(f'<dt>Requested</dt><dd><span class="old-request">{stamp}</span></dd>', old)
+
     def test_invalid_request_time_keeps_both_cards_on_the_page(self) -> None:
         settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(settings / "review_links.conf")
@@ -297,6 +313,46 @@ class ForYouPageTests(unittest.TestCase):
   check(left.getBoundingClientRect().right<=right.getBoundingClientRect().left,'The card has two columns.');
   check([card,left,right,command.closest('pre')].every(element=>element.scrollWidth<=element.clientWidth),
         'The card and command fit the page.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = page.replace(b"</body>", probe + b"</body>", 1)
+        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: page},
+                                             for_you_page.PAGE_PATH, "chrome"), [[]])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_all_cards_have_one_width_and_one_inner_space(self) -> None:
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")
+        _ = write_config_fixture(settings / "console.conf", "status.review.age_limit_seconds=120\n")
+        answers = (update_registration.RefusalAnswer("Allow", "The worker runs the command."),
+                   update_registration.RefusalAnswer("Refuse", "The worker stops this step."))
+        refusal = update_registration.RefusalCard("The worker runs the tests.", "The check refused the command.", "Bash",
+                                                  "cargo test", 0, answers)
+        rows = (for_you.ForYouRow("question/fixture/L7.md", "action", "Allow the tests?", "", "", "", "fixture",
+                                  "Allow the tests?", "", "", "open", "automatic", "", refusal=refusal),
+                for_you.ForYouRow("action/fixture", "action", "Restore access", "github-warmup", "natedev", "",
+                                  "fixture", "The login requires the user.", "", "", "open", "manual", ""))
+        source = for_you.UnavailableSource("Studio: List item L7 could not be read: no exchange id", "", partial=True)
+        with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
+              patch.object(refused_actions, "retry_minutes", return_value=1),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot(rows, (source,)))):
+            page = for_you_page.render()
+        probe = br"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  frameElement.style.width='1440px';
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const cards=[...document.querySelectorAll('article[data-action]')];
+  const column=document.querySelector('[data-for-you-cards]').getBoundingClientRect();
+  if(cards.length!==2) failures.push('The page shows '+cards.length+' cards.');
+  for(const card of cards){
+   const box=card.getBoundingClientRect();
+   if(box.left!==column.left||box.width!==column.width) failures.push('The card does not fill the page column.');
+   if(getComputedStyle(card).padding!=='24px') failures.push('The card has a different inner space.');
+  }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();

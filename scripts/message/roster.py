@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
+from scripts.direct import phase_paths  # noqa: E402
 from scripts.lib import peer_reach, ssh_text, unit_runs  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
@@ -1191,8 +1192,8 @@ def _review_workers(
     entries: list[RosterEntry] = []
     try:
         # A launch that names its phase writes in that phase's directory.
-        statuses = sorted([*run.path.glob("*_status*"), *run.path.glob("phases/*/*_status*")])
-    except OSError as error:
+        statuses = sorted([*run.path.glob("*_status*"), *phase_paths.phase_files(run.path, "*_status*")])
+    except (OSError, ValueError) as error:
         _problem(problems, f"review state in {run.path}", error)
         return entries
     for status_path in statuses:
@@ -1455,8 +1456,9 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
         known_sessions={record["sessionId"]: record for record in records},
     )
     runner_ids = _showrunner_ids(records, registered, membership=membership)
-    roots = unit_runs.run_roots(environment.get("ROSTER_RUN_ROOT"))
-    runs = _live_runs(roots, {record["sessionId"] for record in records}, problems, record=membership)
+    run_root = environment.get("ROSTER_RUN_ROOT")
+    runs = _live_runs(unit_runs.run_roots(run_root), {record["sessionId"] for record in records}, problems,
+                      unit_folders=unit_runs.unit_folders(run_root), record=membership)
     ledger_records = ([record for record in records if record["sessionId"] in participants.native_ids]
                       if isinstance(participants, MessageParticipants) else records)
     ledger_workers = {row.current_session for row in membership.find(kind="worker")}

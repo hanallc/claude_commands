@@ -361,6 +361,8 @@ def unit_add_on_rows(unit: str, plan: Path) -> list[Row]:
     for path in unit_plans(plan):
         for run in plan_history.plan_runs(path):
             rows.extend(row for root in unit_runs.run_roots() for row in add_on_rows(unit, root / run.stem / PENDING_NAME))
+    rows.extend(row for folder in unit_runs.unit_folders() if folder.parent.name == unit
+                for row in add_on_rows(unit, folder / PENDING_NAME))
     return rows
 
 

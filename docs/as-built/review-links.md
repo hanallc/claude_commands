@@ -160,13 +160,18 @@ A closed question with an unread reply stays under Answered and counts there.
 A link to a closed item in an open item still opens it.
 An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
-The card lists each machine as unlocked until a time with the days left, locked, or unknown.
+The card shows the last saved check for each machine.
+It shows the unlock end and days left, locked, or unknown.
+A late check shows unknown.
+The card shows how many days before a lock the Accounts page warns you.
+Both pages use `github_unlock_notice_days` in `config/accounts.conf`.
 A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
 The Settings page refreshes the dates as soon as the save succeeds.
 It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
-The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.
+The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Feature, Task, and Scheduled.
+Enhancement changes an existing thing. Feature adds a new thing.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -253,7 +258,14 @@ Select the owner in **To**.
 Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
 The dialog shows an example for the start and repeat.
 The dialog hides page details and attachment controls for Scheduled.
-The saved confirmation shows the List number, start, repeat, and any assignment notice warning.
+**Send** closes the dialog immediately.
+The server checks the start and repeat before the Undo time starts.
+An invalid schedule reopens the dialog with the original words and the reason.
+After the save, the toast shows the Scheduled receipt as plain text.
+The first line names the recipient, the producer when different, and the List item number.
+The receipt omits the source when it repeats the producer.
+The next two lines show the start and repeat.
+An assignment notice warning appears on the last line.
 If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
 A retry of a filed Scheduled draft returns the same List number.
 
@@ -445,6 +457,10 @@ After one minute, the line shows the age in whole minutes, without a clock time 
 Round trip covers request start through the first frame after the data appears.
 Render time comes from the server or the data writer.
 The browser does not estimate render time.
+Studio measures the request on the server.
+For the first load, the timer stops before the server compresses the page.
+It includes any wait for a new page. The warning uses this request time.
+The hover shows the median build time and the count of up to 10 successful Studio renders.
 `config/console.conf` sets timing limits, the Reading delay and each page's age limit.
 `status.review.age_limit_seconds` supplies the age limit for Review and the legacy renderers.
 Values above the timing limits use `--warning`.
@@ -682,10 +698,14 @@ The desktop rail and phone navigation show the count beside the icon.
 The entry opens `/console/?page=for-you`.
 The console loads `/console/for-you.html` in its page frame.
 Each open card shows the title, reason, machine, working directory, and command.
+The **Requested** row shows the original request time or **Not recorded**.
+The time turns gold at 24 hours on the next refresh. The page keeps unchanged cards in place.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
 The close line names the check or says the user clears the card when it is done.
-A GitHub access card closes after the saved unlock check reports access on its machine.
+A new or updated GitHub access step clears the last attempt time for the other machine if the step names it.
+The notes timer checks that machine on its next pass.
+The card closes when a current check after filing confirms access on that machine.
 The Clear button hides the card and decreases the badge count at once.
 Undo restores the card and count until the hold time in Settings ends.
 After the hold, Clear records completion for an action or saves a receipt for the rebuild occurrence.
@@ -876,7 +896,9 @@ It uses the same action reader as the For you page.
 That reader excludes cleared rebuild cards from the Review chip and status line counts.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
-The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
+The first row, **Asked at**, shows the original request time in the user's time zone.
+A rebuild uses the oldest active request. If the time is missing, the row shows **Not recorded**.
+The card also shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
 Open actions show Done for both manual and automatic completion.
 Review shows the same confirmation for both methods.
@@ -1327,7 +1349,7 @@ The browser keeps the assignee choice in the submitted draft for recovery and Re
 The user can work on the page while the **Undo** toast shows.
 The toast fades during the Undo time for every send.
 If the reply includes a List number, the same toast shows the number and any owner and producer names.
-The receipt starts a new fade at full opacity.
+The receipt starts a new fade at full opacity. Each line adds three seconds to the fade.
 The server sends the notice even if it cannot read the receipt.
 **Undo** reopens the dialog with the same type, recipient, words, images and page capture.
 A failed send reopens the draft and shows the error.
@@ -1754,7 +1776,10 @@ Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
 The **GitHub access** card shows one line per machine that needs attention.
 Each refresh uses the saved check time for each machine.
-The reader marks a check late when its age exceeds three intervals from `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+The local check is late after 15 minutes.
+The other check is late after three intervals of `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+The timer uses the configured interval only for a current unlock.
+Otherwise, it uses the shorter of five minutes and the configured interval.
 A late check shows its age in muted text. The warm-up instruction appears only for a current locked check.
 A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
@@ -2162,6 +2187,9 @@ Each render has an ETag in the HTML and the response headers.
 The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
 Studio keeps the displayed rows and their data time.
+The initial Studio document carries the request time, median build time and render count in its status line.
+For full refreshes, deltas and 304 responses, the browser reads these values from the `X-Studio-Render` header.
+These values leave the cached body, ETag and delta unchanged.
 The successful read keeps the status live.
 Studio refreshes the counts from other pages and retries eligible Closed rows.
 The cache also keeps the preceding render of each query, including queries with filters.
@@ -2173,10 +2201,14 @@ Studio builds the new list from the delta and the retained rows, then applies it
 The server sends the full page if the delta is unavailable or the request has no eligible ETag.
 Requests for a delivery still read the full response.
 Studio reads individual item details with the `detail=1` query.
-A read gets the kept page while each of these stays the same:
-- every file and folder that the render opened for reading or listed, by its file stamp before the read;
-- the staff snapshot, the user zone, the saved theme and the version of the published Review records.
-  A Review rebuild with no change keeps its version, so the kept page stays current.
+A read gets the kept page while these inputs stay the same.
+- Studio checks the stamps of the files and folders that the render reads.
+  For the state root, Studio compares the names of owners with List folders. It ignores temporary files in the root.
+- Studio checks every staff row because names and aliases can conflict.
+  It ignores the worker role, session home, delivery receipts, delivery settlements and pending deliveries.
+- Studio checks the user zone, the saved theme and the holds for Sequence unlinks.
+- Studio checks the Review copies and inline question targets that the render used.
+  A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
 Reads of a retained query share one render.
@@ -2191,7 +2223,8 @@ A background worker keeps the start query (no filters) and each query read in th
 - After a write, it renders the query again before the next read.
 - The shared inotify reader wakes the Studio worker for a source event.
 - The Studio worker checks stamps as soon as its watch registration changes.
-- A change to the published Review version also wakes the Studio worker.
+- Each full or partial Review publication wakes the Studio worker.
+  The worker checks the linked copies and inline targets even when the Review version stays the same.
 - When a watch is unavailable, Studio checks its sources every second.
 - At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
   A read during this render gets the kept page.
@@ -2200,6 +2233,7 @@ The worker drops a query after its warm time, so the next read of that query ren
 A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
+The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
 Each process keeps the List items it decodes with `list_records.load`, by path.
@@ -2313,7 +2347,7 @@ A second click reverses that order.
 
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show filters.
 The rows go in this order: the Filter line with Owner and Tag, then Type, then Show.
-The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Feature, Investigation, Proposal, Question and Task.
 The last chip, No type, has no icon and counts the items with no type. It shows only while an item has no type (item 753); a saved No type place then reads as All.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
@@ -2441,6 +2475,10 @@ The words match when one text contains them exactly. Otherwise each typed word m
 Words break only at ASCII spaces and marks, so Python and the browser split the same words.
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
+Studio marks the matching letters in gold in List rows, Org chart items and the title and description of an open item (List 1217).
+For example, `stdio` marks `St` and `dio` in `Studio`.
+The List marks the rows in view and a few nearby rows. It updates the marks as you scroll.
+A refresh keeps the marks. Clearing the search removes them.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total adds the Needs me, Question, and Answered chip counts.
 A zero-count chip stays visible and dimmed, except the Question and Answering chips.
@@ -2936,8 +2974,9 @@ Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
 While a Description editor is suspended, the covering item keeps its pencil visible and disables it.
+An editor that is saving is not suspended, so an item that covers it during the save keeps its pencil enabled.
 The covering item names the item with the open editor and says that Close returns to it.
-A Console item link replaces a Studio Review card and retains its unsent feedback.
+A Console item link replaces a Studio Review card and retains its unsent feedback or its Later date.
 A link to the suspended item restores its editor directly.
 Switching tabs keeps a Studio Review card with unsent feedback.
 Closing the dialog returns focus to the Studio link that opened it.
@@ -3147,6 +3186,7 @@ The page uses signed forms and rejects invalid fields or tokens with HTTP 400.
 The List record saves the request ID, action, and words with each change in one locked write.
 The same write saves the pending notice and its recipient for actions that send a notice.
 Action messages add box text under `Nate's words:`. An empty box leaves the message text the same.
+A notice names the real author of other words (List 5767). The assignee copy of an item that an agent filed with its own words uses `<agent>'s words:`. The Task notice of a converted question puts each question and answer under its author.
 For Tell, the recipient is the producer named when the page renders the form.
 For Close and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, Unpause, and Make top priority send words from the box to the producer.
@@ -3256,7 +3296,7 @@ The filters follow the line, so the list needs no scroll past the requests.
 A click on the line opens the box. The line then says Hide; while closed it says Show.
 A page refresh keeps the box open or closed.
 It shows on every filter. It lists the requests oldest first. With no open request, the Studio shows no box.
-The note “oldest first · work stops until you answer” follows the heading.
+The note “oldest first” follows the heading.
 Each card shows:
 
 1. What, as the card title.
@@ -3467,7 +3507,8 @@ Staff commands still read and write the native records.
 
 The Studio dialog and the New item command use `/console/studio/new-item`.
 The Studio also uses this route when its page is unavailable.
-When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
+Scheduled receipts show the List number as plain text.
+Other verified List receipts link to the item in Studio and keep the other console frames.
 New filings save the Studio card URL as evidence.
 The URL opens the matching item or the original card inside the console.
 Details uses the same URL form for saved Review links in Notes and other fields.
@@ -3642,6 +3683,7 @@ The Studio uses the List status age limit and has no `status.studio` key.
 The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
+The Org chart uses the same sticky header as the List. At phone widths, only the title stays in view.
 The body holds the current view. The switch updates the pressed state of both buttons.
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
@@ -3868,7 +3910,15 @@ A status repeats the answer when each word it adds, except words such as "answer
 A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
-The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+The menu lists Bug, Enhancement, Investigation, Proposal, Efficiency and Task.
+The first five choices convert the question immediately and send no notice.
+**Task** shows the question owner under **Where it goes**.
+Use **Change** to select another assignee from the New item choices.
+Press **Make it a Task** to confirm the assignment.
+The Task keeps the producer and uses the assignee as its owner.
+If the assignee is a unit, the Task records the unit name. Otherwise, Studio clears the unit field.
+Studio sends the assignee one notice with the item number and the question and answer.
+If the save fails, Studio restores the question and shows the error.
 The menu opens next to its button and fits inside the browser window.
 A choice keeps the item number, its words and its log.
 The item saves the chosen type and moves to **Working**. Its unread mark clears.
@@ -3876,7 +3926,7 @@ An open linked card immediately shows the saved type icon, title and tags.
 Efficiency saves the **Proposal** type and adds the `efficiency` tag.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
-The save sends no message. The converted item has no conversion menu.
+The converted item has no conversion menu.
 An older conversion could leave a stored **Question** type with no question source.
 The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).
@@ -3911,6 +3961,7 @@ The ask or park log entry saves the previous update fingerprint.
 When **Mark read** closes the Question, it clears all unread updates.
 The Closed card hides ask controls, and Console counts no unread update for the close.
 When **Mark read** leaves the Question open, it reads the shown reply and keeps the newer ask or park unread.
+The Log shows an **Unread** tag on each ask or park line that Mark read kept unread.
 Studio refuses a reply that the form did not show.
 When Studio refuses a stale read and a reply is unread, it says “A new answer arrived. Read it, then press Mark read again.”
 When Studio refuses a stale read with no unread reply, it says “The question changed. Read it, then press Mark read again.”
@@ -4697,8 +4748,17 @@ The all-list page returns JSON with status 200 after `change_review.save_verdict
 Older selected-row pages retain their 303 response.
 The server checks whether the feature proposal can accept the verdict before it saves.
 The pending intent records the feature proposal and the reason for replacing a wait.
-The server syncs the list directory and commits the verdict before it closes the feature proposal.
-If the sync or commit fails, recovery confirms both before it closes the proposal.
+The server syncs the Review list directory before it closes the feature proposal.
+If the sync fails, recovery retries the sync before it closes the proposal or sends the verdict.
+If Git cannot commit the list, the server logs one warning and continues.
+The server keeps the intent until Git commits the Review list.
+The existing code check starts one retry thread when a verdict needs a commit.
+The retry commits only the list. It sends no message and repeats no feature closeout or linked List fault.
+If another writer already committed the list, Git creates no new commit.
+The server keeps the intent if scratch cleanup still needs it.
+A List close in the server uses the same retry.
+A separate List process or the verdict command saves the intent for the next server start.
+Another list write can commit the verdict first.
 Recovery retries temporary closeout failures.
 A permanent conflict alerts the row's showrunner once and ends the closeout.
 Recovery uses the saved reason to write the same production log entry as the request.
@@ -4959,7 +5019,7 @@ The following actions wait so the user can undo them.
 1. Review items hold all answers, Later, and Validate.
 2. The Studio holds Tell, Ask question, both Park choices, Unpark, Mark read, and Close.
 3. Mockups holds Approved, Send Feedback, and Ask question.
-4. The New item dialog waits on each console page.
+4. New item holds every type, including Scheduled, on each console page.
 5. The change browser holds each answer and the question Skip action.
 
 The browser marks the send with `X-Undo-Hold: 1` and sets `X-Undo-Request` to a new request ID.
@@ -4978,7 +5038,11 @@ A result read waits at most half of `page_request_timeout_seconds` (and at most 
 A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 Nothing is saved and nothing is sent before the time ends.
-When `undo_seconds` is zero, the server does not hold the send and handles it at once.
+When `undo_seconds` is zero, the server handles the send at once.
+New item shows the receipt after the save even when Undo is off.
+The receipt preserves line breaks and fades for three seconds per line.
+A successful Scheduled send keeps the dialog closed and refreshes the List.
+Only an attachment warning or a missing List row requires a click after a save.
 
 The toast says `Sent to <name>.` and shows an **Undo** button and a bar.
 If the page has no receiver name, the toast says "Sending."

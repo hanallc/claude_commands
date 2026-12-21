@@ -402,7 +402,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(recovery.read_bytes(), recovery_bytes)
         self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
 
-    def test_legacy_stale_token_keeps_both_reminders_and_names_the_expired_login(self) -> None:
+    def stale_reminder_target(self) -> None:
         self.configure_reminder_models()
         self.save_reminder_target("claude2", 1, self.now)
         self.save_reminder_target("claude6", 80, self.now)
@@ -413,7 +413,34 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         usage["weekly_read_skip"] = "stale_token"
         store_usage("Claude", login, usage)
 
-        self.check(self.now, left=1)
+    def test_renewal_after_the_pass_starts_prevents_both_reminders(self) -> None:
+        self.stale_reminder_target()
+        self.save_rates(self.now, {"claude2": 1}, left=1)
+        notes = [self.note("claude2.md", "active", "1", login="claude2@example.invalid")]
+        at = self.now
+
+        def renew(label: str, **_options: object) -> accounts.LoginRenewed:
+            nonlocal at
+            at += timedelta(seconds=2)
+            self.save_reminder_target(label, 80, at)
+            return accounts.LoginRenewed()
+
+        with (mock.patch.object(accounts, "renew_login", side_effect=renew) as probe,
+              mock.patch.object(quota_alert, "_utc_now", side_effect=lambda: at)):
+            _ = quota_alert.alert(notes, codex_readings=self.alert_readings(notes, self.now))
+
+        probe.assert_called_once_with("claude6", account_config=mock.ANY)
+        usage = usage_store.load()["claude6@example.invalid"]
+        self.assertEqual(usage_store.latest_read_outcome(usage), agent_accounts.UsageReadOutcome.OK)
+        assert "weekly" in usage
+        self.assertEqual(usage["weekly"]["at"], (self.now + timedelta(seconds=2)).isoformat())
+        self.assertEqual(self.noted, [])
+
+    def test_failed_renewal_keeps_both_reminders_and_names_the_expired_login(self) -> None:
+        self.stale_reminder_target()
+        with mock.patch.object(accounts, "renew_login", return_value=accounts.LoginRenewalFailed("fixture")) as probe:
+            self.check(self.now, left=1)
+        probe.assert_called_once_with("claude6", account_config=mock.ANY)
 
         self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
         for push in self.noted:

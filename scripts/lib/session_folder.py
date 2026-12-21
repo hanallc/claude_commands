@@ -1,8 +1,10 @@
 """One folder per Claude session in the session root, named for the session's shown name.
 
 The session root is build_folders.conf roots.session (/session on natedev, ~/session on the Mac).
-A session folder holds the session's TMPDIR, its Claude Code scratchpad (claude-<uid>), its tool
-folders, its scratch folders (scripts/lib/scratch.py) and, in `run`, a unit's run folders. The folder name is the staff member's name (`verify`, `builds`);
+The session's TMPDIR is `unit/tmp` in its folder (List 5699). It holds the Claude Code scratchpad (claude-<uid>),
+the tool folders and other temporary files. A session that started before keeps its TMPDIR in the session folder itself.
+Scratch folders (scripts/lib/scratch.py) are in the session folder.
+A unit has its run folder in `unit` and its work folders beside it. Older run folders are in `run`. The folder name is the staff member's name (`verify`, `builds`);
 a worker adds its unit (`demo-impl`); a session with no staff row takes its working folder's name.
 A name gets `-2`, `-3` and so on only while a live session holds the plain name (user decision 2,
 2026-11-15).
@@ -27,7 +29,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -55,6 +57,10 @@ LOCK = ".lock"
 HOLDS = ".holds"
 # The run root in a session folder (scripts/lib/unit_runs.py); no other folder takes this name.
 RUN = "run"
+# The run folder of a unit that has no run level; its work folders are beside it.
+UNIT = "unit"
+# The temporary folder in a run folder. Each session has one in its `unit` folder.
+TEMP = "tmp"
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -100,10 +106,40 @@ def session_root(environment: Mapping[str, str] = os.environ) -> Path | None:
     return root if root.is_dir() and os.access(root, os.W_OK | os.X_OK) else None
 
 
+def temp_folder(folder: Path) -> Path:
+    """The folder for the temporary files of a session."""
+    return folder / UNIT / TEMP
+
+
+def make_temp_folder(folder: Path) -> Path:
+    """Make the folder for temporary files and return it."""
+    temporary = temp_folder(folder)
+    for path in (temporary.parent, temporary):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink():
+            raise OSError(f"{path}: a session temporary folder must not be a link")
+    return temporary
+
+
+def scratch_trees(name: str) -> Iterator[Path]:
+    """The Claude Code scratch tree of each session, in its temporary folder or in the folder itself."""
+    for folder in configured_root().glob("[!.]*"):
+        if not folder.is_symlink():
+            yield from (tree for parent in (temp_folder(folder), folder) if (tree := parent / name).is_dir())
+
+
 def in_session_folder(path: Path) -> bool:
-    """Check whether the path is a direct child of a session folder."""
+    """Check whether the path is a direct child of a session folder or of its temporary folder."""
     root = session_root()
-    return root is not None and path.parent.parent == root
+    if root is None:
+        return False
+    folder = path.parent
+    return folder.parent == root or (folder.parent.parent.parent == root and folder == temp_folder(folder.parent.parent))
+
+
+def is_unit_folder(path: Path) -> bool:
+    """Check whether the path is the run folder of a unit that has no run level."""
+    return path.name == UNIT and path.parent.parent == session_root()
 
 
 def former_root() -> Path:
@@ -594,12 +630,14 @@ def launch_folder(member: Member, session_id: str) -> Path | None:
 
 
 def _environment_folder(root: Path, environment: Mapping[str, str]) -> Path | None:
-    """Check that TMPDIR and CLAUDE_SESSION_FOLDER name the same folder."""
+    """Check that TMPDIR belongs to the folder that CLAUDE_SESSION_FOLDER names.
+
+    A session that started before List 5699 has TMPDIR at the session folder itself."""
     name, temporary = environment.get(FOLDER_ENV, ""), environment.get("TMPDIR", "")
     if not name or name.startswith(".") or Path(name).name != name or not temporary:
         return None
     folder = root / name
-    if Path(temporary) != folder or folder.is_symlink() or not folder.is_dir():
+    if Path(temporary) not in (folder, temp_folder(folder)) or folder.is_symlink() or not folder.is_dir():
         return None
     return folder
 
@@ -670,11 +708,12 @@ def claude_starts_session(arguments: Sequence[str]) -> bool:
 
 
 class ClaudeLaunchEnvironment(dict[str, str]):
-    """The Claude environment and descriptors to pass to its process."""
+    """The Claude environment, the session folder and the descriptors to pass to its process."""
 
-    def __init__(self, environment: Mapping[str, str], pass_fds: tuple[int, ...] = ()) -> None:
+    def __init__(self, environment: Mapping[str, str], pass_fds: tuple[int, ...] = (), folder: Path | None = None) -> None:
         super().__init__(environment)
         self.pass_fds: tuple[int, ...] = pass_fds
+        self.folder: Path | None = folder
 
 
 def _launch_candidates(root: Path, owner: Member | None, session_id: str, cwd: Path,
@@ -724,10 +763,11 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
                 continue
             try:
                 folder.mkdir(mode=0o700, exist_ok=True)
+                temporary = make_temp_folder(folder)
                 os.set_inheritable(hold, True)
                 _save_folder(root, folder, claimant)
-                return ClaudeLaunchEnvironment({**environment, "TMPDIR": str(folder), FOLDER_ENV: folder.name},
-                                               (hold,))
+                return ClaudeLaunchEnvironment({**environment, "TMPDIR": str(temporary), FOLDER_ENV: folder.name},
+                                               (hold,), folder)
             except BaseException:
                 os.close(hold)
                 raise
@@ -775,13 +815,21 @@ def caller_folder() -> Path | None:
     return session_folder(session_id) if session_id else None
 
 
+def _restore_temp(folder: Path) -> None:
+    """Make the temporary folder again when this session uses it as TMPDIR."""
+    temporary = temp_folder(folder)
+    if os.environ.get("TMPDIR") == str(temporary) and not temporary.is_dir():
+        _ = make_temp_folder(folder)
+
+
 def restore(session_id: str) -> None:
     """Restore a missing folder for this session."""
     try:
         root = session_root()
         index = root / INDEX / session_id if root is not None else None
         if root is not None and index is not None and os.path.lexists(index):
-            if _indexed_folder(root, session_id) is not None:
+            if (indexed := _indexed_folder(root, session_id)) is not None:
+                _restore_temp(indexed)
                 return
             name = os.readlink(index)
             folder = root / name
@@ -795,12 +843,14 @@ def restore(session_id: str) -> None:
                             record = read_record_at(path)
                             if record is not None and record["session_id"] == session_id:
                                 folder.mkdir(mode=0o700)
+                                _restore_temp(folder)
                                 return
                         else:
                             owner = member_of(session_id)
                             record = (staff_folder_record(owner.id, session_id) if owner is not None
                                       else FolderRecord(owner=session_id, session_id=session_id))
                             folder.mkdir(mode=0o700)
+                            _restore_temp(folder)
                             write_record(folder, record)
                             return
                     if _indexed_folder(root, session_id) is not None:

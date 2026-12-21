@@ -14,11 +14,10 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from enum import Enum
 from functools import wraps
 from importlib import import_module
 from pathlib import Path
@@ -466,50 +465,23 @@ class RemoteCommandRefused(OSError):
     """The host ran the command and supplied its refusal for the caller to report."""
 
 
-@dataclass(frozen=True)
-class RequestChannelLease:
-    """Keep the SSH input open until the command exits or reaches this limit."""
-
-    seconds: float
-
-
-class NoRequestChannelLease(Enum):
-    INHERIT_STDIN = "use the caller's stdin"
-
-
-class _StdinOverride(TypedDict, total=False):
-    stdin: int
-
-
 def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
-                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN,
                  record_timeout: bool = True) -> str:
     """Run an Accounts command on the other machine."""
-    configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
+    timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = _role_map_command_line(arguments)
-    options: tuple[str, ...] = ()
-    stdin: _StdinOverride = {}
-    with ExitStack() as channel:
-        if isinstance(lease, RequestChannelLease):
-            receive, send = os.pipe()
-            _ = channel.callback(os.close, receive)
-            _ = channel.callback(os.close, send)
-            stdin["stdin"] = receive
-            options = ("-T", "-S", "none")
-            timeout = min(timeout, lease.seconds)
 
-        def call(ssh: list[str]) -> peer_reach.Reply:
-            # run kills and reaps SSH on timeout before the caller can release its claims.
-            result = subprocess.run(ssh, capture_output=True, text=True, timeout=timeout, **stdin)
-            return result.returncode, result.stdout, result.stderr
+    def call(ssh: list[str]) -> peer_reach.Reply:
+        result = subprocess.run(ssh, capture_output=True, text=True, timeout=timeout)
+        return result.returncode, result.stdout, result.stderr
 
-        try:
-            returncode, output, errors = peer_reach.run(machine, [command], call, options=options)
-        except subprocess.TimeoutExpired:
-            if record_timeout and timeout == configured:
-                limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
-                                   f"accounts {arguments[0] if arguments else 'command'} on {machine}")
-            raise
+    try:
+        returncode, output, errors = peer_reach.run(machine, [command], call)
+    except subprocess.TimeoutExpired:
+        if record_timeout:
+            limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), timeout,
+                               f"accounts {arguments[0] if arguments else 'command'} on {machine}")
+        raise
     if returncode:
         message = next((line.strip() for line in reversed(errors.splitlines()) if line.strip()),
                        "remote role map command failed")

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import runpy
 import stat
+import socket
 import subprocess
 import sys
 import tempfile
@@ -567,7 +568,7 @@ class ReleaseScopeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
-        _ = self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": directory}))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": directory})))
 
     def test_release_worker_does_not_inherit_the_callers_claude_account(self) -> None:
         with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
@@ -596,15 +597,17 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertEqual(command[2:], ["release-worker", "start", "deliver-kept", STAFF_ID])
         from scripts.message import send
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
-              mock.patch.object(subprocess, "Popen") as scoped, mock.patch.object(send.socket, "socketpair") as sockets):
-            parent, child = mock.MagicMock(), mock.MagicMock()
-            parent.recv.return_value = b"R"
+              mock.patch.object(subprocess, "Popen") as scoped, mock.patch.object(socket, "socketpair") as sockets):
+            sendall = mock.Mock()
+            parent = mock.MagicMock(recv=mock.Mock(return_value=b"R"), sendall=sendall)
+            child = mock.MagicMock(fileno=mock.Mock(return_value=7))
             sockets.return_value = parent, child
             send.hand_over_release_worker(0, startup=tuple(command[4:]))
-        launch_args = scoped.call_args.args[0]
+        launch_args = cast(list[str], scoped.call_args.args[0])
+        self.assertEqual(scoped.call_args.kwargs["stdout"], 7)
         self.assertEqual(launch_args[:4], ["systemd-run", "--user", "--scope", "--quiet"])
         self.assertEqual(launch_args[-4:], ["release-worker", "confirm", "deliver-kept", STAFF_ID])
-        parent.sendall.assert_called_once_with(b"G")
+        sendall.assert_called_once_with(b"G")
 
     def test_a_kept_delivery_starts_directly_without_a_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=False),

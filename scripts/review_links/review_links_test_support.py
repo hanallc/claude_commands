@@ -523,16 +523,21 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
-                       list_keeper: bool = True) -> ReviewPageFixture:
+                       list_keeper: bool = True, use_git: bool = False) -> ReviewPageFixture:
         case = ReviewPageFixture('runTest')
         case.fixture = test_change_page.ChangePageTests("runTest")
         self.addCleanup(case.doCleanups)
         case.addCleanup(case.fixture.doCleanups)
-        # The fixture list is outside a Git checkout.
-        _ = case.enterContext(patch("scripts.production.change_review._commit"))
+        if not use_git:
+            _ = case.enterContext(patch("scripts.production.change_review._commit"))
         project = 'claude' if feature_project else None
         _ = case.enterContext(patch.object(feature_log, "project_of", return_value=project))
         case.fixture.set_up_review(changes=changes, list_keeper=list_keeper)
+        if use_git:
+            root = case.fixture.review_list.parent
+            for args in (('init', '-q', '-b', 'main'), ('config', 'user.name', 'Review'),
+                         ('config', 'user.email', 'review@example.org')):
+                _ = subprocess.run(['git', '-C', str(root), *args], check=True)
         case.configure_review()
         _ = write_config_fixture(conf.path("review_links"), "review_attachments_root=review-attachments\n")
         return case
@@ -850,7 +855,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         reference = f"List item {item.number}"
-        label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
+        label = kind.capitalize() if kind in (new_item.ItemType.ENHANCEMENT, new_item.ItemType.FEATURE) else kind.value
         expected = f"New {kind.value} {reference} from Review." if legacy_notice else f"New {label} {reference}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
@@ -868,7 +873,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         else:
             assert isinstance(item.report, list_records.ListReport)
             mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
-                      if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
+                      if kind in new_item.DESCRIPTION_KINDS else "")
             self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
         return item
 

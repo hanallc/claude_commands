@@ -159,13 +159,22 @@ class SubmissionKind(StrEnum):
     BUG = "bug"
 
 
-# The server files these List types in the investigation store (List 1114 adds Task).
-type ListKind = Literal["enhancement", "task"]
-LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "task")
+# The server files these List types in the investigation store (List 1114 adds Task, List 591 adds Feature).
+type ListKind = Literal["enhancement", "feature", "task"]
+LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "feature", "task")
+# An Enhancement (a better thing) and a Feature (a new thing) are filed as reports, as a Bug is:
+# the type starts the title, the words are the description, and nate picks the mockup choice.
+type ReportListKind = Literal["enhancement", "feature"]
+REPORT_LIST_KINDS: tuple[ReportListKind, ...] = ("enhancement", "feature")
+
+
+def report_list_kind(value: object) -> ReportListKind | None:
+    """Read an Enhancement or Feature kind; other values are not report List kinds."""
+    return next((kind for kind in REPORT_LIST_KINDS if kind == value), None)
 
 
 def list_kind(value: object) -> ListKind | None:
-    """Read an Enhancement or Task kind; other values are not List kinds."""
+    """Read an Enhancement, Feature or Task kind; other values are not List kinds."""
     return next((kind for kind in LIST_KINDS if kind == value), None)
 
 
@@ -1167,17 +1176,19 @@ def read_request_id(value: object) -> str:
 
 def read_words(value: object, label: str, maximum: int | None = None, *,
                kind: SubmissionKind | ListKind | None = None) -> str:
-    """Check the user's words before adding the Enhancement prefix."""
+    """Check the user's words before adding the Enhancement or Feature prefix."""
     if maximum is None:
         maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
     words = _text(value, label, maximum)
-    return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {words.lstrip()}" if reported is not None else words
 
 
 def submitted_title(words: str, kind: object) -> str:
     """Read the title line before Review shortens it."""
     title = next((line.strip() for line in words.splitlines() if line.strip()), "")
-    return f"Enhancement: {title}" if title and kind == "enhancement" else title
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {title}" if title and reported is not None else title
 
 
 MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
@@ -1186,9 +1197,9 @@ NO_MOCKUP = "No mockup."
 
 
 def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
-    """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
+    """Check the words, then add the type prefix and the mockup choice of a Bug, Enhancement or Feature."""
     words = read_words(request.words, "Your words", maximum, kind=request.kind)
-    if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
+    if request.kind != SubmissionKind.BUG and report_list_kind(request.kind) is None:
         return words
     if not request.mockup_first:
         return f"{words.rstrip()}\n\n{NO_MOCKUP}"
@@ -1201,12 +1212,29 @@ def optional_feedback(words: str) -> str:
     return _text(words, "Your words", 10000) if words else ""
 
 
-ACTION_WORDS_HEADING = "\n\nNate's words:\n"
+NATE_AUTHOR = "Nate"
 
 
-def append_feedback(message: str, words: str) -> str:
-    """Add the words from the box to an action message."""
-    return message + ACTION_WORDS_HEADING + words if words.strip() else message
+def words_heading(author: str) -> str:
+    """Name who wrote the words, so an agent never reads the words of another agent as Nate's (List 5767)."""
+    return f"\n\n{author}'s words:\n"
+
+
+ACTION_WORDS_HEADING = words_heading(NATE_AUTHOR)
+
+
+def append_feedback(message: str, words: str, *, author: str = NATE_AUTHOR) -> str:
+    """Add the words from the box to an action message, under the name of their author."""
+    return message + words_heading(author) + words if words.strip() else message
+
+
+def filing_author(filing: CommandFiling | NoCommandFiling) -> str:
+    """Name the author of filed words: Nate, or the agent that filed its own words."""
+    if not isinstance(filing, CommandFiling) or filing.words is FilingWords.NATE:
+        return NATE_AUTHOR
+    if isinstance(filing.filer, SessionFiler):
+        return f"session {filing.filer.session_id}"
+    return staff.snapshot().page_name(filing.filer.staff_id, unavailable=filing.filer.staff_id)
 
 
 SCHEDULED_KIND = "scheduled"
@@ -1267,6 +1295,7 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
 
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          ("enhancement", "Enhancement", "sparkles"),
+         ("feature", "Feature", "zap"),
          (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
@@ -1468,7 +1497,6 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
-:is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:not(:checked) + span svg { color: var(--item-icon); }
 :is(#review-new-item,[data-new-item-draft]) :is([data-recipients-status], [data-recipients-loading]) {
  margin: 0; color: var(--ink-2, #c3c2b7);
@@ -1667,7 +1695,7 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  const submittedKey = 'console.new-item.submitted';
  const submittedPrefix = submittedKey + '.';
  const reportDraftPrefix = source => 'console.report.pending-send.' + source + '.';
- const isReportKind = kind => kind === 'bug' || kind === 'enhancement';
+ const isReportKind = kind => kind === 'bug' || kind === 'enhancement' || kind === 'feature';
  let nextDraft = 0;
 
  function storedListDraft() {
@@ -1718,6 +1746,206 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
   return null;
  }
 
+ function node(tag, text = '', css = '') {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (css) element.className = css;
+  return element;
+ }
+
+ function radioChoice(name, choice, selected, className) {
+  const label = node('label', '', className), input = node('input');
+  input.type = 'radio';
+  input.name = name;
+  input.value = choice.id;
+  input.checked = choice.id === selected;
+  const face = node('span', choice.label || choice.name);
+  face.setAttribute('data-button-face', '');
+  label.append(input, face);
+  return label;
+ }
+
+ function assignmentChoices(data) {
+  return [...new Map([...data.recipients, ...data.assignees].map(choice => [choice.id, choice])).values()];
+ }
+
+ function bindAssignee(dialog, body, choose) {
+  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
+  let assignees, pageAssignee;
+  const routeAssignee = route.querySelector('[data-route-assignee]');
+  const routeAssigned = route.querySelector('[data-route-assigned]');
+  const assigneeGroup = route.querySelector('[data-assignees]');
+  const assigneeMenu = assigneeGroup.querySelector('[data-assignee-menu]');
+  const otherAssignees = assigneeMenu.querySelector('[data-other-assignees]');
+  const personnel = assigneeGroup.querySelector('[data-assignee-personnel]');
+  const assignment = changeAssignee.parentElement;
+  const assigneeMenuResize = new ResizeObserver(placeAssigneeChoices);
+  changeAssignee.setAttribute('aria-controls', assigneeGroup.id);
+
+  function setChoices(people, pageRole, selectedAssignee) {
+   assignees = people;
+   pageAssignee = pageRole?.id || '';
+   const choices = assignees ? [{id:'', name:'None'}] : [];
+   if (pageRole) choices.push(pageRole);
+   assigneeMenu.replaceChildren(...choices.map(choice =>
+    radioChoice('assignee_id', choice, selectedAssignee ?? '', 'route-assignee-option')), otherAssignees);
+  }
+
+  function placeAssigneeChoices() {
+   if (assigneeGroup.hidden) return;
+   const anchor = assignment.getBoundingClientRect(), bounds = body.getBoundingClientRect(), gap = 6;
+   const top = bounds.top + gap, bottom = bounds.bottom - gap;
+   const aboveEdge = Math.min(anchor.top - gap, bottom), belowEdge = Math.max(anchor.bottom + gap, top);
+   const above = Math.max(0, aboveEdge - top), below = Math.max(0, bottom - belowEdge);
+   const scrollTop = assigneeGroup.scrollTop;
+   assigneeGroup.style.maxBlockSize = '';
+   const preferred = assigneeGroup.getBoundingClientRect().height;
+   const opensAbove = below < preferred && above > below;
+   assigneeGroup.toggleAttribute('data-above', opensAbove);
+   assigneeGroup.style.setProperty('--assignee-gap', `${opensAbove ? anchor.top - aboveEdge : belowEdge - anchor.bottom}px`);
+   assigneeGroup.style.maxBlockSize = `${opensAbove ? above : below}px`;
+   assigneeGroup.scrollTop = scrollTop;
+   if (!personnel.hidden) {
+    const focused = document.activeElement;
+    const chip = personnel.contains(focused) ? focused : personnel.querySelector('button[aria-pressed="true"]');
+    if (chip) revealAssigneeChoice(chip);
+   }
+  }
+
+  function showAssigneeChoices(open) {
+   if (open === !assigneeGroup.hidden) return;
+   changeAssignee.setAttribute('aria-expanded', String(open));
+   assigneeGroup.hidden = !open;
+   if (open) {
+    placeAssigneeChoices();
+    assigneeMenuResize.observe(body);
+    assigneeMenuResize.observe(assignment);
+   } else {
+    assigneeMenuResize.disconnect();
+    personnel.hidden = true;
+    assigneeMenu.hidden = false;
+   }
+  }
+
+  function revealAssigneeChoice(choice) {
+   const top = assigneeGroup.getBoundingClientRect().top + assigneeGroup.clientTop;
+   const bottom = top + assigneeGroup.clientHeight;
+   const row = choice.getBoundingClientRect();
+   if (row.bottom > bottom) assigneeGroup.scrollTop += Math.ceil(row.bottom - bottom);
+   else if (row.top < top) assigneeGroup.scrollTop += Math.floor(row.top - top);
+  }
+
+  function showStudioPersonnel() {
+   const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
+   const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
+   const chips = ordered.map(choice => {
+    const chip = node('button', choice.label || choice.name, 'new-item-chip');
+    chip.type = 'button';
+    chip.value = choice.id;
+    chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
+    return chip;
+   });
+   personnel.replaceChildren(...chips);
+   personnel.hidden = false;
+   const firstFocus = chips.find(chip => chip.value === pageAssignee) || chips[0];
+   firstFocus.focus({preventScroll: true});
+   assigneeMenu.hidden = true;
+   assigneeGroup.scrollTop = 0;
+   placeAssigneeChoices();
+  }
+
+  function closeAssigneeChoices() {
+   showAssigneeChoices(false);
+   changeAssignee.focus({preventScroll: true});
+  }
+
+  function showRoute(producer, selectedAssignee, task) {
+   route.hidden = !assignees;
+   if (route.hidden) return;
+   for (const input of assigneeMenu.querySelectorAll('input'))
+    input.checked = input.value === (selectedAssignee ?? '');
+   const assignee = assignees.find(choice => choice.id === selectedAssignee);
+   const subject = producer?.label || producer?.name || 'The producer';
+   // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
+   routeAssignee.textContent = assignee?.label || assignee?.name || (task ? subject : subject + ' assigns it');
+   routeAssigned.textContent = task ? 'does it' : 'assigned';
+   routeAssigned.hidden = !assignee && !task;
+   changeAssignee.hidden = !producer || !assignees.length;
+   if (changeAssignee.hidden) showAssigneeChoices(false);
+  }
+
+  body.addEventListener('scroll', placeAssigneeChoices);
+  assignment.addEventListener('mousedown', event => {
+   if (!assigneeGroup.hidden && event.button === 0 &&
+       (changeAssignee.contains(event.target) || event.target.closest('label.route-assignee-option') &&
+        !event.target.matches('input'))) event.preventDefault();
+  });
+  changeAssignee.addEventListener('click', () => {
+   if (!assigneeGroup.hidden) {
+    closeAssigneeChoices();
+    return;
+   }
+   showAssigneeChoices(true);
+   const selected = assigneeMenu.querySelector('input:checked');
+   assigneeGroup.scrollTop = 0;
+   (selected || otherAssignees).focus({preventScroll: true});
+   revealAssigneeChoice(selected ? selected.labels[0] : otherAssignees);
+  });
+  otherAssignees.addEventListener('click', showStudioPersonnel);
+  personnel.addEventListener('click', event => {
+   const chip = event.target.closest('button');
+   if (!chip) return;
+   closeAssigneeChoices();
+   choose(chip.value);
+  });
+  assigneeGroup.addEventListener('focusout', event => {
+   if (!assigneeGroup.contains(event.relatedTarget)) showAssigneeChoices(false);
+  });
+  assigneeGroup.addEventListener('click', event => {
+   if (event.target.matches('input')) closeAssigneeChoices();
+  });
+  assigneeGroup.addEventListener('keydown', event => {
+   if (event.key !== 'Enter' || !event.target.matches('input[name="assignee_id"]')) return;
+   event.preventDefault();
+   event.target.click();
+  });
+  dialog.addEventListener('keydown', event => {
+   if (event.key !== 'Escape' || assigneeGroup.hidden) return;
+   event.preventDefault();
+   event.stopPropagation();
+   closeAssigneeChoices();
+  });
+  dialog.addEventListener('click', event => {
+   if (!assigneeGroup.hidden && !changeAssignee.contains(event.target) && !assigneeGroup.contains(event.target))
+    showAssigneeChoices(false);
+  });
+  return {setChoices, showRoute, showAssigneeChoices, closeAssigneeChoices};
+ }
+
+ let taskRouteNumber = 0;
+ window.bindTaskAssignment = (panel, data) => {
+  const route = template.querySelector('[data-route]').cloneNode(true);
+  const box = panel.querySelector('[data-task-assignment]');
+  const id = 'task-' + ++taskRouteNumber;
+  route.querySelector('h3').id = 'route-' + id;
+  route.setAttribute('aria-labelledby', 'route-' + id);
+  route.querySelector('[data-assignees]').id = 'assignees-' + id;
+  box.prepend(route);
+  const people = assignmentChoices(data);
+  const producer = data.recipients.find(person => person.id === data.producer.id) || data.producer;
+  const owner = people.find(person => person.id === data.owner);
+  const picker = bindAssignee(box, panel, choose);
+  function choose(value) {
+   box.dataset.assignee = value || producer.id;
+   picker.showRoute(producer, value, true);
+  }
+  picker.setChoices(people, owner, data.owner);
+  route.addEventListener('change', event => choose(event.target.value));
+  choose(data.owner);
+  if (!owner) route.querySelector('[data-route-assignee]').textContent = data.ownerName;
+  return picker;
+ };
+
 function bindDraft(dialog, fresh = false) {
  const syncNewItemOpen = trackDialogRoot(dialog, 'data-new-item-open');
  function showDialog() {
@@ -1734,15 +1962,13 @@ function bindDraft(dialog, fresh = false) {
  const ownerReason = dialog.querySelector('[data-owner-reason]');
  const ownerReasonText = ownerReason.querySelector('span');
  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
- const routeAssignee = route.querySelector('[data-route-assignee]');
- const routeAssigned = route.querySelector('[data-route-assigned]'), mockup = dialog.querySelector('[data-mockup]');
- const assigneeGroup = route.querySelector('[data-assignees]');
- const assigneeMenu = assigneeGroup.querySelector('[data-assignee-menu]');
- const otherAssignees = assigneeMenu.querySelector('[data-other-assignees]');
- const personnel = assigneeGroup.querySelector('[data-assignee-personnel]');
- const assignment = changeAssignee.parentElement;
- const assigneeMenuResize = new ResizeObserver(placeAssigneeChoices);
- changeAssignee.setAttribute('aria-controls', assigneeGroup.id);
+ const mockup = dialog.querySelector('[data-mockup]');
+ const picker = bindAssignee(dialog, body, value => {
+  selectedAssignee = value;
+  storeListDraft();
+  editDraft();
+ });
+ const {showAssigneeChoices} = picker;
  const words = form.elements.words, previews = dialog.querySelector('[data-previews]');
  const wordsPlaceholder = words.placeholder;
  const includePage = form.elements.include_page, sentDetails = dialog.querySelector('[data-sent-details]');
@@ -1782,13 +2008,6 @@ function bindDraft(dialog, fresh = false) {
  let pageCapture = {status: 'unavailable'};
 
  let source = '', evidence = {kind: 'none'}, tipPreview = null;
-
- function node(tag, text = '', css = '') {
-  const element = document.createElement(tag);
-  element.textContent = text;
-  if (css) element.className = css;
-  return element;
- }
 
  function captionAndValue(label, value) {
   const row = node('div');
@@ -1869,23 +2088,21 @@ function bindDraft(dialog, fresh = false) {
   const recipient = recipientChips.querySelector('input:checked');
   const scheduled = isScheduled();
   const recovering = isRecovering();
-  const locked = recovering || (scheduled && !!savedItem);
-  dialog.classList.toggle('scheduled-locked', scheduled && locked);
-  words.readOnly = locked;
-  includePage.disabled = sending || locked;
-  changeAssignee.disabled = sending || locked;
+  words.readOnly = recovering;
+  includePage.disabled = sending || recovering;
+  changeAssignee.disabled = sending || recovering;
   if (changeAssignee.disabled) showAssigneeChoices(false);
-  for (const button of previews.querySelectorAll('button')) button.disabled = sending || locked;
-  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || locked;
+  for (const button of previews.querySelectorAll('button')) button.disabled = sending || recovering;
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || recovering;
   send.textContent = sending ? 'Sending…' : recovering ? 'Retry' : 'Send';
   laterButton.hidden = !canEditSeparateListDraft();
   laterButton.disabled = sending;
   sentDetails.hidden = scheduled;
   mockup.hidden = !isReportKind(form.elements.kind.value);
-  scheduledHelp.hidden = !scheduled || !!savedItem;
+  scheduledHelp.hidden = !scheduled;
   words.placeholder = scheduled ? 'Enter the instruction, start time, and repeat.' : wordsPlaceholder;
   for (const input of kindInputs) {
-   input.disabled = sending || locked || !!savedItem ||
+   input.disabled = sending || recovering || !!savedItem ||
      (input.value === 'scheduled' && awaitingEarlierSend);
   }
   send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
@@ -1898,101 +2115,9 @@ function bindDraft(dialog, fresh = false) {
   else send.setAttribute('aria-describedby', producerHint.id);
  }
 
- function radioChoice(name, choice, selected, className) {
-  const label = node('label', '', className), input = node('input');
-  input.type = 'radio';
-  input.name = name;
-  input.value = choice.id;
-  input.checked = choice.id === selected;
-  const face = node('span', choice.label || choice.name);
-  face.setAttribute('data-button-face', '');
-  label.append(input, face);
-  return label;
- }
-
- function placeAssigneeChoices() {
-  if (assigneeGroup.hidden) return;
-  const anchor = assignment.getBoundingClientRect(), bounds = body.getBoundingClientRect(), gap = 6;
-  const top = bounds.top + gap, bottom = bounds.bottom - gap;
-  const aboveEdge = Math.min(anchor.top - gap, bottom), belowEdge = Math.max(anchor.bottom + gap, top);
-  const above = Math.max(0, aboveEdge - top), below = Math.max(0, bottom - belowEdge);
-  const scrollTop = assigneeGroup.scrollTop;
-  assigneeGroup.style.maxBlockSize = '';
-  const preferred = assigneeGroup.getBoundingClientRect().height;
-  const opensAbove = below < preferred && above > below;
-  assigneeGroup.toggleAttribute('data-above', opensAbove);
-  assigneeGroup.style.setProperty('--assignee-gap', `${opensAbove ? anchor.top - aboveEdge : belowEdge - anchor.bottom}px`);
-  assigneeGroup.style.maxBlockSize = `${opensAbove ? above : below}px`;
-  assigneeGroup.scrollTop = scrollTop;
-  if (!personnel.hidden) {
-   const focused = document.activeElement;
-   const chip = personnel.contains(focused) ? focused : personnel.querySelector('button[aria-pressed="true"]');
-   if (chip) revealAssigneeChoice(chip);
-  }
- }
-
- function showAssigneeChoices(open) {
-  if (open === !assigneeGroup.hidden) return;
-  changeAssignee.setAttribute('aria-expanded', String(open));
-  assigneeGroup.hidden = !open;
-  if (open) {
-   placeAssigneeChoices();
-   assigneeMenuResize.observe(body);
-   assigneeMenuResize.observe(assignment);
-  } else {
-   assigneeMenuResize.disconnect();
-   personnel.hidden = true;
-   assigneeMenu.hidden = false;
-  }
- }
-
- function revealAssigneeChoice(choice) {
-  const top = assigneeGroup.getBoundingClientRect().top + assigneeGroup.clientTop;
-  const bottom = top + assigneeGroup.clientHeight;
-  const row = choice.getBoundingClientRect();
-  if (row.bottom > bottom) assigneeGroup.scrollTop += Math.ceil(row.bottom - bottom);
-  else if (row.top < top) assigneeGroup.scrollTop += Math.floor(row.top - top);
- }
-
- function showStudioPersonnel() {
-  const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
-  const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
-  const chips = ordered.map(choice => {
-   const chip = node('button', choice.label || choice.name, 'new-item-chip');
-   chip.type = 'button';
-   chip.value = choice.id;
-   chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
-   return chip;
-  });
-  personnel.replaceChildren(...chips);
-  personnel.hidden = false;
-  const firstFocus = chips.find(chip => chip.value === pageAssignee) || chips[0];
-  firstFocus.focus({preventScroll: true});
-  assigneeMenu.hidden = true;
-  assigneeGroup.scrollTop = 0;
-  placeAssigneeChoices();
- }
-
- function closeAssigneeChoices() {
-  showAssigneeChoices(false);
-  changeAssignee.focus({preventScroll: true});
- }
-
  function showRoute() {
-  route.hidden = !assignees;
-  if (route.hidden) return;
-  for (const input of assigneeMenu.querySelectorAll('input'))
-   input.checked = input.value === (selectedAssignee ?? '');
-  const producer = recipients.find(choice => choice.id === selectedRecipient);
-  const assignee = assignees.find(choice => choice.id === selectedAssignee);
-  const subject = producer?.label || producer?.name || 'The producer';
-  // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
-  const task = form.elements.kind.value === 'task';
-  routeAssignee.textContent = assignee?.label || assignee?.name || (task ? subject : subject + ' assigns it');
-  routeAssigned.textContent = task ? 'does it' : 'assigned';
-  routeAssigned.hidden = !assignee && !task;
-  changeAssignee.hidden = !producer || !assignees.length;
-  if (changeAssignee.hidden) showAssigneeChoices(false);
+  picker.showRoute(recipients?.find(choice => choice.id === selectedRecipient), selectedAssignee,
+                   form.elements.kind.value === 'task');
  }
 
  function showRecipients() {
@@ -2181,8 +2306,7 @@ function bindDraft(dialog, fresh = false) {
   sendNotice.hidden = !data.send_disabled;
   includePage.closest('label').hidden = !pageContext || !sendNotice.hidden;
   recipients = data.recipients;
-  assignees = ownerPage && Array.isArray(data.assignees)
-   ? [...new Map([...recipients, ...data.assignees].map(choice => [choice.id, choice])).values()] : null;
+  assignees = ownerPage && Array.isArray(data.assignees) ? assignmentChoices(data) : null;
   const pageRole = assignees?.find(choice => choice.id === data.page_assignee);
   pageAssignee = pageRole?.id || '';
   pageOwner = data.page_owner || '';
@@ -2193,10 +2317,7 @@ function bindDraft(dialog, fresh = false) {
   }
   if (assignees && selectedAssignee !== null && !assignees.some(choice => choice.id === selectedAssignee))
    selectedAssignee = null;
-  const choices = assignees ? [{id:'', name:'None'}] : [];
-  if (pageRole) choices.push(pageRole);
-  assigneeMenu.replaceChildren(...choices.map(choice =>
-   radioChoice('assignee_id', choice, selectedAssignee ?? '', 'route-assignee-option')), otherAssignees);
+  picker.setChoices(assignees, pageRole, selectedAssignee);
   showRecipients();
   showRoute();
   updateSend();
@@ -2209,6 +2330,10 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function listFilingReceipt(item) {
+  if (/^L[1-9][0-9]*$/.test(item.id)) {
+   return [item.receipt || 'Saved List item ' + item.id.slice(1) + '.',
+           ...(Array.isArray(item.readback) ? item.readback : []), item.notice_warning].filter(Boolean).join('\n');
+  }
   const {list_number: number, list_owner: owner, list_producer: producer} = item;
   if (!Number.isInteger(number) || number < 1) return '';
   const label = 'List item ' + number + '.';
@@ -2920,16 +3045,12 @@ function bindDraft(dialog, fresh = false) {
  function showConfirmation(item, label, {missingListRow = false} = {}) {
   savedItem = item;
   const saved = Boolean(item);
-  const scheduled = saved && item.id.startsWith('L');
   const url = item?.studio_report;
   const place = typeof url === 'string' && URL.canParse(url, location.origin)
    ? new URL(url, location.origin) : null;
   const studio = place?.origin === location.origin && place.pathname === '/console/studio.html';
   const locationText = studio ? ' in Studio' : missingListRow && !item.attachment_warning ? ' in Review' : '';
-  confirmation.textContent = scheduled
-   ? ['Saved List item ' + item.id.slice(1) + '.', item.receipt?.replace(/ List item [1-9][0-9]*\.$/, ''),
-      ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
-   : saved ? ['Saved ' + label + locationText + '.' +
+  confirmation.textContent = saved ? ['Saved ' + label + locationText + '.' +
       (missingListRow && locationText ? ' No List row was filed.' : ''), item.attachment_warning]
       .filter(Boolean).join('\n') : '';
   const receiptUrl = studioReceiptUrl(item);
@@ -2947,7 +3068,7 @@ function bindDraft(dialog, fresh = false) {
    confirmation.append('\n', link);
   }
   confirmation.hidden = savedControls.hidden = !saved;
-  body.hidden = saved && !scheduled;
+  body.hidden = saved;
   sendControls.hidden = saved;
   closeButton.hidden = Boolean(item?.attachment_warning);
   updateSend();
@@ -3152,53 +3273,6 @@ function bindDraft(dialog, fresh = false) {
  }
 
  form.addEventListener('input', editDraft);
- body.addEventListener('scroll', placeAssigneeChoices);
- assignment.addEventListener('mousedown', event => {
-  if (!assigneeGroup.hidden && event.button === 0 &&
-      (changeAssignee.contains(event.target) || event.target.closest('label.route-assignee-option') &&
-       !event.target.matches('input'))) event.preventDefault();
- });
- changeAssignee.addEventListener('click', () => {
-  if (!assigneeGroup.hidden) {
-   closeAssigneeChoices();
-   return;
-  }
-  showAssigneeChoices(true);
-  const selected = assigneeMenu.querySelector('input:checked');
-  assigneeGroup.scrollTop = 0;
-  (selected || otherAssignees).focus({preventScroll: true});
-  revealAssigneeChoice(selected ? selected.labels[0] : otherAssignees);
- });
- otherAssignees.addEventListener('click', showStudioPersonnel);
- personnel.addEventListener('click', event => {
-  const chip = event.target.closest('button');
-  if (!chip) return;
-  selectedAssignee = chip.value;
-  storeListDraft();
-  closeAssigneeChoices();
-  editDraft();
- });
- assigneeGroup.addEventListener('focusout', event => {
-  if (!assigneeGroup.contains(event.relatedTarget)) showAssigneeChoices(false);
- });
- assigneeGroup.addEventListener('click', event => {
-  if (event.target.matches('input')) closeAssigneeChoices();
- });
- assigneeGroup.addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || !event.target.matches('input[name="assignee_id"]')) return;
-  event.preventDefault();
-  event.target.click();
- });
- dialog.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || assigneeGroup.hidden) return;
-  event.preventDefault();
-  event.stopPropagation();
-  closeAssigneeChoices();
- });
- dialog.addEventListener('click', event => {
-  if (!assigneeGroup.hidden && !changeAssignee.contains(event.target) && !assigneeGroup.contains(event.target))
-   showAssigneeChoices(false);
- });
  bindConsoleDialog(dialog, close);
  dialog.querySelector('[data-cancel]').addEventListener('click', () => close());
  done.addEventListener('click', () => close({acknowledged: true}));
@@ -3264,12 +3338,10 @@ function bindDraft(dialog, fresh = false) {
     posted = true;
     if (usedPreview && captureSession?.preview.key === item.capture_key) captureSession.sent = true;
     const receiver = !hadEarlierSend && recipients?.find(recipient => recipient.id === item.recipient_id)?.name;
-    const hold = item.kind !== 'scheduled';
-    const signal = hold ? undefined : AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
-    return post({...item, ...capture, token}, {hold, receiver: receiver || undefined, signal,
+    return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
                 holdRequestId: submittedDraft?.holdRequestId});
    };
    let result;
@@ -3370,15 +3442,11 @@ function bindDraft(dialog, fresh = false) {
     if (!dialog.open) showDialog();
     showConfirmation(saved, savedLabel, {missingListRow: true});
     dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-   } else if (!saved.id.startsWith('L')) {
+   } else {
     close({sent: true});
     const target = dialog.isConnected ? dialog : document;
     if (!onList) target.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
     target.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: saved}));
-   } else {
-    if (!dialog.open) showDialog();
-    showConfirmation(saved);
-    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
    }
   } else {
    send.focus();

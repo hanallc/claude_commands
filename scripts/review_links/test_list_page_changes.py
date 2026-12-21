@@ -587,6 +587,67 @@ class ListPageTests(ListPageFixture):
  check(document.querySelectorAll('.studio-change-card').length===1,'Only the expanded change renders its card.');
 """)
 
+    def investigation_detail(self, *titles: str, closed: bool = True, other_link: str = "",
+                             missing: bool = False, answer: str = "") -> str:
+        reports = [investigation.write_record(OWNER.id, title, "What happened?", waiting_why="Work continues.")
+                   for title in titles]
+        if answer:
+            _ = investigation.answer(OWNER.id, reports[0].id, answer)
+        keys = [review_items.investigation_record_key(report) for report in reports]
+        if missing:
+            keys.append(f"investigation/{OWNER.id}/I999")
+        urls = ["/console/review.html?show=all#show=open&" + urlencode({"jump": key}) for key in keys]
+        item = self.add("Check the result", evidence=" ".join([*urls, other_link]).strip())
+        item = the_list.link(MORTY.id, item.id, keys, source="morty")
+        if closed:
+            item = the_list.close(MORTY.id, item.id, "The work is complete.", source="nate")
+        root = self.root / "reviews"
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root),
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        return detail
+
+    def test_closed_investigation_shows_saved_text_without_review_numbers(self) -> None:
+        detail = self.investigation_detail("Check the queue")
+        box = detail.split('<section class="list-investigations">', 1)[1].split('</section>', 1)[0]
+        self.assertIn("<h3>Investigation</h3>", box)
+        self.assertIn("<details><summary>", box)
+        self.assertIn("Check the queue", box)
+        self.assertIn(">Open</span>", box)
+        self.assertIn("What happened?", box)
+        self.assertNotIn("<form", box)
+        self.assertNotIn("<h3>Links</h3>", detail)
+        self.assertNotRegex(re.sub("<[^>]+>", "", detail), r"[ICPQE]\d+")
+        self.assertIn("This item is closed.", detail)
+
+    def test_two_closed_investigations_share_one_box(self) -> None:
+        detail = self.investigation_detail("First question", "Second question", answer="The queue stopped.")
+        self.assertIn("The queue stopped.", detail)
+        self.assertIn(">Answer ready</span>", detail)
+        self.assertIn(">Open</span>", detail)
+        self.assertEqual(detail.count("<h3>Investigation</h3>"), 1)
+        self.assertEqual(detail.count('class="investigation-state"'), 2)
+        self.assertLess(detail.index("First question"), detail.index("Second question"))
+
+    def test_closed_investigation_keeps_other_links(self) -> None:
+        detail = self.investigation_detail("Check the queue", other_link="https://example.invalid/report")
+        links = detail.split("<h3>Links</h3>", 1)[1].split("</section>", 1)[0]
+        self.assertIn("https://example.invalid/report", links)
+        self.assertNotIn("Review item", links)
+
+    def test_missing_investigation_keeps_the_plain_link(self) -> None:
+        detail = self.investigation_detail(missing=True)
+        self.assertNotIn("<h3>Investigation</h3>", detail)
+        self.assertIn("Review item", detail)
+        self.assertIn("%2FI999", detail)
+
+    def test_open_item_keeps_the_investigation_link(self) -> None:
+        detail = self.investigation_detail("Check the queue", closed=False)
+        self.assertNotIn("<h3>Investigation</h3>", detail)
+        self.assertIn("<h3>Links</h3>", detail)
+        self.assertIn("Review item", detail)
+
     def test_a_closed_item_shows_its_changes_with_the_verdict_buttons(self) -> None:
         # List 2929: nate checks the changes of his old finished items, and most of them are Closed.
         item, _, status = self.linked_change_records()
@@ -2103,6 +2164,11 @@ class ListPageTests(ListPageFixture):
             assert isinstance(receipt.what, list_records.MarkedReadKeepingUpdates)
             self.assertEqual((receipt.time, receipt.what.through), (NOW, shown_time))
             self.assertEqual(read.unread_at, NOW)
+            log = list_page.item_log(list_page.ListRecord(row.keeper, read), NOW, staff_names.read(), frozenset()).markup
+            unread_lines = [match.group(0) for match in re.finditer(r'<li class="log-unread".*?</li>', log)]
+            self.assertEqual(len(unread_lines), 1)
+            self.assertIn("Parked", unread_lines[0])
+            self.assertIn('<span class="list-state state-needs-me log-unread-tag">Unread</span>', unread_lines[0])
 
         with self.subTest(change="park after Go clears the retained ask"):
             _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
@@ -2114,6 +2180,9 @@ class ListPageTests(ListPageFixture):
             read = list_records.load(row.keeper, identity)
             self.assertIs(read.state, list_records.ItemState.WORKING)
             self.assertTrue(the_list.question_read_kept_updates(read))
+            log = list_page.item_log(list_page.ListRecord(row.keeper, read), NOW, staff_names.read(), frozenset()).markup
+            unread_line, = [match.group(0) for match in re.finditer(r'<li class="log-unread".*?</li>', log)]
+            self.assertIn("Asked nate for a go", unread_line)
             granted = the_list.give_go(row.keeper, identity, ask.ask_id, "0" * 32, source="nate")
             self.assertIs(granted.item.unread_at, list_records.NoTimestamp.UNSET)
             parked = the_list.park(row.keeper, identity, list_records.ParkUntilDelivered.DELIVERED, source=MORTY.name)
@@ -2227,7 +2296,22 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_filed_words_name_their_author(self) -> None:
+        # List 5767: an agent's words never show as Nate's words.
+        agent = new_item_dialog.CommandFiling(new_item_dialog.SessionFiler("fixture-session"),
+                                              new_item_dialog.FilingWords.FILER)
+        self.assertEqual(new_item_dialog.append_feedback("Notice.", "Fix it.",
+                                                         author=new_item_dialog.filing_author(agent)),
+                         "Notice.\n\nsession fixture-session's words:\nFix it.")
+        for nate in (replace(agent, words=new_item_dialog.FilingWords.NATE), new_item_dialog.NoCommandFiling.RECORDED):
+            self.assertEqual(new_item_dialog.append_feedback("Notice.", "Fix it.",
+                                                             author=new_item_dialog.filing_author(nate)),
+                             "Notice.\n\nNate's words:\nFix it.")
+
     def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
+        owner = replace(OWNER, doc=staff.LiveDoc("natedev", self.root / "sdlc.md"))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (MORTY, DWIGHT, owner, OTHER)]}))
         self.file_answered_studio_question()
         members = staff.snapshot()
         exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/width.md", "initial",
@@ -2268,7 +2352,13 @@ class ListPageTests(ListPageFixture):
                                         owner=OWNER.id, members=members)
         _ = the_list.update(unready.keeper, f"L{unready.number}", {"related_to": (destination.number,)}, source="fixture")
         _ = the_list.add_tag(destination.keeper, "L3", list_records.Tag("layout"), source="fixture")
-        with self.studio_review_server() as origin:
+        task = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, "submission/question/margin", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which margin fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use 16 pixels.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(task.source_key) as source:
+            _ = the_list.file_exchanges(source, (task,), task.question, linked=the_list.NextNumber.AVAILABLE,
+                                        owner=OWNER.id, members=members)
+        with patch.object(change_page, "send_once", return_value=[]) as send, self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
@@ -2279,7 +2369,7 @@ class ListPageTests(ListPageFixture):
  toggle.click();await paint();
  check(!choices.hidden && toggle.getAttribute('aria-expanded')==='true','The button opens the menu.');
  check([...choices.querySelectorAll('[role=menuitem] b')].map(kind=>kind.textContent).join()===
-  'Bug,Enhancement,Investigation,Proposal,Efficiency','The menu lists the five kinds.');
+  'Bug,Enhancement,Investigation,Proposal,Efficiency,Task','The menu lists the six kinds.');
  check(choices.querySelector('p').textContent==='Item 1 keeps its number and your words.','The menu names the item.');
  toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await paint();
  check(choices.hidden && toggle.getAttribute('aria-expanded')==='false' && !recordDetails(item).hidden,
@@ -2305,6 +2395,7 @@ class ListPageTests(ListPageFixture):
   ['Closed',1,'[data-work-item-toggle]','investigation','investigation','Which width?',['investigation']],
   ['Needs me',2,'[data-work-item-toggle]','proposal','proposal','Which width fits?',['proposal']],
   ['Working',4,'[data-work-item-toggle]','bug','bug','Bug: Which layout fits?',[]],
+  ['Answered',6,'[data-work-item-toggle]','task','task','Which margin fits?',[]],
   ['Delivered',3,'[data-work-item-toggle]','efficiency','proposal','Which width fits?',['layout','efficiency']]
  ];
  for(const [view,number,selector,choice,type,title,tags] of cases){
@@ -2346,8 +2437,59 @@ class ListPageTests(ListPageFixture):
    check(visible && corners.every(([x,y])=>option.contains(document.elementFromPoint(x,y))),
     view+' shows '+option.querySelector('b').textContent+' in full.');
   }
+  let repeatTask;
+  if(choice==='task'){
+   const panel=button.nextElementSibling;
+   panel.querySelector('[data-task-choice]').click();
+   const change=panel.querySelector('[data-route-change]');
+   const who=()=>panel.querySelector('[data-route-assignee]').textContent;
+   check(who()==='sdlc' && panel.querySelector('[data-route-assigned]').textContent==='does it' &&
+    current().dataset.itemType==='question','Task starts with the question owner and keeps the question.');
+   change.click();
+   document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+   check(panel.matches(':popover-open') && document.activeElement===change && panel.querySelector('[data-assignees]').hidden,
+    'Escape closes only the assignee choices.');
+   change.click();
+   panel.querySelector('[data-other-assignees]').click();
+   [...panel.querySelectorAll('[data-assignee-personnel] button')].find(chip=>chip.textContent==='dwight').click();
+   check(who()==='dwight','Change selects the Task assignee.');
+   const send=panel.querySelector('[value="work-item-task"]');
+   const fetch=window.fetch;
+   let refuse;
+   window.fetch=(path,options)=>options?.body?.get?.('action')==='work-item-task'
+    ? new Promise(resolve=>{refuse=()=>resolve(new Response(JSON.stringify({reason:'Disk full.'}),{status:400}));})
+    : fetch(path,options);
+   send.click();
+   check(!panel.matches(':popover-open') && current().dataset.state==='Working' &&
+    current().querySelector('[data-label="Item"] [data-item-type]').dataset.itemType==='task',
+    'The row shows the Task before the reply.');
+   window.fetch=fetch;
+   refuse();
+   await until(()=>current().getClientRects().length && current().textContent.includes('Disk full.'));
+   check(current().dataset.itemType==='question' && current().dataset.state==='Answered' &&
+    current().querySelector('[data-label="Item"] [data-item-type]').dataset.itemType==='question',
+    'The question returns after the failed save.');
+   button.click();
+   panel.querySelector('[data-task-choice]').click();
+   check(who()==='dwight','The retry keeps the assignee.');
+   window.fetch=(path,options)=>{
+    if(options?.body?.get?.('action')==='work-item-task'){
+     window.fetch=fetch;
+     const body=new URLSearchParams(options.body);
+     repeatTask=()=>fetch(path,{method:'POST',body});
+    }
+    return fetch(path,options);
+   };
+  }
   button.nextElementSibling.querySelector('[value="work-item-'+choice+'"]').click();
   await until(()=>current()?.dataset.state==='Working' && current().dataset.itemType===type);
+  if(choice==='task'){
+   check(current().querySelector('[data-label="Owner"]').textContent==='dwight','The row shows the assignee.');
+   check(current().querySelector('[data-label="Producer"]').textContent==='morty','The row keeps its producer.');
+   const repeated=await repeatTask();
+   check(repeated.status===400 && (await repeated.json()).reason==='Only a question item can become a work item.',
+    'The same request cannot convert the Task again.');
+  }
   const rowTitle=current().querySelector('[data-label="Item"]');
   check(rowTitle.querySelector('[data-item-type]')?.dataset.itemType===type,view+' shows the new type icon.');
   check(rowTitle.querySelector('strong').textContent===title,view+' shows the new title.');
@@ -2358,16 +2500,26 @@ class ListPageTests(ListPageFixture):
   check(saved && (!linked || dialog.open),view+' keeps the saved detail available.');
  }
 """)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], (DWIGHT.id,))
+        # List 5767: the answer names the agent that wrote it, and only Nate's own words say Nate.
+        self.assertEqual(send.call_args.args[2], new_item_dialog.append_feedback(new_item_dialog.append_feedback(
+            "New Task List item 6. You are the assignee.", "Which margin fits?"), "Use 16 pixels.", author=OWNER.name))
         for identity, kind, title, tags in (
             ("L1", list_records.ItemType.INVESTIGATION, "Which width?", {"investigation"}),
             ("L2", list_records.ItemType.PROPOSAL, "Which width fits?", {"proposal"}),
             ("L3", list_records.ItemType.PROPOSAL, "Which width fits?", {"layout", "efficiency"}),
             ("L4", list_records.ItemType.BUG, "Bug: Which layout fits?", set[str]()),
+            ("L6", list_records.ItemType.TASK, "Which margin fits?", set[str]()),
         ):
             with self.subTest(item=identity):
                 saved = list_records.load(MORTY.id, identity)
                 self.assertIs(saved.state, list_records.ItemState.WORKING)
                 self.assertIs(saved.item_type, kind)
+                if kind is list_records.ItemType.TASK:
+                    self.assertEqual((saved.owner, saved.producer, saved.unit), (DWIGHT.id, MORTY.id, ""))
+                    notice, = the_list.feedback_requests(saved).values()
+                    self.assertEqual(notice.recipient, DWIGHT.id)
                 self.assertEqual(saved.title, title)
                 self.assertEqual({tag.text for tag in saved.tags}, tags)
 

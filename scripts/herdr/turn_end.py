@@ -477,9 +477,33 @@ def retry_completed_notice(worker_name: str, parent: staff.StaffRow, run: Path,
     return resend
 
 
-def _submit_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_panes.WorkerPane,
-                  client: herdr.Herdr, run: Path, passed: dict[str, object], instance: str,
-                  delivery: pass_recorder.DispatchDelivery, hold: worker_panes.WorkerLockHold) -> TurnOutcome | TurnDecision:
+def _save_stage_two(row: staff.StaffRow, run: Path, instance: str,
+                    delivery: pass_recorder.DispatchDelivery) -> pass_recorder.DispatchDelivery:
+    """Save the Stage 2 prompt of a review whose final diff is ready."""
+    completion_id = worker_panes.stage_two_completion_id(instance)
+    diff = delivery.early_ready.removesuffix(".ready") + ".diff"
+    line = (f"Stage 2: the final diff is at {json.dumps(diff)}. "
+            + delivery.line.replace(f"DONE {instance}", f"DONE {completion_id}"))
+    delivery = replace(delivery, line=line, completion_id=completion_id)
+    if is_test_kind(row.kind):
+        progress_history.prepare_assignment_delivery(run, row.id, instance, delivery)
+    else:
+        progress_history.save_dispatch_delivery(run, instance, delivery)
+    return delivery
+
+
+def _save_stage_one_reply(delivery: pass_recorder.DispatchDelivery, instance: str, reply: str) -> None:
+    path = Path(delivery.reply_file)
+    worker.save_reply(path.with_name(f"{path.stem}_stage1_{instance}{path.suffix}"), reply)
+
+
+def _send_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_panes.WorkerPane,
+                client: herdr.Herdr, run: Path, instance: str, delivery: pass_recorder.DispatchDelivery,
+                hold: worker_panes.WorkerLockHold, *, on_submission: Callable[[], object] = lambda: None,
+                ) -> tuple[worker.DispatchSubmission | worker.ExitCode, str]:
+    """Send the saved Stage 2 prompt and return the result with its details."""
+    if not isinstance(state, worker_panes.OpenWorker):
+        return worker.ExitCode.UNCERTAIN, f"{row.name}: the pane is stopped. Run worker.py restore to send Stage 2."
     record = staff.snapshot()
     availability = worker.CheckAssignmentAvailability.for_worker(record, row, run)
 
@@ -488,19 +512,48 @@ def _submit_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_pan
 
     with redirect_stderr(io.StringIO()) as diagnostics:
         try:
-            result = (worker.dispatch_turn(parent.id, state, client, delivery.line, delivery.completion_id, run=run,
-                                           instance_id=instance, before_input=before_input)
-                      if isinstance(state, worker_panes.OpenWorker) else worker.ExitCode.UNCERTAIN)
+            result = worker.dispatch_turn(parent.id, state, client, delivery.line, delivery.completion_id, run=run,
+                                          instance_id=instance, before_input=before_input, on_submission=on_submission)
         except (OSError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             print(str(error), file=sys.stderr)
             result = worker.ExitCode.UNCERTAIN
     if result is worker.DispatchSubmission.SUBMITTED:
         progress_history.confirm_assignment_submission(run, instance, delivery.completion_id,
                                                         worker_thread=str(row.current_session))
+    return result, diagnostics.getvalue().strip() or f"Stage 2 submission returned {result}"
+
+
+def resume_stage_two(row: staff.StaffRow, parent: staff.StaffRow, run: Path, hold: worker_panes.WorkerLockHold,
+                     state: worker_panes.OpenWorker, *, on_submission: Callable[[], object],
+                     ) -> worker.DispatchSubmission | worker.DispatchEvidenceUnknown:
+    """Send Stage 2 to a restored reviewer that finished Stage 1."""
+    passed = worker_panes.worker_pass(row, run)
+    instance = str(passed.get("instance_id", ""))
+    delivery = pass_recorder.dispatch_delivery(passed)
+    if worker.is_stage_one_review(delivery, instance):
+        receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
+        if not isinstance(receipt, worker.DispatchComplete):
+            return worker.DispatchEvidenceUnknown("Stage 1 is not complete")
+        progress_history.confirm_assignment_submission(run, instance, delivery.completion_id,
+                                                        worker_thread=str(row.current_session))
+        _save_stage_one_reply(delivery, instance, receipt.reply)
+        _clear_pending_done(run, row, instance, delivery)
+        delivery = _save_stage_two(row, run, instance, delivery)
+    result, details = _send_stage(parent, row, state, herdr.Herdr(herdr.shared_session()), run, instance, delivery, hold,
+                                  on_submission=on_submission)
+    if isinstance(result, worker.DispatchSubmission):
+        return result
+    return worker.DispatchEvidenceUnknown(f"Stage 2 was not sent: {details}")
+
+
+def _submit_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_panes.WorkerPane,
+                  client: herdr.Herdr, run: Path, passed: dict[str, object], instance: str,
+                  delivery: pass_recorder.DispatchDelivery, hold: worker_panes.WorkerLockHold) -> TurnOutcome | TurnDecision:
+    result, details = _send_stage(parent, row, state, client, run, instance, delivery, hold)
+    if result is worker.DispatchSubmission.SUBMITTED:
         return TurnOutcome.SUBMITTED
     outcome = TurnOutcome.BUSY if result == worker.ExitCode.BUSY else TurnOutcome.UNCERTAIN
     passed = {**passed, "delivery": asdict(delivery)}
-    details = diagnostics.getvalue().strip() or f"Stage 2 submission returned {result}"
     path = _turn_reply_path(_reply_destination(row, run, delivery.reply_file))
     worker.CompletionArtifacts(parent, run).reply(path, details)
     return _prepare_notice(row.name, parent, run, passed, instance, outcome, path, details, details)
@@ -767,7 +820,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     if completion == TurnOutcome.WAITING_ON_REAP:
         return worker.CompletionRecovery.WAITING_ON_REAP
     if completion == TurnOutcome.WAITING_ON_REPLY:
-        return worker.CompletionRecovery.WAITING_ON_REPLY
+        return worker.reply_wait(row, run, passed, lambda: worker_panes.observe_worker(parent.id, row, record))
     if isinstance(completion, (worker.DispatchWaitingForRuns, worker.DispatchAwaitingReply)):
         waiting = worker.waiting_recovery(completion)
         before_done = (isinstance(completion, worker.DispatchWaitingForRuns)
@@ -792,7 +845,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             _remove_completed_restart(row, delivery)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     if isinstance(pane, worker_panes.ReuseCompletedPane):
-        late = f"late result of pass {instance} in run {run.name}"
+        late = f"late result of pass {instance} in run {recorder_state.run_id(run)}"
         if late not in completion.details:
             completion = replace(completion, details=(*completion.details, late))
             progress_history.save_hook_completion(run, instance, completion)
@@ -1841,23 +1894,15 @@ def _handle_locked(event: WorkerEvent,
                                                             worker_thread=str(row.current_session))
             reply = receipt.reply
             if delivery.early_ready and delivery.completion_id == instance:
-                path = Path(delivery.reply_file)
-                worker.save_reply(path.with_name(f"{path.stem}_stage1_{instance}{path.suffix}"), reply)
+                _save_stage_one_reply(delivery, instance, reply)
             if delivery.early_ready and Path(delivery.early_ready).exists():
-
-                completion_id = worker_panes.stage_two_completion_id(instance)
-                diff = delivery.early_ready.removesuffix(".ready") + ".diff"
-                line = (f"Stage 2: the final diff is at {json.dumps(diff)}. "
-                        + delivery.line.replace(f"DONE {instance}", f"DONE {completion_id}"))
-                delivery = replace(delivery, line=line, completion_id=completion_id)
-                if is_test_kind(row.kind):
-                    try:
-                        progress_history.prepare_assignment_delivery(run, row.id, instance, delivery)
-                    except (OSError, ValueError) as error:
-                        _log_hook_event(event, f"Stage two remains pending. {error}", row.name)
-                        return TurnOutcome.WAITING_ON_STAGE_TWO
-                else:
-                    progress_history.save_dispatch_delivery(run, instance, delivery)
+                try:
+                    delivery = _save_stage_two(row, run, instance, delivery)
+                except (OSError, ValueError) as error:
+                    if not is_test_kind(row.kind):
+                        raise
+                    _log_hook_event(event, f"Stage two remains pending. {error}", row.name)
+                    return TurnOutcome.WAITING_ON_STAGE_TWO
                 if needs_verification:
                     pending_path.unlink(missing_ok=True)
                 notice_handled_here = True

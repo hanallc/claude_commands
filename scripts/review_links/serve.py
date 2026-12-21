@@ -35,6 +35,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal, NamedTuple, cast, override
+from weakref import ref
 from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 # Detect file changes before the first stamp, including changes during imports.
@@ -46,7 +47,7 @@ from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
-from scripts.disks import disks_page, sessions
+from scripts.disks import capacity, disks_page, measure, report_health, sessions
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
@@ -875,7 +876,7 @@ class AccountsPageCache:
     rendered_at: float = 0.0
     page_revision: AccountsRevision | None = None
     render_failed: bool = False
-    recent_times: deque[float] = field(default_factory=lambda: deque(maxlen=10))
+    recent_times: deque[float] = field(default_factory=page_frame.recent_render_times)
     rendering: bool = False
     render_attempt: AccountsRenderAttempt | NoAccountsRender = NoAccountsRender.YET
     condition: threading.Condition = field(default_factory=threading.Condition)
@@ -1862,6 +1863,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     @override
     def send_head(self) -> BinaryIO | None:
+        request_started = time.monotonic()
         server = cast(ReviewLinksServer, self.server)
         root = server.root
         route = urlsplit(self.path)
@@ -1884,6 +1886,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == AWS_IMAGE_READ_PATH and route.query == "status=1":
             self.json_response(200, asdict(server.image_read_status()))
             return None
+        if self.is_disks_endpoint(disks_page.SIZES_NAME):
+            self.disks_sizes()
+            return None
+        if self.is_disks_endpoint(capacity.DATA_FILE):
+            return self.disks_capacity()
         if route.path == pause_actions.PATH:
             self.pause_action_status(route.query)
             return None
@@ -2138,6 +2145,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                        if include_done else snapshot.body(key))
                         except LookupError as error:
                             status = 404
+                            if view is review_page.ReviewBodyView.CARD and key.startswith("proposal/"):
+                                if saved_link:
+                                    # Plain HTTP uses the top window script to open the saved item.
+                                    status = 200
+                                elif "Sec-Fetch-Dest" not in self.headers and "Sec-Fetch-Mode" not in self.headers:
+                                    location = snapshot.saved_item_url(key)
                             message = str(error)
                             content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
                                        if view is not review_page.ReviewBodyView.TABLE else html.escape(message).encode())
@@ -2178,7 +2191,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                  prepared=prepared, cache_gzip=cache_gzip)
             return None
         if route.path in LIST_ACTION_PATHS:
-            self.list_document(route.path, route.query)
+            self.list_document(route.path, route.query, request_started)
             return None
         if route.path.startswith(f"{studio_page.AVATAR_PATH}/"):
             return self.studio_avatar(route.path.removeprefix(f"{studio_page.AVATAR_PATH}/"))
@@ -2633,7 +2646,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == CONSOLE_NEWS_PATH:
             self.news_post()
             return
-        if self.is_disks_measure():
+        if self.is_disks_endpoint(disks_page.MEASURE_NAME):
             self.disks_measure_post()
             return
         try:
@@ -3839,7 +3852,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = with_saved_link(body, saved_link)
         self.send_detail(key, body, started, version=version, status=status, content_type=media)
 
-    def list_document(self, path: str, query: str) -> None:
+    def list_document(self, path: str, query: str, request_started: float) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
@@ -3930,7 +3943,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         seen = self.studio_delivered_seen()
         if isinstance(page, studio_cache.StudioPage):
-            self.studio_response(page, delivery, conditional="delivery" not in fields, seen=seen)
+            self.studio_response(page, delivery, request_started, conditional="delivery" not in fields, seen=seen)
         else:
             self.html_response(200, self.with_delivered_seen(self.studio_picture_deletes(page), seen),
                                delivery_pending=delivery)
@@ -3944,7 +3957,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         state = html.escape(json.dumps(deletes), quote=True)
         return content.replace(b'<div data-list ', f'<div data-list data-picture-deletes="{state}" '.encode(), 1)
 
-    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
+    def studio_timing(self, headers: dict[str, str], request_started: float) -> bytes:
+        """Send the request time and build history without changing a cached body."""
+        cache = cast(ReviewLinksServer, self.server).studio_cache
+        median, count = cache.render_history()
+        elapsed = time.monotonic() - request_started
+        headers[studio_page.RENDER_HEADER] = f"{elapsed:.6f},{median:.6f},{count}"
+        return (f'data-render-seconds="{elapsed:.6f}" data-render-median="{median:.6f}" '
+                f'data-render-count="{count}"').encode()
+
+    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
+                        *, conditional: bool, seen: str) -> None:
         """Send the current Studio page, its changes, or an empty confirmation."""
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
         if seen:
@@ -3968,6 +3991,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_encoded_response(200, rows, "text/html; charset=utf-8", headers, b"")
             return
         if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
+            _ = self.studio_timing(headers, request_started)
             self.send_response(304)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Vary", "Accept-Encoding")
@@ -3979,6 +4003,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 and (base := self.headers.get("If-None-Match"))
                 and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page, base),
                                studio_cache.StudioDelta)):
+            _ = self.studio_timing(headers, request_started)
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
         body = page.body
@@ -3988,6 +4013,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         # A page refresh reads the keys from the header, so only a navigation compresses the page again.
         if self.is_page_load():
             content = self.with_delivered_seen(content, seen)
+            content = re.sub(rb'data-render-seconds="[^"]*"', self.studio_timing(headers, request_started), content, count=1)
+        else:
+            _ = self.studio_timing(headers, request_started)
         prepared = page.gzip_body if content is page.body else b""
         self.encoded_response(200, content, "text/html; charset=utf-8", headers, prepared, apply_theme=False)
 
@@ -5755,26 +5783,60 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.json_response(200, {"new": list(fresh)})
 
-    def is_disks_measure(self) -> bool:
-        """Whether the request posts to the measure name beside the Disks page."""
-        path = urlsplit(self.path).path
-        if not path.endswith("/" + disks_page.MEASURE_NAME):
+    def is_disks_endpoint(self, name: str) -> bool:
+        """Match an endpoint beside the Disks page."""
+        path = unquote(urlsplit(self.path).path)
+        if not path.endswith("/" + name):
             return False
         try:
-            return path == disks_page.measure_path(cast(ReviewLinksServer, self.server).root)
+            return path == disks_page.data_path(cast(ReviewLinksServer, self.server).root, name)
         except (OSError, ValueError) as error:
             print(f"review-links disks: {error}", file=sys.stderr)
             return False
 
     def disks_measure_post(self) -> None:
-        """Start a measure and return its state, the current sessions and the staff names."""
-        now = time.time()
+        """Request a new walk of each reported root."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
             fields = parse_qs(self.rfile.read(length).decode("utf-8"))
-            started = disks_page.start_measure(now, force=fields.get("force") == ["1"])
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            settings = conf.read("disks")
+            report = cast(ReviewLinksServer, self.server).disks_report.read(settings)
+            if isinstance(report, report_health.UnavailableSizeReport):
+                self.json_response(503, {"reason": "The measure could not start."})
+                return
+            request: measure.RewalkRequest
+            if fields.get("force") == ["1"] or time.time() - report["updated_at"] >= settings.whole("cache_seconds"):
+                request = measure.rewalk(report, settings.whole("measure.timeout_seconds"))
+            else:
+                request = {"updated_at": report["updated_at"], "roots": [], "failures": []}
+        except (OSError, ValueError) as error:
             self.browser_failure(503, "The measure could not start.", error)
+            return
+        self.json_response(200, request)
+
+    def disks_capacity(self) -> BinaryIO | None:
+        """Serve the current drive capacity."""
+        try:
+            body = capacity.publish(conf.read("disks"))
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "Drive capacity is not available.", error)
+            return None
+        return self.attachment_response(body, "application/json; charset=utf-8")
+
+    def disks_sizes(self) -> None:
+        """Return one size report and the session rows that use its samples."""
+        started = time.perf_counter()
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            settings = conf.read("disks")
+            report = server.disks_report.read(settings)
+            if isinstance(report, report_health.UnavailableSizeReport):
+                saved = server.disks_samples.last_complete(settings) if report.fault else None
+                self.json_response(report.status, {"reason": report.reason, "size_report_fault": report.fault,
+                                                   "last_report": saved if isinstance(saved, dict) else None})
+                return
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The size report could not be read.", error)
             return
         found: list[session_folder.SessionFolder] = []
         folders: sessions.SessionReport | None = None
@@ -5782,7 +5844,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             root = session_folder.session_root()
             if root is not None:
                 found = session_folder.session_folders(root)
-                folders = sessions.session_report(root, found)
+                folders = sessions.session_report(root, found, report)
         except (OSError, ValueError) as error:
             print(f"review-links disks sessions: {error}", file=sys.stderr)
         try:
@@ -5790,8 +5852,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links disks staff names: {error}", file=sys.stderr)
             names = None
-        self.json_response(200, {"state": started.state.value, "target": started.target, "sessions": folders,
-                                 "staff_names": names})
+        self.json_response(200, {**report, "sessions": folders, "staff_names": names,
+                                 "render_seconds": time.perf_counter() - started})
 
     def browser_failure(self, status: int, reason: str, error: Exception) -> None:
         print(f"review-links browser answer: {error}", file=sys.stderr)
@@ -5931,7 +5993,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except ValueError as error:
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
-        if route.path == review_page.NEW_ITEM_PATH and self.headers.get_content_type() == "application/json":
+        if route.path in NEW_ITEM_PATHS and self.headers.get_content_type() == "application/json":
             try:
                 payload = cast(object, json.loads(body.decode("utf-8")))
             except (ValueError, RecursionError):
@@ -5940,7 +6002,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 fields = cast(dict[str, object], payload)
                 if self.valid_request_token(fields.get("token")):
                     try:
-                        _ = self.new_item_title_refusal(fields, limits)
+                        if fields.get("kind") == new_item_dialog.SCHEDULED_KIND:
+                            scheduled = new_item_dialog.read_scheduled_request(fields)
+                            _ = new_item.check_scheduled_request(scheduled, live_words_limit=limits.words_chars)
+                        elif route.path == review_page.NEW_ITEM_PATH:
+                            _ = self.new_item_title_refusal(fields, limits)
                     except record_store.SubmissionError as error:
                         self.hold_admission_refusal(route.path, 400, str(error))
                         return
@@ -6114,12 +6180,6 @@ class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
                 return review_page.ReviewCardRecords({}, snapshot.saved_list_records, snapshot.item_targets)
             return list_page.LinkedReviewRead.FROM_DISK
         return snapshot.records
-
-    def linked_version(self) -> str:
-        """Name the published records. A rebuild with no change keeps the same version."""
-        with self._condition:
-            snapshot = self._snapshot
-        return "" if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot.list_version
 
 
 @dataclass(frozen=True)
@@ -6400,6 +6460,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links refusal answer index: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self.disks_samples: measure.ReportSamples = measure.ReportSamples(self.root / measure.COMPLETE_SAMPLES_FILE)
+        self.disks_report: report_health.SizeReportWatch = report_health.SizeReportWatch(self.disks_samples)
+        self.watch_disks: bool = initialize_review and mode is ServerMode.LIVE
+        self.next_disks_check: float = time.monotonic()
         self.pause_actions: pause_actions.PauseActions = pause_actions.PauseActions()
         self.source_watcher: studio_cache.SourceWatcher | studio_cache.StampPolling = studio_cache.StampPolling.ACTIVE
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
@@ -6425,6 +6489,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.image_answer_maintenance: image_store.AnswerMaintenance = image_store.AnswerMaintenance()
+        self.verdict_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_fault_retry: float = 0.0
         self.refusal_index_recovery: threading.Thread | None = None
@@ -6495,7 +6560,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
                 self.studio_cache.watch = self.source_watcher.subscribe()
-                self.review_cache.on_review_version = self.studio_cache.wake_worker
+                self.review_cache.on_review_publication = self.studio_cache.wake_worker
                 self.studio_cache.input_paths = (
                     conf.path("review_links"), conf.path("user_zone"), self.store_folder / settings_page.THEME_FILE,
                     *((staff.record_path(),) if staff.is_owner() else ()),
@@ -6739,11 +6804,21 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def studio_document(self, query: str) -> bytes:
         """Render the Studio page with its owner control."""
         live = self.mode is ServerMode.LIVE
-        reviews = self.list_review_records()
+        sources = studio_cache.source_stamps()
+        reviews: list_page.ImmediateReviewRecords
+        if sources is not None and sources.inputs is not None:
+            publication = sources.inputs.publication
+            reviews = list_page.LinkedReviewRead.FROM_DISK if publication is None else publication
+        else:
+            reviews = self.list_review_records()
+        if sources is not None and isinstance(reviews, review_page.ReviewCardRecords):
+            reads = review_page.StudioReviewReads(ref(reviews))
+            sources.reviews = reads.current
+            reviews = replace(reviews, studio_reads=reads)
         content = list_page.render(self.root, include_counts=live, defer_links=True,
                                    status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    rows_from=list_page.StudioRows.PUBLISHED,
-                                   source_stamps=studio_cache.source_stamps(),
+                                   source_stamps=sources,
                                    held_unlinks=self.send_holds.sequence_unlinks(),
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if reviews is list_page.LinkedReviewRead.FROM_DISK
@@ -6761,8 +6836,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def studio_inputs_for(self, members: staff.StaffSnapshot) -> studio_cache.StudioInputs:
         unlinks = self.send_holds.sequence_unlinks()
         held_ids = tuple(sorted(hold.hold for holds in unlinks.values() for hold in holds))
-        version = repr((self.list_review_version(), held_ids))
-        return studio_cache.StudioInputs(members, user_zone(), version, settings_page.theme(self.store_folder))
+        records = self.list_review_records()
+        publication = records if isinstance(records, review_page.ReviewCardRecords) else None
+        return studio_cache.StudioInputs(members, user_zone(), repr((publication is not None, held_ids)),
+                                         settings_page.theme(self.store_folder), publication)
 
     def studio_watch_inputs(self) -> studio_cache.StudioInputs:
         """Check the local staff stamp before reading staff for the Studio worker."""
@@ -6779,13 +6856,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if not isinstance(kept, StudioWatchStaff) or (path, stamp) != (kept.path, kept.stamp):
             kept = self._studio_watch_staff = StudioWatchStaff(path, stamp, staff.snapshot())
         return self.studio_inputs_for(kept.members)
-
-    def list_review_version(self) -> str:
-        """Name the Review records that a Studio render reads; empty while it reads them from disk."""
-        cache = self.review_cache
-        if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
-            return cache.linked_version()
-        return ""
 
     def list_review_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
@@ -7034,7 +7104,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             captures = tuple(self._capture_workers)
         # Delivery recovery also writes receipts and closeout files.
         for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
-                       self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery,
+                       self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery, self.verdict_recovery,
                        self.studio_notice_recovery, *captures):
             if worker is not None:
                 worker.join(max(0, deadline - time.monotonic()))
@@ -7134,6 +7204,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if not present:
                 raise FixtureStoreRemoved()
             return
+        if self.watch_disks and now >= self.next_disks_check:
+            self.next_disks_check = now + PAGE_ATTACHMENT_RETRY_SECONDS
+            try:
+                disks_settings = conf.read("disks")
+                self.next_disks_check = now + disks_settings.whole("page.poll_seconds")
+                _ = self.disks_report.read(disks_settings)
+            except (OSError, ValueError) as error:
+                print(f"review-links Disks check: {error}", file=sys.stderr)
         if now >= self.next_list_projection_check:
             self.next_list_projection_check = now + 5
             self.refresh_list_projections()
@@ -7201,6 +7279,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.studio_review_recovery = threading.Thread(
                     target=recover_studio_notices, name="Studio review notice recovery", daemon=True)
                 self.studio_review_recovery.start()
+            if (change_review.deferred_verdict_commits(self.delivery_status.root)
+                    and (self.verdict_recovery is None or not self.verdict_recovery.is_alive())):
+                self.verdict_recovery = threading.Thread(
+                    target=change_review.retry_verdict_commits, args=(self.delivery_status.root,),
+                    kwargs={"stopping": self._stopping.is_set}, name="Review verdict commit", daemon=True)
+                self.verdict_recovery.start()
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):

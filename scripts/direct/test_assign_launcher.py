@@ -9,6 +9,7 @@ import os
 import select
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO, TypedDict, cast, final, override
 from unittest.mock import patch
@@ -34,7 +35,7 @@ from scripts.direct.findings_test_support import invoke_findings
 from scripts.direct.test_phase_reservation import make_fixture_worktree
 from scripts.herdr import pane_reader, herdr, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import idle_transcript, live_detached_run
-from scripts.lib import conf, models_registry, unit_runs
+from scripts.lib import conf, models_registry, session_folder, unit_runs
 from scripts.lint import style_review
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
@@ -78,6 +79,8 @@ def record_worker_assignments(test: unittest.TestCase) -> list[Callable[[], subp
 
 
 class RepairState(TypedDict):
+    rounds_completed: int
+    repair_round: int
     rounds: list[dict[str, object]]
     findings: list[dict[str, object]]
     in_flight: list[str]
@@ -150,6 +153,7 @@ class FailedLaunchRunTests(HookAssignmentFixture):
             "SCRATCH_ROOT": str(self.session_dir.parent / "scratch"),
             "SCRATCH_HOLDS": str(self.session_dir.parent / "scratch-holds.json"),
         })))
+        Path(os.environ[session_folder.ROOT_ENV]).mkdir(parents=True, exist_ok=True)
         for key in ("CLAUDE_CODE_SESSION_ID", "UNIT_RUN_DIR", "PLAN_DELEGATE_RUN_DIR"):
             _ = os.environ.pop(key, None)
         _ = staff.set_run(self.native.fixture.parent.id, staff.OpenRun(self.session_dir))
@@ -271,6 +275,14 @@ class FailedLaunchRunTests(HookAssignmentFixture):
     def test_prepare_and_end_use_the_codex_id_without_a_claude_id(self) -> None:
         self.assert_prepared_marker_is_removed()
 
+
+    def test_prepare_refuses_a_missing_session_root_and_keeps_the_open_run(self) -> None:
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.home / "missing-sessions")}):
+            result = self.run_command(["bash", str(ROOT / "scripts/direct/prepare_session.sh")])
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("Session ready at ", result.stdout)
+        self.assertIn("session folder", result.stderr)
+        self.assertEqual(self.open_run(), self.session_dir)
 
     def test_prepare_continues_without_a_staff_row_and_refuses_unreadable_staff(self) -> None:
         for state, expected_code in (("missing", 0), ("unreadable", 2)):
@@ -446,6 +458,46 @@ with worker_id_lock(StaffId(sys.argv[1])):
                          [str(self.session_dir), str(self.session_dir)])
 
 
+# Load the product in the private test environment without the parent patches.
+# Each child installs the worker exchange and reads the current assignment.
+RESTORED_SERVER = r"""
+import json, os, runpy, signal, socket, subprocess, time
+from contextlib import suppress
+from scripts.lib.process_group import send_process_group
+from pathlib import Path
+from scripts.direct import assign, pass_record, progress_history
+from scripts.herdr import worker_panes
+from scripts.lib.fork_test_support import GroupStreams, forked_main
+
+def main():
+    runpy.run_path(str(Path(os.environ["PYTHONPATH"]) / "sitecustomize.py"))
+    return assign.main()
+
+with socket.socket(fileno=0) as server:
+    while descriptors := socket.recv_fds(server, 1, 4)[1]:
+        control, source, output, errors = descriptors
+        with (socket.socket(fileno=control) as channel, channel.makefile("r") as request,
+              os.fdopen(source) as stdin, os.fdopen(output, "w") as stdout, os.fdopen(errors, "w") as stderr):
+            argv, environment = json.loads(request.readline())
+            leader = forked_main(main, argv, environment, Path.cwd(),
+                                 group=GroupStreams(stdin, stdout, stderr, ()))
+            try:
+                stdin.close()
+                stdout.close()
+                stderr.close()
+                # Keep the leader unreaped while a descendant can hold a pipe open.
+                if deadline := request.readline():
+                    with suppress(subprocess.TimeoutExpired, BrokenPipeError):
+                        code = leader.wait(max(0, float(deadline) - time.monotonic()))
+                        channel.sendall(str(code).encode())
+            finally:
+                if leader.returncode is None:
+                    with suppress(ProcessLookupError):
+                        send_process_group(leader.pid, signal.SIGKILL)
+                    leader.wait(15)
+"""
+
+
 @final
 class PaneReviewLauncherTests(unittest.TestCase):
     """The assignment launcher uses the real dispatch and its transcript receipts."""
@@ -478,10 +530,20 @@ class PaneReviewLauncherTests(unittest.TestCase):
                      "--prompt", str(self.fixture.prompt), "--early-ready", str(self.ready)]
         return invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
 
+    @cached_property
+    def restored_server(self) -> socket.socket:
+        client, server = socket.socketpair()
+        with server:
+            process = subprocess.Popen([str(ROOT / "scripts/lib/py"), "-c", RESTORED_SERVER],
+                                       stdin=server.fileno(), cwd=ROOT, env=dict(os.environ, CLAUDE_PYTHON=sys.executable))
+        _ = self.enterContext(process)
+        return self.enterContext(client)
+
     def launch_restored(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         directory = self.fixture.fixture.root / "restore-launcher"
         directory.mkdir(exist_ok=True)
         startup = directory / "sitecustomize.py"
+        first_launch = not startup.exists()
         write_text_atomic(startup, """
 import json, subprocess, sys
 
@@ -508,22 +570,64 @@ sys.setprofile(enter)
         command = ["bash", str(ASSIGN), *arguments]
         environment = {**os.environ, "PYTHONPATH": str(directory),
                        "CLAUDE_PYTHON": sys.executable}
-        process: subprocess.Popen[str] = subprocess.Popen(command, cwd=ROOT, env=environment, text=True,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        with process as child:
-            assert child.stdout is not None and child.stdin is not None
-            stdout = cast(TextIO, child.stdout)
-            ready, _, _ = select.select([stdout], [], [], 15)
-            self.assertTrue(ready, "The launcher did not return a result or a worker command.")
-            first = stdout.readline()
-            if first.startswith("["):
-                worker_command, worker_env = cast(tuple[list[str], dict[str, str]], json.loads(first))
-                result = self.router.run(worker_command, env=worker_env, capture_output=True)
-                _ = child.stdin.write(json.dumps([result.returncode, result.stdout, result.stderr]) + "\n")
-                child.stdin.flush()
-                first = ""
-            output, errors = child.communicate(timeout=15)
-        return subprocess.CompletedProcess(command, child.returncode, first + output, errors)
+        if first_launch:
+            with subprocess.Popen(command, cwd=ROOT, env=environment, text=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                assert child.stdout is not None and child.stdin is not None
+                first = self.exchange_worker_request(cast(TextIO, child.stdout), cast(TextIO, child.stdin))
+                output, errors = child.communicate(timeout=15)
+            return subprocess.CompletedProcess(command, child.returncode, first + output, errors)
+
+        argv = [str(ASSIGN.with_suffix(".py")), *arguments]
+        with ExitStack() as stack:
+            def pipe() -> tuple[TextIO, TextIO]:
+                reader, writer = os.pipe()
+                return stack.enter_context(os.fdopen(reader)), stack.enter_context(os.fdopen(writer, "w"))
+
+            stdin, reply = pipe()
+            stdout, output_pipe = pipe()
+            stderr, error_pipe = pipe()
+            channel, remote = socket.socketpair()
+            with channel:
+                with remote, stdin, output_pipe, error_pipe:
+                    _ = socket.send_fds(self.restored_server, [b"R"],
+                        [remote.fileno(), stdin.fileno(), output_pipe.fileno(), error_pipe.fileno()])
+                channel.sendall((json.dumps([argv, environment]) + "\n").encode())
+                first = self.exchange_worker_request(stdout, reply)
+                reply.close()
+                deadline = time.monotonic() + 15
+                output, errors = bytearray(), bytearray()
+                pending = {stdout.fileno(): output, stderr.fileno(): errors}
+                while pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not (ready := select.select(list(pending), [], [], remaining)[0]):
+                        raise subprocess.TimeoutExpired(command, 15)
+                    for fd in ready:
+                        if chunk := os.read(fd, 65536):
+                            pending[fd].extend(chunk)
+                        else:
+                            del pending[fd]
+
+                channel.settimeout(max(0, deadline - time.monotonic()))
+                channel.sendall(f"{deadline}\n".encode())
+                with channel.makefile("r") as status:
+                    code = status.readline()
+                if not code:
+                    raise subprocess.TimeoutExpired(command, 15)
+            # readline can buffer text after the first line. Both pipes now have EOF.
+            return subprocess.CompletedProcess(command, int(code), first + stdout.read() + output.decode(), errors.decode())
+
+    def exchange_worker_request(self, stdout: TextIO, reply: TextIO) -> str:
+        ready, _, _ = select.select([stdout], [], [], 15)
+        self.assertTrue(ready, "The launcher did not return a result or a worker command.")
+        first = stdout.readline()
+        if first.startswith("["):
+            worker_command, worker_env = cast(tuple[list[str], dict[str, str]], json.loads(first))
+            result = self.router.run(worker_command, env=worker_env, capture_output=True)
+            _ = reply.write(json.dumps([result.returncode, result.stdout, result.stderr]) + "\n")
+            reply.flush()
+            first = ""
+        return first
 
     def launch_astra_review(self, name: str) -> subprocess.CompletedProcess[str]:
         run = self.fixture.fixture.root / name
@@ -1866,6 +1970,54 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(repaired["findings"][0]["state"], "fixed_pending_review")
         self.assertEqual(self.repair_state("8"), other)
         self.assertEqual(self.turn_starts, 1)
+
+    def test_compaction_failure_before_submission_refunds_the_fix_round(self) -> None:
+        before = self.repair_state()
+        self.start_repair()
+        current = self.native.opened("fix", "fix")
+        plan = worker.CompactionRequired(staff.CodexBackend(self.home), 0)
+        with (patch.dict(os.environ, {"UNIT_RESOLVES_ROUND": "1"}),
+              patch.object(worker, "_compaction_plan", return_value=plan),
+              patch.object(worker, "_detach_dispatch") as detach):
+            _ = self.successful("fix", "--to", "fix", execution=InProcessAssignment())
+        detach.assert_called_once()
+        passed = worker_panes.worker_pass(current.row, self.session_dir)
+        delivery = pass_record.dispatch_delivery(passed)
+        with patch.object(worker, "_compact_before_dispatch", side_effect=ValueError("compaction timeout")):
+            code = worker.finish_dispatch(self.native.fixture.parent.id, current.row.id, self.session_dir,
+                                          str(passed["instance_id"]), delivery.completion_id)
+        self.assertEqual(code, worker.ExitCode.REFUSED)
+        self.assertEqual(self.turn_starts, 0)
+        after = self.repair_state()
+        self.assertEqual(after["rounds_completed"], before["rounds_completed"])
+        self.assertEqual(after["repair_round"], before["repair_round"])
+        self.assertEqual(after["in_flight"], [])
+        self.assertEqual(after["findings"][0]["fix_attempts"], 0)
+        self.assertEqual(after["rounds"][-1]["outcome"], "abandoned")
+        self.assertEqual(after["rounds"][-1]["abandoned_reason"], "The fix prompt was not submitted.")
+        self.assertFalse(after["rounds"][-1]["edits_landed"])
+
+    def test_failed_completion_after_submission_keeps_the_fix_round(self) -> None:
+        self.start_repair()
+        self.native.agent.without_done = True
+        with patch.dict(os.environ, {"UNIT_RESOLVES_ROUND": "1"}):
+            _ = self.successful("fix", execution=InProcessAssignment())
+        self.assertEqual(self.turn_starts, 1)
+        row = self.native.agent.row(self.native.agent.submitted[0][0])
+        passed = worker_panes.worker_pass(row, self.session_dir)
+        delivery = pass_record.dispatch_delivery(passed)
+        self.assertIn(delivery.completion_id, pass_record.string_list(passed.get("confirmed_delivery_ids")))
+        reply = Path(delivery.reply_file)
+        write_text_atomic(reply, "The worker failed after submission.\n")
+        result = assign.complete_herdr(self.session_dir, row, passed, delivery.actions, reply,
+                                       owner=self.native.fixture.parent, completed=False)
+        self.assertIs(result, assign.CompletionApplied.APPLIED)
+        after = self.repair_state()
+        self.assertEqual(after["rounds_completed"], 1)
+        self.assertEqual(after["rounds"][-1]["outcome"], "abandoned")
+        self.assertTrue(after["rounds"][-1]["edits_landed"])
+        self.assertEqual(after["findings"][0]["fix_attempts"], 1)
+        self.assertEqual(after["findings"][0]["state"], "open")
 
     def test_a_failed_fix_abandons_the_round_without_refunding_the_attempt(self) -> None:
         self.start_repair()
