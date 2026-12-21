@@ -13585,13 +13585,20 @@ class Ledger:
         def attempt() -> dict[str, object]:
             revision = self.selection_revision()
             workspace = None
+            global_root = str(style_rules.NATE_STYLE_DIR.resolve())
             if "coverage" in selection and self._ticket_writer is not None and revision is not None:
                 tip = self._tip(self.synced_commit(), facts=TipFacts.ON_DEMAND)
-                workspace = _decision(self._ticket_writer, "coverage", {"workspace": tip.tree})
+                coverage = style_reader.json_object(selection["coverage"])
+                roots = [global_root, str(checkout)] if coverage["rule"] is None and coverage["member"] is None else None
+                workspace = cast(dict[str, object] | None, _decision(
+                    self._ticket_writer, "coverage", {"workspace": [tip.tree, roots]}))
             try:
-                reply = _rule_request.read("ticket_coverage", repo=str(self.repo), ledger=str(self.database),
-                                           checkout=str(checkout), global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
-                                           selection=selection, workspace=workspace)
+                if workspace is not None and "report" in workspace:
+                    reply = style_reader.json_object(workspace["report"])
+                else:
+                    reply = _rule_request.read("ticket_coverage", repo=str(self.repo), ledger=str(self.database),
+                                               checkout=str(checkout), global_root=global_root,
+                                               selection=selection, workspace=workspace)
             except (OSError, ValueError, style_reader.ReaderError) as error:
                 raise LedgerError(str(error)) from error
             if "git_failure" in reply:
