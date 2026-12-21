@@ -15,7 +15,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 from uuid import NAMESPACE_URL, uuid5
@@ -62,6 +62,56 @@ def command_response(argv: list[str], responses: dict[str, CommandResponse | lis
 
 def option(arguments: list[str], name: str) -> str | None:
     return arguments[arguments.index(name) + 1] if name in arguments[:-1] else None
+
+
+def write_argv(root: Path, pid: int, argv: Sequence[str], *, parent: int = 1,
+               only_missing: bool = False) -> None:
+    """Write arguments and a start time for a fake Linux process."""
+    process = root / str(pid)
+    process.mkdir(parents=True, exist_ok=True)
+    stat = process / "stat"
+    if not stat.exists():
+        _ = stat.write_text(f"{pid} (fixture) S {parent} " + "0 " * 17 + "1\n")
+    cmdline = process / "cmdline"
+    if not only_missing or not cmdline.exists():
+        _ = cmdline.write_bytes(b"\0".join(map(os.fsencode, argv)) + b"\0")
+
+
+def write_reply_argv(root: Path, reply: Mapping[str, object], *, only_missing: bool = False) -> None:
+    """Write the fake processes from a scripted response."""
+    info = reply.get("process_info", reply)
+    if not isinstance(info, Mapping):
+        return
+    rows = cast(Mapping[str, object], info).get("foreground_processes")
+    if not isinstance(rows, list):
+        return
+    for value in cast(list[object], rows):
+        if not isinstance(value, Mapping):
+            continue
+        row = cast(Mapping[str, object], value)
+        pid, argv = row.get("pid"), row.get("argv")
+        if type(pid) is not int or pid <= 0 or not isinstance(argv, list):
+            continue
+        arguments = cast(list[object], argv)
+        if all(isinstance(argument, str) for argument in arguments):
+            write_argv(root, pid, cast(list[str], arguments), only_missing=only_missing)
+
+
+def _write_response_processes(stdout: str) -> None:
+    configured = os.environ.get("HERDR_PROC")
+    if not configured:
+        return
+    root = Path(configured).resolve()
+    if root.is_relative_to("/proc"):
+        return
+    try:
+        reply = cast(object, json.loads(stdout))
+    except ValueError:
+        return
+    if isinstance(reply, dict):
+        result = cast(dict[str, object], reply).get("result")
+        if isinstance(result, dict):
+            write_reply_argv(root, cast(dict[str, object], result), only_missing=True)
 
 
 def pane_agents(session: str) -> dict[str, bool]:
@@ -189,6 +239,8 @@ def execute(argv: list[str], previous: list[list[str]], outcomes: Path) -> int:
     for file, text in response.get("write_files", {}).items():
         _ = Path(file).write_text(text)
     stdout = response["stdout"]
+    if argv[2:4] == ["pane", "process-info"] and response["code"] == 0:
+        _write_response_processes(stdout)
     if argv[2:4] == ["pane", "list"] and response["code"] == 0:
         history: list[PaneCommandOutcome] = []
         if outcomes.exists():

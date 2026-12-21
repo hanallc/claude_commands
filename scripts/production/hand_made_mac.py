@@ -16,6 +16,7 @@ import signal
 import subprocess
 import time
 
+from scripts.mac_test import command_capture
 from scripts.build_hold.owning_session import owning_session
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue.placement import PlacementAssignment
@@ -96,10 +97,10 @@ def copied_checkout(repo: Path, assignment: PlacementAssignment) -> Generator[Ma
         raise MachineFailed("the checkout has no Mac claim identity")
     repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
     target = assignment.destination.target
-    controller = offload.ProcessController(rsync_stall_limit=offload.RsyncStallLimit.UNLIMITED)
+    controller = offload.ProcessController(rsync_stall_limit=command_capture.RsyncStallLimit.UNLIMITED)
     with ExitStack() as lease:
         try:
-            config = eligibility.read_config(eligibility.configured_ssh_target(target).settings)
+            config = eligibility.read_config(eligibility.configured_ssh_target(target).settings, target=target)
             if config.host != assignment.destination.host:
                 raise MachineFailed("the Mac assignment host changed")
             request = offload.OffloadRequest(repo, "", assignment.episode, offload.NoResultFile(), (),
@@ -115,7 +116,7 @@ def copied_checkout(repo: Path, assignment: PlacementAssignment) -> Generator[Ma
             if not isinstance(claim, offload.FreshMacClaim):
                 raise MachineFailed("the Mac checkout claim is unavailable")
             _ = lease.callback(offload.finish_offload_claim, controller, target,
-                               deadline=offload.CommandTimeLimit(config.leftover_timeout_s))
+                               deadline=command_capture.CommandTimeLimit(config.leftover_timeout_s))
             request = replace(request, slot=claim.slot)
             folder = lease.enter_context(offload.remote_fixed_folder(controller, config, request, repository))
 

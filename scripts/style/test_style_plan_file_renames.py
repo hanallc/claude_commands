@@ -5,13 +5,15 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import io
+import os
+from pathlib import Path
 import unittest
 from contextlib import redirect_stdout
 from typing import cast, final
 from unittest import mock
 
 
-from scripts.style import approved_renames
+from scripts.style import approved_renames, style_config, style_reader
 from scripts.style import style_footprint
 from scripts.style import style_plan
 from scripts.style import style_proposals
@@ -25,6 +27,61 @@ from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_i
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def compare_rename_gate(self, ticket: str, code: int) -> None:
+        files = {path: path.read_bytes() for path in self.repo.rglob("*.rs")}
+        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
+            expected = self.reference_gate(ticket)
+        self.assertEqual(expected[0], code, expected)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
+            for _ in range(2):
+                self.assertEqual(self.reference_gate(ticket), expected)
+                self.assertEqual({path: path.read_bytes() for path in self.repo.rglob("*.rs")}, files)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_module_rename_plan_matches(self) -> None:
+        ticket = self.file_rename_ticket()
+        self.renamed_ledger()
+        self.compare_rename_gate(ticket, 0)
+        handle = self.repo / "crates/alpha/src/ledger/handle.rs"
+        _ = handle.write_text(handle.read_text().replace("pub fn take(", "pub fn changed("))
+        self.compare_rename_gate(ticket, 1)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_binding_batch_matches_after_partial_edit(self) -> None:
+        source = "fn f() {\n    let old = input;\n    let second = old;\n    consume(second);\n}\n"
+        ticket, _ = self.approved_binding_ticket(source, ((2, "old", "fresh"), (3, "second", "next")), save_base=True)
+        partial = source.replace("old", "fresh")
+        self.write(self.sources[0], partial)
+        self.compare_rename_gate(ticket, 1)
+        self.write(self.sources[0], partial.replace("second", "next"))
+        self.compare_rename_gate(ticket, 0)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_binding_batch_matches_for_outer_binding(self) -> None:
+        source = "fn f(fresh: usize) {\n    let old = input;\n    consume(old);\n}\n"
+        ticket, _ = self.approved_binding_ticket(source, ((2, "old", "fresh"),), save_base=True)
+        self.write(self.sources[0], source.replace("old", "fresh"))
+        self.compare_rename_gate(ticket, 1)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_rename_sites_and_refusals_match(self) -> None:
+        path = self.sources[0]
+        moves = (approved_renames.FileRename("crates/alpha/src/old.rs", "crates/alpha/src/new.rs"),
+                 approved_renames.FileRename("crates/alpha/src/new.rs", "crates/alpha/src/final_name.rs"))
+        pair = approved_renames.ApprovedRename((), "Service", "run", "execute")
+        for before in ("// crate::old::run\nmod old; mod new; fn f() { old::run(); }",
+                       "struct Service; impl Service { fn run() {} } use Service::{run};",
+                       '#[cfg_attr(feature = "a", path = "old.rs")] mod old;',
+                       "mod old; /* truncated"):
+            with (self.subTest(before=before),
+                  mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
+                def plan(source: style_config.ReaderSource) -> object:
+                    with mock.patch.object(style_config, "ticket_source", return_value=source):
+                        return style_plan.renamed_text(self.repo, path, before, moves, (pair,), declarations=(pair,))
+
+                self.assertEqual(plan(style_config.ReaderSource.RUST), plan(style_config.ReaderSource.PYTHON))
+
     def test_approved_proposal_precedes_coverage_and_restart_rebuild_keeps_authorization(self) -> None:
         rule = self.rule("read")
         self.sync()
@@ -392,6 +449,139 @@ class StylePlanTests(StylePlanFixture):
         result, output = self.renamed_declaration_gate(())
         self.assertEqual(result, 1, output)
         self.assertIn(self.RENAMED_REFUSAL, output)
+
+    def extraction_ticket(self, rule_name: str = "behavior-lives-in-its-most-cohesive-crate",
+                          source: str = "pub fn sample() {}\n", *, mixed: bool = False) -> str:
+        rename, extraction = self.rule("file-rename"), self.rule(rule_name)
+        old = "crates/alpha/src/probe.rs"
+        gauge = "crates/alpha/src/gauge.rs"
+        renames = [(old, "Rename probe.rs to sample.rs.")]
+        if mixed:
+            renames.append((gauge, "Rename gauge.rs to level.rs."))
+        decision = self.file_rename_decision(rename, tuple(renames), (
+            ("crates/beta/src/lib.rs", "mod shared;\npub use shared::sample;\n"),
+            (old, source), (gauge, "use crate::fetch;\npub fn level() { fetch(); }\n")))
+        shared = self.approved_decision(extraction, (), "restructure", name="shared")
+        with self.ledger() as ledger:
+            blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == extraction)
+            for path, _ in renames:
+                before, after = (("pub fn level() { fetch(); }", "pub fn level() { beta::read(); }")
+                                 if path == gauge else (source, "pub use beta::sample;"))
+                finding = ledger.hold(extraction, path, 1, "extract", "restructure", before, after, blob, "outside")
+                ledger.file_held(finding.finding_id, shared)
+            findings = ledger.proposal_findings(decision) + ledger.proposal_findings(shared)
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha",
+                              [path for path, _ in renames], [rename, extraction], proposal=str(decision), proposals=(shared,),
+                              finding_ids=tuple(finding.finding_id for finding in findings))
+            ledger.ticket_assign(ticket, "main")
+        self.widen_for_pipeline(ticket, "crates/beta/src/shared.rs")
+        return ticket
+
+    def test_approved_extraction_replaces_a_missing_file_rename(self) -> None:
+        ticket = self.extraction_ticket()
+        old, new = "crates/alpha/src/probe.rs", "crates/alpha/src/sample.rs"
+        (self.repo / old).unlink()
+        self.assertEqual(self.reference_gate(ticket)[0], 1)
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+        self.write(new, "pub fn unrelated() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        (self.repo / new).unlink()
+        issue = self.root / "issues/shared.md"
+        _ = issue.write_text(issue.read_text().replace("plan: approved", "style_answer: declined"))
+        self.assertEqual(self.reference_gate(ticket)[0], 1)
+
+    def test_another_restructure_does_not_replace_a_missing_rename(self) -> None:
+        ticket = self.extraction_ticket("other-restructure")
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_partial_extraction_cannot_replace_a_file_rename(self) -> None:
+        ticket = self.extraction_ticket(source="pub fn sample() { run(); }\nfn run() {}\n")
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() { run(); }\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\nfn run() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_an_unrelated_file_cannot_supply_a_missing_item(self) -> None:
+        ticket = self.extraction_ticket(source="pub fn sample() {}\nfn run() {}\n")
+        self.widen_for_pipeline(ticket, "crates/beta/src/other.rs")
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.write("crates/beta/src/other.rs", "pub fn sample() {}\nfn run() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_extraction_refuses_a_conditional_module(self) -> None:
+        ticket = self.extraction_ticket()
+        entry = "crates/beta/src/lib.rs"
+        self.widen_for_pipeline(ticket, entry)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        for attribute in ("#[cfg(any())]", "#[cfg_attr(all(), cfg(any()))]"):
+            with self.subTest(attribute=attribute):
+                self.write(entry, attribute + "\nmod shared;\nmod shared { pub fn sample() { panic!(); } }\npub use shared::sample;\n")
+                self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_extraction_refuses_an_unused_default_library_root(self) -> None:
+        ticket = self.extraction_ticket()
+        manifest = "crates/beta/Cargo.toml"
+        self.widen_for_pipeline(ticket, manifest)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        package = (self.repo / manifest).read_text()
+        self.write(manifest, package + '\n[lib]\npath = "src/other.rs"\n')
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write(manifest, package + '\n[lib]\npath = "src/lib.rs"\n')
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+
+    def test_extraction_checks_the_file_named_by_the_path_attribute(self) -> None:
+        ticket = self.extraction_ticket()
+        entry = "crates/beta/src/lib.rs"
+        other = "crates/beta/src/other.rs"
+        self.widen_for_pipeline(ticket, entry)
+        self.widen_for_pipeline(ticket, other)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write(entry, '#[path = "other.rs"]\nmod shared;\npub use shared::sample;\n')
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\n")
+        self.write(other, "pub fn sample() { run(); }\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write(other, "pub fn sample() {}\n")
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+        self.write(entry, '#[cfg_attr(test, path = "other.rs")]\nmod shared;\npub use shared::sample;\n')
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+
+    def test_extraction_refuses_a_change_to_the_imported_function(self) -> None:
+        source = "use first::run;\npub fn sample() { run(); }\n"
+        ticket = self.extraction_ticket(source=source)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", source.replace("first::run", "other::run"))
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write("crates/beta/src/shared.rs", source)
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+
+    def test_extraction_requires_the_methods_of_each_impl(self) -> None:
+        source = "pub fn sample() {}\npub struct Sample;\nimpl Sample { fn read() {} fn save() {} }\n"
+        ticket = self.extraction_ticket(source=source)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", source.replace(" fn save() {}", ""))
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
+        self.write("crates/beta/src/shared.rs", source)
+        self.assertEqual(self.reference_gate(ticket)[0], 0)
+
+    def test_extraction_and_a_renamed_caller_pass_without_a_yield(self) -> None:
+        ticket = self.extraction_ticket(mixed=True)
+        (self.repo / "crates/alpha/src/probe.rs").unlink()
+        self.write("crates/beta/src/shared.rs", "pub fn sample() {}\npub fn read() {}\n")
+        self.assertIn("file rename not applied in crates/alpha/src/gauge.rs", self.reference_gate(ticket)[1])
+        (self.repo / "crates/alpha/src/gauge.rs").unlink()
+        new = "crates/alpha/src/level.rs"
+        self.write(new, "pub fn level() { beta::read(); }\n")
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+        self.write(new, "pub fn level() { beta::read(); }\nfn unrelated() {}\n")
+        self.assertIn("renamed files with other changes", self.reference_gate(ticket)[1])
 
     def test_approved_file_rename_refuses_a_copy_or_a_removed_file(self) -> None:
         old, new = "crates/alpha/src/ledger/lock.rs", "crates/alpha/src/ledger/mutation_lock.rs"

@@ -8,9 +8,8 @@ from typing import final
 from scripts.build_queue import execution_identity
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 from scripts.build_queue.admission_test_support import caller_admission
-import ctypes
-import time
-import threading
+import subprocess
+import sys
 from dataclasses import replace
 from unittest import mock
 from scripts.build_queue import admission_protocol as wire, placement
@@ -20,17 +19,112 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 @final
 class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
+    def test_waiting_episode_ignores_state_rewrites_and_wakes_on_assignment(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        admission = root / "admission"
+        marker = admission / "episodes" / "step-1"
+        marker.parent.mkdir(parents=True)
+        _ = marker.write_text("waiting\n")
+        state = admission / "state.json"
+        _ = state.write_text("{}")
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
+            watch = local_release_wait.check_local_release("call", marker.name, wait_for_assignment=True)
+            assert watch is not None
+            self.assertIn(f"watch {marker}", watch)
+            self.assertNotIn(f"watch {marker.parent}", watch)
+            self.assertNotIn(f"watch {state}", watch)
+            self.assertNotIn(f"watch {admission / 'queue.json'}", watch)
+            _ = state.write_text('{"current_assignments":{"other":"key"}}')
+            self.assertEqual(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True), watch)
+            replacement = marker.with_suffix(".new")
+            _ = replacement.write_text("assigned local natedev\n")
+            _ = replacement.replace(marker)
+            self.assert_stamp_moved(watch)
+            self.assertIsNotNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True), "the marker cannot grant permission")
+            _ = state.write_text('{"current_assignments":{"step-1":"key"},' +
+                                 '"assignments":{"key":{"assignment":{"destination":{"provider":"local"}}}}}')
+            self.assertIsNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True))
+
+    def test_unsupported_episode_names_keep_the_state_watch(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
+            for episode in ("../step", ".", "..", "step:1", "step 1", "é"):
+                with self.subTest(episode=episode):
+                    watch = local_release_wait.check_local_release("call", episode, wait_for_assignment=True)
+                    assert watch is not None
+                    self.assertIn(f"watch {root / 'admission/state.json'}", watch)
+                    self.assertFalse(any("/admission/episodes" in line for line in watch))
+
+    def test_missing_episode_reads_state_once_and_watches_for_creation(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        admission = root / "admission"
+        marker = admission / "episodes" / "step-1"
+        marker.parent.mkdir(parents=True)
+        state = admission / "state.json"
+        _ = state.write_text("{}")
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}), \
+             mock.patch.object(local_release_wait, "episode_is_assigned",
+                               wraps=local_release_wait.episode_is_assigned) as fallback:
+            watch = local_release_wait.check_local_release("call", marker.name, wait_for_assignment=True)
+            fallback.assert_called_once_with(state, marker.name)
+            assert watch is not None
+            self.assertIn(f"watch {marker.parent}", watch)
+            self.assertIn(f"watch {marker}", watch)
+            self.assertNotIn(f"watch {state}", watch)
+            _ = state.write_text('{"current_assignments":{"step-1":"key"},' +
+                                 '"assignments":{"key":{"permission":{"kind":"PermissionAvailable"}}}}')
+            self.assertIsNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True))
+            _ = marker.write_text("waiting\n")
+            self.assert_stamp_moved(watch)
+            self.assertIsNone(local_release_wait.check_local_release(
+                "call", marker.name, wait_for_assignment=True), "the state takes precedence over a stale marker")
+
+    def test_evidence_watches_the_queue_with_or_without_an_episode(self) -> None:
+        from scripts.direct import local_release_wait
+
+        root = self.root / "wait-log"
+        admission = root / "admission"
+        marker = admission / "episodes" / "step-1"
+        marker.parent.mkdir(parents=True)
+        _ = marker.write_text("waiting\n")
+        queue = f"watch {admission / 'queue.json'}"
+        with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
+            for episode, evidence in (("", True), ("", False), ("step-1", True), ("step-1", False), ("step-2", True)):
+                with self.subTest(episode=episode, evidence=evidence):
+                    watch = local_release_wait.check_local_release(
+                        "call", episode, provider_evidence_pending=evidence, wait_for_assignment=True)
+                    assert watch is not None
+                    if episode:
+                        self.assertIn(f"watch {marker.parent / episode}", watch)
+                        self.assertNotIn(f"watch {admission / 'state.json'}", watch)
+                    self.assertEqual(queue in watch, evidence)
+
+    def publish_episode(self, episode: str, record: str) -> None:
+        """Simulate the queue writer in the private admission fixture."""
+        marker = Path(self.environment["BUILDLOG_DIR"]) / "admission/episodes" / episode
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        replacement = marker.with_suffix(".new")
+        _ = replacement.write_text(record + "\n")
+        _ = replacement.replace(marker)
+
     def test_local_release_before_routing_watcher_starts_needs_no_retry_wait(self) -> None:
         from scripts.direct import local_release_wait
-        from scripts.lib import release_waiter
 
         cycle = self.routing_fixture()
         call_id = "already-released"
         with mock.patch.dict(os.environ, self.environment), self.hold_environment():
             self.release_local_hold()
-            with mock.patch.object(release_waiter.LocalReleaseEvents, "wait",
-                                   side_effect=AssertionError("an admitted call must not wait for another event")):
-                local_release_wait.wait_for_local_release(3600, call_id)
+            self.assertIsNone(local_release_wait.check_local_release(call_id), "an admitted call must not wait")
         self.assert_no_pending_calls(cycle)
         admission = caller_admission(self, self.root, self.environment)
         for timing in ("before-arm", "after-wait"):
@@ -58,39 +152,18 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 with mock.patch.dict(os.environ, self.environment):
                     if timing == "before-arm":
                         assign()
-                        with mock.patch.object(release_waiter.LocalReleaseEvents, "wait",
-                                side_effect=AssertionError("an existing assignment must wake before waiting")):
-                            local_release_wait.wait_for_local_release(3600, call_id, request.episode,
-                                                                     wait_for_assignment=True)
+                        self.assertIsNone(local_release_wait.check_local_release(
+                            call_id, request.episode, wait_for_assignment=True),
+                            "an existing assignment must wake before waiting")
                     else:
-                        waiting = threading.Event()
-                        failures: list[BaseException] = []
-                        real_wait = release_waiter.LocalReleaseEvents.wait
-
-                        def publish_assignment() -> None:
-                            try:
-                                if not waiting.wait(TEST_HANG_GUARD_SECS):
-                                    raise AssertionError("the assignment waiter did not start")
-                                assign()
-                            except BaseException as error:
-                                failures.append(error)
-
-                        def observe_wait(waiter: release_waiter.LocalReleaseEvents, seconds: float) -> None:
-                            waiting.set()
-                            real_wait(waiter, seconds)
-
-                        publisher = threading.Thread(target=publish_assignment)
-                        publisher.start()
-                        try:
-                            with mock.patch.object(release_waiter.LocalReleaseEvents, "wait", autospec=True,
-                                                   side_effect=observe_wait):
-                                local_release_wait.wait_for_local_release(3600, call_id, request.episode,
-                                                                         wait_for_assignment=True)
-                        finally:
-                            waiting.set()
-                            publisher.join(TEST_HANG_GUARD_SECS)
-                        self.assertFalse(publisher.is_alive())
-                        self.assertEqual(failures, [])
+                        watch = local_release_wait.check_local_release(call_id, request.episode,
+                                                                       wait_for_assignment=True)
+                        self.assertIsNotNone(watch, "no assignment yet: the call must wait")
+                        assign()
+                        self.publish_episode(request.episode, "assigned local natedev")
+                        self.assert_stamp_moved(watch)
+                        self.assertIsNone(local_release_wait.check_local_release(
+                            call_id, request.episode, wait_for_assignment=True))
                 with admission.loop_turn():
                     self.assertIn(request.episode, admission.server.current_assignments)
                     granted = admission.server.ledger[request.episode].reply
@@ -118,50 +191,31 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                                                                             destination.host, ""),)))
                 reply, = admission.server.handle_request(wire.ConsumePermission("waiter-consume", original, claim, holder))
                 self.assertIsInstance(reply, wire.FirstAuthorization)
-            replay_waiting = threading.Event()
-            wait_calls: list[float] = []
-            replay_failures: list[BaseException] = []
             new_attempts: list[str] = []
-            replay_real_wait = release_waiter.LocalReleaseEvents.wait
 
             def replace_consumed() -> None:
-                try:
-                    if not replay_waiting.wait(TEST_HANG_GUARD_SECS):
-                        raise AssertionError("the consumed-assignment waiter did not start")
-                    with admission.loop_turn():
-                        admission.clock.advance(1)
-                        admission.server.publish_host_evidence(placement.FreshHostEvidence(
-                            key, admission.clock.now(), "", placement.AllowedHost()))
-                        _ = admission.server.handle_request(wire.ExecutionReport("waiter-settle", original, claim,
-                            execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("busy"), placement.DispatchPathSettled()))
-                        admission.clock.advance(1)
-                        admission.server.publish_host_evidence(placement.FreshHostEvidence(
-                            key, admission.clock.now(), "", placement.AllowedHost()))
-                        replacement, = admission.server.handle_request(request)
-                        if not isinstance(replacement, wire.Assignment):
-                            raise AssertionError(f"the replacement was not assigned: {replacement}")
-                        new_attempts.append(replacement.assignment.attempt)
-                except BaseException as error:
-                    replay_failures.append(error)
+                with admission.loop_turn():
+                    admission.clock.advance(1)
+                    admission.server.publish_host_evidence(placement.FreshHostEvidence(
+                        key, admission.clock.now(), "", placement.AllowedHost()))
+                    _ = admission.server.handle_request(wire.ExecutionReport("waiter-settle", original, claim,
+                        execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("busy"), placement.DispatchPathSettled()))
+                    admission.clock.advance(1)
+                    admission.server.publish_host_evidence(placement.FreshHostEvidence(
+                        key, admission.clock.now(), "", placement.AllowedHost()))
+                    replacement, = admission.server.handle_request(request)
+                    if not isinstance(replacement, wire.Assignment):
+                        raise AssertionError(f"the replacement was not assigned: {replacement}")
+                    new_attempts.append(replacement.assignment.attempt)
 
-            def observe_consumed_wait(waiter: release_waiter.LocalReleaseEvents, seconds: float) -> None:
-                wait_calls.append(seconds)
-                replay_waiting.set()
-                replay_real_wait(waiter, seconds)
-
-            publisher = threading.Thread(target=replace_consumed)
-            publisher.start()
-            try:
-                with mock.patch.dict(os.environ, self.environment), \
-                     mock.patch.object(release_waiter.LocalReleaseEvents, "wait", autospec=True,
-                                       side_effect=observe_consumed_wait):
-                    local_release_wait.wait_for_local_release(3600, call_id, request.episode, wait_for_assignment=True)
-            finally:
-                replay_waiting.set()
-                publisher.join(TEST_HANG_GUARD_SECS)
-            self.assertFalse(publisher.is_alive())
-            self.assertEqual(replay_failures, [])
-            self.assertTrue(wait_calls, "a consumed remote assignment must not wake the waiter")
+            with mock.patch.dict(os.environ, self.environment):
+                watch = local_release_wait.check_local_release(call_id, request.episode, wait_for_assignment=True)
+                self.assertIsNotNone(watch, "a consumed remote assignment must not wake the waiter")
+                replace_consumed()
+                self.publish_episode(request.episode, "available mac mac")
+                self.assert_stamp_moved(watch)
+                self.assertIsNone(local_release_wait.check_local_release(
+                    call_id, request.episode, wait_for_assignment=True))
             with admission.loop_turn():
                 current = admission.server.assignments[admission.server.current_assignments[request.episode]]
                 self.assertEqual(new_attempts, [current.assignment.attempt])
@@ -170,20 +224,29 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
                 self.assertEqual(admission.server.handle_request(wire.CancelPlacement(
                     "end-waiter-row", request.episode, request.owner, "the observation is complete")), [wire.Ok()])
 
-    def test_routing_without_inotify_polls_until_local_release(self) -> None:
+    def assert_stamp_moved(self, watch: list[str] | None) -> None:
+        """The shell compares this stat form; a change must move it, or the wait sleeps to its deadline."""
+        assert watch is not None
+        paths = [line.removeprefix("watch ") for line in watch if line.startswith("watch ")]
+        stamps = [line for line in watch if line.startswith("stamp ")]
+        current = subprocess.run(["stat", "-L", "-c", "stamp %n %.9Y %i", "--", *paths], capture_output=True,
+                                 text=True, check=False, timeout=TEST_HANG_GUARD_SECS).stdout.splitlines()
+        self.assertTrue(stamps)
+        self.assertNotEqual(current, stamps)
+
+    def test_routing_off_linux_prints_no_stamps_and_wakes_after_release(self) -> None:
         from scripts.direct import local_release_wait
 
         cycle = self.routing_fixture()
         call_id = "polling-routing"
-        def release_on_poll(_seconds: float) -> None:
+        with mock.patch.dict(os.environ, self.environment), self.hold_environment(), \
+             mock.patch.object(sys, "platform", "darwin"):
+            watch = local_release_wait.check_local_release(call_id)
+            assert watch is not None
+            self.assertTrue(watch)
+            self.assertEqual([line for line in watch if not line.startswith("watch ")], [])
             self.release_local_hold()
-
-        with mock.patch.dict(os.environ, self.environment), self.hold_environment():
-            with mock.patch.object(ctypes, "CDLL", return_value=object()), \
-                 mock.patch.object(time, "monotonic", return_value=100), \
-                 mock.patch.object(time, "sleep", side_effect=release_on_poll) as polling:
-                local_release_wait.wait_for_local_release(15, call_id)
-            polling.assert_called_once_with(15)
+            self.assertIsNone(local_release_wait.check_local_release(call_id))
             self.assertFalse((Path(self.environment["BUILD_HOLD_DIR"]) / "hana").exists())
         self.assert_no_pending_calls(cycle)
 

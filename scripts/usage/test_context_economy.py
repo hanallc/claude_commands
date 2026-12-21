@@ -848,12 +848,12 @@ class ContextEconomyTests(unittest.TestCase):
         _ = (self.saved / "unsplit.json").write_text(json.dumps(unsplit), encoding="utf-8")
         status, legacy_output, errors = self.cli("trend")
         self.assertEqual(status, 0, legacy_output + errors)
-        self.assertIn("unsplit: No machine split: stored totals may include Mac data; shown unchanged", legacy_output)
+        self.assertIn("unsplit: The saved totals lack machine labels and can include earlier Mac data.", legacy_output)
         legacy_row = next(line for line in legacy_output.splitlines() if line.startswith("| unsplit |"))
         legacy_cells = [cell.strip() for cell in legacy_row.strip("|").split("|")]
         self.assertEqual(legacy_cells[columns.index("context_per_request")], "unknown: 500 (n=24)")
         legacy_compare = economy.compare_reports(economy.read_result(self.saved / "unsplit.json"), second)
-        self.assertIn("Saved: No machine split: stored totals may include Mac data; shown unchanged", legacy_compare)
+        self.assertIn("Saved: The saved totals lack machine labels and can include earlier Mac data.", legacy_compare)
         row = next(line for line in output.splitlines() if line.startswith("| empty-result |"))
         cells = [cell.strip() for cell in row.strip("|").split("|")]
         self.assertEqual(cells[columns.index("requests")], "0")

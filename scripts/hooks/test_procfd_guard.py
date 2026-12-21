@@ -6,6 +6,8 @@ because settings.json does not send them to hook_dispatch.py (List 1189).
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from importlib import import_module
 import json
 from pathlib import Path
 import subprocess
@@ -13,10 +15,13 @@ import sys
 from typing import TypedDict, cast
 import unittest
 
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 
 
 HOOK = Path(__file__).with_name("pre-tool-use-procfd-guard.py")
+hook_main = cast(Callable[[], None], import_module(f"scripts.hooks.{HOOK.stem}").main)
 
 
 class HookDecision(TypedDict):
@@ -31,11 +36,12 @@ class HookResponse(TypedDict):
 
 class ProcFdGuardTests(unittest.TestCase):
     def run_hook(self, command: str, tool: str = "Bash") -> str:
-        result = subprocess.run(
-            [sys.executable, str(HOOK)],
-            input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}),
-            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-        )
+        payload = json.dumps({"tool_name": tool, "tool_input": {"command": command}})
+        if process_boundary_for_case(self):
+            result = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True,
+                                    text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        else:
+            result = call_main(hook_main, [HOOK], input=payload)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         return result.stdout
 
@@ -51,6 +57,7 @@ class ProcFdGuardTests(unittest.TestCase):
         self.assertIn(r"ls -l /proc/*/fd/ 2>/dev/null | grep 'pipe:\[N\]'", reason)
         self.assertIn(r"find /proc/[0-9]*/fd -lname 'pipe:\[N\]'", reason)
 
+    @process_boundary
     def test_refuses_the_pipe_search_from_the_incident(self) -> None:
         self.assert_refused(r'grep -l "pipe:\[41425030\]" /proc/*/fd/*', "grep", "/proc/*/fd/*")
 
@@ -135,6 +142,7 @@ class ProcFdGuardTests(unittest.TestCase):
         self.assert_refused("true; find -files0-from /proc/123/fd/4", "find", "/proc/123/fd/4")
         self.assertEqual(self.run_hook("find -files0-from paths -lname /proc/123/fd/4"), "")
 
+    @process_boundary
     def test_allows_ls(self) -> None:
         self.assertEqual(self.run_hook("ls -l /proc/*/fd"), "")
 

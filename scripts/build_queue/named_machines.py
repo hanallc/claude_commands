@@ -1,5 +1,6 @@
-"""Only a showrunner session can ask the queue for a run on named machines (List 845).
+"""Prove the staff row of a queue caller and the producer permissions it holds (List 845, List 2602).
 
+No caller word names a machine (L2602 part a). A producer's permission pins the next run of a staff row.
 The kernel names the peer process of each request. The service walks the parent
 chain from that process to the Claude session that started it, and the staff
 record gives the session's kind. A caller cannot change its parent chain, so a
@@ -11,46 +12,72 @@ only when its supervisor process is on the caller's chain.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 import os
+from pathlib import Path
+import re
 
 from scripts.agents import detached_run_record, worker_lifecycle
-from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import admission_records, admission_wire as wire
+from scripts.build_queue import placement
 from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
 from scripts.production import staff
 from scripts.production.nightly_schedule import NIGHTLY_UNIT
 
+# A natedev permission given as a reservation never ends its purpose; a Mac hold keeps tests off the Mac (user, 2026-10-18).
+RESERVATION_WORDS = re.compile(
+    r"(^|[^a-z])(reserve|reserved|reservation|hold|holds|held|blocked|claim|claims|busy|showrunner|ruling)([^a-z]|$)")
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
 # detached_runs sets this in the command environment of each detached run.
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
-# The Mac queue route passes List 845 only from this tree's mac_queue_run.py. The live service runs from the installed tree.
-MAC_QUEUE_RUN = Path(__file__).resolve().parents[1] / "mac_test" / "mac_queue_run.py"
-# Only the nightly timer runs the Mac queue route with no showrunner. A session process is never in its cgroup.
+# The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
-# Python options that take the next word as their value.
-_PYTHON_VALUE_OPTIONS = frozenset("WX")
+# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (producer 17:00).
+NIGHTLY_CGROUP = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{NIGHTLY_SERVICE}"
+# The full cgroup of the folder sweep: a system unit; its Mac command needs macOS by its job (List 2602).
+FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
 
 
 @dataclass(frozen=True)
-class ShowrunnerCaller:
-    """A showrunner session started the request."""
+class ProducerCaller:
+    """A producer session started the request."""
 
     name: str
 
 
 @dataclass(frozen=True)
-class NotShowrunner:
-    """No showrunner session is proved for the request."""
+class NotProducer:
+    """No producer session is proved for the request.
+
+    member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
+    mac_job is true when the caller is in the full cgroup of a service with a Mac job: the nightly run or the folder sweep.
+    The full path is compared, so a unit of the same name in another tree is not a Mac job (producer 17:00).
+    Root sets the system cgroup of the folder sweep. The user can start a unit in its own tree, so the nightly proof
+    holds against our tools' flags, arguments and fields, not against a process that forges its unit on purpose.
+    The Mac smoke has no such service, so it needs a producer's permission (producer, 16:20).
+    session_id is the current session of that staff row, read from the staff record and not from the request.
+    member_id is the permission holder of the row (a worker's unit); staff_id is the row itself (L3152).
+    """
 
     reason: str
+    member_id: str = ""
+    mac_job: bool = False
+    session_id: str = ""
+    staff_id: str = ""
 
 
-type CallerRole = ShowrunnerCaller | NotShowrunner
+def permission_holder(row: staff.StaffRow) -> str:
+    """The staff id that holds a machine permission for this row: a unit or showrunner itself, a worker its unit (List 2602)."""
+    if row.kind in ("unit", "showrunner") or not isinstance(row.parent, staff.ReportsTo):
+        return str(row.id)
+    return str(row.parent.id)
+
+
+type CallerRole = ProducerCaller | NotProducer
 type MemberReader = Callable[[str], staff.StaffRow | None]
 
 
@@ -61,21 +88,146 @@ class _ProcessStat:
     start: str
 
 
-def requested_machines(request: wire.Request) -> tuple[str, ...]:
-    """The machine names the caller chose, or none when the queue chooses from the configuration."""
-    if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
-        targets = request.identity.gate_targets
-        if targets is not None:
-            return targets.names if targets.caller_supplied else ()
-    # A Mac queue route names the Mac too; the service lets it pass only when runs_mac_queue_run proves its source.
-    if isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.PinnedTarget):
-        return (request.route.target,)
-    return ()
+# Each placement request sends its command kind (List 2760).
+NO_COMMAND_KIND = f"{wire.NAMED_MACHINES_RULE} The request sends no command kind, and the queue reads no kind from a step name."
+
+# A Mac copy that the queue cannot bind to a test step of the caller's own run (producer 00:54, point 5).
+COPY_REFUSAL = (f"{wire.NAMED_MACHINES_RULE} The queue cannot prove this copy: it is not the nextest command of a live "
+                + "test step of the caller's own run.")
 
 
-def refusal(machines: tuple[str, ...], role: NotShowrunner) -> str:
-    return (f"{wire.NAMED_MACHINES_RULE} This run names {', '.join(machines)}, and the caller is {role.reason}. "
-            + "Drop the machine names to use the configured machines, or ask your showrunner for this run.")
+def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | None:
+    """The step fact that the request's facts field claims (List 2760).
+
+    macos sends the step to the one macOS target, so the queue proves it. linux-only keeps the step on the Linux
+    machines and names none of them, so it needs no proof (L2602 part a, producer 11:22).
+    """
+    facts = request.identity.facts
+    if "macos" in facts:
+        return target_config.StepFact.MACOS
+    if "linux-only" in facts:
+        return target_config.StepFact.LINUX_ONLY
+    return None
+
+
+def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
+    """The route that the facts field gives; no caller names a machine (List 2760, L2602 part a).
+
+    A gate's candidates hold its targets, so its route names no machine.
+    """
+    if request.identity.gate_targets is not None:
+        return target_config.ANY_ELIGIBLE_TARGET
+    candidates = request.constraints.candidates
+    if ("linux-only" in request.identity.facts and candidates
+            and all(candidate.destination.provider == "local" for candidate in candidates)):
+        # The queue kept only the Linux machines; when the local machine is the only one, the step keeps the local
+        # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
+        return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
+    if admit_only(request):
+        # An admit shows the route that an AdmitRequest shows: no new text (L5641).
+        return admission_records.DIRECT_CARGO
+    if writes_tree(request):
+        return target_config.WRITES_TREE
+    if "macos" in request.identity.facts:
+        return target_config.MAC_ONLY
+    # The page shows the fixed local reason when the configuration excludes every other machine.
+    return placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, request.constraints)
+
+
+def unreadable_step(request: wire.PlacementRequest) -> str:
+    """Why the queue cannot read the step's configuration from the request, or empty when it can (producer 22:29, K3).
+
+    The queue reads the configuration from the step's repository and command kind. Without them the request keeps
+    the caller's own exclusions, so a caller could leave out a machine. A read error of the queue's own files is not here.
+    """
+    constraints = request.constraints
+    repository = Path(constraints.repository)
+    if not repository.is_absolute():
+        return "its repository path is not absolute"
+    if not repository.is_dir():
+        return "its repository is not a folder"
+    return ""
+
+
+def unreadable_refusal(why: str, role: NotProducer) -> str:
+    return f"{wire.NAMED_MACHINES_RULE} The queue cannot read this step's configuration: {why}, and the caller is {role.reason}."
+
+
+def writes_tree(request: wire.PlacementRequest) -> bool:
+    """True when the step writes the tree (cargo fmt, a --fix repair): it runs on natedev, also in a pinned run."""
+    return "tree-write" in request.identity.facts and target_config.command_writes_tree(request.constraints.command)
+
+
+def admit_only(request: wire.PlacementRequest) -> bool:
+    """True for the check-once admit of a cargo wrapper step: an admit is a request of a process on its own machine.
+
+    The wait of the step can run only a local grant, as for the AdmitRequest that it replaces (L5641). No caller names
+    a machine: the request kind gives the local machine.
+    """
+    return (isinstance(request.local, wire.LocalAdmissionContext) and request.local.admit_only
+            and request.identity.gate_targets is None)
+
+
+def local_machine() -> str:
+    """The machine that runs the queue: a local route of the caller's own choice names it."""
+    return target_config.local_target().name
+
+
+def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermission
+                   ) -> wire.PlacementRequest | wire.Refused:
+    """The request of a permitted run that asks for nothing: only the permitted machine is a candidate (List 2602)."""
+    constraints = request.constraints
+    candidates = tuple(candidate for candidate in constraints.candidates
+                       if candidate.destination.target == permission.machine)
+    if not candidates:
+        return wire.Refused(f"producer {permission.producer} pinned this run to {permission.machine}, "
+                            + "and this step cannot run there")
+    return replace(request, route=permission_route(permission), constraints=replace(
+        constraints, candidates=candidates, selection=placement.PinnedHost(permission.machine)))
+
+
+def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
+    """The route of a step that a producer pinned: the local machine runs it on the local route; another is a pin."""
+    try:
+        local = local_machine()
+    except target_config.ConfigError:
+        # A configuration with no local target has no local route, so the permitted machine is a pin.
+        local = ""
+    if permission.machine == local:
+        return target_config.LocalRequired(f"producer {permission.producer} pinned this run to {permission.machine}")
+    return target_config.PinnedTarget(permission.machine)
+
+
+def fact_refusal(fact: target_config.StepFact, why: str) -> str:
+    """The refusal of a step fact that the queue cannot prove; a hand --needs gets this line (List 2602)."""
+    return f"{wire.NAMED_MACHINES_RULE} This run asks for {fact}, and the queue cannot prove it: {why}."
+
+
+def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:
+    """True when the copy runs the parent's nextest command: the same nextest words, the parent's profile left out."""
+    copy_words, parent_words = target_config.cargo_words(copy), target_config.cargo_words(parent)
+    if copy_words is None or parent_words is None or copy_words[:2] != ["nextest", "run"] or parent_words[:2] != ["nextest", "run"]:
+        return False
+    arguments = copy_words[2:]
+    return bool(arguments) and parent_words[len(parent_words) - len(arguments):] == arguments
+
+
+def run_on_chain(run: wire.RunIdentity, peer: int, *, proc: Path) -> bool:
+    """True when the run's process is the peer or a parent of it (producer 15:01, point 5).
+
+    The run identity is a field the caller sends; a --run of another run proves nothing for this caller.
+    """
+    current = peer
+    seen: set[int] = set()
+    while current > 1 and current not in seen:
+        seen.add(current)
+        process = _process_stat(proc, current)
+        if process is None:
+            return False
+        if current == run.pid:
+            return process.start == run.start_time
+        current = process.parent
+    return False
 
 
 def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:
@@ -106,10 +258,11 @@ def _session_id(sessions: Path, pid: int, start: str) -> str:
 
 def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
-        return NotShowrunner(missing)
-    if row.kind != "showrunner":
-        return NotShowrunner(f"the {row.kind} {row.name}")
-    return ShowrunnerCaller(row.name)
+        return NotProducer(missing)
+    if row.kind != "producer":
+        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session),
+                           staff_id=str(row.id))
+    return ProducerCaller(row.name)
 
 
 def _environment_value(proc: Path, pid: int, name: str) -> str:
@@ -125,106 +278,84 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
     """The staff row of the detached run whose supervisor is on this chain."""
     path = next(filter(None, (_environment_value(proc, pid, DETACHED_RECORD_ENVIRONMENT) for pid in chain)), "")
     if not path:
-        return NotShowrunner("no Claude session on its process chain")
+        return NotProducer("no Claude session on its process chain")
     try:
         record = detached_run_record.read_detached_record_if_present(Path(path))
     except (SystemExit, worker_lifecycle.WorkerStateUnreadable):
         record = None
     if record is None:
-        return NotShowrunner("a detached run with no readable run record")
+        return NotProducer("a detached run with no readable run record")
     if chain.get(record["pid"]) != record.get("supervisor_started"):
-        return NotShowrunner("a detached run whose supervisor is not on its process chain")
-    return _role(owner(record["staff_id"]), "a detached run with no staff row")
+        return NotProducer("a detached run whose supervisor is not on its process chain")
+    row = owner(record["staff_id"])
+    if row is not None and not _in_own_run_folder(Path(path), row, owner):
+        return NotProducer("a detached run whose record is not in the run folder of its staff row")
+    return _role(row, "a detached run with no staff row")
 
 
-def _python_script(proc: Path, pid: int) -> Path | None:
-    """The script file that a Python command line runs, or None for -c, -m, stdin or an unreadable process."""
-    try:
-        words = [word.decode() for word in (proc / str(pid) / "cmdline").read_bytes().split(b"\0") if word]
-    except (OSError, UnicodeDecodeError):
-        return None
-    index = 1
-    while index < len(words) and words[index].startswith("-") and words[index] != "-":
-        word = words[index]
-        index += 1
-        if word == "--":
-            break
-        if word.startswith("--"):
-            index += word == "--check-hash-based-pycs"
-            continue
-        for position, letter in enumerate(word[1:], 1):
-            if letter in "cm":
-                return None
-            if letter in _PYTHON_VALUE_OPTIONS:
-                index += position == len(word) - 1
-                break
-    if index >= len(words) or words[index] == "-":
-        return None
-    script = Path(words[index])
-    if not script.is_absolute():
-        try:
-            script = Path(os.readlink(proc / str(pid) / "cwd")) / script
-        except OSError:
-            return None
-    return script.resolve()
+def _in_own_run_folder(path: Path, row: staff.StaffRow, owner: MemberReader) -> bool:
+    """True when the record is in the detached runs folder of the row's open run (producer 15:01, point 4).
 
-
-def runs_mac_queue_run(pid: int, *, proc: Path, script: Path = MAC_QUEUE_RUN) -> bool:
-    """True when the peer process or a parent on its chain runs this tree's mac_queue_run.py.
-
-    The client flag alone proves nothing: a caller can set it. The parent chain is the proof, as for the caller role.
+    The environment value is the caller's own; only a record that the row's run keeps names that row.
+    A worker's detached run keeps its record in the run folder of its unit, the row it reports to (List 2762).
     """
-    current = pid
-    seen: set[int] = set()
-    while current > 1 and current not in seen:
-        seen.add(current)
-        process = _process_stat(proc, current)
-        if process is None:
-            return False
-        if _python_script(proc, current) == script:
-            return True
-        current = process.parent
-    return False
+    folders = [row]
+    if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo):
+        parent = owner(str(row.parent.id))
+        if parent is not None:
+            folders.append(parent)
+    try:
+        record = path.resolve().parent
+        return any(isinstance(holder.run, staff.OpenRun)
+                   and record == (Path(holder.run.path) / worker_lifecycle.DETACHED_RUNS_DIR).resolve()
+                   for holder in folders)
+    except OSError:
+        return False
 
 
-def in_service(pid: int, *, proc: Path, service: str = NIGHTLY_SERVICE) -> bool:
-    """True when the process's cgroup is this systemd service; a look-alike name or a scope below it is not."""
+def in_service(pid: int, *, proc: Path, cgroup: str = NIGHTLY_CGROUP) -> bool:
+    """True when the process's cgroup is exactly this one; another tree, a look-alike name or a scope below it is not."""
     try:
         lines = (proc / str(pid) / "cgroup").read_text().splitlines()
     except (OSError, UnicodeDecodeError):
         return False
-    return any(line.startswith("0::") and line.rpartition("/")[2] == service for line in lines)
-
-
-def nightly_mac_queue_run(pid: int, *, proc: Path) -> bool:
-    """True when the nightly service runs this tree's mac_queue_run.py on the peer's chain."""
-    return in_service(pid, proc=proc) and runs_mac_queue_run(pid, proc=proc)
+    return f"0::{cgroup}" in lines
 
 
 def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader) -> CallerRole:
     """Walk up from the peer process to the first Claude session or detached run and read its staff kind.
 
     `member` reads a row by its current session; `owner` reads a row by its staff id.
+    A caller that is not a producer also gets the Mac job fact of its cgroup (List 2602).
     """
+    role, _ = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
+    if isinstance(role, NotProducer) and (in_service(pid, proc=proc)
+                                           or in_service(pid, proc=proc, cgroup=FOLDER_SWEEP_CGROUP)):
+        return replace(role, mac_job=True)
+    return role
+
+
+def _walk(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader
+          ) -> tuple[CallerRole, dict[int, str]]:
     current = pid
     chain: dict[int, str] = {}
     # The walk ends at init; the chain stops a parent loop in an unreadable or changing tree.
     while current > 1 and current not in chain:
         process = _process_stat(proc, current)
         if process is None:
-            return NotShowrunner("a process that is gone or unreadable")
+            return NotProducer("a process that is gone or unreadable"), chain
         chain[current] = process.start
         if process.name.startswith(CODEX_PROCESS_PREFIX):
-            return NotShowrunner("a Codex worker")
+            return NotProducer("a Codex worker"), chain
         try:
             session = _session_id(sessions, current, process.start)
         except (OSError, ValueError) as error:
             # A failed read refuses this caller only; the service keeps serving.
-            return NotShowrunner(f"unproved: the session registry is unreadable ({error})")
+            return NotProducer(f"unproved: the session registry is unreadable ({error})"), chain
         if session:
-            return _role(member(session), "a session with no staff row")
+            return _role(member(session), "a session with no staff row"), chain
         current = process.parent
-    return _detached_role(proc, chain, owner)
+    return _detached_role(proc, chain, owner), chain
 
 
 def local_caller_role(pid: int, proc: Path) -> CallerRole:
@@ -232,6 +363,6 @@ def local_caller_role(pid: int, proc: Path) -> CallerRole:
     try:
         members = staff.local_snapshot()
     except staff.StaffUnreadable as error:
-        return NotShowrunner(f"unproved: the staff record is unreadable ({error})")
+        return NotProducer(f"unproved: the staff record is unreadable ({error})")
     return caller_role(pid, proc=proc, sessions=sessions_directory(), member=members.by_current_session,
                        owner=lambda staff_id: members.by_id(staff.StaffId(staff_id)))

@@ -51,10 +51,9 @@ class IndexRerunTests(unittest.TestCase):
         self.assertEqual(index.update(), 0)
         _ = self.source.write_bytes(original)
         inserted: list[object] = []
-        add_step = index.ADDERS["step"]
 
         def stop_after_first_record(connection: sqlite3.Connection, record: Record, src: str) -> None:
-            add_step(connection, record, src)
+            index.add_step(connection, record, src)
             inserted.append(record["id"])
             self.assertEqual(connection.execute("SELECT count(*) FROM steps").fetchone(), (1,))
             raise InterruptedError("stop after the first indexed record")

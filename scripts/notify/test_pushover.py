@@ -23,12 +23,13 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.production import list_records
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
 from scripts.notify import pushover
 from scripts.notify.phone_footer import MESSAGE_MAX
 from scripts.notify import review
-from scripts.notify import push_texts
+from scripts.notify import push_samples, push_texts
 from scripts.notify import push_reference
 from scripts.notify import question_pushes
 from scripts.message import escalate, send
@@ -173,7 +174,7 @@ class MacDeliveryTests(unittest.TestCase):
                 "--value", "session=trunk", "--value", "item=412", "--value", "ask=A2", "--through-silence"]
         response = subprocess.CompletedProcess(argv, 0, stdout="pushover: sent\n", stderr="")
         with (self.subTest(template="session.needs_go"),
-              mock.patch.object(the_list, "load", side_effect=AssertionError("Mac read the List")),
+              mock.patch.object(list_records, "load", side_effect=AssertionError("Mac read the List")),
               mock.patch.object(pushover, "ask_natedev", return_value=response) as ask,
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(pushover.send(argv), 0)
@@ -271,19 +272,19 @@ class PushoverTests(unittest.TestCase):
         code = registered_send(argv, self.keys, post)
         return code, urllib.parse.parse_qs(sent[0].decode()) if sent else {}
 
-    def go_item(self) -> the_list.ListItem:
-        keeper = staff.StaffId("morty-fixture")
+    def go_item(self) -> list_records.ListItem:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f5")
         member = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
         members = staff.StaffSnapshot((member,))
         for reader in ("snapshot", "authority_snapshot"):
             _ = self.enterContext(mock.patch.object(staff, reader, return_value=members))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.keys.parent / "list-state")})))
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
-        return the_list.add(keeper, "Check the phase files", owner=the_list.UnassignedOwner.NATE, source="morty",
+        return the_list.add(keeper, "Check the phase files", owner=list_records.UnassignedOwner.NATE, source="morty",
                             changes={}, number=412)
 
-    def add_go_ask(self, item: the_list.ListItem, what: str) -> the_list.Ask:
-        return the_list.add_ask(item.producer, item.id, kind=the_list.AskKind.GO, target=item.producer,
+    def add_go_ask(self, item: list_records.ListItem, what: str) -> list_records.Ask:
+        return the_list.add_ask(item.producer, item.id, kind=list_records.AskKind.GO, target=item.producer,
                                 what=what, why="The phases share a folder.", config=False, requester=item.producer, source="morty")
 
     def test_direct_free_text_is_refused_before_review_credentials_or_posting(self) -> None:
@@ -1152,7 +1153,7 @@ class PushoverTests(unittest.TestCase):
              + "Action: Press Go on List item 412: archive the logs"),
         ):
             argv = ["--text-id", template.id,
-                    *(arg for key, value in template.examples[0].values.items() if key != "what"
+                    *(arg for key, value in push_samples.fill(template.examples[0].values, session).items() if key != "what"
                       for arg in ("--value", f"{key}={value}"))]
             if extra:
                 _ = self.add_go_ask(item, "archive the logs")
@@ -1283,6 +1284,24 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], ["Power is back on natedev"])
         self.assertEqual(form["message"], ["Sent by: ups · Template: nixos.ups_power_back"])
+
+    def test_aws_refused_read_posts_the_approved_text_with_one_empty_line(self) -> None:
+        url = "http://console.test:8769/console/?page=for-you"
+        code, form = self.run_send([
+            "--text-id", "aws.snapshot_failed",
+            "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+            "--value", f"for_you_url={url}",
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual(form["title"], ["AWS refused a price read"])
+        self.assertEqual(form["message"], [footed(
+            "Action: Do the step under For you on the console.\n\n"
+            + "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
+            + "The step adds the permission. After 2 hours without the read, "
+            + "test runs on AWS can pick a region that costs more.\n"
+            + f"For you: {url}",
+            "buildlog", "aws.snapshot_failed",
+        )])
 
     def test_emergency_repeats_until_acknowledged(self) -> None:
         code, form = self.run_send(["--priority", "2", "--action", "run github-warmup", "Hana: blocked",
@@ -1491,8 +1510,9 @@ class PushoverTests(unittest.TestCase):
         for text_id, example_name, sender, priority, title, message in (
                 ("github.keys_cold", "typical", "hana", "2", "GitHub keys locked on natedev",
                  "Action: Run github-warmup in a terminal on natedev"),
-                ("nightly.assigned", "tests_failed", "sdlc", "0", "Nightly check failed", "Fix assigned to: staff."),
-                ("nightly.assigned", "types_failed", "sdlc", "0", "Nightly check failed", "Fix assigned to: types."),
+                ("nightly.unassigned", "types_failed", "nightly", "0", "Nightly check failed: no fix assigned",
+                 "No unit took the fix in 30 minutes.\nType check: failed with 3 errors, 0 warnings, 0 notes.\n"
+                 + "Tests: passed."),
                 ("nightly.not_run", "fetch_failed", "nightly", "0", "Nightly check did not run",
                  "Why: git fetch of main failed: ssh connection timed out.\nNext run: Tue 11-24 00:53 PST."),
                 ("nightly.not_run", "cold_credentials", "nightly", "0", "Nightly check did not run",
@@ -1500,28 +1520,14 @@ class PushoverTests(unittest.TestCase):
                  + "Why: GitHub credentials are cold.\nNext run: Tue 11-24 00:53 PST.")):
             with self.subTest(text_id=text_id, example=example_name):
                 entry = next(item for item in push_texts.catalog() if item.id == text_id)
-                values = next(example.values for example in entry.examples if example.name == example_name)
+                values = push_samples.fill(
+                    next(example.values for example in entry.examples if example.name == example_name), "hana")
                 argv = ["--text-id", text_id, *(item for key, value in values.items() for item in ("--value", f"{key}={value}"))]
                 code, form = self.run_send(argv)
                 self.assertEqual(code, 0)
                 self.assertEqual(form["priority"], [priority])
                 self.assertEqual(form["title"], [title])
-                self.assertEqual(form["message"], [footed(message, sender, text_id)])
-
-    def test_action_only_templates_keep_their_approved_text(self) -> None:
-        entries = {entry.id: entry for entry in push_texts.catalog()}
-        for template, values, title, message in (
-            ("auto_mode.refused", entries["auto_mode.refused"].examples[0].values,
-             "modules: 2 commands refused; its build waits",
-             "Session: modules\nAction: On natedev, in the modules pane, type: Go: run the refused commands"),
-        ):
-            with self.subTest(template=template):
-                argv = ["--text-id", template, *(item for key, value in values.items()
-                                                for item in ("--value", f"{key}={value}"))]
-                code, form = self.run_send(argv)
-                self.assertEqual(code, 0)
-                self.assertEqual(form["title"], [title])
-                self.assertEqual(form["message"], [footed(message, values["sender"], template)])
+                self.assertEqual(form["message"], [footed(message, sender, text_id).lstrip("\n")])
 
     def test_emergency_agent_text_is_withheld_when_review_names_a_fixed_template(self) -> None:
         failure = review.RuleFailure("use-registered-template:mac.locked", "Every Mac screenshot is black.")
@@ -1656,11 +1662,11 @@ class PushoverTests(unittest.TestCase):
 
         with redirect_stdout(io.StringIO()):
             code = pushover.post_message("send.py in hana", "0", "t", "B" * 2000, self.keys, post,
-                                         "", text_id="auto_mode.refused")
+                                         "", text_id="session.needs_go")
         self.assertEqual(code, 0)
         self.assertEqual(len(sent[0]), MESSAGE_MAX)
         self.assertTrue(sent[0].startswith("BBB"))
-        self.assert_footer(sent[0], "hana", "auto_mode.refused")
+        self.assert_footer(sent[0], "hana", "session.needs_go")
 
     def test_the_configured_sender_limit_leaves_room_for_the_footer(self) -> None:
         sent: list[str] = []
@@ -1675,10 +1681,10 @@ class PushoverTests(unittest.TestCase):
                 _ = write_config_fixture(self.keys.parent / "notify.conf", f"pushover.max_source_chars={limit}\n")
                 self.assertEqual(pushover.post_message(
                     f"send.py in {sender}", "0", "t", "No action needed.\n" + "B" * 2000,
-                    self.keys, post, "", text_id="auto_mode.refused"), 0)
+                    self.keys, post, "", text_id="session.needs_go"), 0)
             self.assertEqual(len(sent[-1]), MESSAGE_MAX)
             self.assertTrue(sent[-1].startswith("BBB"), sent[-1][:40])
-            self.assert_footer(sent[-1], sender[:limit], "auto_mode.refused")
+            self.assert_footer(sent[-1], sender[:limit], "session.needs_go")
 
     def draft(self, *, answerable: bool = False) -> review.Draft:
         return review.Draft("writer", "0", "Build stopped", ActionRequired("Choose in the natedev terminal."),

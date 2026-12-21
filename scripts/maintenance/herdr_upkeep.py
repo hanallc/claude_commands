@@ -17,10 +17,16 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import conf, operation_deadline, process_group
 from scripts.maintenance.settings import Schedule, schedule
+
+
+if TYPE_CHECKING:
+    from scripts.agents import pane_record
+    from scripts.production import staff
 
 
 def _cadence() -> Schedule:
@@ -28,16 +34,92 @@ def _cadence() -> Schedule:
 
 
 def upkeep() -> None:
-    from scripts.accounts import accounts
-    from scripts.agents import shutdown_record, stop_resume
-    from scripts.herdr import detection_rules, herdr
-    from scripts.production import gate, staff, the_list
-    from scripts.production.gate_modules import GateRefused
+    try:
+        _upkeep_herdr()
+    finally:
+        from scripts.production import gate
+        from scripts.production.gate_modules import GateRefused
+
+        try:
+            _ = gate.check_nightly_assignments()
+        except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
+
+
+def _copy_panes(host: str) -> tuple[dict[str, pane_record.PaneLaunch], dict[str, str | None]]:
+    """Share the pane records and reports across the copy checks."""
+    from scripts.agents import pane_record
+    from scripts.herdr import herdr, herdr_types
+    from scripts.hooks import staff_session_identity
+    from scripts.production import staff
+    from scripts.production.development_roles import base_kind
 
     try:
-        _ = gate.check_nightly_assignments()
-    except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
+        entries = pane_record.read_strict(host)
+    except (OSError, ValueError):
+        return {}, {}
+    if not entries:
+        return {}, {}
+    try:
+        reports = {pane["pane_id"]: pane["session_id"] for pane in herdr.Herdr(host).panes()}
+        record = staff.local_snapshot()
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"herdr-upkeep: cannot check copied panes: {error}", file=sys.stderr)
+        return entries, {}
+    latest: dict[str, pane_record.PaneLaunch] = {}
+    for entry in entries.values():
+        member = entry.get("staff_id")
+        if member and (member not in latest or latest[member]["written_at"] < entry["written_at"]):
+            latest[member] = entry
+    for row in record.rows:
+        entry = latest.get(row.id)
+        if base_kind(row.kind) not in ("unit", "showrunner") or entry is None or entry.get("ended"):
+            continue
+        reported = reports.get(entry["pane_id"])
+        if reported and reported != row.current_session:
+            try:
+                _ = staff_session_identity.rebind_copy(row, entries={entry["pane_id"]: entry}, reports=reports)
+            except (OSError, ValueError, herdr_types.HerdrFailure, staff.StaffRefused, subprocess.SubprocessError) as error:
+                print(f"herdr-upkeep: {row.name}: {error}", file=sys.stderr)
+    return entries, reports
+
+
+def _already_running(row: staff.StaffRow, *, entries: dict[str, pane_record.PaneLaunch] | None = None,
+                     reports: dict[str, str | None] | None = None) -> bool:
+    """Skip resume only when the current process needs no repair."""
+    from scripts.agents import code_mode, producer_creation, shutdown_record, stop_resume
+    from scripts.herdr import herdr
+    from scripts.hooks import staff_session_identity
+    from scripts.lib import models_registry
+    from scripts.production import staff
+    from scripts.whoami import account
+
+    kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind).kind
+    if kind == "claude" and staff_session_identity.rebind_copy(
+            row, entries=entries, reports=reports).current_session != row.current_session:
+        return True
+    if (not isinstance(row.home, staff.SessionHome) or isinstance(row.resume_pending, staff.ResumePending)
+            or row.id in shutdown_record.read() or stop_resume.producer_admission_record(row.name).exists()
+            or isinstance(stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)):
+        return False
+    saved = producer_creation.read_record(producer_creation.record_path(row.name))
+    if saved and not isinstance(saved.get("opening_confirmed"), str):
+        return False
+    live = herdr.read_conversation(row.current_session, kind)
+    if not isinstance(live, herdr.LiveConversation) or live.kind != kind or len(live.pids) != 1:
+        return False
+    if kind == "codex":
+        home = account.process_codex_home(live.pids[0])
+        return isinstance(home, account.ProcessCodexHome) and home.home == row.home.path
+    folder = account.process_config_dir(live.pids[0])
+    return isinstance(folder, account.ConfiguredClaudeFolder) and folder.path == row.home.path
+
+
+def _upkeep_herdr() -> None:
+    from scripts.accounts import accounts
+    from scripts.agents import shutdown_record, stop_resume
+    from scripts.herdr import herdr_types, pane_end, pane_reader, detection_rules, herdr
+    from scripts.production import staff, the_list
 
     if shutdown_record.active():
         return
@@ -46,15 +128,25 @@ def upkeep() -> None:
                    float(os.environ.get("HERDR_UPKEEP_DEADLINE", "inf")))
     with operation_deadline.within(deadline), accounts.settings_report_scope():
         _ = herdr.restore_server(herdr.shared_session(),
-            int(operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) * 1000),
+            int(operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS) * 1000),
             session_kind=herdr.security_session())
+        if unavailable := herdr.refresh_pane_shell():
+            print(f"herdr-upkeep: pane shell wrapper: {unavailable}", file=sys.stderr)
         running = {session["name"] for session in herdr.live_sessions()}
         herdr.save_shared_layout(running)
         _ = detection_rules.refresh(running, herdr.reload_agent_rules)
         try:
+            for line in pane_end.sweep(herdr.shared_session()):
+                print(f"herdr-upkeep: {line}")
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError,
+                staff.StaffRefused, staff.StaffUnreadable) as error:
+            print(f"herdr-upkeep: pane sweep: {error}", file=sys.stderr)
+        try:
             the_list.start_scheduled_job(timedelta(seconds=cadence.interval_seconds))
         except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"herdr-upkeep: scheduled List items: {error}", file=sys.stderr)
+        host = herdr.shared_session()
+        entries, reports = _copy_panes(host) if host in running else ({}, {})
         producers = accounts.producer_upkeep_members()
         if producers:
             offset = int(time.time() // cadence.interval_seconds) % len(producers)
@@ -68,7 +160,12 @@ def upkeep() -> None:
                 break
             try:
                 with operation_deadline.within(min(deadline, time.monotonic() + start_seconds)):
-                    result = stop_resume.resume_for_upkeep(row.id)
+                    if isinstance(row.exited, staff.Exited):
+                        result = stop_resume.StoppedOnPurpose(row.name)
+                    elif _already_running(row, entries=entries, reports=reports):
+                        continue
+                    else:
+                        result = stop_resume.resume_for_upkeep(row.id)
                 if result is None:
                     break
                 if isinstance(result, stop_resume.StoppedOnPurpose):

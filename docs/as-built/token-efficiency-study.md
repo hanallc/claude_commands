@@ -18,9 +18,22 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 - `counts_line` orders production counts as questions, changes, efficiency, proposals. It omits zero counts. "efficiency" has no plural. Every kind is available through `/next`.
 - The status line `Review:` row shows only the session's adhoc count (List 1096, nate 2026-12-01). Example: `Review: 3 adhoc items`.
 - Rebuild items combine system comparisons with open needs. See [Rebuild needs](rebuild-needs.md#status-line) for the cache and evaluation rules.
-- `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<session id>`. Pink text shows the count in any Claude session during `/adhoc_review`. The number is bold. Zero removes the file and the part.
+- `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<staff-id>`. Pink text shows the count during `/adhoc_review`. The number is bold. A zero count stays on disk and hides the row.
 - `scripts/hooks/showrunner_footer.py` and `scripts/statusline/counts_row.py` pass `FooterCounts` through without change.
-- Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` covers the adhoc row end to end in the status line.
+- Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` checks the adhoc row. `test_statusline_branches.py` checks branch labels. `test_statusline_identity.py` checks staff identity and timer precedence.
+
+Review counts and holds use the staff ID from the current staff row.
+A session without a staff row uses its session ID.
+On the Mac, a count write can be lost in the seconds after a clear, before the staff record arrives.
+
+Run `scripts/lib/py scripts/adhoc_review/migrate_legacy.py --dry-run` on each machine to list the file moves.
+Run again without `--dry-run` before the current session IDs change.
+The command uses the local staff record.
+It keeps the newer count when both keys exist.
+The command moves a legacy hold to the batch path if the batch does not exist.
+If the batch exists, the command prints one skip line and leaves the legacy hold in place.
+Delivery archives keep their original paths.
+If either review file is unreadable or invalid, the command leaves both files in place.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
 
@@ -42,7 +55,7 @@ How gains are labelled:
 - Status forms: `proposed`, `deferred`, `accepted <date>, applied (<repo> <sha>)`, `declined`, `done <date>`, `relayed <date>`. A line replaced by a newer proposal reads `superseded by <date> <new title>`. A line whose finding no longer holds after a new measurement reads `gone on re-measure <date>`. Use the gone form only on a like-for-like measurement.
 - The gain tag format is `[gain/week: <gain>]`, placed just before ` — <status>`. `candidates.py` reads the tag with `\[gain/week: …\]` and ranks by its leading number: minutes or hours first, then `%` of tokens, then unmeasured. A tag such as `not measurable, up to X% of tokens` starts with no number, so it ranks as unmeasured. Rank 1 reads `0.51983% of tokens, modeled`.
 - The For you count equals the number of dated ledger lines whose first status starts with `proposed` or `deferred`. Each new `proposed` line adds one.
-- A study run changes nothing in real work. That means no edit to `~/.claude`, settings, skills, commands, CLAUDE.md, memory, hooks or other repos. Reads of transcripts, rollouts and the usage store are free. One `collect.py` pass to bring the store current is allowed.
+- The study can read transcripts, rollouts and the usage store. It can run `collect.py` once to update local data. It must leave all other files and settings unchanged.
 - Experiments run only in a scratch config home or scratch worktree under `token-study/experiments/`. Each records its own token cost. The budget for all experiments together is 3M weighted tokens.
 - Every number names the query or script that made it, its window and its machine coverage. Gains are stated per week, as a share and in weighted tokens, with a low–high range.
 
@@ -63,7 +76,7 @@ How gains are labelled:
 - A Codex tool output enters input on the request after the call that produced it. A resumed thread replays outputs, so key them by call id and content.
 - `fix_pass` is 0 on every review pass. Review rounds cannot be counted from the store, so review-loop cost is only an association.
 - The 2026-10-16 no-poll worker rule falls inside the window, and no report splits waits by day. Check whether the polls still happen before you build rank 1.
-- Mac coverage is thin (0.007%). Nobody knows if that means low use or missing data.
+- The October study measured 0.007% Mac coverage. The collector now retains only historical Mac data.
 
 ## Why
 

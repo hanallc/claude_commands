@@ -5,6 +5,7 @@ the running AWS gate box in parallel threads and saves one state file that the B
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import os
@@ -130,7 +131,8 @@ def running_gate_box(now: float) -> str:
     from scripts.aws_target import ledger
     from scripts.build_targets import target_config
 
-    evidence = ledger.CostLedger(target_config.ssh_target_state_directory("aws")).read_snapshot()
+    # Open bookings only: the full report read 36 MB and took 72 MB of memory each pass (List 2734).
+    evidence = ledger.CostLedger(target_config.ssh_target_state_directory("aws")).read_open_gate_evidence()
     running = [(row.at, row.state.instance_id) for row in evidence.gate_reservations
                if isinstance(row.state, ledger.GateRunning) and row.expires > now]
     return max(running, default=(0, ""))[1]
@@ -259,7 +261,8 @@ def sample_once(path: Path, at: float, probes: Probes = LIVE_PROBES) -> SavedFac
         "aws": partial(aws_facts, probes, at)}
     with ThreadPoolExecutor(max_workers=len(readers)) as pool:
         futures: dict[Machine, Future[MachineFacts]] = {
-            machine: pool.submit(reader) for machine, reader in readers.items()}
+            # Each probe keeps the pass scope, so it shares the pass's single read of each config file.
+            machine: pool.submit(contextvars.copy_context().run, reader) for machine, reader in readers.items()}
         machines: dict[Machine, MachineFacts] = {}
         for machine, future in futures.items():
             try:

@@ -4,10 +4,12 @@ from __future__ import annotations
 from scripts.lib.checkout_test_support import copy_startup, copy_test_runner
 
 from collections.abc import Callable, Generator, Sequence
+import base64
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from decimal import Decimal
 from io import StringIO
+import gzip
 import json
 import multiprocessing
 from multiprocessing.connection import Connection
@@ -25,16 +27,16 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import Literal, cast, final, override
+from typing import BinaryIO, Literal, cast, final, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, gate_box, gate_source, ledger
+from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
-from scripts.build_queue import admission_records, cloud_progress
+from scripts.build_queue import admission_records, cloud_progress, queue_place
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
 from scripts.lib import conf, file_lock, origin_deletion, process_stop
@@ -69,8 +71,49 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
 
 def boot_session(script: str) -> str:
     """Return the root session that the boot script runs in the tool shell."""
+    _, script = unpack_boot_script(script)
     words = shlex.split(script[script.index("nix --extra-experimental-features 'nix-command flakes' shell"):])
     return words[words.index('-ec') + 1]
+
+
+def unpack_boot_script(script: str) -> tuple[str, str]:
+    marker = "<<'GATE_BOOT'\n"
+    if marker not in script:
+        return '', script
+    packed = script.split(marker, 1)[1].splitlines()[0]
+    return packed, gzip.decompress(base64.b64decode(packed)).decode()
+
+
+@final
+class HostRevisionTests(unittest.TestCase):
+    def revision(self, output: str, status: int = 0) -> str:
+        command = ['/run/current-system/sw/bin/nixos-version', '--json']
+        result = subprocess.CompletedProcess(command, status, stdout=output)
+        with mock.patch.object(subprocess, 'run', return_value=result) as run:
+            revision = trial.host_nixpkgs_revision()
+        run.assert_called_once_with(command, capture_output=True, text=True)
+        return revision
+
+    def test_running_system_revision(self) -> None:
+        revision = '0123456789abcdef0123456789abcdef01234567'
+        self.assertEqual(self.revision(json.dumps({'nixpkgsRevision': revision})), revision)
+
+    def test_failed_command(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('{"nixpkgsRevision":"unused"}', status=1)
+
+    def test_invalid_json(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('invalid JSON')
+
+    def test_missing_or_empty_revision(self) -> None:
+        for output in ('{}', '{"nixpkgsRevision":""}', '{"nixpkgsRevision":null}'):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                _ = self.revision(output)
+
+    def test_missing_program(self) -> None:
+        with mock.patch.object(subprocess, 'run', side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
+            _ = trial.host_nixpkgs_revision()
 
 
 @final
@@ -80,11 +123,9 @@ class GuestTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
         install_aws_fixture_settings(root)
         write_guest_config(root)
-        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\n')
+        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\nwhole_machine_jobs_per_cpu=1.0\n')
         _ = (root / 'buildlog.conf').write_text(
-            '# range: 0..\nindex_unused_days=2\n'
-            + '# range: 0..\nindex_touch_minutes=60\n'
-            + '# whole: 1..\nindex_spill_pages=65536\n')
+            '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
             f'roots.system={root}\nroots.build={root / "build"}\nroots.gate={root / "gate"}\n'
             + '# whole: 1..\nnames.suffix_length=8\n'
@@ -269,8 +310,9 @@ class GuestTests(unittest.TestCase):
             real_run = subprocess.run
             def transport(arguments: Sequence[str], **options: object
                           ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-                if arguments[0] == 'awk':
-                    return real_run(arguments, input=cast(bytes, options['input']), stdout=subprocess.PIPE, check=True)
+                if arguments[0] == 'perl':
+                    return real_run(arguments, input=cast(bytes, options['input']),
+                                    stdout=cast(int | BinaryIO, options['stdout']), check=True)
                 if arguments[0] == 'curl':
                     self.assertIn(arguments[arguments.index('--max-time') + 1], ('30', '60'))
                     configuration = Path(arguments[arguments.index('--config') + 1])
@@ -279,7 +321,8 @@ class GuestTests(unittest.TestCase):
                         content = json.dumps(timings).encode() if url == links['module_seconds'] else b'fixture bundle'
                         _ = Path(arguments[arguments.index('-o') + 1]).write_bytes(content)
                     else:
-                        uploads[url] = cast(bytes, options['input'])
+                        source = cast(BinaryIO | None, options.get('stdin'))
+                        uploads[url] = source.read() if source is not None else cast(bytes, options['input'])
                     return subprocess.CompletedProcess(arguments, 0, b'200')
                 return subprocess.CompletedProcess(arguments, 0, 'version', '')
             code = trial.GUEST.replace("'/proc/meminfo'", repr(str(root / 'meminfo'))).replace("'/var/lib/gate-trial'", repr(str(root)))
@@ -327,7 +370,7 @@ class GuestTests(unittest.TestCase):
                   mock.patch.object(gate, 'BuildHoldWait', side_effect=AssertionError('hold read')),
                   mock.patch.object(gate, 'gate_reservation', side_effect=AssertionError('admission')),
                   mock.patch.object(gate, 'shared_cpu_pool', side_effect=AssertionError('CPU pool')),
-                  mock.patch.object(gate, 'suite_scope_prefix', side_effect=AssertionError('scope')),
+                  mock.patch.object(queue_place, 'suite_scope_prefix', side_effect=AssertionError('scope')),
                   mock.patch.object(gate, 'gate_memory_limit_gib', side_effect=AssertionError('memory limit')),
                   mock.patch.object(gate, 'gate_state_dir', side_effect=AssertionError('test ledger')),
                   mock.patch.object(gate, 'typecheck_python', side_effect=AssertionError('type preparation during tests-only trial'))):
@@ -424,8 +467,11 @@ class PairedTrialTests(CostFixture):
         for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py',
                          'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/snapshot_codec.py',
                          'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
+                         'scripts/lib/copy_record.py',
                          'scripts/lib/proc_text.py', 'scripts/lib/process_group.py',
+                         'scripts/lib/process_lineage.py', 'scripts/lib/process_stat.py',
                          'scripts/production/gate_modules.py', 'scripts/production/gate_routes.py',
+                         'scripts/production/hold_words.py',
                          'scripts/test_times/gate_record.py'):
             path = self.repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -496,11 +542,14 @@ class Sample(unittest.TestCase):
         confirmed = ledger.GateTerminated(now - 2, 'i-race')
         costs: list[Decimal] = []
         def racing_resolve(attempt: str, outcome: ledger.GateRunning | ledger.GateAbsent | ledger.GateTerminated,
-                           *, expected_owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown) -> None:
+                           *, expected_owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown,
+                           settings_path: Path, unsent_client_token: str | None = None) -> None:
             self.assertIsInstance(outcome, ledger.GateAbsent)
-            resolve(attempt, confirmed)
+            self.assertEqual(settings_path, self.settings)
+            resolve(attempt, confirmed, settings_path=settings_path)
             costs.append(trial.trial_cost(book, {attempt}, self.settings, now)[0])
-            resolve(attempt, outcome, expected_owner=expected_owner)
+            resolve(attempt, outcome, expected_owner=expected_owner, settings_path=settings_path,
+                    unsent_client_token=unsent_client_token)
         with (mock.patch.object(book, 'resolve_gate', side_effect=racing_resolve),
               mock.patch.object(worker.api, 'call', side_effect=AssertionError('unexpected AWS call'))):
             trial.sweep_trial_resources(current, worker)
@@ -556,7 +605,7 @@ class Sample(unittest.TestCase):
         self.assertEqual(list(process_stop.GateController.pending_in(live)), [controllers[live]])
         self.assertFalse(controllers[abandoned].record.exists())
         self.assertEqual(list(process_stop.GateController.pending_in(rebooted)), [])
-        self.assertIn('AWS cleanup is not confirmed', errors.getvalue())
+        self.assertIn(f'Its cause is in the cleanup log: {trial.paired_unit(rebooted)}.', errors.getvalue())
         aws.assert_not_called()
 
     def request(self, modules: tuple[str, ...] = ('fixture/test_sample.py',), rounds: int = 3) -> trial.PairedTrialRequest:
@@ -850,7 +899,7 @@ class Sample(unittest.TestCase):
                 self.assertEqual(self.remote_branches(), branches)
                 if not confirmed:
                     unit, = units
-                    self.assertIn(f'{unit}: AWS cleanup is not confirmed', errors.getvalue())
+                    self.assertIn(f'Its cause is in the cleanup log: {unit}.', errors.getvalue())
                     self.assertEqual(json.loads(output.getvalue()), {
                         'total_cost_usd': expected_costs[0], 'cost_basis': 'estimate', 'cleanup_complete': False})
 
@@ -1106,7 +1155,7 @@ else:
 
     def guest(self, *, limit: float | None = None, private: bool = False, missing_package: bool = False
               ) -> tuple[dict[str, object], list[dict[str, object]]]:
-        from scripts.aws_target import gate_box, cloud_gate
+        from scripts.aws_target import cloud_gate, gate_box
         box = self.root / 'box'
         box.mkdir()
         guest_deadline_s = 600
@@ -1138,7 +1187,10 @@ import json, pathlib, sys
 config = pathlib.Path(sys.argv[sys.argv.index('--config') + 1])
 name = json.loads(config.read_text().partition('= ')[2])
 root = pathlib.Path({str(box)!r})
-if '--data-binary' in sys.argv:
+if '--upload-file' in sys.argv:
+    source = pathlib.Path(sys.argv[sys.argv.index('--upload-file') + 1])
+    (root / ('uploaded-' + name)).write_bytes(source.read_bytes())
+elif '--data-binary' in sys.argv:
     (root / ('uploaded-' + name)).write_bytes(sys.stdin.buffer.read())
 else:
     source = root / name
@@ -1215,6 +1267,76 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         archive = folder / gate_source.SOURCE_ARCHIVE
         self.assertEqual(tuple(folder.rglob('*.pack')), (archive,))
         self.assertEqual(archive.read_bytes()[:4], b'PACK')
+
+    def test_cpu_trial_sends_all_modules_in_one_gate_request(self) -> None:
+        second = self.repo / 'scripts/fixture/test_second.py'
+        _ = second.write_text('import unittest\n')
+        _ = trial.checked_git(self.repo, 'add', str(second))
+        _ = trial.checked_git(self.repo, 'commit', '-qm', 'Add a second module')
+        commit = trial.checked_git(self.repo, 'rev-parse', 'HEAD')
+        _ = trial.checked_git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
+        deployment: dict[str, object] = {
+            'regions': [{'region': 'eu-west-1', 'subnets': [{'id': 'fixture', 'zone': 'eu-west-1a'}]}],
+            'instance_types': ['c7a.large'], 'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']}
+        cloud_gate.save(self.state / 'gate-deployment.json', deployment)
+        arguments = ['--commit', commit, '--cpu-box-type', 'c7a.large', '--cpu-trial-id', 'list2484', '--repo', str(self.repo),
+                     '--modules', 'fixture/test_sample.py', 'fixture/test_second.py']
+        with (mock.patch.object(trial, 'paired_service', return_value=0) as service,
+              mock.patch.object(trial, 'network_git', side_effect=AssertionError('remote Git'))):
+            self.assertEqual(trial.main(arguments, self.settings, self.state), 0)
+        service.assert_called_once()
+        path, = (self.state / 'paired-trials').glob('*/*/request.json')
+        request = cloud_gate.read(path)
+        self.assertNotIn('task', request)
+        self.assertEqual(request['cpu_trial_type'], 'c7a.large')
+        self.assertEqual(request['cpu_trial_id'], 'list2484')
+        self.assertEqual(request['box_type_pin'], 'c7a.large')
+        self.assertEqual(request['commit'], commit)
+        self.assertEqual(request['modules'], ['scripts/fixture/test_sample.py', 'scripts/fixture/test_second.py'])
+        self.assertEqual(request['source_form'], gate_source.SOURCE_FORM)
+        self.assertTrue((path.parent / gate_source.SOURCE_ARCHIVE).is_file())
+
+    def test_cpu_trial_stops_before_a_launch_that_exceeds_the_total_limit(self) -> None:
+        book = ledger.CostLedger(self.state)
+        now = int(time.time())
+        book.record_inventory(ledger.ResourceInventory(now - 1, (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+        scope = trial.cpu_trial_scope('list2484')
+        booking = ledger.GateReservation('earlier', now, now + 1800, Decimal(0), Decimal('1.80'), mode=scope)
+        self.assertIsInstance(book.reserve_gate(self.settings, booking), ledger.GateReserved)
+
+        def module(folder: Path, _directory: Path, _settings: Path, connection: Connection, *, group: CloudGroup) -> None:
+            _ = group
+            try:
+                connection.send('ready')
+                _ = (folder / 'decision').write_text(str(cast(object, connection.recv())))
+            finally:
+                connection.close()
+
+        for name, trial_id, expected in (('over-limit', 'list2484', 'abort'),
+                                         ('stopped', 'list2484', 'abort'), ('other', 'separate', 'launch')):
+            with self.subTest(name=name):
+                cohort = self.state / 'paired-trials' / name
+                path = cohort / name
+                path.mkdir(parents=True)
+                cloud_gate.save(path / 'request.json', {'attempt': name, 'expires': now + 1200,
+                    trial.CPU_TRIAL_TYPE: 'c7a.large', trial.CPU_TRIAL_ID: trial_id})
+                errors = StringIO()
+                with (mock.patch.object(trial, 'paired_module', new=module),
+                      mock.patch.object(trial, 'sweep_trial_resources'),
+                      mock.patch.object(trial, 'cleanup_trial', return_value=True),
+                      mock.patch.object(cloud_gate.GateWorker, 'reconcile'),
+                      mock.patch.object(cloud_gate.GateWorker, 'charges'),
+                      mock.patch.object(AwsCli, 'call', side_effect=AssertionError('AWS call')),
+                      redirect_stdout(StringIO()), redirect_stderr(errors)):
+                    self.assertEqual(trial.coordinate_trial(cohort, self.state, self.settings), 1)
+                self.assertEqual((path / 'decision').read_text(), expected)
+                rows = book.read_snapshot().gate_reservations
+                self.assertEqual(any(row.attempt == name for row in rows), expected == 'launch')
+                if name == 'over-limit':
+                    self.assertIn('would exceed the $2 CPU trial spend limit', errors.getvalue())
+                    book.resolve_gate('earlier', ledger.GateAbsent(now))
+                elif name == 'stopped':
+                    self.assertIn('stopped at the $2 spend limit', errors.getvalue())
 
     def test_failed_paired_submission_discards_only_the_unowned_package(self) -> None:
         _ = trial.checked_git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
@@ -1367,8 +1489,12 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
     def test_paired_live_caller_reserves_and_launches(self) -> None:
         self.check_paired_caller('stays_live')
 
+    def test_paired_worker_reserves_and_settles_in_the_compact_ledger(self) -> None:
+        self.check_paired_caller('stays_live', compact=True)
+
     def check_paired_caller(self, caller_exit: Literal['before_reserve', 'after_reserve', 'after_first_launch',
-                                                     'stays_live'], *, closed_stderr: bool = False) -> None:
+                                                     'stays_live'], *, closed_stderr: bool = False,
+                            compact: bool = False) -> None:
         cohort = self.root / 'trials' / 'trial'
         attempts = ('first', 'second') if caller_exit == 'after_first_launch' else ('first',)
         second_decided = multiprocessing.get_context('fork').Event()
@@ -1383,6 +1509,11 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         book = ledger.CostLedger(self.state)
         book.record_inventory(ledger.ResourceInventory(int(time.time()),
             (ledger.PricedResource('fixture', Decimal(0)),), 'fixture'))
+        if compact:
+            staged = self.root / 'compact'
+            ledger.CostLedger.migrate_gate_start_copy(self.state, staged, self.settings, int(time.time()))
+            _ = (staged / ledger.GATE_BOOKING_HISTORY_NAME).replace(self.state / ledger.GATE_BOOKING_HISTORY_NAME)
+            _ = (staged / book.path.name).replace(book.path)
 
         def module(folder: Path, _directory: Path, _settings: Path, connection: trial.LaunchBarrier,
                    *, group: CloudGroup) -> None:
@@ -1579,12 +1710,12 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         trial_group = CloudGroup('trial', 3, now, Owner(1, 'fixture'))
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-1', 1), ledger.CostLedger(self.state),
             self.settings, sidecar, clock=lambda: now)
-        slot = cloud_gate.CloudReservation(sidecar)
+        slot = cloud_gate_run.CloudReservation(sidecar)
         events: list[object] = []
 
         @contextmanager
         def reserve(repo: Path, path: Path, job: gate.SuiteMode | StepJob, *,
-                    group: CloudGroup) -> Generator[cloud_gate.CloudReservation]:
+                    group: CloudGroup) -> Generator[cloud_gate_run.CloudReservation]:
             self.assertEqual((repo, path, job, group),
                 (folder, sidecar, trial.PAIRED_TRIAL_JOB, trial_group))
             yield slot
@@ -1609,7 +1740,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
             return {'status': 'complete'}
 
         with (mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
-              mock.patch.object(cloud_gate, 'cloud_reservation', side_effect=reserve),
+              mock.patch.object(cloud_gate_run, 'cloud_reservation', side_effect=reserve),
               mock.patch.object(worker, 'execute', side_effect=execute),
               mock.patch.object(trial, 'cleanup_trial', return_value=True)):
             trial.paired_module(folder, self.state, self.settings, Barrier(), group=trial_group)

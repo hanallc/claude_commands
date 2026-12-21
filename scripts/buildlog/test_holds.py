@@ -14,7 +14,7 @@ from unittest.mock import patch
 from scripts.buildlog import holds
 from scripts.build_hold import build_hold
 from scripts.mac_test import mac_test
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.lib.user_zone import user_zone
 from scripts.buildlog import index
 from scripts.buildlog import store
@@ -22,6 +22,7 @@ from scripts.buildlog.test_index import Record, point_root_at
 import tempfile
 
 NOW = datetime(2026, 10, 12, 16, tzinfo=UTC)
+WORDS_NOT_RECORDED = hold_words.WordsNotRecorded()
 
 
 class TestHoldEvent(TypedDict):
@@ -49,19 +50,24 @@ def hold_event(event: Literal["began", "ended"], key: str, at: str,
     return dict(record)
 
 
-def write_holder(key: str, since: datetime, name: str = "hana", reason: str = "render") -> None:
+def write_holder(key: str, since: datetime, name: str = "hana", reason: str = "render", *,
+                 words: hold_words.HoldWords | hold_words.WordsNotRecorded = WORDS_NOT_RECORDED) -> None:
     directory = Path(os.environ["BUILD_HOLD_DIR"])
     directory.mkdir(parents=True, exist_ok=True)
     record: HolderFile = {"holder": name, "since": since.isoformat(), "release_eta": "unknown", "for": reason}
-    _ = (directory / key).write_text(json.dumps(record))
+    payload: dict[str, object] = dict(record)
+    if isinstance(words, hold_words.HoldWords):
+        payload["words"] = {"quote": words.quote, "source": str(words.source), "said_at": words.said_at.isoformat()}
+    _ = (directory / key).write_text(json.dumps(payload))
 
 
-def write_mac_block(since: datetime, holder: str = "hana", reason: str = "render") -> None:
+def write_mac_block(since: datetime, holder: str = "hana", reason: str = "render", *,
+                    words: hold_words.HoldWords | hold_words.WordsNotRecorded = WORDS_NOT_RECORDED) -> None:
     paths = mac_test.state_paths()
     paths.directory.mkdir(parents=True, exist_ok=True)
     block = mac_test.PendingMacBlock(
         holder, reason, since, since + timedelta(hours=48), mac_test.HolderQueue(holder),
-        mac_test.NO_SHOWRUNNER, "still_on", mac_test.WaitingOnLocalRun("a test"),
+        mac_test.NO_SHOWRUNNER, "still_on", mac_test.WaitingOnLocalRun("a test"), words=words,
     )
     mac_test.write_block(paths.block, block)
 
@@ -108,6 +114,19 @@ class HoldsTests(unittest.TestCase):
 
     def history(self) -> holds.HoldHistory:
         return holds.read_hold_history(self.connection, holds.read_current_holds(), NOW)
+
+    def test_now_lines_show_the_words_of_each_current_hold(self) -> None:
+        local = hold_words.HoldWords("Hold natedev builds for the render.", self.root / "session.jsonl",
+                                     NOW - timedelta(hours=1))
+        mac = hold_words.HoldWords("Block the Mac for the render.", local.source, NOW - timedelta(hours=2))
+        write_holder("local", NOW, words=local)
+        write_mac_block(NOW, words=mac)
+        self.assertEqual(holds.now_lines(holds.read_current_holds()), [
+            "Now: Mac blocked by hana for render since 2026-10-12 16:00 UTC",
+            f'nate: "{mac.quote}" (2026-10-12 14:00 UTC)',
+            "Now: natedev held by hana for render since 2026-10-12 16:00 UTC",
+            f'nate: "{local.quote}" (2026-10-12 15:00 UTC)',
+        ])
 
     def test_two_source_files_pair_by_key_even_when_the_holder_name_changes(self) -> None:
         self.add(hold_event("began", "session", "2026-10-12T12:00:00Z", holder="old-name"))
@@ -265,7 +284,8 @@ class HoldsTests(unittest.TestCase):
         build_hold.save_cycle(cycle)
         self.add(hold_event("began", "session", since.isoformat(), host=store.host_name()))
         current = holds.read_current_holds()
-        self.assertEqual(holds.now_lines(current), ["Now: natedev held by hana for render since 2026-10-12 12:00 UTC"])
+        self.assertEqual(holds.now_lines(current), ["Now: natedev held by hana for render since 2026-10-12 12:00 UTC",
+                                                    "nate's words: not recorded"])
         history = holds.read_hold_history(self.connection, current, NOW)
         self.assertEqual(history.intervals[0].ended, holds.OpenHold(NOW))
         self.assertEqual(holds.hold_duration(history, "natedev", since.isoformat(), NOW.isoformat()).seconds, 14400)
@@ -280,7 +300,8 @@ class HoldsTests(unittest.TestCase):
         directory.mkdir(parents=True)
         _ = (directory / "current").write_text("bad cycle id")
         lines = holds.now_lines(holds.read_current_holds())
-        self.assertEqual(lines, ["Now: natedev held by hana for render since 2026-10-12 16:00 UTC"])
+        self.assertEqual(lines, ["Now: natedev held by hana for render since 2026-10-12 16:00 UTC",
+                                 "nate's words: not recorded"])
         (Path(os.environ["BUILD_HOLD_DIR"]) / "session").unlink()
         self.assertEqual(holds.now_lines(holds.read_current_holds()), [])
 
@@ -289,13 +310,15 @@ class HoldsTests(unittest.TestCase):
         write_mac_block(since)
         self.add(hold_event("began", since.isoformat(), since.isoformat(), "mac", store.host_name()))
         self.assertEqual(self.history().intervals[0].ended, holds.OpenHold(NOW))
-        self.assertEqual(holds.now_lines(holds.read_current_holds()), ["Now: Mac blocked by hana for render since 2026-10-09 16:00 UTC"])
+        self.assertEqual(holds.now_lines(holds.read_current_holds()),
+                         ["Now: Mac blocked by hana for render since 2026-10-09 16:00 UTC", "nate's words: not recorded"])
         member = staff.StaffRow(staff.StaffId("fixed-mac-holder"), "producer", "renamed-holder", staff.StaffRoot(),
                                 current_session=staff.StaffId("native-holder"))
         write_mac_block(since, member.id)
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))):
             self.assertEqual(holds.now_lines(holds.read_current_holds()),
-                             ["Now: Mac blocked by renamed-holder for render since 2026-10-09 16:00 UTC"])
+                             ["Now: Mac blocked by renamed-holder for render since 2026-10-09 16:00 UTC",
+                              "nate's words: not recorded"])
 
     def test_each_target_has_a_coverage_line_and_does_not_claim_current_state_from_events(self) -> None:
         self.add(hold_event("began", "mac-key", "2026-10-12T12:00:00Z", "mac"),

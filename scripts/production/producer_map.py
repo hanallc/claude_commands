@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 
 from scripts.lib import conf, tune
 from scripts.lib.waiting_rows import NAMED_ROWS
 from scripts.production import investigation, staff
+from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 from scripts.production.producer_map_rows import MAPPED_KINDS
 
 STEM = NAMED_ROWS
@@ -58,40 +60,51 @@ class UnknownMember:
         return f"{self.reference}: no active {' or '.join(kinds)} has this name or staff id."
 
 
-def _rows() -> dict[str, str]:
-    return {key.lower(): value.lower() for key, value in conf.read_or_repository(STEM).values().items()}
+@dataclass(frozen=True)
+class ProducerMapSnapshot:
+    rows: Mapping[str, str]
+
+    def producer_for(self, identity: staff.StaffId, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
+        """Find the nearest mapped row or producer on the owner chain."""
+        for candidate in investigation.owner_chain(identity, members):
+            row = members.by_id(candidate)
+            if row is None:
+                continue
+            if base_kind(row.kind) == "producer":
+                return _mapped(row.id, row, members)
+            target = self.rows.get(candidate.lower())
+            if target is not None:
+                return _mapped(target, row, members)
+        return NO_ROW
+
+
+def read_rows() -> ProducerMapSnapshot:
+    """Read the map with normalized staff IDs."""
+    return ProducerMapSnapshot({key.lower(): value.lower()
+                                for key, value in conf.read_or_repository(STEM).values().items()})
 
 
 def _mapped(identity: str, holder: staff.StaffRow, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
     row = members.by_id(staff.StaffId(identity))
-    if row is not None and row in staff.active(members, "producer"):
+    kind = staff_kind("producer", test=is_test_kind(holder.kind))
+    if row is not None and row in staff.active(members, kind):
         return MappedProducer(row, holder)
-    if holder.kind == "producer":
+    if base_kind(holder.kind) == "producer":
         return NO_ROW
     return StaleRow(holder, row.name if row is not None else identity)
 
 
 def producer_for(identity: staff.StaffId, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
-    """Read the map at use; the nearest row or producer on the owner chain wins."""
-    rows = _rows()
-    for candidate in investigation.owner_chain(identity, members):
-        row = members.by_id(candidate)
-        if row is None:
-            continue
-        if row.kind == "producer":
-            return _mapped(row.id, row, members)
-        target = rows.get(candidate.lower())
-        if target is not None:
-            return _mapped(target, row, members)
-    return NO_ROW
+    """Read the map and find the producer for this member."""
+    return read_rows().producer_for(identity, members)
 
 
 def showrunner_of(member: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
     """Name a unit's own showrunner; any other member, or a unit with none, stands for itself."""
-    if member.kind != "unit":
+    if base_kind(member.kind) != "unit":
         return member
     showrunners = (row for identity in investigation.owner_chain(member.id, members)
-                   if (row := members.by_id(identity)) is not None and row.kind == "showrunner")
+                   if (row := members.by_id(identity)) is not None and base_kind(row.kind) == "showrunner")
     return next(showrunners, member)
 
 
@@ -99,6 +112,10 @@ def find_member(reference: str, members: staff.StaffSnapshot,
                 kinds: tuple[staff.Kind, ...]) -> staff.StaffRow | UnknownMember:
     """Resolve a staff id, a staff path or a unique name among active members of these kinds."""
     rows = [row for kind in kinds for row in staff.active(members, kind)]
+    selected = members.by_id(staff.StaffId(reference.lower()))
+    if (selected is not None and is_test_kind(selected.kind) and base_kind(selected.kind) in kinds
+            and selected in staff.active(members, selected.kind)):
+        return selected
     by_id = next((row for row in rows if row.id == reference.lower()), None)
     if by_id is not None:
         return by_id
@@ -129,12 +146,13 @@ def saved_line(assignee: staff.StaffRow, mapped: staff.StaffRow, producer: staff
                members: staff.StaffSnapshot) -> str:
     """Say what the saved row covers; a unit with its own row keeps its producer."""
     saved = f"Saved: {mapped.name} = {producer.name}"
-    if mapped.kind == "unit":
+    if base_kind(mapped.kind) == "unit":
         return f"{saved}."
-    rows = _rows()
-    own_rows = any(unit.id.lower() in rows for unit in staff.active(members, "unit")
+    rows = read_rows().rows
+    unit_kind = staff_kind("unit", test=is_test_kind(mapped.kind))
+    own_rows = any(unit.id.lower() in rows for unit in staff.active(members, unit_kind)
                    if showrunner_of(unit, members) == mapped)
-    if assignee.kind == "unit":
+    if base_kind(assignee.kind) == "unit":
         return f"{saved}, for each of its units with no row." if own_rows else f"{saved}, for each of its units."
     return f"{saved}. Its units with no row use {producer.name} too." if own_rows else f"{saved}. Its units use {producer.name} too."
 
@@ -176,7 +194,7 @@ def main(arguments: list[str] | None = None) -> int:
                 return 3
             print(f"{member.name} -> {found.producer.name} ({found.producer.id}), set by {found.set_by.name}")
             return 0
-        if args.unit_only and member.kind != "unit":
+        if args.unit_only and base_kind(member.kind) != "unit":
             print(f"producer_map: {member.name}: --unit-only needs a unit", file=sys.stderr)
             return 2
         producer = find_member(args.producer, members, ("producer",))
@@ -190,7 +208,7 @@ def main(arguments: list[str] | None = None) -> int:
                               "--why", f"{mapped.name} reports to producer {producer.name}",
                               "--user-words", args.user_words])
         # tune also exits 2 when the row is live and only main lacks it.
-        if code and _rows().get(mapped.id.lower()) != producer.id.lower():
+        if code and read_rows().rows.get(mapped.id.lower()) != producer.id.lower():
             return code
         print(saved_line(member, mapped, producer, members))
         return 0

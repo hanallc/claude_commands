@@ -27,11 +27,11 @@ from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, recorded_showrunner, unit_membership
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @dataclass(frozen=True)
@@ -495,10 +495,11 @@ class CoverageReportTests(unittest.TestCase):
                     ledger.ticket_checkpoint(ticket, self.tip)
         output = self.report("--rule", "selected").stdout
         self.assertEqual(set(self.rows(output)), {"selected"})
-        self.assertIn("1 · assigned ·", output)
-        self.assertIn("2 · checkpointed ·", output)
-        self.assertNotIn("3 · queued ·", output)
-        self.assertNotIn("2001", output)
+        tickets = output.partition("Open tickets:\n")[2].partition("\n\n")[0]
+        self.assertCountEqual(
+            [line.split(" · ")[:2] for line in tickets.splitlines()],
+            [["1", "assigned"], ["2", "checkpointed"]],
+        )
 
     def test_crate_filter_limits_cells_and_prints_the_oldest_open_ticket(self) -> None:
         read = self.rule("read")
@@ -507,19 +508,22 @@ class CoverageReportTests(unittest.TestCase):
         for path in self.sources[:2]:
             self.record(read, path)
         with style_ledger.open_ledger(self.repo) as ledger:
-            for identity, unit, crate in (("1", "names", "alpha"), ("2", "sample-style-names", "alpha"), ("2001", "types", "beta")):
-                with mock.patch.object(style_ledger, "_now", return_value=(
-                    "2026-10-01T12:00:00+00:00" if unit == "names" else "2026-10-02T12:00:00+00:00"
-                )):
+            # The oldest ticket belongs to the other crate.
+            for identity, unit, crate, day in (
+                ("1", "names", "alpha", "2026-10-01"),
+                ("2", "sample-style-names", "alpha", "2026-10-02"),
+                ("2001", "types", "beta", "2026-09-30"),
+            ):
+                with mock.patch.object(style_ledger, "_now", return_value=f"{day}T12:00:00+00:00"):
                     path = self.sources[1] if identity == "2" else f"crates/{crate}/src/lib.rs"
                     ledger.ticket_add(identity, ticket_owner_id(unit), "read", "names", "crates/" + crate, [path], [read])
                 ledger.ticket_assign(identity, "main")
         output = self.report("--crate", "crates/alpha").stdout
         row = self.rows(output)["read"]
         self.assertEqual((row.current, row.open, row.done), ("2 (100%)", "0", "yes"))
-        oldest_line = next(line for line in output.splitlines() if "oldest" in line.lower())
-        self.assertIn("1", oldest_line)
-        self.assertNotIn("2001", output)
+        oldest = output.partition("Oldest open ticket: ")[2].partition("\n\n")[0]
+        self.assertEqual(oldest.split(" · ")[:2], ["1", "assigned"])
+        self.assertEqual(len(oldest.splitlines()), 1)
 
     def test_report_counts_coverage_once_and_adds_one_pass_only_for_a_crate(self) -> None:
         read = self.rule("read")

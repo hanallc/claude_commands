@@ -2,28 +2,48 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from collections.abc import Sequence
+from contextlib import closing, contextmanager
+from collections.abc import Generator, Sequence
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 import json
 import os
+from pathlib import Path
 import re
 import time
 import subprocess
-from typing import cast
+from typing import cast, override
 from unittest import mock
 import unittest
 
 from scripts.aws_target import aws_target, config as aws_config, ledger, measurement
 from scripts.aws_target.measurement_test_support import DAY, MIDNIGHT, NOW, MeasurementFixture, narrow, read_only_evidence
-from scripts.aws_target.ledger_test_support import account_reply, instant
+from scripts.aws_target.ledger_test_support import account_reply, charge_readings, instant
 from scripts.aws_target.control_test_support import AwsReplies
 
 from scripts.buildlog import aws_report, index, report, store
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lint.memory_test_support import write_config_fixture
+
+
+@contextmanager
+def fail_reconciliation_write(book: ledger.CostLedger, message: str) -> Generator[None]:
+    def write(path: Path, document: str) -> None:
+        if path == book.path and ledger.mapping(cast(object, json.loads(document))).get("reconciliations"):
+            raise OSError(message)
+        write_text_atomic(path, document)
+
+    with mock.patch.object(ledger, "write_text_atomic", side_effect=write):
+        yield
 
 
 class MeasurementTests(MeasurementFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)})))
+
     def test_missing_charge_tag_refuses_the_guard_before_any_fetch(self) -> None:
         self.seed_cost()
         self.remove("cost_explorer_tag_key")
@@ -32,9 +52,10 @@ class MeasurementTests(MeasurementFixture):
         self.assertIn("cost_explorer_tag_key", decision.reason)
 
     def test_newest_pending_reply_recovers_without_reading_corrupt_older_charges(self) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.claude-aws=on\n")
         self.seed_previous_day()
         fetch = self.charge_fetch(Decimal(2))
-        with mock.patch.object(ledger.CostLedger, "_save", side_effect=OSError("confirmation failed")), self.assertRaises(OSError):
+        with fail_reconciliation_write(self.book(), "confirmation failed"), self.assertRaises(OSError):
             _ = measurement.read_charges(self.settings, self.state, NOW, fetch)
         older = self.state / "charges" / "2026-01-13.json"
         _ = older.write_text("{broken")
@@ -59,6 +80,27 @@ class MeasurementTests(MeasurementFixture):
             with self.subTest(day=day):
                 result = narrow(self, measurement.daily_usage(self.settings, self.state, day, NOW), measurement.DailyUsage)
                 self.assertEqual(result.usd, ledger.period_cost(full.intervals, start, end))
+
+    def test_spend_measurement_keeps_bookings_for_a_reconciliation_across_months(self) -> None:
+        self.text_setting('accounting_zone', 'UTC')
+        month = instant('2026-02-01T00:00:00Z')
+        boundary = month - 3600
+        now = month + 7200
+        book = self.book()
+        with book.transaction() as state:
+            state.inventories.append(ledger.ResourceInventory(MIDNIGHT, (), 'fixture', builder_removed=True))
+            state.reconciliations.append(ledger.CostReconciliation(now, boundary, month + 3600, Decimal(3), 'actual'))
+            for attempt, at in (('old', MIDNIGHT), ('reconciled', boundary)):
+                state.gate_reservations.append(ledger.GateReservation(attempt, at, at + 1800, Decimal(1), Decimal(0),
+                    ledger.GateTerminated(at + 1800, 'i-' + attempt), instance_type='c7a.4xlarge', region='us-east-2'))
+        compact = self.root / 'compact'
+        book.stage_gate_start(compact, self.settings, now)
+        full = measurement.read_status_measurement(self.settings, compact, now)
+        inputs = measurement.read_inputs(self.settings, compact, spend_at=now)
+        self.assertEqual([row.attempt for row in inputs.state.gate_reservations], ['reconciled'])
+        bounded = measurement.read_status_measurement(self.settings, compact, now, inputs=inputs)
+        self.assertIsInstance(narrow(self, bounded, measurement.AwsStatusMeasurement).costs, ledger.CostEstimate)
+        self.assertEqual(full, bounded)
 
     def test_concurrent_charge_refresh_uses_one_query_and_one_reconciliation(self) -> None:
         self.seed_previous_day()
@@ -255,8 +297,7 @@ class MeasurementTests(MeasurementFixture):
         self.seed_previous_day(hours=0)
         fetch = self.charge_fetch(Decimal("1.25"))
         before_midnight = MIDNIGHT + 86400 - 1
-        with mock.patch.object(ledger.CostLedger, "_save", side_effect=OSError("ledger write failed")), \
-             self.assertRaises(OSError):
+        with fail_reconciliation_write(self.book(), "ledger write failed"), self.assertRaises(OSError):
             _ = measurement.read_charges(self.settings, self.state, before_midnight, fetch)
         _ = measurement.read_charges(self.settings, self.state, before_midnight + 2, fetch)
         fetch.assert_called_once()
@@ -350,31 +391,48 @@ class MeasurementTests(MeasurementFixture):
         self.assertFalse(absent.exists())
 
     def test_daily_charge_read_reconciles_once_and_does_not_add_actual_cost_twice(self) -> None:
-        self.costs({"cost_explorer_read_usd": "0.01", "cost_explorer_interval_seconds": "172800"})
+        self.costs({"cost_explorer_read_usd": "0.01", "cost_explorer_interval_seconds": "172800",
+                    "cost_explorer_unchanged_reads": "1"})
         start = MIDNIGHT - 86400
-        self.seed_previous_day()
-        fetch = self.charge_fetch(Decimal(2))
+        fee = ledger.CostExplorerRequestFee(MIDNIGHT - 1, Decimal("0.01"))
+        for usage, billed_fee, difference, total in (
+            ("2", "0", "0.99", "2.01"),
+            ("1", "0.01", "0", "1.01"),
+        ):
+            with self.subTest(billed_fee=billed_fee), mock.patch.object(self, 'state', self.state / billed_fee):
+                self.seed_previous_day()
+                with self.book().transaction() as state:
+                    state.cost_explorer_reads.append(fee.at)
+                    state.cost_explorer_request_fees.append(fee)
+                bill, = charge_readings(start, MIDNIGHT, Decimal(usage), fee.usd)
+                actual = bill.actual_usd + Decimal(billed_fee)
+                usage_types = bill.usage_types
+                if Decimal(billed_fee):
+                    usage_types += (ledger.UsageTypeCost('USE1-APIRequest', Decimal(billed_fee)),)
+                fetch = mock.Mock(return_value=(replace(bill, actual_usd=actual, usage_types=usage_types,
+                                                        request_fees_usd=fee.usd),))
 
-        first = measurement.read_charges(self.settings, self.state, NOW, fetch)
-        second = measurement.read_charges(self.settings, self.state, NOW + 1, fetch)
-        self.assertEqual(fetch.call_args_list, [mock.call(start, MIDNIGHT)])
-        self.assertEqual(second, first)
-        first = narrow(self, first, measurement.ChargeRead)
-        self.assertEqual((first.actual_usd, first.estimated_usd, first.difference_usd, first.query_usd),
-                         (Decimal(2), Decimal("1.01"), Decimal("0.99"), Decimal("0.01")))
-        snapshot = ledger.CostLedger(self.state).read_snapshot()
-        self.assertEqual(len(snapshot.reconciliations), 1)
-        result = measurement.read_measurement(self.settings, self.state, NOW + 1)
-        result = narrow(self, result, measurement.AwsMeasurement)
-        costs = narrow(self, result.costs, ledger.CostEstimate)
-        self.assertEqual(costs.monthly.usd, Decimal("2.01"))
-
+                first = measurement.read_charges(self.settings, self.state, NOW, fetch)
+                second = measurement.read_charges(self.settings, self.state, NOW + 1, fetch)
+                self.assertEqual(fetch.call_args_list, [mock.call(start, MIDNIGHT)])
+                self.assertEqual(second, first)
+                first = narrow(self, first, measurement.ChargeRead)
+                self.assertEqual((first.actual_usd, first.estimated_usd, first.difference_usd, first.query_usd),
+                                 (actual, Decimal("1.01"), Decimal(difference), Decimal("0.01")))
+                snapshot = self.book().read_snapshot()
+                self.assertEqual(len(snapshot.reconciliations), 1)
+                result = measurement.read_measurement(self.settings, self.state, NOW + 1)
+                result = narrow(self, result, measurement.AwsMeasurement)
+                costs = narrow(self, result.costs, ledger.CostEstimate)
+                self.assertEqual(costs.monthly.usd, Decimal(total))
+                result_day = measurement.daily_usage(self.settings, self.state, bill.day, NOW + 1)
+                day = narrow(self, result_day, measurement.DailyUsage)
+                self.assertEqual(day.usd, Decimal(total))
     def test_saved_charge_reply_survives_a_failed_reconciliation_without_another_query(self) -> None:
         self.seed_cost()
         self.seed_previous_day(hours=0)
         fetch = self.charge_fetch(Decimal("1.25"))
-        with mock.patch.object(ledger.CostLedger, "_save", side_effect=OSError("ledger write failed")), \
-             self.assertRaises(OSError):
+        with fail_reconciliation_write(self.book(), "ledger write failed"), self.assertRaises(OSError):
             _ = measurement.read_charges(self.settings, self.state, NOW, fetch)
         result = measurement.read_charges(self.settings, self.state, NOW + 1, fetch)
         self.assertIsInstance(result, measurement.ChargeRead)

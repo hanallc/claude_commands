@@ -16,7 +16,7 @@ from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.herdr import herdr_types
 from scripts.production.fake_unit_host import PaneShellFixture
 from scripts.production import unit_move
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.production import unit_lookup
 from scripts.production.unit_move import RenameRefused
 
@@ -86,9 +86,9 @@ class UnitOperationPaneTests(unittest.TestCase):
         pane = unit_move.unit_pane(self.pane.found, 'demo')
         gone = herdr_types.HerdrFailure('herdr pane close: pane_not_found: pane w1:p1 not found', 'pane_not_found')
         with (mock.patch.object(herdr.Herdr, 'pane_activity', return_value=herdr.PaneAtShell()),
-              mock.patch.object(herdr.Herdr, 'panes', side_effect=[
+              mock.patch.object(pane_reader.HerdrReader, 'panes', side_effect=[
                   [{'pane_id': 'w1:p1', 'terminal_id': 'unit-terminal', 'workspace_id': 'w1', 'session_id': None}], []]),
-              mock.patch.object(herdr.Herdr, 'run', side_effect=[
+              mock.patch.object(pane_reader.HerdrReader, 'run', side_effect=[
                 json.dumps({"result": {"panes": [
                     {"pane_id": "w1:p1", "terminal_id": "unit-terminal", "tab_id": "w1:t1", "workspace_id": "w1"}]}}),
                 json.dumps({"result": {"process_info": {
@@ -108,7 +108,7 @@ class UnitOperationPaneTests(unittest.TestCase):
             if arguments == ('pane', 'close', 'w1:p1'):
                 raise failure
             return run(client, *arguments, deadline=deadline)
-        with mock.patch.object(herdr.Herdr, 'run', autospec=True, side_effect=fail_close) as close:
+        with mock.patch.object(pane_reader.HerdrReader, 'run', autospec=True, side_effect=fail_close) as close:
             with redirect_stderr(io.StringIO()) as errors:
                 unit_move.close_unit_pane(pane)
         self.assertEqual(len(errors.getvalue().splitlines()), 1)

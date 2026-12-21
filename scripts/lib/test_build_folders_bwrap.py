@@ -24,7 +24,9 @@ from unittest import mock
 from scripts.lib import build_folders, removal_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_start import Gone, Started, Unreadable, proc_table_start
-from scripts.lib.removal_bwrap_test_support import BuildMount, LINUX_CHECKOUT, RemovalSandbox, mac_profile
+from scripts.lib.removal_bwrap_test_support import (
+    BuildMount, LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory, mac_profile,
+)
 from scripts.lint.test_removal_bwrap import CANARY, PROBE_OUTSIDE
 
 
@@ -48,6 +50,43 @@ sys.path.insert(0, sys.argv[1])
 from scripts.lib.test_build_folders_bwrap import ClaimCase, run_claim
 
 run_claim(Path(sys.argv[2]), ClaimCase(sys.argv[3]), *map(int, sys.argv[4:]))
+"""
+
+
+SETUP_REMOVE = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_copies
+from scripts.lib.git_test_support import commit_repository
+
+home = Path.home()
+(home / "worktrees").mkdir()
+source = home / "rust/proof"
+(source / "source.txt").write_text("Tracked work.")
+head = commit_repository(source, "Create the fixture", "source.txt")
+subprocess.run(["git", "-C", str(source), "update-ref", "refs/remotes/origin/main", head], check=True)
+
+for number, path in enumerate(map(Path, sys.argv[2:4]), start=1):
+    with build_copies.take_copy(source, head, showrunner="proof", unit="unit", work="remove",
+                                purpose="test", selection=build_copies.ExactCopyRequest(number)) as copy:
+        assert copy.path == path, copy.path
+    if number == 1:
+        (path / "draft.txt").write_text("Uncommitted work.")
+    status = subprocess.check_output(["git", "-C", str(path), "status", "--porcelain"], text=True)
+    assert status == ("?? draft.txt\\n" if number == 1 else ""), status
+
+verify = Path(sys.argv[4])
+verify.parent.mkdir()
+script = Path(sys.argv[1]) / sys.argv[5]
+claim = subprocess.run([sys.executable, "-B", str(script), "tool", "--tool", "verify",
+                        "--parent", str(verify.parent), "--owner-pid", str(os.getpid())],
+                       capture_output=True, text=True)
+assert claim.returncode == 0, claim.stderr
+assert claim.stdout.strip() == str(verify), claim.stdout
 """
 
 
@@ -258,6 +297,41 @@ class ToolFolderRemovalFixture(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires Linux or macOS")
 class ToolFolderRemovalTests(ToolFolderRemovalFixture):
+    @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+    def test_cli_remove_keeps_numbered_copies_and_removes_the_verify_folder(self) -> None:
+        sandbox = self.sandbox()
+        outside = sandbox.outside.read_bytes()
+        self.assert_child_ok(sandbox.python("-c", PROBE_OUTSIDE, str(sandbox.outside)))
+        copies = sandbox.build / "proof/unit"
+        dirty = copies / "1"
+        clean = copies / "2"
+        verify = sandbox.build / "verify-run/verify"
+        script = "scripts/lib/build_folders.py"
+        self.assert_child_ok(sandbox.python("-c", SETUP_REMOVE, str(LINUX_CHECKOUT),
+                                            str(dirty), str(clean), str(verify), script))
+        self.canary(sandbox.host_path(verify / "output"))
+        before = {root: inventory(sandbox.host_path(root)) for root in LINUX_PRIVATE_PATHS}
+
+        for copy in (dirty, clean):
+            with self.subTest(copy=copy):
+                result = sandbox.script(script, "remove", str(copy))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr,
+                                 f"build folders: {copy}: Use copies.py remove --copy {copy} for a numbered build copy.\n")
+                self.assertTrue(sandbox.host_path(copy).is_dir())
+        self.assertEqual(sandbox.host_path(dirty / "draft.txt").read_text(), "Uncommitted work.")
+
+        self.assert_child_ok(sandbox.script(script, "remove", str(verify)))
+        self.assertEqual(list(sandbox.host_path(verify.parent).iterdir()), [])
+        permitted = (verify, verify.with_suffix(".lock"), build_folders.lease_path(verify))
+        for root, entries in before.items():
+            with self.subTest(root=root):
+                after = inventory(sandbox.host_path(root))
+                changes = {root / path for path in entries.keys() | after.keys() if entries.get(path) != after.get(path)}
+                self.assertEqual({path for path in changes if not any(path.is_relative_to(p) for p in permitted)}, set())
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+
     def test_removes_only_the_leftover(self) -> None:
         sandbox = self.sandbox()
         outside = sandbox.outside.read_bytes()
@@ -437,6 +511,102 @@ class ToolFolderRemovalTests(ToolFolderRemovalFixture):
 
     def test_keeps_a_folder_with_a_held_lock(self) -> None:
         self.assert_kept(ClaimCase.HELD_LOCK)
+
+
+HAND_OFF_STAGE = """
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+calls = []
+original = subprocess.run
+
+
+def run(argv, **options):
+    if argv[0] != "systemd-run":
+        return original(argv, **options)
+    calls.append(list(argv))
+    return subprocess.CompletedProcess(argv, 0)
+
+
+with (mock.patch.object(build_folders, "active_test_run_folder", return_value=None),
+      mock.patch.object(subprocess, "run", side_effect=run)):
+    with build_folders.tool_folder("copies-source", detached_removal=True) as path:
+        (path / "output").write_text("x")
+(call,) = calls
+print(json.dumps(call[call.index("--") + 1:][3:]))
+"""
+
+
+HOLD_STAGE_LOCK = """
+import fcntl
+import os
+import subprocess
+import sys
+
+descriptor = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.flock(descriptor, fcntl.LOCK_EX)
+result = subprocess.run(sys.argv[2:], capture_output=True, text=True, check=False)
+print(result.returncode)
+print(result.stderr, end="")
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class RemoveStageTests(ToolFolderRemovalFixture):
+    def test_remove_stage_removes_only_the_matching_stage(self) -> None:
+        sandbox = self.sandbox()
+        outside = sandbox.outside.read_bytes()
+        self.assert_child_ok(sandbox.python("-c", PROBE_OUTSIDE, str(sandbox.outside)))
+        script = "scripts/lib/build_folders.py"
+        handed = sandbox.python("-c", HAND_OFF_STAGE, str(LINUX_CHECKOUT))
+        self.assert_child_ok(handed)
+        command, source, name, device, inode = cast(list[str], json.loads(handed.stdout.splitlines()[-1]))
+        self.assertEqual(command, "remove-stage")
+        stage = Path(source).with_name(name)
+        local = sandbox.host_path(stage)
+        self.assertFalse(sandbox.host_path(Path(source)).exists())
+        self.assertEqual((local / "output").read_text(), "x")
+        keep = local.parent / "keep"
+        self.canary(keep)
+        kept = f"kept {stage}: the stage, its identity, its lock or its root did not pass the removal checks\n"
+
+        with self.subTest(case="another inode"):
+            result = sandbox.script(script, "remove-stage", source, name, device, str(int(inode) + 1))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", kept))
+            self.assertEqual((local / "output").read_text(), "x")
+
+        with self.subTest(case="held stage lock"):
+            lock = stage.with_name(stage.name + ".lock")
+            self.assertTrue(sandbox.host_path(lock).is_file())
+            result = sandbox.python("-c", HOLD_STAGE_LOCK, str(lock), str(LINUX_CHECKOUT / "scripts/lib/py"),
+                                    str(LINUX_CHECKOUT / script), "remove-stage", source, name, device, inode)
+            self.assert_child_ok(result)
+            self.assertEqual(result.stdout, f"1\n{kept}")
+            self.assertEqual((local / "output").read_text(), "x")
+
+        with self.subTest(case="path outside the root"):
+            foreign = sandbox.home / "outside-root" / name
+            sandbox.host_path(foreign).mkdir(parents=True)
+            self.canary(sandbox.host_path(foreign / "output"))
+            info = sandbox.host_path(foreign).stat()
+            result = sandbox.script(script, "remove-stage", str(foreign.with_name("copies-source")), name,
+                                    str(info.st_dev), str(info.st_ino))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f"kept {foreign}:", result.stderr)
+            self.assert_canary(sandbox.host_path(foreign / "output"))
+
+        with self.subTest(case="matching stage"):
+            result = sandbox.script(script, "remove-stage", source, name, device, inode)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"removed {stage}\n", ""))
+            self.assertFalse(local.exists())
+            self.assert_canary(keep)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 
 if __name__ == "__main__":

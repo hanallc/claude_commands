@@ -20,23 +20,330 @@ import subprocess
 import sqlite3
 import tempfile
 import unittest
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
+from scripts.lib import conf, conf_reads
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
 from scripts.production.extraction_worker_test_support import (
     block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
 )
+from scripts.test_times import module_run
 from scripts.test_times.gate_record import module_read_record
 from scripts.test_times.gate_record_test_support import gate_run
 
 # Pooled tests use three spawn workers: more than two slices, and a fixed
 # start cost for each worker. The pool code has no branch on the count.
 POOL_PROCESSES = 3
+
+
+class ModuleInputKeyTests(unittest.TestCase):
+    module: ClassVar[str] = "scripts/demo/test_example.py"
+    launcher: ClassVar[module_run.LauncherIdentity] = module_run.LauncherIdentity("scripts/lib/py", "a" * 64)
+    interpreter: ClassVar[module_run.LauncherIdentity] = module_run.LauncherIdentity("/bin/python3", "d" * 64)
+    controller: ClassVar[module_run.ControllerInputs] = module_run.ControllerInputs("b" * 64, "c" * 64)
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.repo: Path = Path()
+        self.config_dir: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.config_dir = root / "live"
+        self.config_dir.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        for path in (
+            self.module, *STARTUP_FILES, "scripts/test_times/module_run.py",
+            "scripts/production/gate.py", "scripts/aws_target/gate_box.py", "data/read.txt", "data/listed/first.txt",
+            "data/listed/nested/deep.txt", "data/unread.txt", "config/demo.conf",
+        ):
+            self.write(path, "initial\n")
+        self.write("config/demo.conf", "value=initial\n")
+
+    def git(self, *args: str) -> None:
+        _ = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
+
+    def write(self, path: str, contents: str) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _ = target.write_text(contents)
+
+    def commit(self) -> None:
+        self.git("add", ".")
+        self.git("commit", "-qm", "Fixture changes")
+
+    def config_evidence(self, source: Path, *, registry: bool = False) -> list[str]:
+        from scripts.lib.models_registry import registry_text
+
+        log = self.config_dir.parent / "config-reads"
+        _ = log.write_bytes(b"")
+        scope = json.dumps([str(self.repo), str(self.config_dir)])
+        with mock.patch.dict(os.environ, {"CONF_INPUT_SCOPE": scope}), conf_reads.record_reads(log):
+            if registry:
+                _ = registry_text(source)
+            else:
+                _ = conf.read(source).text("value")
+        return log.read_text().splitlines()
+
+    def test_key_rejects_an_explicit_registry_outside_the_input_roots(self) -> None:
+        self.write("config/models.conf", "value=default\n")
+        self.write("data/models.conf", "value=tracked\n")
+        self.commit()
+        external = self.config_dir.parent / "models.conf"
+        _ = external.write_text("value=external\n")
+        self.assertIs(self.key(configs=self.config_evidence(external, registry=True)),
+                      module_run.UnknownModuleInput.UNKNOWN)
+        tracked = self.repo / "data/models.conf"
+        record = self.config_evidence(tracked, registry=True)
+        self.assertIsInstance(self.key(configs=record), affected.ModuleInputKey)
+        self.write("data/models.conf", "value=changed\n")
+        self.commit()
+        self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_key_refuses_config_bytes_that_changed_after_the_read(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=old\r\n")
+        record = self.config_evidence(source)
+        self.assertIsInstance(self.key(configs=record), affected.ModuleInputKey)
+        _ = source.write_text("value=new\r\n")
+        self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+        self.assertIs(self.key(configs=["demo"]), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_key_refuses_a_config_with_a_possible_host_override(self) -> None:
+        self.write("config/demo.conf", "value=default\nvalue.another-host=override\n")
+        self.commit()
+        live = self.config_dir / "demo.conf"
+        with mock.patch.object(conf, "local_host_key_name", return_value="this-host"):
+            repository = self.config_evidence(self.repo / "config/demo.conf")
+            self.assertIs(self.key(configs=repository), module_run.UnknownModuleInput.UNKNOWN)
+            _ = live.write_text("value=local\nvalue.another-host=override\n")
+            self.assertIs(self.key(configs=self.config_evidence(live)), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_config_lookup_policy_changes_the_key_with_the_same_bytes(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=live\n")
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {"CONF_DIR", conf.RECOVERY_REPOSITORY_FALLBACK_ENV}}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            default = self.key(configs=self.config_evidence(source))
+        with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir)}, clear=True):
+            no_fallback = self.key(configs=self.config_evidence(source))
+        with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir),
+                                          conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "1"}, clear=True):
+            fallback = self.key(configs=self.config_evidence(source))
+        self.assertEqual(len({default, no_fallback, fallback}), 3)
+
+    def key(self, reads: object = (), configs: object = (),
+            profile: module_run.ModuleToolProfile | None = None, *, candidate: affected.ModuleInputTree | None = None
+            ) -> affected.ModuleInputKey | module_run.UnknownModuleInput:
+        tree = candidate if candidate is not None else affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
+        tools = profile if profile is not None else module_run.ModuleToolProfile(
+            module_run.ModuleHostKind.NATEDEV,
+            module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0"),
+            python_launcher=self.launcher, python_interpreter=self.interpreter,
+        )
+        return affected.module_input_key(tree, self.module, [] if reads == () else reads,
+                                         [] if configs == () else configs, tools)
+
+    def test_changes_to_a_read_file_module_or_runner_change_the_key(self) -> None:
+        self.commit()
+        reads = ["data/read.txt"]
+        previous = self.key(reads)
+        self.assertIsInstance(previous, affected.ModuleInputKey)
+        for path in ("data/read.txt", self.module, "scripts/test_times/module_run.py"):
+            with self.subTest(path=path):
+                self.write(path, "changed\n")
+                self.commit()
+                current = self.key(reads)
+                self.assertIsInstance(current, affected.ModuleInputKey)
+                self.assertNotEqual(current, previous)
+                previous = current
+
+    def test_each_startup_file_changes_the_module_input_key(self) -> None:
+        self.commit()
+        previous = self.key()
+        self.assertIsInstance(previous, affected.ModuleInputKey)
+        for path in STARTUP_FILES:
+            with self.subTest(path=path):
+                self.write(path, "changed\n")
+                self.commit()
+                current = self.key()
+                self.assertIsInstance(current, affected.ModuleInputKey)
+                self.assertNotEqual(current, previous)
+                previous = current
+
+    def test_direct_and_recursive_listings_use_the_candidate_entries(self) -> None:
+        self.commit()
+        direct = self.key(["data/listed/"])
+        recursive = self.key(["data/listed/**"])
+        root = self.key(["/"])
+        root_recursive = self.key(["/**"])
+        for key in (direct, recursive, root, root_recursive):
+            self.assertIsInstance(key, affected.ModuleInputKey)
+        self.write("data/listed/nested/another.txt", "added\n")
+        self.commit()
+        self.assertEqual(self.key(["data/listed/"]), direct)
+        self.assertNotEqual(self.key(["data/listed/**"]), recursive)
+        self.assertEqual(self.key(["/"]), root)
+        self.assertNotEqual(self.key(["/**"]), root_recursive)
+        self.write("data/listed/another.txt", "added\n")
+        self.commit()
+        self.assertNotEqual(self.key(["data/listed/"]), direct)
+
+    def test_git_listing_keeps_carriage_returns_and_non_utf8_bytes(self) -> None:
+        path = os.fsdecode(b"data/listed/a\rb\xff")
+        self.write(path, "contents\n")
+        self.commit()
+        reads = ["data/listed/"]
+        before = self.key(reads)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        _ = (self.repo / path).rename(self.repo / path.replace("\r", "\n"))
+        self.commit()
+        after = self.key(reads)
+        self.assertIsInstance(after, affected.ModuleInputKey)
+        self.assertNotEqual(after, before)
+
+    def test_aws_guest_launcher_changes_the_key(self) -> None:
+        self.commit()
+        versions = module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141")
+        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, versions,
+                                             ("/nix/store/system", "/nix/store/tools/bin"),
+                                             python_launcher=self.launcher, python_interpreter=self.interpreter,
+                                             controller=self.controller)
+        before = self.key(profile=tools)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        self.write("scripts/aws_target/gate_box.py", "changed fonts\n")
+        self.commit()
+        after = self.key(profile=tools)
+        self.assertIsInstance(after, affected.ModuleInputKey)
+        self.assertNotEqual(after, before)
+
+    def test_config_file_override_gives_no_key_for_the_read_stem(self) -> None:
+        self.write("config/models.conf", "value=repository\n")
+        self.commit()
+        record = self.config_evidence(self.repo / "config/models.conf")
+        demo = self.config_evidence(self.repo / "config/demo.conf")
+        before = self.key(configs=record)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        override = self.config_dir.parent / "models.conf"
+        _ = override.write_text("value=pinned\n")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(override)}):
+            self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+            self.assertIsInstance(self.key(configs=demo), affected.ModuleInputKey)
+
+    def test_config_fallback_and_live_override_each_change_the_key(self) -> None:
+        self.commit()
+        source = self.repo / "config/demo.conf"
+        record = self.config_evidence(source)
+        baseline = self.key(configs=record)
+        self.assertIsInstance(baseline, affected.ModuleInputKey)
+        self.write("config/demo.conf", "value=new fallback\n")
+        self.assertEqual(self.key(configs=record), baseline)
+        self.commit()
+        fallback = self.key(configs=self.config_evidence(source))
+        self.assertNotEqual(fallback, baseline)
+        live_source = self.config_dir / "demo.conf"
+        _ = live_source.write_text("value=live\n")
+        live_record = self.config_evidence(live_source)
+        live = self.key(configs=live_record)
+        self.assertIsInstance(live, affected.ModuleInputKey)
+        self.assertNotEqual(live, fallback)
+        self.write("config/demo.conf", "value=third fallback\n")
+        self.commit()
+        self.assertNotEqual(self.key(configs=live_record), live)
+
+    def test_live_config_digest_checks_the_stamp_before_reuse(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=first\n")
+        record = self.config_evidence(source)
+        candidate = affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
+        assert isinstance(candidate, affected.ModuleInputTree)
+        with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read_bytes:
+            before = self.key(configs=record, candidate=candidate)
+            self.assertIsInstance(before, affected.ModuleInputKey)
+            self.assertEqual(self.key(configs=record, candidate=candidate), before)
+            self.assertEqual(read_bytes.call_count, 1)
+            _ = source.write_text("value=second\n")
+            self.assertIs(self.key(configs=record, candidate=candidate), module_run.UnknownModuleInput.UNKNOWN)
+            after = self.key(configs=self.config_evidence(source, registry=True), candidate=candidate)
+            self.assertIsInstance(after, affected.ModuleInputKey)
+            self.assertNotEqual(after, before)
+            self.assertEqual(read_bytes.call_count, 2)
+
+    def test_tool_versions_host_kind_and_nix_profile_change_the_key(self) -> None:
+        self.commit()
+        versions = module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0")
+        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, versions, python_launcher=self.launcher,
+                                             python_interpreter=self.interpreter)
+        original = self.key(profile=tools)
+        self.assertIsInstance(original, affected.ModuleInputKey)
+        for index, field in enumerate(("python", "git", "basedpyright", "node", "chromium")):
+            with self.subTest(field=field):
+                changed = module_run.ModuleToolVersions(*(
+                    "changed" if position == index else value for position, value in enumerate(versions)))
+                self.assertNotEqual(self.key(profile=replace(tools, versions=changed)), original)
+        interpreter = replace(tools, python_interpreter=module_run.LauncherIdentity("/bin/python3", "e" * 64))
+        self.assertNotEqual(self.key(profile=interpreter), original)
+        self.assertIs(self.key(profile=replace(tools, python_interpreter=None)), module_run.UnknownModuleInput.UNKNOWN)
+        mac = replace(tools, host=module_run.ModuleHostKind.MAC_LINUX)
+        self.assertNotEqual(self.key(profile=mac), original)
+        aws = replace(tools, host=module_run.ModuleHostKind.AWS, controller=self.controller,
+                      nix_profile=("/nix/store/a-system", "/nix/store/b-tools/bin"))
+        aws_key = self.key(profile=aws)
+        self.assertIsInstance(aws_key, affected.ModuleInputKey)
+        self.assertNotEqual(aws_key, original)
+        self.assertNotEqual(self.key(profile=replace(aws, nix_profile=("/nix/store/a-system", "/nix/store/c-tools/bin"))),
+                            aws_key)
+        self.assertNotEqual(self.key(profile=replace(aws, controller=module_run.ControllerInputs("b" * 64, "d" * 64))),
+                            aws_key)
+
+    def test_unread_inputs_and_listing_contents_keep_the_key(self) -> None:
+        self.commit()
+        reads = ["data/read.txt", "data/listed/**"]
+        baseline = self.key(reads)
+        self.assertIsInstance(baseline, affected.ModuleInputKey)
+        self.write("data/unread.txt", "changed\n")
+        self.write("data/listed/first.txt", "changed\n")
+        self.write("config/demo.conf", "value=unread\n")
+        self.commit()
+        self.assertEqual(self.key(list(reversed(reads)) + reads), baseline)
+
+    def test_unknown_or_missing_inputs_give_no_key(self) -> None:
+        self.commit()
+        unknown = module_run.UnknownModuleInput.UNKNOWN
+        for reads in (None, "data/read.txt", [123], [""], ["data/missing"], ["missing/"],
+                      ["missing/**"], ["../outside"], ["data/read.txt/"], ["data//read.txt"]):
+            with self.subTest(reads=reads):
+                self.assertIs(self.key(reads), unknown)
+        for configs in (None, ["missing"], ["../demo"], ["demo.conf"]):
+            with self.subTest(configs=configs):
+                self.assertIs(self.key(configs=configs), unknown)
+        self.assertIs(affected.ModuleInputTree.read(self.repo, "missing-tree", self.config_dir), unknown)
+        bad_tools = module_run.ModuleToolVersions("3.13", "", "1.31", "22", "141")
+        self.assertIs(self.key(profile=module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, bad_tools)),
+                      unknown)
+        tools = module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141")
+        self.assertIs(self.key(profile=module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, tools)),
+                      unknown)
+        (self.config_dir / "demo.conf").mkdir()
+        self.assertIs(self.key(configs=["demo"]), unknown)
+        (self.repo / self.module).unlink()
+        self.commit()
+        self.assertIs(self.key(), unknown)
 
 
 class AffectedModulesTests(unittest.TestCase):
@@ -77,8 +384,8 @@ class AffectedModulesTests(unittest.TestCase):
                         processes: int = 1) -> None:
         self.write(".git/test-config/gate.conf", f"# text:\nlanding_branches={branches}\n"
                    + f"# text:\nscan_roots={scan_roots}\n"
-                   + f"# whole: 1..\naffected.extract.processes={processes}\n"
-                   + "# whole: 1..\naffected.record_max_age_hours=48\n")
+                   + f"# whole: 1..\naffected_tests.extract.processes={processes}\n"
+                   + "# whole: 1..\naffected_tests.record_max_age_hours=48\n")
 
     def add_test(self, path: str, text: str) -> None:
         self.write(f"scripts/{path}", text)
@@ -95,8 +402,9 @@ class AffectedModulesTests(unittest.TestCase):
 
     def record_configs(self, reads: dict[str, list[str]]) -> None:
         modules = [{"suite": path.parent.name, "module": path.name, "attempt": 1,
-                    "config_reads": reads.get(path.name, [])} for path in self.modules]
+                    "content_reads": [], "config_reads": reads.get(path.name, [])} for path in self.modules]
         run = {**gate_run(), "kind": "gate_run", "v": 1, "id": "fixture-full", "host": "mac",
+               "sha": self.base.commit, "started_at": datetime.now(UTC).isoformat(),
                "selection": "full", "aborted": False, "modules": modules}
         self.write(".git/buildlog/mac/fixture.jsonl", json.dumps(run) + "\n")
 
@@ -111,6 +419,109 @@ class AffectedModulesTests(unittest.TestCase):
 
     def cache_file(self) -> Path:
         return self.cache_dir() / affected.FACT_CACHE_NAME
+
+    def test_sample_text_does_not_select_a_sibling(self) -> None:
+        self.write("scripts/component/subject.py", "VALUE = 1\n")
+        self.add_test("component/test_affected_modules.py",
+                      'self.write(path, "from scripts.component import subject\\n" if enabled else "")\n')
+        self.add_test("component/test_dynamic.py", 'exec("from scripts.component import subject")\n')
+        self.add_test("component/test_real.py", 'module = import_module("scripts.component.subject")\n')
+        self.certify()
+        self.write("scripts/component/subject.py", "VALUE = 2\n")
+        _ = self.commit()
+        self.assertCountEqual([m.name for m in self.selection().modules], ["test_dynamic.py", "test_real.py"])
+
+    def test_send_doubles_do_not_select_the_real_script(self) -> None:
+        self.write("scripts/message/send.py", "VALUE = 1\n")
+        self.add_test("checks/test_reply.py", 'message = subprocess.CompletedProcess(["send.py"], 1, "", "")\n')
+        self.add_test("checks/test_stub.py", 'message = self.executable(self.bin / "send.py", STUB)\n')
+        self.add_test("checks/test_real.py", 'message = self.bin / "send.py"\nread("scripts/message/send.py")\n')
+        self.add_test("checks/test_call.py", 'message = subprocess.run(["send.py"])\n')
+        self.certify()
+        self.write("scripts/message/send.py", "VALUE = 2\n")
+        _ = self.commit()
+        self.assertCountEqual([m.name for m in self.selection().modules], ["test_real.py", "test_call.py"])
+
+    def test_gate_fixture_only_selects_its_callers(self) -> None:
+        self.write("scripts/production/gate.py", "VALUE = 1\n")
+        helper = "scripts/lib/checkout_test_support.py"
+        source = ("def copy_runtime(): pass\n"
+                  "def run_gate_test_fixture():\n    from scripts.production import gate\n    return gate.VALUE\n")
+        self.write(helper, source)
+        self.add_test("checks/test_copy.py", "from scripts.lib.checkout_test_support import copy_runtime\ncopy_runtime()\n")
+        self.add_test("checks/test_alias.py",
+                      "from scripts.lib.checkout_test_support import run_gate_test_fixture as run\nrun()\n")
+        self.add_test("checks/test_module.py", "from scripts.lib import checkout_test_support as c\nc.run_gate_test_fixture()\n")
+        self.certify()
+        self.write("scripts/production/gate.py", "VALUE = 2\n")
+        _ = self.commit()
+        self.assertCountEqual([m.name for m in self.selection().modules], ["test_alias.py", "test_module.py"])
+        self.write(helper, "from scripts.production import gate\n" + source)
+        self.certify()
+        self.write("scripts/production/gate.py", "VALUE = 3\n")
+        _ = self.commit()
+        self.assertEqual(len(self.selection().modules), 3)
+
+    def test_only_the_newest_ancestor_supplies_full_and_later_reads(self) -> None:
+        base = self.base.commit
+        self.write("side.txt", "side")
+        side = self.commit()
+        _ = self.git("checkout", "-b", "tip", base)
+        self.write("assets/input", "changed")
+        tip = self.commit()
+        now = datetime.now(UTC)
+        rows: list[dict[str, object]] = []
+
+        def record(sha: str, minutes: int, name: str, selection: str, reads: list[str]) -> None:
+            start = now - timedelta(minutes=minutes)
+            module = {"suite": "checks", "module": name, "attempt": 1, "status": 0,
+                      "config_reads": reads, "folder_scans": reads, "content_reads": reads}
+            rows.append({**gate_run(), "kind": "gate_run", "v": 1, "id": f"run-{minutes}", "sha": sha,
+                         "started_at": start.isoformat(), "ended_at": (start + timedelta(seconds=1)).isoformat(),
+                         "selection": selection, "aborted": False, "dirty": False, "status": 0, "modules": [module]})
+
+        record(base, 7, "test_a.py", "full", ["older"])
+        record(base, 6, "test_b.py", "affected", ["early"])
+        record(base, 5, "test_a.py", "full", ["baseline"])
+        record(tip, 4, "test_b.py", "affected", ["later"])
+        record(side, 3, "test_a.py", "full", ["foreign"])
+        record(side, 2, "test_b.py", "affected", ["foreign"])
+        self.write(".git/buildlog/mac/fixture.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
+        latest = affected.latest_module_reads(self.repo, 48, now)
+        self.assertEqual(latest.records, affected.RecordsFresh(now - timedelta(minutes=5), 48))
+        self.assertEqual(latest.reads, {
+            "scripts/checks/test_a.py": module_read_record(["baseline"], ["baseline"], ["baseline"]),
+            "scripts/checks/test_b.py": module_read_record(["later"], ["later"], ["later"]),
+        })
+
+    def test_no_recent_ancestor_requires_all_modules(self) -> None:
+        log = self.repo / ".git/buildlog/mac/fixture.jsonl"
+        run = cast(dict[str, object], json.loads(log.read_text()))
+        self.write("assets/input", "changed")
+        _ = self.commit()
+        for sha, hours, reason in (("f" * 40, 1, "ancestor"), (self.base.commit, 49, "limit 48 h")):
+            with self.subTest(sha=sha):
+                run.update(sha=sha, started_at=(datetime.now(UTC) - timedelta(hours=hours)).isoformat())
+                _ = log.write_text(json.dumps(run) + "\n")
+                result = affected.select_affected(self.repo, self.base, self.modules, set())
+                self.assertIsInstance(result, affected.FullSuite)
+                assert isinstance(result, affected.FullSuite)
+                self.assertIn(reason, result.reason)
+
+    def test_affected_reads_fill_a_missing_full_record(self) -> None:
+        row = {"suite": "checks", "module": "test_reader.py", "attempt": 1, "status": 0,
+               "config_reads": [], "folder_scans": [], "content_reads": ["assets/data"]}
+        run = {**gate_run(), "kind": "gate_run", "v": 1, "id": "full", "host": "mac",
+               "selection": "full", "aborted": False, "dirty": False, "status": 0,
+               "modules": [{**row, "module": "test_other.py"}]}
+        later = {**run, "id": "later", "selection": "affected", "started_at": "2026-11-03T13:00:00Z",
+                 "ended_at": "2026-11-03T13:01:00Z", "modules": [row]}
+        self.write(".git/buildlog/mac/fixture.jsonl", json.dumps(run) + "\n" + json.dumps(later) + "\n")
+        with buildlog_index.gate_history_reader() as db:
+            before = affected.CompletedBefore(datetime(2026, 11, 3, 13, 1, tzinfo=UTC))
+            self.assertNotIn("scripts/checks/test_reader.py", affected.full_run_reads(db, completed_before=before))
+            reads = affected.full_run_reads(db)
+        self.assertEqual(reads.get("scripts/checks/test_reader.py"), module_read_record([], [], ["assets/data"]))
 
     def test_config_selection_uses_the_newest_full_record_and_direct_names(self) -> None:
         self.write("config/limits.conf", "value=one\n")
@@ -135,11 +546,11 @@ class AffectedModulesTests(unittest.TestCase):
         self.add_test("checks/test_new.py", "VALUE = 1\n")
         self.write("config/limits.conf", "value=two\n")
         from scripts.buildlog import index
-        with mock.patch.object(index, "read_only", wraps=index.read_only) as reads:
+        with mock.patch.object(index, "gate_history_reader", wraps=index.gate_history_reader) as reads:
             selected = self.selection()
         self.assertEqual(reads.call_count, 1)
         self.assertEqual({path.name for path in selected.modules}, {"test_runtime.py", "test_named.py", "test_new.py", "test_missing.py"})
-        with mock.patch.object(index, "read_only", side_effect=sqlite3.OperationalError("unreadable index")):
+        with mock.patch.object(index, "gate_history_reader", side_effect=sqlite3.OperationalError("unreadable index")):
             result = affected.select_affected(self.repo, self.base, self.modules, affected.dirty_paths(self.repo))
         self.assertIsInstance(result, affected.FullSuite)
         assert isinstance(result, affected.FullSuite)
@@ -159,7 +570,7 @@ class AffectedModulesTests(unittest.TestCase):
         recorded = cast(dict[str, object], json.loads(log.read_text()))
         module_rows = cast(list[dict[str, object]], recorded["modules"])
         unrecorded = {**recorded, "id": "newer-unrecorded", "started_at": "2030-01-01T00:00:00Z",
-                      "modules": [{key: value for key, value in row.items() if key != "config_reads"}
+                      "modules": [{key: value for key, value in row.items() if key not in ("config_reads", "content_reads")}
                                   for row in module_rows]}
         _ = log.write_text("".join(json.dumps(row) + "\n" for row in (recorded, unrecorded)))
         self.write("config/limits.conf", "value=two\n")
@@ -430,9 +841,8 @@ FILES = collect(Path(__file__).parent)
                 self.record_configs({})
                 self.write(changed, "# after\n")
                 _ = self.commit()
-                fresh = affected.RecordsFresh(datetime.now(UTC), 48)
                 for cached in (False, True):
-                    with self.subTest(cached=cached), mock.patch.object(affected, "record_age", return_value=fresh):
+                    with self.subTest(cached=cached):
                         result = affected.select_affected(self.repo, self.base, self.modules,
                             affected.dirty_paths(self.repo), state_dir=self.cache_dir())
                         if declaration in declaration_errors:
@@ -452,12 +862,12 @@ FILES = collect(Path(__file__).parent)
             "issue_score/test_score_issues.py:config/issue_score.conf",
             "maintenance/test_vault_commit.py:config/agent_notes.conf",
             "review_links/test_review_link.py:scripts/lib/py",
-            "usage/test_collect_mac.py:scripts/lib/py",
+            "usage/test_collect.py:scripts/lib/py",
         ]
         data_inputs = (
             ("config/issue_score.conf", ("issue_score/test_experiment.py", "issue_score/test_score_issues.py")),
             ("config/agent_notes.conf", ("maintenance/test_vault_commit.py",)),
-            ("scripts/lib/py", ("review_links/test_review_link.py", "usage/test_collect_mac.py")),
+            ("scripts/lib/py", ("review_links/test_review_link.py", "usage/test_collect.py")),
             ("outside/subject.md", ("agents/test_models_conf_publish.py", "lint/test_style_review.py")),
         )
         for changed, names in data_inputs:
@@ -505,7 +915,9 @@ FILES = collect(Path(__file__).parent)
                 module_rows = cast(list[dict[str, object]], run["modules"])
                 for row in module_rows:
                     row["folder_scans"] = []
-                    if recorded:
+                    if not recorded:
+                        del row["content_reads"]
+                    else:
                         row["content_reads"] = contents if row["module"] == "test_reader.py" else []
                 run.update(id="content-full", started_at="2028-01-01T00:00:00Z")
                 newer = {**run, "id": "newer-no-content", "started_at": "2029-01-01T00:00:00Z",
@@ -521,7 +933,11 @@ FILES = collect(Path(__file__).parent)
                 else:
                     self.write(path, "# .astimezone()\nVALUE = 2\n")
                 _ = self.commit()
-                self.assertEqual(tuple(module.name for module in self.selection().modules), expected)
+                if recorded:
+                    self.assertEqual(tuple(module.name for module in self.selection().modules), expected)
+                else:
+                    self.assertIsInstance(affected.select_affected(self.repo, self.base, self.modules, set()),
+                                          affected.FullSuite)
 
     def test_module_history_uses_run_id_lookups(self) -> None:
         query = affected.MODULE_HISTORY_SQL
@@ -601,7 +1017,7 @@ FILES = collect(Path(__file__).parent)
                 ("checks", "test_reader.py", '["retry"]', None, None),
             ])
 
-    def test_folder_and_config_records_use_independent_latest_full_gates(self) -> None:
+    def test_folder_and_config_records_use_the_same_full_gate(self) -> None:
         self.write("config/limits.conf", "value=one\n")
         self.write("assets/kept.txt", "base\n")
         self.add_test("checks/test_config.py", "VALUE = 1\n")
@@ -612,14 +1028,14 @@ FILES = collect(Path(__file__).parent)
         log = self.repo / ".git/buildlog/mac/fixture.jsonl"
         config_gate = cast(dict[str, object], json.loads(log.read_text()))
         config_rows = cast(list[dict[str, object]], config_gate["modules"])
-        folder_rows = [{key: value for key, value in row.items() if key != "config_reads"} for row in config_rows]
+        folder_rows = [row.copy() for row in config_rows]
         for row in folder_rows:
             row["folder_scans"] = ["assets"] if row["module"] == "test_folder.py" else []
             if row["module"] == "test_unrecorded.py":
                 row["folder_scans"] = None
         folder_gate = {**config_gate, "id": "folder-full", "started_at": "2030-01-01T00:00:00Z", "modules": folder_rows}
         empty_gate = {**folder_gate, "id": "newer-no-records", "started_at": "2031-01-01T00:00:00Z",
-                      "modules": [{key: value for key, value in row.items() if key != "folder_scans"} for row in folder_rows]}
+                      "modules": [{key: value for key, value in row.items() if key not in ("folder_scans", "content_reads")} for row in folder_rows]}
         for selection, aborted in (("full", True), ("affected", False)):
             ignored = {**folder_gate, "id": "ignored", "started_at": "2032-01-01T00:00:00Z",
                        "selection": selection, "aborted": aborted,
@@ -633,18 +1049,18 @@ FILES = collect(Path(__file__).parent)
     def test_newer_guest_gate_does_not_supply_module_reads(self) -> None:
         module = {"suite": "checks", "module": "test_reader.py", "attempt": 1}
         run = {**gate_run(), "kind": "gate_run", "v": 1, "id": "full", "host": "mac",
-               "selection": "full", "aborted": False, "started_at": "2026-01-01T00:00:00Z",
+               "selection": "full", "aborted": False, "started_at": "2026-01-01T00:00:00Z", "sha": self.base.commit,
                "modules": [{**module, "config_reads": ["limits"], "folder_scans": ["assets"],
                             "content_reads": ["docs/index.md"]}]}
         self.write(".git/buildlog/mac/fixture.jsonl", json.dumps(run) + "\n")
-        expected = affected.latest_module_reads(48, datetime.now(UTC)).reads
+        expected = affected.latest_module_reads(self.repo, 48, datetime(2026, 1, 2, tzinfo=UTC)).reads
         self.assertEqual(set(expected), {"scripts/checks/test_reader.py"})
 
         guest_module: dict[str, object] = {**module, "config_reads": [], "folder_scans": [], "content_reads": []}
         guest: dict[str, object] = {**run, "id": "guest-full", "host": "mac-linux", "source": "mac-linux",
                                     "started_at": "2026-01-02T00:00:00Z", "modules": [guest_module]}
         self.write(".git/buildlog/mac-linux/2026-01.jsonl", json.dumps(guest) + "\n")
-        self.assertEqual(affected.latest_module_reads(48, datetime.now(UTC)).reads, expected)
+        self.assertEqual(affected.latest_module_reads(self.repo, 48, datetime(2026, 1, 2, tzinfo=UTC)).reads, expected)
 
     def test_landing_bases_exclude_changes_that_already_passed_the_gate(self) -> None:
         self.write("scripts/landed/subject.py", "VALUE = 1\n")
@@ -1034,7 +1450,7 @@ def shadow(root):
         self.write(".git/test-config/gate.conf", "# text:\nlanding_branches=main\n")
         result = affected.select_affected(self.repo, self.base, self.modules, set(), state_dir=self.cache_dir())
         assert isinstance(result, affected.FullSuite)
-        self.assertIn("affected.extract.processes='<missing>'", result.reason)
+        self.assertIn("affected_tests.extract.processes='<missing>'", result.reason)
         self.assertFalse(self.cache_file().exists())
 
     def add_extraction_sources(self, value: str) -> None:
@@ -2011,15 +2427,17 @@ def shadow(root):
 
     def test_no_full_run_runs_the_full_suite_for_an_unresolved_folder_scan(self) -> None:
         result = self.walker_result(affected.NoFullRunRecord(48), [])
-        self.assertEqual(result, affected.FullSuite("no full run has read records"))
+        self.assertEqual(result, affected.FullSuite("no full run has read records for an ancestor of HEAD"))
 
-    def test_old_read_records_keep_the_selection_without_an_unresolved_folder_scan(self) -> None:
+    def test_old_records_require_all_modules_without_an_unresolved_scan(self) -> None:
         self.add_test("checks/test_reader.py", "FILE = 'assets/data.txt'\n")
         self.certify()
         self.write("assets/data.txt", "new\n")
         _ = self.commit()
-        with mock.patch.object(affected, "record_age", return_value=affected.NoFullRunRecord(48)):
-            self.assertEqual([module.name for module in self.selection().modules], ["test_reader.py"])
+        stale = affected.RecordsTooOld(datetime.now(UTC) - timedelta(hours=50, minutes=30), 48)
+        with mock.patch.object(affected, "latest_module_reads", return_value=affected.LatestReads({}, stale)):
+            self.assertEqual(affected.select_affected(self.repo, self.base, self.modules, set()),
+                             affected.FullSuite(stale.reason()))
 
     def test_missing_file_read_record_keeps_the_unresolved_folder_scan(self) -> None:
         result = self.walker_selection(affected.RecordsFresh(datetime.now(UTC), 48), None)
@@ -2028,17 +2446,18 @@ def shadow(root):
 
     def test_record_age_reads_the_newest_full_run_with_file_reads(self) -> None:
         now = datetime(2026, 12, 1, 12, tzinfo=UTC)
-        self.assertEqual(affected.latest_module_reads(48, now).records, affected.NoFullRunRecord(48))
+        (self.repo / ".git/buildlog/mac/fixture.jsonl").unlink()
+        self.assertEqual(affected.latest_module_reads(self.repo, 48, now).records, affected.NoFullRunRecord(48))
         module = {"suite": "checks", "module": "test_reader.py", "attempt": 1, "config_reads": [],
                   "folder_scans": [], "content_reads": ["docs/index.md"]}
         runs = [{**gate_run(), "kind": "gate_run", "v": 1, "id": run_id, "host": host, "selection": "full",
-                 "aborted": False, "started_at": started, "modules": [module]}
+                 "aborted": False, "started_at": started, "sha": self.base.commit, "modules": [module]}
                 for run_id, host, started in (("older", "mac", "2026-11-28T12:00:00Z"),
                                               ("guest", MAC_LINUX_TARGET, "2026-11-30T12:00:00Z"))]
         self.write(".git/buildlog/mac/2026-11.jsonl", "".join(json.dumps(run) + "\n" for run in runs))
         newest = datetime(2026, 11, 28, 12, tzinfo=UTC)
-        self.assertEqual(affected.latest_module_reads(48, now).records, affected.RecordsTooOld(newest, 48))
-        self.assertEqual(affected.latest_module_reads(80, now).records, affected.RecordsFresh(newest, 80))
+        self.assertEqual(affected.latest_module_reads(self.repo, 48, now).records, affected.RecordsTooOld(newest, 48))
+        self.assertEqual(affected.latest_module_reads(self.repo, 80, now).records, affected.RecordsFresh(newest, 80))
 
     def test_explanation_keeps_sibling_evidence_after_a_named_path_match(self) -> None:
         path = "scripts/checks/test_reader.py"

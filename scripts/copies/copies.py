@@ -11,7 +11,7 @@ import ast
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, auto
 import errno
@@ -33,17 +33,24 @@ import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NoReturn, Protocol, TextIO, cast, override
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, cast, override
 from urllib.parse import unquote, urlsplit
 
 
-from scripts.agents import worker_lifecycle
-from scripts.lib import (
-    build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_files, process_start,
+from scripts.copies.remote_copy_records import (
+    guard_choice_limit as guard_choice_limit,
+    HolderNotRecorded, ORDINARY_COPY_REMOVAL, OrdinaryCopyRemoval, RemoteFixedFolder,
+    RemoteFolderRegistration, RemoteMirror, RemoteRemoval, config_settings, decode_remote_mirror, load_config,
+    read_remote_registration, registered_lease_session, remote_holder_process_fields, remote_key,
+    remote_lease_path, remote_mirrors, remote_record_path, remote_registrations, retirement_mirror_request,
 )
-from scripts.lib.boot_identity import boot_identity
+from scripts.copies import remote_copy_records
+from scripts.lib import (
+    cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start,
+)
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
+    COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError,
     AllRepositories as AllRepositories,
     SelectedRepository as SelectedRepository,
     RepositoryScope as RepositoryScope,
@@ -51,43 +58,56 @@ from scripts.lib.copy_record import (
 )
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
-from scripts.build_queue.admission_records import (
-    ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
-    ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
-    copy_owner_admission, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
-)
-from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
+from scripts.build_queue.admission_jobs import FirstStepRefused, ItemRecord
+from scripts.production import item_refs
 from scripts.lib.build_steps import (
-    GATE_SCRIPTS,
+    GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS,
     TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
+    current_command_job,
     parse_command_program, read_step_names, type_check_command, verify_command,
 )
+from scripts.copies.caller_env import (CALLER_PLACEMENT_VARIABLES as CALLER_PLACEMENT_VARIABLES,
+    CALLER_ROUTE_VARIABLES as CALLER_ROUTE_VARIABLES, PREPARED_GATE_FD as PREPARED_GATE_FD,
+    take_prepared_gate_handoff as take_prepared_gate_handoff)
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
+
+
+# The hook dispatcher imports this module to share staff before it freezes the parent heap.
+if TYPE_CHECKING or __name__ == "scripts.copies.copies":
+    from scripts.production.staff import CopyOwner, StaffRow
+
 if TYPE_CHECKING:
+    from scripts.build_queue.admission_records import (
+        ACTIVE_GATES as ACTIVE_GATES, CopyAdmissionRefused as CopyAdmissionRefused,
+        precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
+    )
     from scripts.build_queue import admission_wire, first_step, placement
-    from scripts.lib import removal_guard
+    from scripts.lib import build_folders, process_supervisor, removal_guard
+    from scripts.copies.copy_run_state import CopyAdmissionRelease, CopyRunWait
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
     from scripts.production import staff
+
+
+def __getattr__(name: str) -> object:
+    """Keep the public admission exports available without starting the queue imports for every command."""
+    if name in {"ACTIVE_GATES", "CopyAdmissionRefused", "precheck_copy_owner", "recorded_owner"}:
+        from scripts.build_queue import admission_records
+
+        return cast(object, getattr(admission_records, name))
+    raise AttributeError(name)
+
 
 # Checksums skip equal files. Changed files get the receiver write time.
 RSYNC_RECEIVER_WRITE_TIME_FLAGS = "-rlpc"
 LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
-PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
-OUTSIDE_GATE_TARGETS_ONLY = "a gate outside the copy requires natedev or mac-linux"
-# A gate reads its placement from these. The gate takes them from its own first step.
-CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
-# copies.py run and a first step export these to their command. A gate that sees them routes
-# to the caller's placement, so a test module, which can run gate code, never gets them.
-CALLER_ROUTE_VARIABLES = (
-    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY",
-    "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
-    *CALLER_PLACEMENT_VARIABLES,
-)
+NIGHTLY_REPLACES_ENV = "BUILDLOG_NIGHTLY_REPLACES"
+SUPERVISOR_VARIABLES = ("ADMISSION_SOCKET", "BUILDLOG_RUN")
+MERGE_TEST_FLAG = "--merge-test"
 
 
 @dataclass(frozen=True)
@@ -114,6 +134,8 @@ class GitExit(CopyError):
 
 def owner_name(owner: CopyOwner) -> str:
     """Read the current name without changing the copy's folder."""
+    from scripts.production.staff import RoleCopyOwner
+
     if isinstance(owner, RoleCopyOwner):
         return owner.name
     from scripts.production import staff
@@ -177,6 +199,8 @@ class ListStaffNames:
 
 def list_owner_name(owner: CopyOwner, staff_names: ListStaffNames) -> OwnerDisplay:
     """Resolve an owner for display without changing its stored identity or folder name."""
+    from scripts.production.staff import RoleCopyOwner
+
     if isinstance(owner, RoleCopyOwner):
         return RoleOwnerName(owner.name)
     from scripts.production import staff
@@ -244,12 +268,17 @@ NO_MERGE = NoMerge()
 
 def _private_index_git(source: Path, index: Path, *arguments: str) -> bytes:
     """Run Git with the private index and retain its preparation errors."""
+    from scripts.lib import build_folders
+
     timeout = load_config().git_timeout_seconds
     try:
-        result = subprocess.run(["git", "-C", str(source), *arguments],
-                                env={**os.environ, "GIT_INDEX_FILE": str(index)},
-                                capture_output=True, timeout=timeout,
-                                pass_fds=(build_folders.build_folder_lock_fd(index.parent),))
+        with build_folders.checked_git_child(
+            source, (index,), (build_folders.build_folder_lock_fd(index.parent),), git_changes=(),
+        ) as (child, descriptors):
+            local = {} if child is None else {**child.environment(), "GIT_WORK_TREE": str(child.work_tree)}
+            result = subprocess.run(["git", "-C", str(source), *arguments],
+                                    env={**os.environ, **local, "GIT_INDEX_FILE": str(index)},
+                                    capture_output=True, timeout=timeout, pass_fds=descriptors)
     except subprocess.TimeoutExpired as error:
         raise PreparationError(f"git {' '.join(arguments)} in {source}: timed out after {timeout:g} seconds") from error
     if result.returncode:
@@ -257,14 +286,13 @@ def _private_index_git(source: Path, index: Path, *arguments: str) -> bytes:
     return result.stdout
 
 
-DEFAULT_INDEX_PARENT = build_folders.InheritedTemporaryParent()
+type IndexParent = build_folders.ExplicitBuildParent | build_folders.InheritedTemporaryParent | Literal["inherit"]
 
 
 def staged_tree(source: Path, *, include_worktree: bool = False,
-                index_parent: build_folders.ExplicitBuildParent | build_folders.InheritedTemporaryParent
-                = DEFAULT_INDEX_PARENT) -> str:
+                index_parent: IndexParent = "inherit") -> str:
     """Read staged or working files through a private index."""
-    from scripts.lib import git_index
+    from scripts.lib import build_folders, git_index
 
     parent = index_parent.path if isinstance(index_parent, build_folders.ExplicitBuildParent) else None
     with build_folders.tool_folder("copies-index", parent=parent) as temporary:
@@ -299,8 +327,7 @@ def source_commit(source: Path, policy: SourcePolicy) -> str:
 
 
 def capture_source(source: Path, *,
-                   index_parent: build_folders.ExplicitBuildParent | build_folders.InheritedTemporaryParent
-                   = DEFAULT_INDEX_PARENT) -> str:
+                   index_parent: IndexParent = "inherit") -> str:
     """Commit exact working files through the private index without changing caller refs."""
     before = treekey.tree_key(str(source))
     head = source_commit(source, WorktreeSource("HEAD", source))
@@ -389,52 +416,6 @@ class UnreadableHolder:
         return f"unreadable holder ({self.reason})"
 
 
-@dataclass(frozen=True)
-class CopiesConfiguration:
-    remote_registry: Path
-    git_timeout_seconds: float
-    guard_timeout_seconds: float
-    allow_list: dict[str, str]
-
-
-def config_settings() -> tuple[Path, dict[str, str]]:
-    source = "copies" if os.environ.get("CONF_DIR") else conf.repository_root() / "config/copies.conf"
-    settings = conf.read(source)
-    return settings.source, settings.values()
-
-
-def load_config() -> CopiesConfiguration:
-    path, values = config_settings()
-    try:
-        registry = Path(values["remote_registry"]).expanduser()
-        git_timeout = float(values["git_timeout_seconds"])
-        guard_timeout = float(values["guard_timeout_seconds"])
-        if not registry.is_absolute():
-            raise ValueError("remote_registry must be absolute")
-        if any(not math.isfinite(value) or value <= 0 for value in (git_timeout, guard_timeout)):
-            raise ValueError("git_timeout_seconds and guard_timeout_seconds must be finite and positive")
-    except (KeyError, ValueError) as error:
-        raise CopyError(f"{path}: invalid copies configuration: {error}") from error
-    allow_list = {key.removeprefix("allow."): reason for key, reason in values.items()
-                  if key.startswith("allow.") and reason}
-    return CopiesConfiguration(registry.resolve(), git_timeout, guard_timeout, allow_list)
-
-
-def guard_choice_limit() -> int:
-    """Read the branch limit, using the repository setting for older configuration files."""
-    path, values = config_settings()
-    if "guard_choice_limit" not in values:
-        path = conf.repository_root() / "config/copies.conf"
-        values = conf.read(path).values()
-    try:
-        limit = int(values["guard_choice_limit"])
-        if limit <= 0:
-            raise ValueError("guard_choice_limit must be positive")
-    except (KeyError, ValueError) as error:
-        raise CopyError(f"{path}: invalid copies configuration: {error}") from error
-    return limit
-
-
 def unit_owner(name: str) -> str:
     """Keep the recorded unit name and append one unit suffix."""
     return name.removesuffix("-unit") + "-unit"
@@ -442,11 +423,15 @@ def unit_owner(name: str) -> str:
 
 def source_owner(source: Path) -> str:
     """Use the recorded owner, or the configured verify owner."""
+    from scripts.build_queue.admission_records import recorded_owner
+
     return recorded_owner(source) or fallback_owner("verify")
 
 
 def fallback_owner(role: str) -> str:
     """Use a configured role owner when the caller has no production context."""
+    from scripts.build_queue.admission_records import checked_owner
+
     path, values = config_settings()
     try:
         return checked_owner(values[f"owner.{role}"])
@@ -456,16 +441,40 @@ def fallback_owner(role: str) -> str:
 
 def gates_root() -> Path:
     """Return the root that contains numbered test copies."""
+    from scripts.lib import build_folders
+
     return build_folders.build_root()
 
 
+_workspace_publications: ContextVar[tuple[tuple[Path, build_folders.PublicationHold], ...]] = ContextVar(
+    "workspace_publications", default=())
+
+
 def git(repo: Path, *arguments: str, data: bytes | None = None) -> bytes:
+    from scripts.lib import build_folders
+
     timeout = load_config().git_timeout_seconds
+    cloning = arguments[:1] == ("clone",)
+    changed = ()
+    if cloning:
+        changed = (Path(arguments[-1]),)
+    elif not build_folders.git_read_only(arguments):
+        changed = (repo,)
+    retained = next((hold for tree, hold in reversed(_workspace_publications.get())
+                     if repo.is_relative_to(tree)), None)
     try:
         # Git children inherit the busy lock. Keep automatic maintenance synchronous.
-        result = subprocess.run(["git", "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
-                                 "-C", str(repo), *arguments], input=data,
-                                capture_output=True, timeout=timeout, pass_fds=COMMAND_LOCKS.get())
+        # Wait for a short hold of another run on the same checkout (L2887).
+        with build_folders.checked_git_child(
+            repo, changed, COMMAND_LOCKS.get(), retained=retained,
+            git_changes=() if cloning or not changed else None, wait=True,
+        ) as (child, descriptors):
+            can_pin = child is not None and bool(changed) and arguments[0] not in {"clone", "init", "worktree", "--git-dir"}
+            environment = ({**os.environ, **child.environment(), "GIT_WORK_TREE": str(child.work_tree)}
+                           if can_pin and child is not None else None)
+            result = subprocess.run(["git", "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+                                     "-C", str(repo), *arguments], input=data, env=environment,
+                                    capture_output=True, timeout=timeout, pass_fds=descriptors)
     except subprocess.TimeoutExpired as error:
         raise CopyError(f"git {' '.join(arguments)} in {repo}: timed out after {timeout:g} seconds") from error
     if result.returncode:
@@ -496,6 +505,167 @@ def caller_owner_row() -> StaffRow:
     if row is None:
         raise CopyError("calling session has no staff row or unit owner")
     return row
+
+
+def submitted_item(value: str) -> ItemRecord:
+    try:
+        return ItemRecord(value, "SUBMITTED")
+    except ValueError as error:
+        raise CopyError(str(error)) from error
+
+
+class StandingJob(Enum):
+    NIGHTLY = "item.standing.nightly"
+    MAIN_REPAIR = "item.standing.main_repair"
+    MAINTENANCE = "item.standing.maintenance"
+
+
+def inherited_job_item() -> ItemRecord | None:
+    from scripts.build_queue.admission_client import ITEM_ENV, ITEM_SOURCE_ENV
+
+    if inherited := os.environ.get(ITEM_ENV):
+        try:
+            return ItemRecord.from_source(inherited, os.environ.get(ITEM_SOURCE_ENV) or "SUBMITTED")
+        except ValueError as error:
+            raise CopyError(f"{error} Use --item L<number>.") from error
+    return None
+
+
+def delivery_job_item(revision: str) -> ItemRecord | None:
+    from scripts.production import delivery_store
+
+    items = {record.item for record in delivery_store.records() if revision in (record.source, record.merge)}
+    if len(items) == 1:
+        try:
+            return ItemRecord(items.pop(), "DELIVERY_RECORD")
+        except ValueError as error:
+            raise CopyError(str(error)) from error
+    return None
+
+
+def commit_job_item(message: str) -> ItemRecord | None:
+    subject = message.partition("\n")[0]
+    phase = re.fullmatch(r"Merge .+ phase (\S+)(?: shrink| as-built)? \([0-9a-f]+\) into \S+", subject)
+    items = item_refs.resolve_items("", (message,), (subject,))
+    if len(items) == 1:
+        return submitted_item(items[0])
+    if not items and phase and (item := item_refs.phase_item(phase[1])):
+        return ItemRecord(item, "PHASE")
+    return None
+
+
+def unresolved_job_item(standing: StandingJob | None = None, *, warn: bool = True) -> ItemRecord:
+    """Read the standing item or apply the rule for a job without an item."""
+    settings = conf.read_or_repository("build_admission", missing_keys_from_repository=True)
+    keys = set(settings.keys())
+    unset = [job.value for job in StandingJob if settings.effective_key(job.value) not in keys]
+    detail = ""
+    if standing is not None and standing.value not in unset:
+        try:
+            return ItemRecord(settings.text(standing.value, recover_invalid=False), "STANDING")
+        except (conf.Unusable, ValueError) as error:
+            detail = f" {error}"
+    if not unset:
+        raise CopyError(f"Use --item L<number> to name the List item.{detail}")
+    if warn:
+        key = standing.value if standing is not None and standing.value in unset else unset[0]
+        print(f"List item key {key} is unset. The job will run with MISSING.", file=sys.stderr)
+    return ItemRecord("", "STANDING" if standing is not None else "MISSING")
+
+
+def standing_job(owner: str, command: Sequence[str]) -> StandingJob | None:
+    job = command_job(command)
+    if owner == "nightly" or isinstance(job, StepJob) and job.step == "test-nightly":
+        return StandingJob.NIGHTLY
+    if owner.replace("-", "_") == "main_repair":
+        return StandingJob.MAIN_REPAIR
+    if owner == "maintenance":
+        return StandingJob.MAINTENANCE
+    return None
+
+
+def verify_item_options(arguments: Sequence[str], item: str | None, run: Path | None) -> tuple[str | None, Path | None]:
+    from scripts.build_queue.queue_wait import verify_value_options
+
+    options = verify_value_options()
+    words = iter(arguments)
+    for word in words:
+        if word == "--item":
+            item = next(words, "")
+        elif word == "--session-dir":
+            run = Path(next(words, ""))
+        elif word in options:
+            _ = next(words, "")
+    return item, run
+
+
+def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str = "", run: Path | None = None,
+                 merge_source: Path | None = None, commit: str = "", phase: str = "", inherit: bool = True,
+                 merge: str = "") -> ItemRecord:
+    """Resolve the List item before the caller requests admission."""
+    if value is not None:
+        return submitted_item(value)
+    inherited = inherited_job_item() if inherit else None
+    if inherited is not None and inherited.source == "SUBMITTED":
+        return inherited
+    warn = inherited is None or bool(inherited.item)
+    if standing := standing_job(owner, command):
+        return unresolved_job_item(standing, warn=warn)
+    if not merge and inherited is not None and inherited.item and command_program(command) in GATE_SCRIPTS:
+        return inherited
+    revision = ""
+    if merge_source is not None and (merge or commit):
+        # The copy or gate checks its source when it prepares the checkout.
+        with suppress(GitExit, FileNotFoundError):
+            revision = commit_at(merge_source, merge or commit)
+        if revision and (item := delivery_job_item(revision)):
+            return item
+    if inherited is not None and inherited.item:
+        return inherited
+    if phase and (item := item_refs.phase_item(phase)):
+        return ItemRecord(item, "PHASE")
+    from scripts.production import staff
+
+    if run is None and (reference := owner or os.environ.get("BUILDLOG_OWNER_STAFF_ID") or staff.caller_identity()):
+        with suppress(staff.StaffUnreadable):
+            row = staff.local_snapshot().owner_of(reference)
+            if row is not None and isinstance(row.run, staff.OpenRun):
+                run = row.run.path
+    if run is not None:
+        from scripts.direct import recorder_state
+
+        with suppress(ValueError, recorder_state.OldRecorderState):
+            if phases := recorder_state.read_open_phase_ids(run):
+                items = {item for name in phases if (item := item_refs.phase_item(name))}
+                if len(items) == 1:
+                    return ItemRecord(items.pop(), "PHASE")
+    if merge_source is not None and revision:
+        with suppress(GitExit, FileNotFoundError):
+            message = git(merge_source, "show", "-s", "--format=%B", revision, "--").decode(errors="replace")
+            if item := commit_job_item(message):
+                return item
+    return unresolved_job_item(warn=warn)
+
+
+def item_environment(item: ItemRecord) -> dict[str, str]:
+    from scripts.build_queue.admission_client import ITEM_ENV, ITEM_SOURCE_ENV
+
+    return {ITEM_ENV: item.item or "MISSING", ITEM_SOURCE_ENV: item.source}
+
+
+@contextmanager
+def export_item(item: ItemRecord) -> Generator[None]:
+    values = item_environment(item)
+    previous = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                _ = os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 type GitSettings = dict[str, list[str]]
@@ -569,12 +739,16 @@ def _command_locks(descriptors: tuple[int, ...]) -> Generator[None]:
 
 @contextmanager
 def _build_folder_use(*paths: Path) -> Generator[None]:
+    from scripts.lib import build_folders
+
     with build_folders.build_folder_use(*paths) as descriptors, _command_locks(descriptors):
         yield
 
 
 @contextmanager
 def _git_source_use(source: Path) -> Generator[None]:
+    from scripts.lib import build_folders
+
     with build_folders.git_source_claims(source) as descriptors, _command_locks(descriptors):
         yield
 
@@ -582,11 +756,11 @@ def _git_source_use(source: Path) -> Generator[None]:
 @contextmanager
 def claim_tree(tree: Path, *, create: bool, inherited_fds: list[int] | None = None) -> Generator[ClaimState]:
     """Use scratch's busy mark; reject a directory replaced during acquisition."""
-    from scripts.lib import scratch
+    from scripts.lib import build_folders, scratch
 
     try:
         if create:
-            with build_folders.build_folder_creation(tree):
+            with build_folders.hold_path_changes((tree,)), build_folders.build_folder_creation(tree):
                 tree.mkdir(parents=True, exist_ok=True)
         if tree.is_symlink() or not tree.is_dir():
             if not create and not tree.exists():
@@ -661,10 +835,13 @@ def refresh_remotes(tree: Path, source: Path, *, new_checkout: bool = False) -> 
 
 def initialize_git(tree: Path, source: Path) -> None:
     """Create private Git metadata while the caller holds the busy mark."""
+    from scripts.lib import build_folders
     from scripts.lib import scratch
 
     new_checkout = not (tree / ".git").exists()
     if new_checkout:
+        from scripts.build_queue.admission_records import ACTIVE_GATES
+
         # clone needs an empty destination; the tree already holds scratch's busy mark.
         # Stage only Git metadata, so first creation never has an unlocked checkout.
         clone_source = source
@@ -672,7 +849,7 @@ def initialize_git(tree: Path, source: Path) -> None:
         if any(active.tree == source for active in ACTIVE_GATES.get()):
             clone_mode = "--no-local"
         source_locks = build_folders.linked_source_locks(source) if clone_mode == "--shared" else nullcontext(())
-        with (source_locks as descriptors,
+        with (build_folders.hold_path_changes((tree,)), source_locks as descriptors,
               tempfile.TemporaryDirectory(dir=tree, prefix=CLONE_STAGE + "-") as directory):
             stage = Path(directory)
             token = COMMAND_LOCKS.set((*COMMAND_LOCKS.get(), *descriptors))
@@ -740,6 +917,8 @@ def clone(source: Path, task: str = "", word: str = "hana", now: float | None = 
           scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Path:
     """Create a task-owned clone. Keep partial files owned if Git fails."""
+    from scripts.lib import build_folders
+    from scripts.build_queue.admission_records import CopyAdmissionRefused, checked_owner, copy_owner_admission, precheck_copy_owner
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
 
@@ -748,20 +927,19 @@ def clone(source: Path, task: str = "", word: str = "hana", now: float | None = 
     precheck_copy_owner(checked_owner(owner) if owner else owner)
     moment = time.time() if now is None else now
     task = scratch.task_or_default(task, moment, scratch_settings=scratch_settings)
-    destination = scratch.target(task, word, scratch_settings=scratch_settings)
-    if owner:
-        destination = scratch.free_name(destination.parent, clone_owner_prefix(checked_owner(owner)) + destination.name)
-    spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=destination.parent,
-                                        suffix_length=0, suffix=destination.name, owner=owner)
+    prefix = clone_owner_prefix(checked_owner(owner)) if owner else ""
+    spec = scratch.task_spec(copy_record.build_root(), scratch.task_slug(task, word), word, scratch_settings,
+                             prefix=prefix, owner=owner)
+    destination = build_folders.build_folder_path(spec)
     with ExitStack() as allocation:
         try:
+            _ = allocation.enter_context(build_folders.hold_path_changes((destination,)))
             _ = allocation.enter_context(_build_folder_use(source, destination))
             path = allocation.enter_context(build_folders.leased_build_folder(spec))
         except build_folders.BuildFolderClaimHeld as error:
             raise CopyError(str(error)) from error
         scratch.write_record(path, task, moment, scratch_settings=scratch_settings)
-        if scratch.in_session_folder(path):
-            _ = scratch.hold(path, task, "task clone in the session folder", scratch_settings=scratch_settings)
+        _ = scratch.hold(path, task, "task clone", scratch_settings=scratch_settings)
         register_scratch_clone(path, CloneSource.UNAPPROVED, owner=owner, repository=repository, session=session,
                                scratch_settings=scratch_settings)
         try:
@@ -916,6 +1094,8 @@ def _check_workspace_name(name: str) -> None:
 
 def workspace_path(owner: str, repo: str | Path, name: str) -> Path:
     """Locate a named editable copy in the existing scratch registry."""
+    from scripts.build_queue.admission_records import checked_owner
+
     owner = checked_owner(owner)
     _check_workspace_name(name)
     source = Path(repo).expanduser().resolve()
@@ -927,6 +1107,9 @@ def workspace(owner: str, repo: str | Path, commit: str, *, name: str, branch: s
               task: str = "", path: Path | None = None, run_manifest: Path | None = None,
               on_create: build_folders.FolderCreationNotice = "untracked") -> Generator[Path]:
     """Hold a registered editable copy without resetting edits during recovery."""
+    from scripts.lib import build_folders
+    from scripts.build_queue.admission_records import ACTIVE_GATES, checked_owner, copy_owner_admission
+    from scripts.production.staff import copy_owner
     from scripts.lib import scratch
 
     _ = on_create
@@ -935,8 +1118,10 @@ def workspace(owner: str, repo: str | Path, commit: str, *, name: str, branch: s
         if active.tree == source:
             source = active.source
             break
+    planned_tree = workspace_path(owner, source, name) if path is None else path.resolve()
     with ExitStack() as lifetime:
         try:
+            publication = lifetime.enter_context(build_folders.hold_path_changes((planned_tree,)))
             if path is not None:
                 _ = lifetime.enter_context(_build_folder_use(path))
             _ = lifetime.enter_context(_git_source_use(source))
@@ -947,6 +1132,8 @@ def workspace(owner: str, repo: str | Path, commit: str, *, name: str, branch: s
                 _check_workspace_name(name)
             identity = repository_name(source)
             tree = copy_record.copies_root() / f"{identity}-{owner}" / name if path is None else path.resolve()
+            if tree != planned_tree:
+                raise CopyError(f"{tree}: the workspace name changed")
             if path is None:
                 _ = lifetime.enter_context(_build_folder_use(tree))
             legacy = copy_record.copy_folder(tree) != tree
@@ -957,6 +1144,8 @@ def workspace(owner: str, repo: str | Path, commit: str, *, name: str, branch: s
             branch = branch.removeprefix("refs/heads/")
             _ = git(source, "check-ref-format", f"refs/heads/{branch}")
             descriptors: list[int] = []
+        except build_folders.PublicationNameHeld as error:
+            raise CopyError(f"{planned_tree}: workspace is busy") from error
         except build_folders.BuildFolderClaimHeld as error:
             raise CopyError(str(error)) from error
         if not legacy:
@@ -1040,7 +1229,12 @@ def workspace(owner: str, repo: str | Path, commit: str, *, name: str, branch: s
                         _ = git(tree, "config", key, value.strip())
                     register(base)
                 try:
-                    yield tree
+                    publication_token = _workspace_publications.set((*_workspace_publications.get(), (tree, publication)))
+                    try:
+                        with build_folders.independent_publications():
+                            yield tree
+                    finally:
+                        _workspace_publications.reset(publication_token)
                 finally:
                     caller_error = sys.exception()
                     try:
@@ -1073,40 +1267,61 @@ ACQUIRE_CRATE_RUN_LOCK = AcquireCrateRunLock()
 NO_CREATED_WORKSPACES: Mapping[Path, os.stat_result] = MappingProxyType({})
 
 
-def rescue_workspace(tree: Path, record: copy_record.Registered) -> None:
+def rescue_workspace(tree: git_files.HeldGitCheckout, record: copy_record.Registered) -> None:
     """Retain an editable copy's rescue in its source before deletion."""
-    from scripts.lib import git_rescue, scratch
+    from scripts.lib import build_folders, git_rescue, scratch
 
-    saved = git_rescue.rescue(tree, f"workspace-{time.time_ns()}",
-                             generated=[tree / name for name in ("target", copy_record.RECORD, scratch.BUSY)],
-                             retain_local_refs=True)
+    paths = tree.child_paths()
+    with build_folders.child_publication_descriptors((), tree.descriptors) as descriptors:
+        saved = git_rescue.rescue(tree, f"workspace-{time.time_ns()}",
+                                 generated=tuple(Path(name) for name in ("target", copy_record.RECORD, scratch.BUSY)),
+                                 retain_local_refs=True, pass_fds=descriptors)
     if not isinstance(saved, git_rescue.Saved):
         return
     original = Path(str(record.fields["source_path"]))
+    create_repository = False
     if original.exists():
         destination = copy_source(original)
     else:
-        origin = origin_url(tree)
-        local = (Path(unquote(urlsplit(origin).path)) if origin is not None and origin.startswith("file://")
-                 else Path(resolved_remote_url(tree, origin)) if origin is not None else original)
+        with paths.checked():
+            result = subprocess.run(["git", "-C", str(paths.work_tree), "remote", "get-url", "origin"],
+                                    env={**os.environ, **paths.environment()}, pass_fds=tree.descriptors,
+                                    capture_output=True, text=True, timeout=load_config().git_timeout_seconds, check=False)
+        if result.returncode not in (0, NO_SUCH_REMOTE):
+            raise CopyError(result.stderr.strip())
+        origin = result.stdout.strip()
+        local = (Path(unquote(urlsplit(origin).path)) if origin.startswith("file://")
+                 else Path(resolved_remote_url(paths.work_tree, origin)) if origin else original)
         if local.is_absolute() and local.exists():
             destination = local
         else:
             root = copy_record.copies_root()
             destination = root.with_name(root.name + "-rescues.git")
+            create_repository = True
+    with build_folders.hold_path_changes((destination,)):
+        if create_repository:
             with build_folders.build_folder_creation(destination) as claims, _command_locks(claims):
                 destination.mkdir(parents=True, exist_ok=True)
                 _ = git(destination, "init", "--bare", "-q")
-    _ = git(destination, "fetch", "-q", "--", str(tree), f"{saved.ref}:{saved.ref}")
-    if commit_at(destination, saved.ref) != saved.commit:
-        raise CopyError(f"{tree}: workspace rescue verification failed")
+        with paths.checked(), _command_locks(tree.descriptors):
+            _ = git(destination, "fetch", "-q", "--", str(paths.common_dir), f"{saved.ref}:{saved.ref}")
+        if commit_at(destination, saved.ref) != saved.commit:
+            raise CopyError("workspace rescue verification failed")
 
 
 def end_workspaces(task: str, paths: list[Path], *,
                    run_lock: CrateRunRemovalLock = ACQUIRE_CRATE_RUN_LOCK,
                    created: Mapping[Path, os.stat_result] = NO_CREATED_WORKSPACES) -> None:
     """End workspace records and remove terminal folders made by this run."""
-    from scripts.lib import scratch
+    from scripts.lib import build_folders
+
+    with build_folders.hold_path_changes(paths):
+        _end_held_workspaces(task, paths, run_lock=run_lock, created=created)
+
+
+def _end_held_workspaces(task: str, paths: list[Path], *, run_lock: CrateRunRemovalLock,
+                         created: Mapping[Path, os.stat_result]) -> None:
+    from scripts.lib import build_folders, scratch
 
     moment = time.time()
     selected = {str(path.resolve()) for path in paths}
@@ -1131,28 +1346,41 @@ def end_workspaces(task: str, paths: list[Path], *,
         if not isinstance(record, copy_record.Registered) or record.task != task:
             raise CopyError(f"{tree}: workspace task differs")
         removed = False
-        with (workspace_removal_guard(tree, record, run_lock=run_lock) as validate,
-              scratch.removal_lock(tree) as idle,
-              scratch.copy_record_lock(tree)):
-            if not idle:
-                raise CopyError(f"{tree}: workspace is busy during task completion")
-            validate()
-            if isinstance(scratch.pending_removal(tree), copy_record.NotRegistered):
-                scratch.record_task_end(tree, task, moment)
-            if ("crate_run" in record.fields and tree in created
-                    and os.path.samestat(tree.lstat(), created[tree])):
-                scratch.remove_marked(tree, source_deletion=scratch.SourceDeletion.CRATE_WORKSPACE_ONLY)
-                removed = True
-        if removed:
-            _ = scratch.release(tree)
-        else:
+        stage = build_folders.removal_stage_path(tree)
+        with (build_folders.authorized_removal_parent(tree) as parent,
+              hold_workspace_removal(tree, parent, stage)):
+            with (workspace_removal_guard(tree, record, run_lock=run_lock) as validate,
+                  scratch.removal_lock(tree, parent=parent, reserved_stage=stage) as idle,
+                  scratch.copy_record_lock(tree)):
+                if not idle:
+                    raise CopyError(f"{tree}: workspace is busy during task completion")
+                validate()
+                if isinstance(scratch.pending_removal(tree), copy_record.NotRegistered):
+                    scratch.record_task_end(tree, task, moment)
+                if ("crate_run" in record.fields and tree in created
+                        and os.path.samestat(tree.lstat(), created[tree])):
+                    scratch.remove_marked(tree, source_deletion=scratch.SourceDeletion.CRATE_WORKSPACE_ONLY)
+                    removed = True
+            if removed:
+                _ = scratch.release(tree)
+        if not removed:
             scratch.report_retained_task_folder(tree, f"task {task} ended")
+
+
+@contextmanager
+def hold_workspace_removal(tree: Path, parent: build_folders.AuthorizedRemovalParent, stage: Path) -> Generator[None]:
+    from scripts.lib import build_folders, scratch
+
+    saved = scratch.saved_removal_stage(tree, parent)
+    stages = (stage,) if saved is None else (stage, saved)
+    with build_folders.hold_removal_names(tree, parent, *stages):
+        if scratch.saved_removal_stage(tree, parent) != saved:
+            raise CopyError(f"{tree}: the saved workspace stage changed")
+        yield
 
 
 def copy_source(source: Path) -> Path:
     """Follow registered copies to the repository that stores their Git objects."""
-    from scripts.lib import scratch
-
     seen: set[Path] = set()
     while source not in seen:
         seen.add(source)
@@ -1161,9 +1389,13 @@ def copy_source(source: Path) -> Path:
         for copy in reversed(ADMISSION_SOURCE_COPIES.get()):
             if copy.tree == source:
                 return copy.source
+        from scripts.build_queue.admission_records import ACTIVE_GATES
+
         for active in ACTIVE_GATES.get():
             if active.tree == source:
                 return active.source
+        from scripts.lib import scratch
+
         record = scratch.task_of(source)
         if not isinstance(record, copy_record.Registered):
             origin = origin_url(source)
@@ -1203,6 +1435,8 @@ def _copy_preparation() -> Generator[None]:
 @contextmanager
 def worktree_objects(tree: Path, worktree: Path) -> Generator[None]:
     """Write working file objects into the copy while it borrows the source objects."""
+    from scripts.lib import build_folders
+
     with (_build_folder_use(tree), build_folders.linked_source_locks(worktree) as descriptors,
           _command_locks(descriptors)):
         objects = tree / ".git/objects"
@@ -1333,6 +1567,8 @@ def read_snapshot_origin(tree: Path, caller: Path, *, original_caller: Path | No
 @contextmanager
 def snapshot_inputs(source: Path, policy: SourcePolicy, *, movable: bool) -> Generator[None]:
     """Hold the checkouts and their build sources during a snapshot."""
+    from scripts.lib import build_folders
+
     inputs = [source]
     if isinstance(policy, WorktreeSource):
         inputs.append(Path(policy.worktree).expanduser().resolve())
@@ -1352,18 +1588,41 @@ def snapshot_inputs(source: Path, policy: SourcePolicy, *, movable: bool) -> Gen
         yield
 
 
+def frozen_at_head(source: Path, policy: SourcePolicy, merge: MergePolicy) -> bool:
+    """Whether the source is a snapshot that this process froze, asked for at its own HEAD with no merge.
+
+    A second snapshot of it would name the first one as its repository. That folder is in the build root, which
+    nix_env does not trust, so direnv blocks the .envrc of the second snapshot (the cargo-liner bump gate).
+    """
+    return (isinstance(merge, NoMerge) and isinstance(policy, CommittedSource)
+            and any(copy.tree.resolve() == source for copy in ADMISSION_SOURCE_COPIES.get())
+            and commit_at(source, policy.revision) == commit_at(source, "HEAD"))
+
+
 @contextmanager
 def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                      release: Callable[[Path], None] | None = None,
-                     validate: Callable[[Path], None] | None = None) -> Generator[Path]:
+                     validate: Callable[[Path], None] | None = None,
+                     command_use: build_folders.CommandFolderUse | Literal["prepare"] = "prepare") -> Generator[Path]:
     """Freeze the requested files for admission without taking a numbered copy."""
+    from scripts.lib import build_folders
+
     with ExitStack() as lifetime, ExitStack() as claims:
-        folder = lifetime.enter_context(build_folders.tool_folder("copies-source"))
-        _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
-        tree = folder / "source"
-        tree.mkdir()
-        origin = prepare_requested_source(tree, source, policy, merge)
-        write_snapshot_origin(tree, origin, policy)
+        with ExitStack() as preparing:
+            # Keep the allocation hold until the source is ready: a run that takes free names cannot take this one (List 2887).
+            use = (command_use if isinstance(command_use, build_folders.AllocateCommandFolder)
+                   else build_folders.AllocatePreparedFolder(preparing))
+            # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
+            # A removal service deletes the snapshot after the run, so a stop of the run slice cannot leave a stage.
+            folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
+                                                                      command_use=use, detached_removal=True))
+            _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
+            tree = folder / "source"
+            # Keep the prefix through preparation so each Git command can use the same hold.
+            with build_folders.hold_publication_names(build_folders.path_change_names((tree,)), extend=True, wait=True):
+                tree.mkdir()
+                origin = prepare_requested_source(tree, source, policy, merge)
+                write_snapshot_origin(tree, origin, policy)
         token = ADMISSION_SOURCE_COPIES.set((*ADMISSION_SOURCE_COPIES.get(),
             AdmissionSourceCopy(tree, copy_source(source))))
         try:
@@ -1375,6 +1634,217 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
             yield tree
         finally:
             ADMISSION_SOURCE_COPIES.reset(token)
+
+
+@dataclass(frozen=True)
+class CapturedMount:
+    live: Path
+    stored: Path
+
+    def bind(self, root: Path, *, read_only: bool = False) -> list[str]:
+        return ["--ro-bind" if read_only else "--bind", str(root / self.stored), str(self.live)]
+
+
+@dataclass(frozen=True)
+class CapturedGitObjects:
+    live: Path
+    stores: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class CapturedWorktrees:
+    mounts: tuple[CapturedMount, ...]
+    objects: tuple[CapturedGitObjects, ...]
+
+    def bind_objects(self) -> list[str]:
+        return [argument for store in sorted({path for item in self.objects for path in item.stores})
+                for argument in ("--ro-bind", str(store), str(store))]
+
+
+def _capture_checkout_files(checkout: git_files.Checkout, target: Path,
+                            documents: set[Path], excluded_file: Path) -> None:
+    from scripts.lib import build_folders
+
+    target.mkdir(parents=True)
+    names = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(checkout.toplevel), "ls-files", "-z", "--cached",
+         "--others", "--exclude-standard"], capture_output=True, check=True,
+        timeout=build_folders.repository_git_timeout()).stdout
+    files = {checkout.toplevel / os.fsdecode(name) for name in names.split(b"\0") if name}
+    files.update(path for path in documents if path.is_relative_to(checkout.toplevel))
+    files.update(checkout.toplevel / name for name in (".unit.toml", "rustfmt.toml", ".gitignore", ".git"))
+    for path in sorted(files):
+        # A replaced directory can contain a symlink in a tracked path's parent.
+        if path == excluded_file or path.parent.resolve() != path.parent:
+            continue
+        if path.is_symlink() or path.is_file():
+            destination = target / path.relative_to(checkout.toplevel)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copy2(path, destination, follow_symlinks=False)
+
+
+def _capture_git_metadata(source: Path, target: Path, excluded_file: Path) -> None:
+    def ignored(directory: str, names: list[str]) -> set[str]:
+        path = Path(directory)
+        return {name for name in names if name.endswith(".lock") or path / name == excluded_file
+                or (path == source and name == "objects")}
+
+    try:
+        _ = shutil.copytree(source, target, symlinks=True, ignore=ignored)
+    except OSError as error:
+        if not _discard_vanished_sources(error, source, target):
+            raise
+
+
+def _discard_vanished_sources(error: OSError, source: Path, target: Path) -> bool:
+    names: list[object] = []
+    if isinstance(error, shutil.Error):
+        failures = cast(object, error.args[0]) if error.args else None
+        if not isinstance(failures, list) or not failures:
+            return False
+        for failure in cast(list[object], failures):
+            if not isinstance(failure, tuple):
+                return False
+            fields = cast(tuple[object, ...], failure)
+            if len(fields) != 3:
+                return False
+            names.append(fields[0])
+    else:
+        names.append(cast(object, error.filename))
+
+    # Check every source before removing any partial copy.
+    missing: dict[Path, bool] = {}
+    for name in names:
+        if not isinstance(name, (str, bytes, os.PathLike)):
+            return False
+        path = Path(os.fsdecode(name))
+        if not path.is_relative_to(source) or ".." in path.parts:
+            return False
+        vanished = None
+        parent_became_file = False
+        while True:
+            try:
+                _ = path.lstat()
+            except (FileNotFoundError, NotADirectoryError) as missing_source:
+                if path == source:
+                    return False
+                vanished = path
+                parent_became_file = isinstance(missing_source, NotADirectoryError)
+                path = path.parent
+            except OSError:
+                return False
+            else:
+                break
+        if vanished is None:
+            return False
+        missing[vanished.relative_to(source)] = parent_became_file
+
+    for relative, parent_became_file in missing.items():
+        destination = target / relative
+        if parent_became_file:
+            parent = destination.parent
+            if not parent.is_dir(follow_symlinks=False):
+                continue
+            # copytree can give the copied directory the replacement file's permissions.
+            permissions = stat.S_IMODE(parent.stat().st_mode)
+            if permissions & stat.S_IRWXU != stat.S_IRWXU:
+                parent.chmod(permissions | stat.S_IRWXU)
+        if not destination.is_symlink() and destination.is_dir():
+            shutil.rmtree(destination)
+        else:
+            destination.unlink(missing_ok=True)
+    return True
+
+
+def _capture_git_object(source: str, destination: str) -> str:
+    # Git publishes a pack or loose object by creating a new file.
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if error.errno not in (errno.EXDEV, errno.EMLINK, errno.EPERM, errno.EOPNOTSUPP):
+            raise
+        return shutil.copy2(source, destination)
+    return destination
+
+
+def _capture_object_store(source: Path, destination: Path) -> None:
+    destination.mkdir(parents=True)
+    for folder in source.iterdir():
+        if folder.name == "pack" or re.fullmatch("[0-9a-f]{2}", folder.name):
+            _ = shutil.copytree(folder, destination / folder.name, copy_function=_capture_git_object,
+                                ignore=shutil.ignore_patterns("*.lock", "tmp_*"))
+
+
+@dataclass(frozen=True)
+class LiveWorktreeCapture:
+    """One leased folder holds the inputs and the writable copies for selection trials."""
+
+    root: Path
+
+    def save_checkouts(self, paths: set[Path], documents: set[Path], excluded_file: Path) -> CapturedWorktrees:
+        from scripts.lib import build_folders
+
+        mounts: dict[Path, CapturedMount] = {}
+        objects: list[CapturedGitObjects] = []
+        saved_stores: dict[Path, Path] = {}
+        alternates: dict[Path, git_files.AlternateEvidence] = {}
+        missing: set[Path] = set()
+
+        def mount(path: Path) -> Path:
+            entry = CapturedMount(path, Path("mounts") / str(len(mounts)))
+            mounts[path] = entry
+            return self.root / "before" / entry.stored
+
+        with cancellation.deferred_stops():
+            for path in sorted(paths):
+                cancellation.check()
+                checkout = git_files.at(path)
+                if checkout.toplevel in mounts:
+                    continue
+                with _git_source_use(checkout.toplevel):
+                    _capture_checkout_files(checkout, mount(checkout.toplevel), documents, excluded_file)
+                    if checkout.common_dir not in mounts:
+                        _capture_git_metadata(checkout.common_dir, mount(checkout.common_dir), excluded_file)
+                        live = checkout.common_dir / "objects"
+                        stores, _, unreadable = git_files.object_stores(
+                            live, alternates, time.monotonic() + build_folders.repository_git_timeout(),
+                            on_missing_alternate=missing.add)
+                        if unreadable:
+                            raise CopyError(f"{live}: {unreadable}")
+                        directories = sorted({store.resolve() for store in stores - missing})
+                        for directory in directories:
+                            cancellation.check()
+                            if directory not in saved_stores:
+                                saved = self.root / "objects" / str(len(saved_stores))
+                                _capture_object_store(directory, saved)
+                                saved_stores[directory] = saved
+                        objects.append(CapturedGitObjects(live, tuple(saved_stores[store] for store in directories)))
+                    if checkout.git_dir not in mounts and not checkout.git_dir.is_relative_to(checkout.common_dir):
+                        _capture_git_metadata(checkout.git_dir, mount(checkout.git_dir), excluded_file)
+        return CapturedWorktrees(tuple(mounts.values()), tuple(objects))
+
+    def copy_trial_mounts(self, target: Path, checkouts: CapturedWorktrees) -> None:
+        _ = shutil.copytree(self.root / "before" / "mounts", target / "mounts", symlinks=True)
+        metadata = {mount.live: target / mount.stored for mount in checkouts.mounts}
+        for objects in checkouts.objects:
+            info = metadata[objects.live.parent] / "objects" / "info"
+            info.mkdir(parents=True)
+            _ = (info / "alternates").write_bytes(b"".join(os.fsencode(path) + b"\n" for path in objects.stores))
+
+
+@contextmanager
+def live_worktree_capture() -> Generator[LiveWorktreeCapture]:
+    """Lease one numbered capture until selection finishes."""
+    from scripts.lib import build_folders
+
+    with ExitStack() as cleanup:
+        with conf_reads.without_recording():
+            folder = cleanup.enter_context(build_folders.tool_folder("selection-capture"))
+        try:
+            yield LiveWorktreeCapture(folder)
+        finally:
+            with conf_reads.without_recording():
+                cleanup.close()
 
 
 @dataclass(frozen=True)
@@ -1465,9 +1935,9 @@ def ssh_envrc_anchor(snapshot: Path, checkout: Path, origin: SnapshotOrigin,
 def remote_step_source(source: Path, tree_id: str, caller: Path, trust: SshSourceTrust, *,
                        caller_git_dir: Path | None = None) -> Generator[Path]:
     """Keep a registered copy of the admitted tree while the SSH runner uses it."""
-    from scripts.lib import scratch
+    from scripts.lib import build_folders, scratch
 
-    with (_git_source_use(source),
+    with (recorder_source_publication(source), _git_source_use(source),
           build_folders.tool_folder("copies-ssh-source", copy_record.root()) as checkout):
         _ = prepare_requested_source(checkout, source, StagedSource(tree_id), NO_MERGE)
         if os.path.lexists(checkout / copy_record.RECORD):
@@ -1500,11 +1970,12 @@ def remote_step_source(source: Path, tree_id: str, caller: Path, trust: SshSourc
 
 @contextmanager
 def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
-             merge: MergePolicy = NO_MERGE, step: str = "", command: Sequence[str] = ()) -> Generator[Path]:
+             merge: MergePolicy = NO_MERGE, step: str = "", hold_command: bool = False) -> Generator[Path]:
     """Hold a numbered copy through preparation and use."""
-    del command
+    from scripts.lib import build_folders
+    from scripts.build_queue.admission_records import ACTIVE_GATES, ActiveGate, checked_owner
+    from scripts.production.staff import StaffCopyOwner, copy_owner
     from scripts.lib import build_copies, scratch
-    from scripts.production import staff
 
     owner = checked_owner(owner)
     source_path = Path(repo).expanduser().absolute()
@@ -1526,25 +1997,20 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
                     _ = git(canonical, "fetch", "-q", "--", str(source), base)
         work = step or "build"
         purpose = read_step_names().shown(work)
-        unit = owner
         caller = copy_owner(owner)
-        showrunner = owner
+        names = build_copies.CopyStaffNames(unit=owner, showrunner=owner)
         if isinstance(caller, StaffCopyOwner):
             try:
-                rows = staff.local_snapshot()
-                member = rows.owner_of(caller.row_id)
-                if member is not None:
-                    unit = member.name
-                    parent = rows.parent_of(member)
-                    showrunner = parent.name if parent is not None else member.name
-            except staff.StaffUnreadable:
+                names = build_copies.copy_staff_names(caller.row_id)
+            except build_copies.CopyStaffUnavailable:
                 pass
         with ExitStack() as held_copy:
             with _copy_preparation():
-                copy = held_copy.enter_context(build_copies.take_copy(canonical, base, showrunner=showrunner,
-                    unit=unit, work=work, purpose=purpose))
+                copy = held_copy.enter_context(build_copies.take_copy(canonical, base, showrunner=names.showrunner,
+                    unit=names.unit, work=work, purpose=purpose, hold_command=hold_command))
             tree = copy.path
-            token = COMMAND_LOCKS.set(tuple(dict.fromkeys((*COMMAND_LOCKS.get(), *copy.pass_fds))))
+            publication = (build_folders.held_publication_descriptors() if hold_command else ())
+            token = COMMAND_LOCKS.set(tuple(dict.fromkeys((*COMMAND_LOCKS.get(), *copy.pass_fds, *publication))))
             defaults = copy.env
             active_token = ACTIVE_GATES.set((*ACTIVE_GATES.get(), ActiveGate(tree, canonical, owner)))
             previous = {key: os.environ.get(key) for key in defaults}
@@ -1637,10 +2103,41 @@ except SystemExit as error:
 """
 
 
-def launches_copy_gate(command: Sequence[str]) -> bool:
-    """Check that a copy run starts the copy's own gate script, the one launch that takes the prepared handoff."""
+def rebase_gate_launcher(command: Sequence[str]) -> Sequence[str]:
+    """Use the prepared checkout's gate in place of an installed gate."""
     program = parse_command_program(command, keep_path=True)
-    return not isinstance(program, OtherCommand) and Path(program[0]) in (Path(GATE_SCRIPT), Path("{tree}") / GATE_SCRIPT)
+    if isinstance(program, OtherCommand):
+        return command
+    script, arguments = program
+    if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
+        return command
+    path = Path(script)
+    if not path.is_absolute() or path.parts[-3:] != Path(GATE_SCRIPT).parts or path.resolve() != path:
+        return command
+    return (*command[:len(command) - len(arguments) - 1], GATE_SCRIPT, *arguments)
+
+
+def is_type_gate(command: Sequence[str]) -> bool:
+    return "--types-only" in command and command_program(command[gate_program_start(command):]) in GATE_SCRIPTS
+
+
+def require_nightly_type_check() -> None:
+    from scripts.production import nightly_run
+
+    if not nightly_run.started_by_nightly(os.getpid()):
+        raise CopyError(nightly_run.TYPE_CHECK_REFUSAL)
+
+
+def is_test_gate(command: Sequence[str]) -> bool:
+    """Check for a gate mode that runs tests: only these take the merge test mark (List 1670)."""
+    program = parse_command_program(command)
+    if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
+        return False
+    arguments = program[1]
+    options = set(arguments)
+    return (bool(options.intersection(("--tests-only", "--affected", "--nightly")))
+            and not options.intersection(("--promote", "--promote-only", "--types-only", "-h", "--help"))
+            and arguments[0] not in ("nightly-assigned", "nightly-check"))
 
 
 def gate_command_source_check(command: Sequence[str], *,
@@ -1709,12 +2206,16 @@ def _command_copy(
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
     check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.RunIdentity, ...] = (),
     release_source: Callable[[Path], None] | None = None,
+    hold_command: bool = False,
+    no_handoff: bool = False,
+    run_kind: placement.RunKind | None = None,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
-    from scripts.build_queue import first_step
-    from scripts.build_targets.gate_targets import uses_parent_reservation
+    from scripts.build_queue import admission_client, admission_records, first_step, placement
+    from scripts.build_queue.admission_protocol import NoParentReservation
+    from scripts.build_targets.gate_targets import parent_reservation
 
-    job = command_job(command)
+    job = current_command_job(command)
     label = step or (job.step if isinstance(job, StepJob) else "")
     named = gate_targets is not None and bool(gate_targets.names)
     try:
@@ -1726,22 +2227,32 @@ def _command_copy(
                 check_source = None
                 policy = CommittedSource(commit_at(repo, "HEAD"))
                 merge = NO_MERGE
-            if isinstance(job, StepJob) and (named or not uses_parent_reservation(tuple(command))):
+            if (isinstance(job, StepJob) and not first_step.nightly_launch_command(command)
+                    and (named or isinstance(parent_reservation(tuple(command)), NoParentReservation))):
                 source = Path(repo).expanduser().resolve()
                 if release_source is None and (check_source is not None or named
                         or place_unnamed_gate and command_program(command) in GATE_SCRIPTS
-                        or isinstance(verify_command(command), VerifyCommand)):
+                        or isinstance(verify_command(command), VerifyCommand)) and not (
+                        check_source is None and frozen_at_head(source, policy, merge)):
                     source = scope.enter_context(requested_source(source, policy, merge, validate=check_source))
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
-                admission = first_step.admitted_run(command, source, targets=gate_targets,
-                                                    place_unnamed_gate=place_unnamed_gate, replaces=replaces)
+                admission = first_step.admitted_run(command, source, targets=gate_targets, place_unnamed_gate=place_unnamed_gate,
+                                                    replaces=replaces, no_handoff=no_handoff,
+                                                    run_kind=placement.STANDARD_RUN if run_kind is None else run_kind)
+                if not isinstance(verify_command(command), VerifyCommand):
+                    plan = admission_client.caller_step_plan()
+                    if isinstance(plan, admission_records.NoStepPlan):
+                        plan = admission_records.StepPlan(1, 1)
+                    _ = scope.enter_context(admission_client.declared_step(plan))
                 admitted = scope.enter_context(admission)
-                tree = scope.enter_context(standing(owner, source, policy, merge=merge, step=label, command=command))
+                tree = scope.enter_context(standing(owner, source, policy, merge=merge, step=label,
+                                                    hold_command=hold_command))
                 admitted.handoff(tree)
                 yield AdmittedCommandCopy(tree, admitted)
             else:
-                tree = scope.enter_context(standing(owner, repo, policy, merge=merge, step=label, command=command))
+                tree = scope.enter_context(standing(owner, repo, policy, merge=merge, step=label,
+                                                    hold_command=hold_command))
                 if check_source is not None:
                     check_source(tree)
                 yield DirectCommandCopy(tree)
@@ -1761,6 +2272,8 @@ def command_tree(owner: str, repo: str | Path, policy: SourcePolicy, command: Se
 
 
 def list_trees() -> None:
+    from scripts.lib import build_folders
+    from scripts.production.staff import copy_owner
     from scripts.mac_test import floor_claims
 
     staff_names = ListStaffNames()
@@ -1827,6 +2340,7 @@ class WorkspaceScanPurpose(Enum):
 def owned_workspaces(owner: str, scope: RepositoryScope = ALL_REPOSITORIES, *,
                      purpose: WorkspaceScanPurpose = WorkspaceScanPurpose.REMOVE) -> list[tuple[Path, copy_record.Registered]]:
     """Select registered workspaces for the owner."""
+    from scripts.production.staff import copy_owner
     from scripts.lib import scratch
 
     root = copy_record.copies_root()
@@ -1950,34 +2464,60 @@ class RemoteMirrorKept(CopyError):
     """A remote mirror needs another cleanup attempt before retirement."""
 
 
-@dataclass(frozen=True)
-class OrdinaryCopyRemoval:
-    """The request does not use a retirement receipt."""
-
-
-ORDINARY_COPY_REMOVAL = OrdinaryCopyRemoval()
+@contextmanager
+def hold_retirement_mirror_leases(owner: str) -> Generator[frozenset[RemoteMirror]]:
+    """Reserve the owner's mirrors before retirement changes staff or sessions."""
+    with ExitStack() as locks:
+        try:
+            mirrors = frozenset(owned_remote_mirrors(owner))
+            for mirror in sorted(mirrors, key=remote_record_path):
+                _ = locks.enter_context(remote_lease(mirror))
+            for mirror in sorted(mirrors, key=remote_record_path):
+                request_mirror_removal(mirror, mode=MirrorRemovalMode.CHECK)
+        except RemoteHostUnreachable:
+            raise
+        except (CopyError, OSError, subprocess.SubprocessError) as error:
+            raise RemoteMirrorKept(str(error)) from error
+        token = _retirement_mirror_leases.set(mirrors)
+        try:
+            yield mirrors
+        finally:
+            _retirement_mirror_leases.reset(token)
 
 
 def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
-                 retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
+                 retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL,
+                 on_selected: Callable[[str], None] | None = None) -> None:
     """Remove an owner's idle trees within the selected repository scope."""
+    from scripts.build_queue.admission_records import OWNER
     from scripts.lib import git_rescue, scratch
 
     scope = repository_scope(repo)
     workspaces = owned_workspaces(owner, scope)
     failures: list[str] = []
     failure_type: type[CopyError] = CopyError
+    local_clones: set[Path] = set()
+    if isinstance(retirement, OrdinaryCopyRemoval) and OWNER.fullmatch(owner):
+        try:
+            local_clones.update(owner_clone_paths(owner, include_removals=True))
+        except OSError as error:
+            failures.append(str(error))
     try:
         owned_mirrors = owned_remote_mirrors(owner, scope)
     except CopyError as error:
         failures.append(str(error))
         failure_type = RemoteMirrorKept
         owned_mirrors = []
+    local_hosts = {"localhost", host_name()} if local_clones else set[str]()
+    local_clones.difference_update(Path(mirror.path) for mirror in owned_mirrors if mirror.host in local_hosts)
     with ExitStack() as locks:
         mirrors: list[RemoteMirror] = []
         for mirror in owned_mirrors:
+            if on_selected is not None:
+                on_selected(f"{mirror.host}:{mirror.path}")
             try:
-                locks.enter_context(remote_lease(mirror))
+                if mirror not in _retirement_mirror_leases.get():
+                    _ = locks.enter_context(remote_lease(mirror))
                 with suppress(FileNotFoundError):
                     if read_remote_registration(remote_record_path(mirror)) == mirror:
                         mirrors.append(mirror)
@@ -1993,6 +2533,8 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
                             remove_remote_mirror(mirror)
                         else:
                             remove_remote_mirror(mirror, retirement=retirement)
+                        if on_selected is not None:
+                            print(f"removed {mirror.host}:{mirror.path}")
                         continue
                     except RemoteHostUnreachable:
                         unreachable_hosts.add(mirror.host)
@@ -2005,7 +2547,17 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
             except (CopyError, OSError, subprocess.SubprocessError) as error:
                 failures.append(str(error))
                 failure_type = RemoteMirrorKept
+        for tree in sorted(local_clones):
+            try:
+                remove_unregistered_clone(tree, owner, scope, on_selected=on_selected)
+            except (CopyError, OSError, ValueError, scratch.ScratchError, subprocess.SubprocessError) as error:
+                failures.append(" ".join(str(error).splitlines()))
+                failure_type = RemoteMirrorKept
         for tree, record in workspaces:
+            if tree in local_clones:
+                continue
+            if on_selected is not None:
+                on_selected(str(tree))
             try:
                 with workspace_removal_guard(tree, record) as validate:
                     def rescue_selected() -> None:
@@ -2144,12 +2696,13 @@ def record_unit_lock_removal(path: Path, caller: str) -> None:
 
 
 class _FinishedOutputRemoval(Protocol):
-    def remove_finished_output(self, path: Path) -> removal_guard.Removed | removal_guard.Kept: ...
+    def remove_finished_output(self, path: Path, *, parent: build_folders.AuthorizedRemovalParent,
+                               ) -> removal_guard.Removed | removal_guard.Kept: ...
 
 
 def remove_numbered_copy(path: Path) -> None:
     """Remove an owned copy, leftover folder pair or test run folder."""
-    from scripts.lib import build_copies, removal_guard
+    from scripts.lib import build_copies, build_folders, removal_guard
 
     pair = build_folders.leftover_pair(path)
     if isinstance(pair, build_folders.BuildUnitParent) and not os.path.lexists(path):
@@ -2165,38 +2718,37 @@ def remove_numbered_copy(path: Path) -> None:
         return
     if pair is None and not isinstance(build_folders.parse_form(path), build_folders.BuildCopy):
         raise CopyError(f"{path}: expected a numbered copy, a named folder pair, a test run folder or its copy parent")
+
+    def require_owner(fields: dict[str, object]) -> None:
+        if not caller_copy_owner().may_remove(fields):
+            raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
+
     try:
-        if pair is None:
-            fields = build_folders.folder_lease_fields(path)
-        else:
-            fields = build_folders.leftover_lease_fields(path)
-            if fields.get("unit") not in (None, "", pair.unit):
-                raise CopyError(f"{path}: the lease names unit {fields.get('unit')!r}, but the path names {pair.unit!r}")
-            # A named pair or a test run lease can leave the unit empty; the path names it.
-            fields = {**fields, "unit": pair.unit}
-    except (OSError, ValueError) as error:
-        raise CopyError(f"{path}: cannot read the copy lease: {error}") from error
-    if not caller_copy_owner().may_remove(fields):
-        raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
-    try:
-        if pair is None:
-            removed = build_copies.remove_numbered_copy(path)
-        elif isinstance(pair, build_folders.NamedFolderPair) and os.path.lexists(pair.path):
-            # The Hana guest runs numbered copies without the host's finished output remover.
-            module_name = "scripts.lib.finished_output"
-            try:
-                remover = cast(_FinishedOutputRemoval, cast(object, import_module(module_name)))
-            except ModuleNotFoundError as error:
-                if error.name != module_name:
-                    raise
-                raise build_copies.BuildFolderInUse("the folder exists; the finished output remover is unavailable") from error
-            result = remover.remove_finished_output(pair.path)
-            if isinstance(result, removal_guard.Kept):
-                raise build_copies.BuildFolderInUse(result.reason)
-            description = "finished worktree output"
-            removed = build_copies.CopyRemoval(f"{description}. {result.detail}" if result.detail else description)
-        else:
-            removed = build_copies.remove_leftover(pair)
+        with build_folders.authorized_removal_parent(path) as parent:
+            if pair is None:
+                removed = build_copies.remove_numbered_copy(path, parent=parent, require_owner=require_owner)
+            else:
+                fields = build_folders.leftover_lease_fields(path, parent=parent)
+                if fields.get("unit") not in (None, "", pair.unit):
+                    raise CopyError(f"{path}: the lease names unit {fields.get('unit')!r}, but the path names {pair.unit!r}")
+                require_owner({**fields, "unit": pair.unit})
+                removed = build_copies.remove_leftover(pair, parent=parent) if not (
+                    isinstance(pair, build_folders.NamedFolderPair) and parent.contains(path.name)) else None
+            if removed is None:
+                # The Hana guest runs numbered copies without the host's finished output remover.
+                module_name = "scripts.lib.finished_output"
+                try:
+                    remover = cast(_FinishedOutputRemoval, cast(object, import_module(module_name)))
+                except ModuleNotFoundError as error:
+                    if error.name != module_name:
+                        raise
+                    raise build_copies.BuildFolderInUse("the folder exists; the finished output remover is unavailable") from error
+                parent.check_current(path)
+                result = remover.remove_finished_output(path, parent=parent)
+                if isinstance(result, removal_guard.Kept):
+                    raise build_copies.BuildFolderInUse(result.reason)
+                description = "finished worktree output"
+                removed = build_copies.CopyRemoval(f"{description}. {result.detail}" if result.detail else description)
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
             subprocess.SubprocessError) as error:
         raise CopyError(f"{path}: kept: {error}") from error
@@ -2214,37 +2766,7 @@ def remove_numbered_copy(path: Path) -> None:
 REMOTE_MIRROR_PROBE_TIMEOUT_S = 5
 
 
-class RemoteRemoval(Enum):
-    KEEP = "keep"
-    DEFERRED = "deferred"
-
-
-@dataclass(frozen=True)
-class RemoteMirror:
-    """An owner's registered repository copy on a remote host."""
-
-    owner: str
-    repository: SelectedRepository
-    host: str
-    path: str
-    session: str
-    removal: RemoteRemoval = RemoteRemoval.KEEP
-    task: str = ""
-    retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL
-
-
-@dataclass(frozen=True)
-class RemoteFixedFolder:
-    """A live holder's registration for a persistent build folder."""
-
-    owner: str
-    repository: SelectedRepository
-    host: str
-    path: str
-    session: str
-
-
-RemoteFolderRegistration = RemoteMirror | RemoteFixedFolder
+_retirement_mirror_leases: ContextVar[frozenset[RemoteMirror]] = ContextVar("retirement_mirror_leases", default=frozenset())
 
 
 @dataclass(frozen=True)
@@ -2255,11 +2777,6 @@ class CurrentHolderName:
 @dataclass(frozen=True)
 class HolderNameUnavailable:
     """The recorded live holder has no available current staff name."""
-
-
-@dataclass(frozen=True)
-class HolderNotRecorded:
-    """The record does not identify the process that holds the current lease."""
 
 
 MirrorHolderName = CurrentHolderName | HolderNameUnavailable | HolderNotRecorded
@@ -2282,54 +2799,6 @@ class UnavailableMirrorLease:
 
 
 MirrorLeaseState = HeldMirrorLease | IdleMirrorLease | UnavailableMirrorLease
-
-
-def remote_registry() -> Path:
-    return load_config().remote_registry
-
-
-def remote_key(host: str, path: str) -> str:
-    return hashlib.sha256(f"{host}\0{path}".encode()).hexdigest()
-
-
-def remote_record_path(mirror: RemoteFolderRegistration) -> Path:
-    return remote_registry() / (remote_key(mirror.host, mirror.path) + ".json")
-
-
-def remote_lease_path(mirror: RemoteFolderRegistration) -> Path:
-    return remote_registry() / (remote_key(mirror.host, mirror.path) + ".lease")
-
-
-def remote_holder_process_fields(pid: int) -> dict[str, str]:
-    """Read the process identity fields required to name a lease holder."""
-    start = process_start.process_start(pid)
-    if not isinstance(start, process_start.Started):
-        return {}
-    if sys.platform == "darwin":
-        return {"holder_start": start.start}
-    try:
-        return {"holder_start": start.start, "holder_boot_id": boot_identity()}
-    except (OSError, ValueError):
-        return {}
-
-
-def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str | HolderNotRecorded:
-    """Read the session if the registration matches the live process."""
-    try:
-        raw = cast(object, json.loads(remote_record_path(mirror).read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return HolderNotRecorded()
-    if not isinstance(raw, dict):
-        return HolderNotRecorded()
-    fields = cast(dict[str, object], raw)
-    session = fields.get("session")
-    recorded_pid = fields.get("holder_pid")
-    if type(recorded_pid) is not int or recorded_pid != pid or not isinstance(session, str):
-        return HolderNotRecorded()
-    process_fields = remote_holder_process_fields(pid)
-    if not process_fields or any(fields.get(key) != value for key, value in process_fields.items()):
-        return HolderNotRecorded()
-    return session
 
 
 def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:
@@ -2372,31 +2841,10 @@ def list_remote_leases(mirrors: Sequence[RemoteFolderRegistration],
     return leases
 
 
-def held_remote_mirrors() -> tuple[floor_claims.HeldMirror, ...]:
-    """Read the kernel lock table for all registered folders."""
-    from scripts.mac_test import floor_claims
-
-    devices: list[tuple[RemoteFolderRegistration, str]] = []
-    for mirror in remote_registrations():
-        try:
-            devices.append((mirror, file_lock.device_key(remote_lease_path(mirror))))
-        except OSError:
-            continue
-    try:
-        pids = file_lock.held_flock_pids([device for _, device in devices])
-    except OSError:
-        return ()
-    held: list[floor_claims.HeldMirror] = []
-    for mirror, device in devices:
-        if (pid := pids.get(device)) is not None:
-            session = registered_lease_session(mirror, pid)
-            held.append(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path),
-                                               session if isinstance(session, str) else ""))
-    return tuple(held)
-
-
 def record_remote_holder(mirror: RemoteFolderRegistration) -> None:
     """Publish ownership while the caller holds the folder lease."""
+    from scripts.build_queue.admission_records import CopyAdmissionRefused, checked_owner, copy_owner_admission
+
     _ = checked_owner(mirror.owner)
     _ = repository_scope(mirror.repository)
     pid = os.getpid()
@@ -2409,7 +2857,7 @@ def record_remote_holder(mirror: RemoteFolderRegistration) -> None:
     fields.update(remote_holder_process_fields(pid))
     if isinstance(mirror, RemoteMirror) and mirror.task:
         fields["task"] = mirror.task
-    registry = remote_registry()
+    registry = remote_copy_records.remote_registry()
     registry.mkdir(parents=True, exist_ok=True)
     try:
         with copy_owner_admission(mirror.owner):
@@ -2428,7 +2876,7 @@ def register_remote(mirror: RemoteMirror) -> None:
 def defer_remote_removal(mirror: RemoteMirror, *,
                          retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
     """Keep the removal request for a later attempt."""
-    with file_lock.exclusive(remote_registry() / "records.lock"):
+    with file_lock.exclusive(remote_copy_records.remote_registry() / "records.lock"):
         path = remote_record_path(mirror)
         fields = cast(dict[str, object], json.loads(path.read_text()))
         fields["removal"] = RemoteRemoval.DEFERRED.value
@@ -2441,7 +2889,7 @@ def defer_remote_removal(mirror: RemoteMirror, *,
 
 def remove_deferred_mirrors(host: str) -> None:
     """Retry local removal requests after a successful use of the host."""
-    for path in sorted(remote_registry().glob("*.json")):
+    for path in sorted(remote_copy_records.remote_registry().glob("*.json")):
         try:
             try:
                 mirror = read_remote_registration(path)
@@ -2463,7 +2911,7 @@ def remove_deferred_mirrors(host: str) -> None:
 
 def unregister_remote(host: str, path: str) -> None:
     """Remove the registry record after confirmed mirror cleanup."""
-    registry = remote_registry()
+    registry = remote_copy_records.remote_registry()
     with ExitStack() as locks:
         try:
             _ = locks.enter_context(file_lock.exclusive(registry / "records.lock"))
@@ -2477,76 +2925,9 @@ def unregister_remote(host: str, path: str) -> None:
         (registry / (key + ".json")).unlink(missing_ok=True)
 
 
-def decode_remote_registration(record: str) -> RemoteFolderRegistration:
-    raw = cast(object, json.loads(record))
-    if not isinstance(raw, dict):
-        raise ValueError("expected a remote folder record")
-    fields = cast(dict[str, object], raw)
-    values = [fields.get(key) for key in ("owner", "repo", "host", "path", "session")]
-    if not all(isinstance(value, str) for value in values):
-        raise ValueError("invalid remote folder record")
-    unit, repo, host, remote, session = cast(list[str], values)
-    kind = fields.get("kind", "remote-mirror")
-    if kind == "remote-fixed-folder":
-        return RemoteFixedFolder(unit, SelectedRepository(repo), host, remote, session)
-    if kind != "remote-mirror":
-        raise ValueError("invalid remote folder kind")
-    task = fields.get("task", "")
-    if not isinstance(task, str):
-        raise ValueError("invalid remote mirror task")
-    retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL
-    if "retirement_cleanup" in fields:
-        match fields["retirement_cleanup"]:
-            case {"token": str(token), "machine": str(machine)}:
-                retirement = retirement_mirror_request(unit, token, machine)
-            case _:
-                raise ValueError("invalid deferred mirror cleanup authorization")
-    return RemoteMirror(unit, SelectedRepository(repo), host, remote, session,
-                        RemoteRemoval(fields.get("removal", "keep")), task=task, retirement=retirement)
-
-
-def decode_remote_mirror(record: str) -> RemoteMirror:
-    mirror = decode_remote_registration(record)
-    if not isinstance(mirror, RemoteMirror):
-        raise ValueError("expected a remote mirror record")
-    return mirror
-
-
-def read_remote_mirror(path: Path) -> RemoteMirror:
-    """Decode one registry record without scanning other records."""
-    try:
-        return decode_remote_mirror(path.read_text())
-    except (OSError, ValueError) as error:
-        raise CopyError(f"{path}: repair remote mirror record: {error}") from error
-
-
-def read_remote_registration(path: Path) -> RemoteFolderRegistration:
-    """Read a registry record. Propagate absence if a holder removes it."""
-    try:
-        return decode_remote_registration(path.read_text())
-    except FileNotFoundError:
-        raise
-    except (OSError, ValueError) as error:
-        raise CopyError(f"{path}: repair remote folder record: {error}") from error
-
-
-def remote_registrations(scope: RepositoryScope = ALL_REPOSITORIES) -> list[RemoteFolderRegistration]:
-    found: list[RemoteFolderRegistration] = []
-    for path in sorted(remote_registry().glob("*.json")):
-        try:
-            mirror = read_remote_registration(path)
-        except FileNotFoundError:
-            continue
-        if isinstance(scope, AllRepositories) or scope.name == mirror.repository.name:
-            found.append(mirror)
-    return found
-
-
-def remote_mirrors(scope: RepositoryScope = ALL_REPOSITORIES) -> list[RemoteMirror]:
-    return [mirror for mirror in remote_registrations(scope) if isinstance(mirror, RemoteMirror)]
-
-
 def owned_remote_mirrors(owner: str, scope: RepositoryScope = ALL_REPOSITORIES) -> list[RemoteMirror]:
+    from scripts.production.staff import copy_owner
+
     if not owner:
         return []
     selected_owner = copy_owner(owner)
@@ -2571,6 +2952,8 @@ def read_regular_metadata(path: Path) -> str:
 
 
 def clone_lease_fields(checkout: Path) -> dict[str, object]:
+    from scripts.lib import build_folders
+
     root = build_folders.build_root()
     canonical = root.resolve()
     if checkout != canonical and checkout.is_relative_to(canonical):
@@ -2584,6 +2967,8 @@ def clone_lease_fields(checkout: Path) -> dict[str, object]:
 
 def record_clone_setup_lease(path: Path, *, released: bool = False) -> None:
     """Record the maker identity until setup releases the folder lease."""
+    from scripts.lib import build_folders
+
     fields = clone_lease_fields(path.resolve())
     if released:
         fields["released"] = True
@@ -2633,19 +3018,30 @@ def mac_clone_processes() -> dict[int, process_start.Started | process_start.Zom
     return found
 
 
-def owner_clone_paths(owner: str) -> Iterator[Path]:
+def owner_clone_paths(owner: str, *, include_removals: bool = False) -> Iterator[Path]:
     """List only paths with the selected owner's clone name prefix."""
-    from scripts.lib import session_folder
+    from scripts.build_queue.admission_records import OWNER, checked_owner
+    from scripts.production.staff import RoleCopyOwner, copy_owner
+    from scripts.lib import scratch, session_folder
+    from scripts.mac_test import floor_claims
 
     selected = copy_owner(checked_owner(owner))
-    directories = [copy_record.root()]
+    build = copy_record.build_root()
+    directories = [copy_record.root(), build]
     if (root := session_folder.session_root()) is not None:
-        directories.extend(directory for directory in root.iterdir() if directory.is_dir() and not directory.is_symlink())
+        sessions = [directory for directory in root.iterdir() if directory.is_dir() and not directory.is_symlink()]
+        directories.extend((*sessions, *map(session_folder.temp_folder, sessions)))
+    suffix = floor_claims.MIRROR_REMOVAL_SUFFIX
     for directory in directories:
-        if isinstance(selected, RoleCopyOwner):
-            yield from directory.glob(clone_owner_prefix(selected.name) + "*")
-            continue
-        for path in directory.glob("clone-*.*"):
+        pattern = clone_owner_prefix(selected.name) + "*" if isinstance(selected, RoleCopyOwner) else "clone-*.*"
+        paths = {path for path in directory.glob(pattern) if path.is_dir() or path.is_symlink()}
+        if include_removals:
+            paths.update(path.with_name(path.name[1:-len(suffix)])
+                         for path in directory.glob("." + pattern + suffix))
+        for path in paths:
+            if directory == build and not (copy_record.is_build_clone(path)
+                                           or include_removals and scratch.pending_build_clone(path)):
+                continue
             saved, _, _ = path.name.removeprefix("clone-").partition(".")
             if OWNER.fullmatch(saved) and copy_owner(saved) == selected:
                 yield path
@@ -2653,6 +3049,7 @@ def owner_clone_paths(owner: str) -> Iterator[Path]:
 
 def local_clone_registration(path: Path, owner: str) -> RemoteMirror:
     """Require the task record, mirror marker and any registry record to agree."""
+    from scripts.production.staff import copy_owner
     from scripts.mac_test import floor_claims
 
     checkout = path.resolve(strict=True)
@@ -2691,6 +3088,9 @@ def local_clone_registration(path: Path, owner: str) -> RemoteMirror:
 
 def refuse_dead_clones(owner: str, source: Path) -> None:
     """Require removal only when the selected owner's folder lease proves the holder ended."""
+    from scripts.lib import build_folders
+    from scripts.production.staff import copy_owner
+
     try:
         paths = list(owner_clone_paths(owner))
         protected = (Path.home().resolve(), Path.cwd().resolve(), source.resolve())
@@ -2758,7 +3158,7 @@ class BusyRemoteHost(BusyRemoteMirror):
 @contextmanager
 def remote_host_lease(host: str, *, exclusive: bool) -> Generator[None]:
     """Use a shared lease for one mirror and an exclusive lease for all mirrors."""
-    registry = remote_registry()
+    registry = remote_copy_records.remote_registry()
     registry.mkdir(parents=True, exist_ok=True)
     lock_path = registry / (remote_key(host, "") + ".host-lease")
     with lock_path.open("a", encoding="utf-8") as lock:
@@ -2794,10 +3194,10 @@ def _remote_lease_holder(path: Path) -> str:
         return "holder unavailable"
 
     from scripts.build_hold import owning_session
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     try:
-        environment = herdr.process_environment(pid)
+        environment = pane_reader.process_environment(pid)
     except OSError:
         environment = {}
     owner = owning_session.owning_session(environment)
@@ -2810,7 +3210,7 @@ def _remote_lease_holder(path: Path) -> str:
 @contextmanager
 def remote_mirror_lease(host: str, path: Path) -> Generator[None]:
     """Take the lease named in a shell run's sidecar."""
-    if (path.parent != remote_registry() or path.suffix != ".lease" or len(path.stem) != 64
+    if (path.parent != remote_copy_records.remote_registry() or path.suffix != ".lease" or len(path.stem) != 64
             or any(character not in "0123456789abcdef" for character in path.stem)):
         raise CopyError(f"{path}: invalid remote mirror lease path")
     with _remote_mirror_lock(host, path) as state:
@@ -2834,8 +3234,8 @@ def _remote_mirror_lock(host: str, path: Path) -> Generator[file_lock.LockResult
         yield state
 
 
-def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: str) -> str:
-    """Build the remote command with one mirror identity."""
+def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: str, local: bool = False) -> str:
+    """Build a command with one mirror identity."""
     if isinstance(mirror, RemoteFixedFolder) or not mirror.path.startswith("/"):
         mirror_word = quote_shell_path_parts(mirror.path)
     else:
@@ -2843,14 +3243,18 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
     arguments = ["--owner", mirror.owner]
     for option, value in (("--repository", mirror.repository.name), ("--session", mirror.session)):
         arguments.extend([f"{option}={value}"] if value.startswith("-") else [option, value])
-    return ("~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py "
-            + f"{shlex.quote(action)} --path {mirror_word} " + shlex.join([*arguments, *tail]))
+    launcher = "~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py"
+    if local:
+        script = Path(__file__).resolve()
+        launcher = shlex.join([str(script.parents[1] / "lib/py"), str(script)])
+    return f"{launcher} {shlex.quote(action)} --path {mirror_word} " + shlex.join([*arguments, *tail])
 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
                  *, receiver_setup: str = "", protect_fixed_recovery: bool = False,
                  refusal_key: str = "") -> list[str]:
     """Refresh a leased mirror through the remote copy owner."""
+    from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
     receiver = remote_copies_command("mirror-receive", mirror, "--", "rsync")
@@ -2869,8 +3273,9 @@ def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path,
             f"{source}/", f"{mirror.host}:{shlex.quote(mirror.path)}/"]
 
 
-def remote_use_command(mirror: RemoteFolderRegistration, command: str) -> str:
-    return remote_copies_command("mirror-use", mirror, "--", "sh", "-c", command)
+def remote_use_command(mirror: RemoteFolderRegistration, command: str, *, clear_fetch: str = "") -> str:
+    options = (f"--clear-fetch={clear_fetch}",) if clear_fetch else ()
+    return remote_copies_command("mirror-use", mirror, *options, "--", "sh", "-c", command)
 
 
 def quote_shell_path_parts(path: str) -> str:
@@ -2883,17 +3288,25 @@ def mac_mirror_shell_path(path: str) -> str:
     return '"$HOME"/' + quote_shell_path_parts(path)
 
 
-def mark_mirror(tree: Path, owner: str, repo: str, session: str, **extra: object) -> None:
+def mark_mirror(tree: Path, owner: str, repo: str, session: str, *,
+                checked_tree: build_folders.AuthorizedRemovalParent | None = None, **extra: object) -> None:
     """Publish mirror metadata before removal authority can disappear."""
-    from scripts.lib import scratch
+    from scripts.lib import build_folders, scratch
     from scripts.mac_test import floor_claims
 
-    scratch.exclude_copy_metadata(tree, additional=floor_claims.MIRROR_METADATA)
-    write_text_atomic(tree / floor_claims.MIRROR_RECORD, json.dumps({
+    record = json.dumps({
         "kind": "remote-mirror", "owner": owner, "repo": repo, "session": session, **extra,
-    }) + "\n")
-    write_text_atomic(tree / floor_claims.MIRROR_SESSION, session + "\n")
-    write_text_atomic(tree / floor_claims.MIRROR_MARK, "registered remote mirror\n")
+    }) + "\n"
+    markers = ((floor_claims.MIRROR_RECORD, record), (floor_claims.MIRROR_SESSION, session + "\n"),
+               (floor_claims.MIRROR_MARK, "registered remote mirror\n"))
+    if checked_tree is None:
+        scratch.exclude_copy_metadata(tree, additional=floor_claims.MIRROR_METADATA)
+        for name, contents in markers:
+            write_text_atomic(tree / name, contents)
+    else:
+        scratch.exclude_checked_copy_metadata(checked_tree, floor_claims.MIRROR_METADATA)
+        for name, contents in markers:
+            build_folders.write_checked_removal_text(checked_tree, name, contents)
 
 
 @dataclass(frozen=True)
@@ -2905,9 +3318,12 @@ class MirrorProcessScan:
 
 
 def scan_mirror_processes(mirrors: Sequence[Path]) -> MirrorProcessScan:
+    return _scan_mirror_uses(tuple(str(tree.resolve()) for tree in mirrors))
+
+
+def _scan_mirror_uses(prefixes: tuple[str, ...]) -> MirrorProcessScan:
     from scripts.lint import tmp_sweep
 
-    prefixes = tuple(str(tree.resolve()) for tree in mirrors)
     if not prefixes:
         return MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset())
     unreadable_groups: set[int] = set()
@@ -2927,34 +3343,103 @@ def scan_mirror_processes(mirrors: Sequence[Path]) -> MirrorProcessScan:
     return MirrorProcessScan(uses, frozenset(unreadable_groups))
 
 
+def _mirror_process_uses(roots: Sequence[str], paths: Sequence[tuple[str, int, str]]) -> dict[int, set[str]]:
+    """Collect the uses that block a mirror."""
+    from scripts.lint import tmp_sweep
+
+    prefixes = tuple(os.path.join(root, "") for root in roots)
+    labels = {tmp_sweep.WORKS_IN: "cwd", tmp_sweep.MAPS_FILE: "mapped file", tmp_sweep.WRITES_FILE: "written file"}
+    holders: dict[int, set[str]] = {}
+    for path, pid, how in paths:
+        if pid != os.getpid() and how in labels and (path in roots or path.startswith(prefixes)):
+            holders.setdefault(pid, set()).add(labels[how])
+    return holders
+
+
+def _has_unreadable_mirror_group(tree: Path, unreadable_groups: frozenset[int]) -> bool:
+    from scripts.mac_test import floor_claims
+
+    if not unreadable_groups:
+        return False
+    try:
+        record = cast(object, floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    group = cast(dict[str, object], record).get("process_group")
+    return type(group) is int and group in unreadable_groups
+
+
 def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
     """Keep a mirror with an active path, unreadable lease group, or unavailable scan."""
     from scripts.lint import tmp_sweep
+
+    return tree.exists() and (isinstance(processes.uses, tmp_sweep.ProcessUsesUnavailable)
+                              or bool(_mirror_process_uses((str(tree.resolve()),), processes.uses.paths))
+                              or _has_unreadable_mirror_group(tree, processes.unreadable_groups))
+
+
+class _MacMirrorHolder(Enum):
+    KEEP = auto()
+    LAUNCHD_SYSTEM_PROCESS = auto()
+
+
+def _mac_mirror_holder(pid: int) -> _MacMirrorHolder:
+    """Identify a system process that launchd created."""
+    from scripts.lib.mac_process_executable import MacProcessExecutable, mac_process_unique_ids
+
+    try:
+        if not MacProcessExecutable()(pid).startswith("/System/"):
+            return _MacMirrorHolder.KEEP
+        launchd = mac_process_unique_ids(1)
+        holder = mac_process_unique_ids(pid)
+        if holder.original_parent_unique_id == launchd.unique_id:
+            return _MacMirrorHolder.LAUNCHD_SYSTEM_PROCESS
+    except (AttributeError, OSError, OverflowError):
+        pass
+    return _MacMirrorHolder.KEEP
+
+
+def _mirror_process_name(pid: int, commands: Mapping[int, str]) -> str:
     from scripts.mac_test import floor_claims
 
+    name = commands.get(pid, "")
+    if not name and sys.platform == "linux":
+        with suppress(OSError):
+            name = Path(f"/proc/{pid}/comm").read_text(errors="replace")
+    return floor_claims.claim_display_field(name) or "unknown command"
+
+
+def _check_mirror_processes(tree: Path, *, ignore_system_processes: bool) -> None:
     if not tree.exists():
-        return False
-    tree = tree.resolve()
-    root = str(tree)
-    descendant_prefix = os.path.join(root, "")
+        return
+    processes = scan_mirror_processes((tree,))
+    _require_idle_mirror_paths(tree, (str(tree.resolve()),), processes, ignore_system_processes=ignore_system_processes)
+    if _has_unreadable_mirror_group(tree, processes.unreadable_groups):
+        raise MirrorClaimRefused(tree, check="mirror process check")
+
+
+def _require_idle_mirror_paths(tree: Path, roots: Sequence[str], processes: MirrorProcessScan, *,
+                               ignore_system_processes: bool) -> None:
+    from scripts.lint import tmp_sweep
+
     if isinstance(processes.uses, tmp_sweep.ProcessUsesUnavailable):
-        return True
-    if any(pid != os.getpid() and how in (tmp_sweep.WORKS_IN, tmp_sweep.MAPS_FILE, tmp_sweep.WRITES_FILE)
-           and (path == root or path.startswith(descendant_prefix))
-           for path, pid, how in processes.uses.paths):
-        return True
-    try:
-        group = floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD).get("process_group")
-    except (OSError, ValueError):
-        return False
-    return isinstance(group, int) and group in processes.unreadable_groups
+        raise MirrorClaimRefused(tree, check="mirror process check")
+    holders = _mirror_process_uses(roots, processes.uses.paths)
+    names = tuple(f"pid {pid} {_mirror_process_name(pid, processes.uses.commands)} ({', '.join(sorted(uses))})"
+                  for pid, uses in sorted(holders.items())
+                  if not (ignore_system_processes and sys.platform == "darwin"
+                          and _mac_mirror_holder(pid) is _MacMirrorHolder.LAUNCHD_SYSTEM_PROCESS))
+    if names:
+        raise MirrorClaimRefused(tree, check="mirror process check", processes="; ".join(names))
 
 
 class MirrorClaimRefused(CopyError):
     """A mirror guard refused before the payload started."""
 
     def __init__(self, tree: Path, session: str = "", *, what: str = "", check: str = "",
-                 repository_claim: bool = False) -> None:
+                 repository_claim: bool = False, processes: str = "") -> None:
         from scripts.mac_test import floor_claims
 
         session = floor_claims.claim_display_field(session)
@@ -2963,6 +3448,9 @@ class MirrorClaimRefused(CopyError):
         if session and repository_claim:
             self.holder_fields["what"] = what
             holder = f"session {session} ({what})"
+        elif check == "mirror process check":
+            self.holder_fields = {"check": check, "processes": processes}
+            holder = f"{processes or 'an unreadable holder'} ({check})"
         elif check:
             self.holder_fields["check"] = check
             holder = f"session {session or 'unreadable'} ({check})"
@@ -2973,19 +3461,28 @@ class MirrorClaimRefused(CopyError):
 
 @contextmanager
 def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
-                       create_tree: bool = True) -> Generator[None]:
+                       create_tree: bool = True, ignore_system_processes: bool = False,
+                       hold_tree: bool = True) -> Generator[None]:
     """Lock the mirror before any claim or record operation."""
+    from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
+    parent = build_folders.selected_removal_parent(tree)
+    if parent is not None and not create_tree:
+        with checked_mirror_lease(tree, parent, reserve_repository=True, ignore_system_processes=ignore_system_processes):
+            yield
+        return
     if not create and not tree.parent.exists():
         yield
         return
     parent_lock = floor_claims.mirror_parent_lock_path(tree)
-    with (build_folders.build_folder_creation(tree, reserve_repository=not create_tree) as claims,
+    changed = (tree,) if hold_tree else tuple(tree / name for name in (".git", *floor_claims.MIRROR_METADATA))
+    names = (*changed, parent_lock, floor_claims.mirror_lock_path(tree), floor_claims.record_lock_path(tree))
+    with (hold_mirror_use_names(tree, names),
+          build_folders.build_folder_creation(tree, reserve_repository=not create_tree) as claims,
           ExitStack() as leases):
         parent_lock.parent.mkdir(parents=True, exist_ok=True)
         lease_files: list[TextIO] = []
-        check = "mirror lease"
         try:
             outside = leases.enter_context(parent_lock.open("a+"))
             lease_files.append(outside)
@@ -2997,16 +3494,13 @@ def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
             lock = leases.enter_context(floor_claims.mirror_lock_path(tree).open("a+"))
             lease_files.append(lock)
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            check = "mirror process check"
-            busy = mirror_has_process(tree, scan_mirror_processes((tree,)))
         except (BlockingIOError, FileNotFoundError):
-            busy = True
-        if busy:
             try:
                 held = (tree / floor_claims.MIRROR_SESSION).read_text()
             except (OSError, UnicodeError):
                 held = ""
-            raise MirrorClaimRefused(tree, held, check=check)
+            raise MirrorClaimRefused(tree, held, check="mirror lease") from None
+        _check_mirror_processes(tree, ignore_system_processes=ignore_system_processes)
         if create and create_tree:
             tree.mkdir(parents=True, exist_ok=True)
             write_text_atomic(tree / floor_claims.MIRROR_SESSION, session + "\n")
@@ -3016,34 +3510,133 @@ def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
         finally:
             COMMAND_LOCKS.reset(token)
             # The parent lease guards the sibling lock; with both gone it guards nothing.
-            if not tree.exists() and not floor_claims.mirror_lock_path(tree).exists():
-                parent_lock.unlink(missing_ok=True)
+            with suppress(FileNotFoundError):
+                if (not tree.exists() and not floor_claims.mirror_lock_path(tree).exists()
+                        and lease_files and os.path.samestat(os.fstat(lease_files[0].fileno()), parent_lock.lstat())):
+                    parent_lock.unlink(missing_ok=True)
             # Closing releases only our descriptor. Live children retain the flock.
+
+
+@contextmanager
+def hold_mirror_use_names(tree: Path, paths: tuple[Path, ...]) -> Generator[None]:
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    with ExitStack() as held:
+        try:
+            _ = held.enter_context(build_folders.hold_publication_names(
+                mirror_publication_names(tree, *paths), extend=True))
+        except build_folders.PublicationNameHeld as error:
+            session = ""
+            with suppress(OSError, UnicodeError):
+                session = (tree / floor_claims.MIRROR_SESSION).read_text()
+            raise MirrorClaimRefused(tree, session, check="mirror lease") from error
+        yield
+
+
+@contextmanager
+def _open_checked_mirror_lock(parent: build_folders.AuthorizedRemovalParent, name: str, *,
+                             create: bool = True) -> Generator[TextIO]:
+    access = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    descriptor = os.open(name, access | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         mode=0o666, dir_fd=parent.directory)
+    with os.fdopen(descriptor, "a+" if create else "r") as stream:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, parent.check_entry(name)):
+            raise BlockingIOError(f"{parent.path / name}: the mirror lock changed")
+        yield stream
+
+
+def _check_held_mirror_processes(tree: Path, parent: build_folders.AuthorizedRemovalParent, *,
+                                 ignore_system_processes: bool) -> None:
+    from scripts.mac_test import floor_claims
+
+    try:
+        info = parent.check_entry(tree.name)
+    except FileNotFoundError:
+        return
+    with parent.open_child(tree.name, info) as child:
+        location = git_files.directory_path(child.directory)
+        roots = tuple(dict.fromkeys((str(parent.canonical(tree)), str(location))))
+        processes = scan_mirror_processes((location,))
+        if location != git_files.directory_path(child.directory):
+            raise BlockingIOError(f"{tree}: the mirror moved during the process check")
+        _require_idle_mirror_paths(tree, roots, processes, ignore_system_processes=ignore_system_processes)
+        if not processes.unreadable_groups:
+            return
+        try:
+            group = _read_checked_mirror_record(child, floor_claims.MIRROR_RECORD).get("process_group")
+        except (OSError, ValueError):
+            return
+        if type(group) is int and group in processes.unreadable_groups:
+            raise MirrorClaimRefused(tree, check="mirror process check")
+
+
+@contextmanager
+def _hold_checked_mirror_lease(tree: Path, parent: build_folders.AuthorizedRemovalParent,
+                                  enclosing: build_folders.AuthorizedRemovalParent, outer_name: str, *,
+                                  reserve_repository: bool = False,
+                                  ignore_system_processes: bool = False) -> Generator[None]:
+    """Take the mirror locks and check processes inside the held parent."""
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    location = parent.canonical(tree)
+    lock_name = floor_claims.mirror_lock_path(tree).name
+    check = "mirror lease"
+    with (build_folders.build_folder_creation(location, reserve_repository=reserve_repository,
+                                              checked_parent=parent) as claims,
+          ExitStack() as locks):
+        try:
+            outside = locks.enter_context(_open_checked_mirror_lock(enclosing, outer_name))
+            fcntl.flock(outside.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(outside.fileno()), enclosing.check_entry(outer_name)):
+                raise BlockingIOError
+            sibling = locks.enter_context(_open_checked_mirror_lock(parent, lock_name))
+            fcntl.flock(sibling.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(sibling.fileno()), parent.check_entry(lock_name)):
+                raise BlockingIOError
+            check = "mirror process check"
+            _check_held_mirror_processes(tree, parent, ignore_system_processes=ignore_system_processes)
+        except (BlockingIOError, FileNotFoundError) as error:
+            session = ""
+            with suppress(OSError, UnicodeError), parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
+                session = child.read_file(floor_claims.MIRROR_SESSION)
+            raise MirrorClaimRefused(tree, session, check=check) from error
+        try:
+            with _command_locks((*claims, outside.fileno(), sibling.fileno())):
+                yield
+        finally:
+            with suppress(FileNotFoundError):
+                if (not parent.contains(tree.name) and not parent.contains(lock_name)
+                        and os.path.samestat(os.fstat(outside.fileno()), enclosing.check_entry(outer_name))):
+                    enclosing.unlink(outer_name)
 
 
 @contextmanager
 def mirror_lease_set(mirrors: set[Path]) -> Generator[frozenset[Path]]:
     """Hold idle mirror leases and identify mirrors held by live runs."""
+    from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
     protected: set[Path] = set()
     with ExitStack() as leases:
         candidates: dict[Path, TextIO] = {}
         for mirror in sorted(mirrors):
-            try:
-                _ = leases.enter_context(build_folders.build_folder_creation(mirror))
-            except build_folders.BuildFolderClaimHeld:
-                protected.add(mirror)
-                continue
-            mirror.parent.mkdir(parents=True, exist_ok=True)
-            lock = leases.enter_context(floor_claims.mirror_lock_path(mirror).open("a+"))
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                lock.close()
-                protected.add(mirror)
-            else:
-                candidates[mirror] = lock
+            with ExitStack() as candidate:
+                lock_path = floor_claims.mirror_lock_path(mirror)
+                try:
+                    _ = candidate.enter_context(build_folders.hold_publication_names(
+                        mirror_publication_names(mirror, mirror, lock_path), extend=True))
+                    _ = candidate.enter_context(build_folders.build_folder_creation(mirror))
+                    mirror.parent.mkdir(parents=True, exist_ok=True)
+                    lock = candidate.enter_context(lock_path.open("a+"))
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except (build_folders.BuildFolderClaimHeld, BlockingIOError):
+                    protected.add(mirror)
+                else:
+                    _ = leases.enter_context(candidate.pop_all())
+                    candidates[mirror] = lock
         processes = scan_mirror_processes(tuple(candidates))
         with cancellation.deferred_stops():
             for mirror, lock in candidates.items():
@@ -3101,7 +3694,12 @@ def target_mirror_leases(targets: Sequence[str]) -> Generator[frozenset[Path]]:
 
 
 class RemoteHostUnreachable(CopyError):
-    """The removal command could not connect to the mirror host."""
+    """The request could not connect to the mirror host."""
+
+
+class MirrorRemovalMode(Enum):
+    CHECK = "check"
+    REMOVE = "remove"
 
 
 # Leave time for SSH startup, child termination, and the receiver reply.
@@ -3109,65 +3707,77 @@ MIRROR_REMOVAL_REPLY_RESERVE_SECONDS = 2.0
 MIRROR_REMOVAL_DEADLINE_ENV = "COPIES_REMOVAL_DEADLINE_SECONDS"
 
 
-def retirement_mirror_request(owner: str, token: str, machine: str) -> staff.RetiredCopyCleanupRequest:
-    from scripts.production import staff
-
-    selected = copy_owner(owner)
-    if isinstance(selected, RoleCopyOwner):
-        raise ValueError("retired copy cleanup requires a staff owner")
-    return staff.RetiredCopyCleanupRequest(selected.row_id, token, machine)
-
-
 def remove_remote_mirror(mirror: RemoteMirror, *,
                          retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
-    request = mirror.retirement if isinstance(retirement, OrdinaryCopyRemoval) else retirement
-    allowance = load_config().git_timeout_seconds
-    reserve = min(MIRROR_REMOVAL_REPLY_RESERVE_SECONDS, allowance / 2)
-    options = ["--host", mirror.host]
-    if not isinstance(request, OrdinaryCopyRemoval):
-        options.extend(["--cleanup-token", request.token, "--cleanup-machine", request.machine])
-    command = (f"{MIRROR_REMOVAL_DEADLINE_ENV}={allowance - reserve} " +
-               remote_copies_command("mirror-remove", mirror, *options))
-    command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
-    try:
-        answer = subprocess.run(["ssh", "-o", "BatchMode=yes", mirror.host, command],
-                                capture_output=True, text=True, timeout=allowance)
-    except subprocess.TimeoutExpired as error:
-        raise RemoteHostUnreachable(f"{mirror.host}:{mirror.path}: {error}") from error
-    if answer.returncode:
-        failure = (RemoteHostUnreachable if answer.returncode == 255 and any(
-            text in answer.stderr.lower() for text in (
-                "ssh: connect to host ", "ssh: connect to address ", "ssh: could not resolve hostname ",
-            )) else CopyError)
-        raise failure(f"{mirror.host}:{mirror.path}: {failure_detail(answer)}")
-    status = next((line for line in reversed(answer.stdout.splitlines()) if line.startswith("rc=")), "")
-    if status != "rc=0":
-        detail = status or "remote status is missing"
-        raise CopyError(f"{mirror.host}:{mirror.path}: {detail}; {failure_detail(answer)}")
+    request_mirror_removal(mirror, mode=MirrorRemovalMode.REMOVE, retirement=retirement)
     unregister_remote(mirror.host, mirror.path)
 
 
-def _remove_mirror_tree(tree: Path, pending: dict[str, object]) -> None:
+def request_mirror_removal(mirror: RemoteMirror, *, mode: MirrorRemovalMode,
+                           retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
+    from scripts.mac_test import mac_transport
+
+    request = mirror.retirement if isinstance(retirement, OrdinaryCopyRemoval) else retirement
+    allowance = load_config().git_timeout_seconds
+    reserve = min(MIRROR_REMOVAL_REPLY_RESERVE_SECONDS, allowance / 2)
+    local = mirror.host in ("localhost", host_name())
+    launcher = ["sh", "-c"] if local else ["ssh", "-o", "BatchMode=yes", mirror.host]
+    options = ["--host", mirror.host]
+    if mode is MirrorRemovalMode.CHECK:
+        options.append("--check")
+    elif not isinstance(request, OrdinaryCopyRemoval):
+        options.extend(["--cleanup-token", request.token, "--cleanup-machine", request.machine])
+    command = (f"{MIRROR_REMOVAL_DEADLINE_ENV}={allowance - reserve} " +
+               remote_copies_command("mirror-remove", mirror, *options, local=local))
+    command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
+    try:
+        answer = mac_transport.run_mac_command(launcher, command,
+            lambda argv: subprocess.run(argv, capture_output=True, timeout=allowance),
+            marker=mac_transport.MacStatusMarker.RC)
+    except subprocess.TimeoutExpired as error:
+        failure = CopyError if local else RemoteHostUnreachable
+        raise failure(f"{mirror.host}:{mirror.path}: {error}") from error
+    if isinstance(answer, mac_transport.MacCommandUnconfirmed):
+        failure = (RemoteHostUnreachable if not local and answer.ssh_status == 255 and any(
+            text in answer.stderr.lower() for text in (
+                "ssh: connect to host ", "ssh: connect to address ", "ssh: could not resolve hostname ",
+            )) else CopyError)
+        transport = subprocess.CompletedProcess(launcher, answer.ssh_status, answer.stdout, answer.stderr)
+        detail = failure_detail(transport)
+        if answer.ssh_status == 0:
+            label = "local" if local else "remote"
+            detail = f"{label} status is {answer.receipt.value}; {detail}"
+        raise failure(f"{mirror.host}:{mirror.path}: {detail}")
+    if answer.status != 0:
+        command_result = subprocess.CompletedProcess(launcher, answer.status, answer.output, answer.stderr)
+        raise CopyError(f"{mirror.host}:{mirror.path}: rc={answer.status}; {failure_detail(command_result)}")
+
+
+def _remove_mirror_tree(tree: Path, pending: dict[str, object], parent: build_folders.AuthorizedRemovalParent, *,
+                        expected: os.stat_result | None = None, reserved_stage: Path) -> None:
+    from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
     def delete(staged: build_folders.CheckedRemovalTree) -> None:
         staged.remove(metadata_last=floor_claims.MIRROR_METADATA)
 
     def record_stage(staged: build_folders.CheckedRemovalTree) -> None:
-        if not build_folder_lock.parent_current(tree, staged.parent):
-            raise CopyError(f"{tree}: the mirror parent changed")
         stage = build_folders.StagedRemoval.from_tree(staged)
-        write_text_atomic(floor_claims.removal_authority_path(tree), json.dumps({**pending, **stage.fields()}) + "\n")
+        staged.write_intent(floor_claims.removal_authority_path(tree).name, {**pending, **stage.fields()})
 
-    if not build_folders.remove_build_folder(tree, wait=False, delete=delete, before_stage=record_stage):
+    if not build_folders.remove_build_folder(parent.canonical(tree), parent=parent, expected=expected, wait=False,
+                                             delete=delete, before_stage=record_stage,
+                                             reserved_stage=parent.canonical(reserved_stage)):
         raise CopyError(f"{tree}: guarded removal refused")
 
 
-def mirror_blocks(tree: Path) -> int:
-    """Return the allocated bytes of a mirror before its removal, or 0 when du cannot read it."""
-    # du counts each hard link once and does not follow symbolic links, on the Mac and on Linux.
+def mirror_blocks(tree: build_folders.AuthorizedRemovalParent) -> int:
+    """Measure the allocated bytes in the checked mirror."""
+    descriptor = tree.directory
+    measure = "import os, sys; os.fchdir(int(sys.argv[1])); os.execvp('du', ['du', '-sk', '.'])"
     try:
-        answer = subprocess.run(["du", "-sk", str(tree)], capture_output=True, text=True, check=False,
+        answer = subprocess.run([sys.executable, "-I", "-S", "-c", measure, str(descriptor)],
+                                pass_fds=(descriptor,), capture_output=True, text=True, check=False,
                                 timeout=load_config().git_timeout_seconds)
     except (OSError, subprocess.TimeoutExpired):
         return 0
@@ -3177,24 +3787,33 @@ def mirror_blocks(tree: Path) -> int:
 
 def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
     """Return the unit's numbered copy folders in one repository, or in every repository."""
+    from scripts.lib import build_folders
+
+    excluded = build_folders.copy_exclusions()
     if repo is not None:
-        return [build_folders.unit_folder(build_folders.repo_word(repo), unit)]
+        name = build_folders.repo_word(repo)
+        if excluded(name):
+            return []
+        folder = build_folders.unit_folder(name, unit)
+        return [] if folder.parent.is_symlink() or folder.is_symlink() else [folder]
     root = build_folders.build_root()
     try:
         repositories = sorted(root.iterdir())
     except FileNotFoundError:
         return []
     return [folder for repository in repositories
-            if not build_folders.excluded_build_root_child(repository.name) and repository.is_dir()
-            and (folder := build_folders.unit_folder(repository.name, unit, root=root)).is_dir()]
+            if not excluded(repository.name) and repository.is_dir(follow_symlinks=False)
+            and (folder := build_folders.unit_folder(repository.name, unit, root=root)).is_dir(follow_symlinks=False)]
 
 
-def release_unit_copies(unit: str, repo: Path | None) -> None:
+def release_unit_copies(unit: str, repo: Path | None, *, on_selected: Callable[[str], None] | None = None) -> None:
     """Remove the unit's idle numbered copies under the pool locks. A busy copy stays."""
     from scripts.lib import build_copies
 
     for folder in unit_copy_folders(unit, repo):
         for result in build_copies.release_unit_copies(folder):
+            if on_selected is not None:
+                on_selected(str(result.path))
             if isinstance(result, build_copies.KeptCopy):
                 print(f"kept {result.path}: {result.reason}")
                 continue
@@ -3222,28 +3841,60 @@ def record_mirror_removal(tree: Path, freed: int) -> None:
         print(f"copies: could not record removal of {tree}: {error}", file=sys.stderr)
 
 
-def recover_mirror_stage(tree: Path, pending: dict[str, object]) -> None:
+def recover_mirror_stage(tree: Path, pending: dict[str, object], parent: build_folders.AuthorizedRemovalParent) -> None:
     """Remove the saved stage before using or clearing the authority."""
+    from scripts.lib import build_folders
+
     try:
         stage = build_folders.StagedRemoval.read(pending)
     except ValueError as error:
         raise CopyError(f"{tree}: {error}") from error
     if stage is not None:
-        if not stage.recover(tree):
+        if not stage.recover(parent.canonical(tree), parent=parent):
             raise CopyError(f"{tree}: the staged mirror could not be removed")
         for key in stage.fields():
             _ = pending.pop(key)
 
 
-def clear_mirror_content(tree: Path, pending: dict[str, object]) -> None:
-    """Remove the mirror under its lease and make an empty mirror."""
-    _remove_mirror_tree(tree, pending)
-    tree.mkdir()
+def _read_checked_mirror_record(parent: build_folders.AuthorizedRemovalParent, name: str) -> dict[str, object]:
+    raw = cast(object, json.loads(parent.read_file(name)))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{parent.path / name}: invalid mirror record")
+    return cast(dict[str, object], raw)
+
+
+def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: dict[str, object],
+                              claims: floor_claims.ClaimSnapshot, exemption: floor_claims.MirrorIdentity) -> None:
+    """Use the record from the held directory to identify any claim holder."""
+    from scripts.mac_test import floor_claims
+
+    repository = raw.get("repo")
+    if "*" in claims.repositories or not isinstance(repository, str):
+        raise MirrorClaimRefused(tree)
+    for held in claims.mirrors:
+        if held.identity == exemption or held.identity.host != exemption.host:
+            continue
+        remote = floor_claims.mirror_local_path(held.identity.path)
+        try:
+            matches = tree.is_relative_to(remote) or current.is_relative_to(remote.resolve())
+        except (OSError, RuntimeError) as error:
+            raise MirrorClaimRefused(tree) from error
+        if matches:
+            raise MirrorClaimRefused(tree, held.session)
+    if repository in claims.repositories:
+        holder = claims.repository_holders.get(repository)
+        if holder is None:
+            check = "mirror root changed" if canonical != current else ""
+            raise MirrorClaimRefused(tree, check=check)
+        raise MirrorClaimRefused(tree, holder.session, what=holder.what, repository_claim=True)
 
 
 @contextmanager
-def mirror_metadata_locks(tree: Path) -> Generator[floor_claims.ClaimSnapshot]:
+def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemovalParent | None = None,
+                          mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE, mirror_host: str = ""
+                          ) -> Generator[floor_claims.ClaimSnapshot]:
     """Read claims, then lock the record while the caller holds the mirror lease."""
+    from scripts.agents import worker_lifecycle
     from scripts.mac_test import floor_claims
 
     deadline = worker_lifecycle.effective_deadline()
@@ -3251,17 +3902,33 @@ def mirror_metadata_locks(tree: Path) -> Generator[floor_claims.ClaimSnapshot]:
         timeout = load_config().git_timeout_seconds
     else:
         timeout = max(0, deadline - time.monotonic())
-    claims = floor_claims.read_claims(timeout)
+    claims = (floor_claims.read_claims(timeout, mirror_host=mirror_host)
+              if mirror_host else floor_claims.read_claims(timeout))
     if deadline != worker_lifecycle.NO_LOCK_DEADLINE and "*" in claims.repositories:
         raise CopyError(f"{tree}: busy; claim evidence unavailable")
-    with floor_claims.record_lock_path(tree).open("a", encoding="utf-8") as lock:
-        worker_lifecycle.acquire_flock(lock)
-        yield claims
+    location = floor_claims.record_lock_path(tree)
+    if parent is None:
+        with location.open("a", encoding="utf-8") as lock:
+            worker_lifecycle.acquire_flock(lock)
+            yield claims
+    elif mode is MirrorRemovalMode.CHECK:
+        with ExitStack() as locks:
+            probe_mirror_lock(locks, parent, location.name)
+            yield claims
+    else:
+        with _open_checked_mirror_lock(parent, location.name) as lock:
+            worker_lifecycle.acquire_flock(lock)
+            if not os.path.samestat(os.fstat(lock.fileno()), parent.check_entry(location.name)):
+                raise CopyError(f"{location}: the mirror record lock changed")
+            yield claims
 
 
-def check_mirror_removal(tree: Path, *, include_root: bool = True) -> None:
+def check_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParent, *,
+                         include_root: bool = True) -> None:
+    from scripts.lib import build_folders
+
     try:
-        build_folders.require_no_fixed_build_folders(tree, include_root=include_root)
+        build_folders.check_fixed_removal(tree, parent, include_root=include_root)
     except (build_folders.FixedBuildFolderRemovalRefused, ValueError) as error:
         raise CopyError(str(error)) from error
 
@@ -3270,27 +3937,51 @@ def clear_mirror_fetch_folder(relative: str) -> None:
     """Clear the requested path in the checkout held by mirror-use."""
     from scripts.mac_test import floor_claims
 
+    tree = Path.cwd()
+    with hold_fetch_cleanup(tree, relative) as (path, stage):
+        _clear_leased_fetch(tree, path, stage, floor_claims.inherited_mirror_descriptors())
+
+
+@contextmanager
+def hold_fetch_cleanup(tree: Path, relative: str) -> Generator[tuple[Path, Path]]:
+    from scripts.lib import build_folders
+
     parts = relative.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise CopyError(f"{relative}: expected a relative fetch path")
-    tree = Path.cwd()
+    path = tree.joinpath(*parts)
+    stage = build_folders.removal_stage_path(path)
+    with ExitStack() as held:
+        try:
+            names = mirror_publication_names(tree, path, stage)
+            _ = held.enter_context(build_folders.hold_publication_names(names, extend=True))
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise CopyError(f"{path}: a fetch parent is a symbolic link or is not a directory") from error
+            raise
+        yield path, stage
+
+
+def _clear_leased_fetch(tree: Path, path: Path, stage: Path, descriptors: tuple[int, ...]) -> None:
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
     lease = floor_claims.mirror_lock_path(tree)
     try:
         identity = lease.lstat()
     except FileNotFoundError:
         raise CopyError(f"{tree}: fetch cleanup requires the mirror lease") from None
-    for descriptor in floor_claims.inherited_mirror_descriptors():
+    for descriptor in descriptors:
         if os.path.samestat(os.fstat(descriptor), identity):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
     else:
         raise CopyError(f"{tree}: fetch cleanup requires the mirror lease")
 
-    path = tree.joinpath(*parts)
     with ExitStack() as held:
         try:
-            parent = held.enter_context(build_folder_lock.open_folder_parent(path, tree, create=False))
-            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            parent = held.enter_context(build_folders.authorized_removal_parent(path, root=tree))
+            info = parent.check_entry(path.name)
         except FileNotFoundError:
             return
         except OSError as error:
@@ -3299,40 +3990,282 @@ def clear_mirror_fetch_folder(relative: str) -> None:
             raise
         if stat.S_ISLNK(info.st_mode):
             raise CopyError(f"{path}: the fetch path is a symbolic link")
-        if not build_folder_lock.parent_current(path, parent):
-            raise CopyError(f"{path}: the fetch parent changed")
+        parent.check_current(path)
+        try:
+            build_folders.check_fixed_removal(path, parent)
+        except build_folders.FixedBuildFolderRemovalRefused as error:
+            raise CopyError(f"{path}: guarded fetch cleanup refused: {error}") from error
         if not stat.S_ISDIR(info.st_mode):
-            os.unlink(path.name, dir_fd=parent)
-        elif not build_folders.remove_build_folder(path, dir_fd=parent, expected=info, temporary=False,
-                                                  wait=False, transient_lock=True):
+            if not os.path.samestat(info, parent.check_entry(path.name)):
+                raise CopyError(f"{path}: the fetch path changed before removal")
+            parent.unlink(path.name)
+        elif not build_folders.remove_build_folder(path, parent=parent, expected=info, temporary=False,
+                                                  wait=False, transient_lock=True, reserved_stage=stage):
             raise CopyError(f"{path}: guarded fetch cleanup refused")
 
 
-def mirror_remove(args: CopyArguments) -> int:
+def mirror_remove(args: CopyArguments, *, clone_scope: RepositoryScope | None = None,
+                  on_selected: Callable[[str], None] | None = None) -> int:
+    from scripts.agents import worker_lifecycle
     from scripts.mac_test import floor_claims
 
     started = time.monotonic()
     allowance = removal_allowance_seconds()
     tree = floor_claims.mirror_local_path(args.path)
     try:
-        with worker_lifecycle.operation_deadline(deadline=started + allowance), ExitStack() as hold:
-            try:
-                _ = hold.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.EXCLUSIVE))
-            except BlockingIOError as error:
-                raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
-            return remove_leased_mirror(tree, args)
+        with worker_lifecycle.operation_deadline(deadline=started + allowance):
+            return remove_leased_mirror(tree, args, clone_scope=clone_scope, on_selected=on_selected)
     except worker_lifecycle.OperationDeadlineExpired as error:
         raise CopyError(f"{tree}: busy; {error}") from error
 
 
-def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
+def remove_unregistered_clone(tree: Path, owner: str, scope: RepositoryScope, *,
+                              on_selected: Callable[[str], None] | None = None) -> None:
+    lock = remote_copy_records.remote_registry() / (remote_key("localhost", str(tree)) + ".lease")
+    with _remote_mirror_lock("localhost", lock) as state:
+        if state is file_lock.LockResult.BUSY:
+            raise BusyRemoteMirror(f"{tree}: busy; {_remote_lease_holder(lock)}")
+        _ = mirror_remove(CopyArguments(host="localhost", path=str(tree), owner=owner), clone_scope=scope,
+                          on_selected=on_selected)
+
+
+def mirror_removal_location(tree: Path) -> tuple[Path, Path | UseConfiguredValue]:
+    """Resolve the configured mirror root within the build boundary."""
+    from scripts.lib import build_folders, conf
+    from scripts.mac_test.mirror_root import MacMirrorRoot
+
+    root = MacMirrorRoot.read(conf.read_or_repository("mac_test")).local_path().absolute()
+    canonical = root.resolve()
+    path = canonical / tree.relative_to(root) if tree.is_relative_to(root) else tree
+    build_alias = build_folders.build_root().absolute()
+    build = build_alias.resolve()
+    from_build_alias = path != tree and (tree.is_relative_to(build_alias) or tree.is_relative_to(build))
+    from_build_mirror = path.is_relative_to(canonical) and (root.is_relative_to(build_alias) or root.is_relative_to(build))
+    if (from_build_alias or from_build_mirror) and not path.is_relative_to(build):
+        raise build_folders.RemovalTreeChanged(f"{tree}: the mirror alias leaves the build root")
+    linux = (Path.home() / ".local/state/build-target/mirror").resolve()
+    if path.is_relative_to(canonical):
+        boundary = canonical
+    elif tree.is_relative_to(linux):
+        boundary = linux
+    else:
+        boundary = UseConfiguredValue.CURRENT
+    return path, boundary
+
+
+def mirror_publication_names(tree: Path, *paths: Path, build: Path | None = None
+                             ) -> tuple[build_folders.PublicationName, ...]:
+    """Select the mirror boundary with the removal policy."""
+    from scripts.lib import build_folders
+
+    canonical, boundary = mirror_removal_location(tree)
+    gate = boundary if isinstance(boundary, Path) else None
+    names = (canonical / path.relative_to(tree) if path.is_relative_to(tree)
+             else canonical.parent / path.name if path.parent == tree.parent else path for path in paths)
+    return build_folders.path_change_names(names, build=build, gate=gate)
+
+
+@contextmanager
+def hold_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParent, *extra: Path,
+                        removing: bool = False, mode: MirrorRemovalMode = MirrorRemovalMode.REMOVE
+                        ) -> Generator[tuple[Path, Path | None, build_folders.PublicationHold]]:
+    """Hold the mirror, its stages, and its records before the subject locks."""
+    from scripts.lib import build_folders, scratch
+    from scripts.mac_test import floor_claims
+
+    authority = floor_claims.removal_authority_path(tree)
+    def saved() -> build_folders.StagedRemoval | None:
+        if not parent.contains(authority.name):
+            return None
+        return build_folders.StagedRemoval.read(_read_checked_mirror_record(parent, authority.name))
+
+    old = saved()
+    recovery = old.path_for(tree) if old is not None else None
+    scratch_stage = scratch.saved_removal_stage(tree, parent) if removing else None
+    stage = build_folders.removal_stage_path(tree)
+    paths = [tree, stage, authority, floor_claims.mirror_lock_path(tree),
+             floor_claims.record_lock_path(tree), scratch.removal_mark(tree), scratch.cargo_removal_mark(tree), *extra]
+    paths.extend(path for path in (recovery, scratch_stage) if path is not None)
+    gate_stage = None
+    if (removing and tree.name == "checkout" and parent.path != parent.root
+            and isinstance(scratch.read_checked_task_record(parent, copy_record.TEMPORARY_GATE_RECORD),
+                           copy_record.Registered)):
+        with parent.enclosing_parent() as enclosing:
+            gate_stage = build_folders.removal_stage_path(tree.parent)
+            paths.extend((tree.parent, gate_stage, scratch.removal_mark(tree.parent)))
+            gate_saved = scratch.saved_removal_stage(tree.parent, enclosing)
+            if gate_saved is not None:
+                paths.append(gate_saved)
+    names = mirror_publication_names(tree, *paths, build=parent.build_root)
+    with build_folders.hold_publication_names(
+            names, extend=True, check_only=mode is MirrorRemovalMode.CHECK) as publication:
+        if names:
+            location, _ = mirror_removal_location(tree)
+            parent.recheck(location)
+        if saved() != old or removing and scratch.saved_removal_stage(tree, parent) != scratch_stage:
+            raise CopyError(f"{tree}: the saved mirror stage changed")
+        yield stage, gate_stage, publication
+
+
+@contextmanager
+def mirror_removal_parent(tree: Path, *, create: bool = False) -> Generator[build_folders.AuthorizedRemovalParent]:
+    from scripts.lib import build_folders
+
+    path, boundary = mirror_removal_location(tree)
+    with ExitStack() as opened:
+        try:
+            parent = opened.enter_context(build_folders.authorized_removal_parent(path, root=boundary))
+        except FileNotFoundError:
+            if not create:
+                raise
+            # Release this hold before the caller takes the Mac group hold.
+            with build_folders.hold_publication_names(mirror_publication_names(tree, tree), extend=True):
+                parent = opened.enter_context(build_folders.authorized_removal_parent(path, root=boundary, create=True))
+        yield parent
+
+
+@contextmanager
+def _mirror_lease_parent(tree: Path, parent: build_folders.AuthorizedRemovalParent
+                         ) -> Generator[tuple[build_folders.AuthorizedRemovalParent, str]]:
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    outer_lock = floor_claims.mirror_parent_lock_path(parent.canonical(tree))
+    if outer_lock.parent == parent.path:
+        yield parent, outer_lock.name
+        return
+    authority = (parent.enclosing_parent() if parent.path != parent.root
+                 else build_folders.authorized_removal_parent(outer_lock, root=outer_lock.parent))
+    with authority as enclosing:
+        parent.check_linked_parent(enclosing)
+        yield enclosing, outer_lock.name
+
+
+@contextmanager
+def checked_mirror_lease(tree: Path, parent: build_folders.AuthorizedRemovalParent, *,
+                         reserve_repository: bool, ignore_system_processes: bool = False) -> Generator[None]:
+    """Hold the sibling and outer leases through the checked directories."""
+    with _mirror_lease_parent(tree, parent) as (enclosing, name):
+        with _hold_checked_mirror_lease(tree, parent, enclosing, name, reserve_repository=reserve_repository,
+                                       ignore_system_processes=ignore_system_processes):
+            yield
+
+
+def probe_mirror_lock(locks: ExitStack, parent: build_folders.AuthorizedRemovalParent, name: str) -> None:
+    """Probe an existing lock without creating a file."""
+    try:
+        lock = locks.enter_context(_open_checked_mirror_lock(parent, name, create=False))
+    except FileNotFoundError:
+        return
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if not os.path.samestat(os.fstat(lock.fileno()), parent.check_entry(name)):
+        raise BlockingIOError(f"{parent.path / name}: the mirror lock changed")
+
+
+@contextmanager
+def probe_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalParent,
+                         enclosing: build_folders.AuthorizedRemovalParent, outer_name: str) -> Generator[None]:
+    """Check the receiver's locks and processes without creating lock files."""
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    with ExitStack() as locks:
+        try:
+            with cancellation.deferred_stops():
+                _ = locks.enter_context(build_folders.mac_mirror_hold(
+                    tree, build_folders.MacMirrorHold.CHECK_REMOVAL, removal_parent=parent, check_stop=cancellation.check))
+                location, root = parent.canonical(tree), parent.build_root
+                for folder in reversed((location, *location.parents)):
+                    cancellation.check()
+                    if folder != root and folder.is_relative_to(root):
+                        _ = locks.enter_context(build_folders.build_folder_claim_lock(
+                            folder, root, exclusive=False, create=False, checked_parent=parent))
+            probe_mirror_lock(locks, enclosing, outer_name)
+            probe_mirror_lock(locks, parent, floor_claims.mirror_lock_path(tree).name)
+            _check_held_mirror_processes(tree, parent, ignore_system_processes=False)
+            yield
+        except (BlockingIOError, build_folders.BuildFolderClaimHeld) as error:
+            raise CopyError(f"{tree}: busy; a mirror lease, claim, or process is active") from error
+
+
+def require_ended_clone_lease(tree: Path, parent: build_folders.AuthorizedRemovalParent, owner: str) -> None:
+    """Check the lease while the caller holds the folder lock."""
+    from scripts.lib import build_folders
+    from scripts.production.staff import copy_owner
+
+    try:
+        fields = build_folders.folder_lease_fields(tree, parent=parent)
+    except (OSError, ValueError) as error:
+        raise CopyError(f"{tree}: cannot read the clone lease: {error}") from error
+    unit = fields.get("unit")
+    if not isinstance(unit, str) or copy_owner(unit) != copy_owner(owner):
+        raise CopyError(f"{tree}: the clone lease belongs to another owner")
+    if fields.get("released") is True:
+        return
+    pid = fields.get("pid")
+    if type(pid) is not int or pid <= 0 or fields.get("released", False) is not False:
+        raise CopyError(f"{tree}: the clone lease does not prove that its holder ended")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except (OSError, OverflowError):
+        raise CopyError(f"{tree}: cannot prove that clone lease holder {pid} ended") from None
+    raise CopyError(f"{tree}: clone lease holder {pid} is still active")
+
+
+def _release_mirror_clone(tree: Path, parent: build_folders.AuthorizedRemovalParent) -> None:
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    released = build_folders.release_removed_folder(tree, parent=parent)
+    if released not in (build_folders.FolderPairRelease.RELEASED, build_folders.FolderPairRelease.PAIR_ABSENT):
+        raise CopyError(f"{tree}: {released.value}")
+    for lock in (floor_claims.mirror_lock_path(tree), floor_claims.record_lock_path(tree)):
+        parent.unlink(lock.name)
+
+
+def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: RepositoryScope | None = None,
+                         on_selected: Callable[[str], None] | None = None) -> int:
+    from scripts.agents import worker_lifecycle
+    from scripts.lib import build_folders
+    from scripts.build_queue.admission_records import OWNER
+    from scripts.production.staff import copy_owner
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
 
     authority = floor_claims.removal_authority_path(tree)
-    with local_mirror_lease(tree, args.session, create=False):
-        with mirror_metadata_locks(tree) as claims:
-            check_mirror_removal(tree)
+    with ExitStack() as opened:
+        try:
+            parent = opened.enter_context(mirror_removal_parent(tree))
+        except FileNotFoundError:
+            return 0
+        enclosing, outer_name = opened.enter_context(_mirror_lease_parent(tree, parent))
+        in_scratch = parent.path == copy_record.root().resolve()
+        location = parent.canonical(tree)
+        in_build = (copy_record.is_build_clone(location)
+                    or parent.path == copy_record.build_root() and scratch.pending_build_clone(location))
+        if clone_scope is not None and not (in_scratch or in_build or scratch.in_session_folder(parent.canonical(tree))):
+            raise CopyError(f"{tree}: the clone is outside the scratch and session folders and has no valid build record")
+        mode = MirrorRemovalMode.CHECK if args.check else MirrorRemovalMode.REMOVE
+        if mode is MirrorRemovalMode.REMOVE:
+            try:
+                _ = opened.enter_context(build_folders.mac_mirror_hold(
+                    tree, build_folders.MacMirrorHold.EXCLUSIVE, removal_parent=parent))
+            except BlockingIOError as error:
+                raise CopyError(f"{tree}: busy; a Mac run or the floor sweep holds the mirror") from error
+        stage, gate_stage, _ = opened.enter_context(hold_mirror_removal(
+            tree, parent, enclosing.path / outer_name, removing=True, mode=mode))
+        lease = (probe_mirror_removal(tree, parent, enclosing, outer_name) if mode is MirrorRemovalMode.CHECK
+                 else _hold_checked_mirror_lease(tree, parent, enclosing, outer_name))
+        with lease, mirror_metadata_locks(tree, parent=parent, mode=mode, mirror_host=args.host) as claims:
+            check_mirror_removal(tree, parent)
+            if clone_scope is not None:
+                registry = remote_copy_records.remote_registry()
+                for host in {"localhost", host_name()}:
+                    with suppress(FileNotFoundError):
+                        _ = (registry / (remote_key(host, args.path) + ".json")).lstat()
+                        return 0
             if args.cleanup_token or args.cleanup_machine:
                 from scripts.production import staff
 
@@ -3344,77 +4277,128 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                     raise CopyError(f"{tree}: copy cleanup authorization is no longer current")
             if time.monotonic() >= worker_lifecycle.effective_deadline():
                 raise worker_lifecycle.OperationDeadlineExpired("mirror removal deadline expired")
-            if (not tree.exists() and not authority.exists() and not scratch.removal_mark(tree).exists()
-                    and not scratch.cargo_removal_mark(tree).exists()):
+            if not any(parent.contains(name) for name in (tree.name, authority.name, scratch.removal_mark(tree).name,
+                                                          scratch.cargo_removal_mark(tree).name)):
                 return 0
-            if tree.exists():
-                holder = claims.matching_claim(str(tree), tree.parent,
-                    exemption=floor_claims.MirrorIdentity(args.host, args.path))
-                match holder:
-                    case floor_claims.RepositoryClaimHolder(session=session, what=what):
-                        raise MirrorClaimRefused(tree, session, what=what, repository_claim=True)
-                    case floor_claims.HeldMirror(session=session):
-                        raise MirrorClaimRefused(tree, session)
-                    case floor_claims.NoMatchingClaim():
-                        pass
-                    case _:
-                        raise MirrorClaimRefused(tree)
             record = tree / floor_claims.MIRROR_RECORD
-            raw = floor_claims.read_mirror_record(record if record.exists() else authority)
+            try:
+                owner_source = parent.check_entry(tree.name)
+            except FileNotFoundError:
+                owner_source = None
+                raw = _read_checked_mirror_record(parent, authority.name)
+                current = git_files.directory_path(parent.directory) / tree.name
+            else:
+                with parent.open_child(tree.name, owner_source) as child:
+                    try:
+                        raw = _read_checked_mirror_record(child, record.name)
+                    except FileNotFoundError:
+                        child.check_linked_parent(parent)
+                        holder = claims.matching_repository_claim(child.directory, parent.directory)
+                        match holder:
+                            case floor_claims.RepositoryClaimHolder(session=session, what=what):
+                                raise MirrorClaimRefused(tree, session, what=what, repository_claim=True) from None
+                            case floor_claims.UnknownClaimHolder():
+                                raise MirrorClaimRefused(tree) from None
+                            case floor_claims.NoMatchingClaim():
+                                pass
+                        try:
+                            raw = _read_checked_mirror_record(parent, authority.name)
+                        except FileNotFoundError as error:
+                            raise CopyError(f"{tree}: no mirror marker or removal record") from error
+                    current = git_files.directory_path(child.directory)
+            _require_unclaimed_mirror(tree, parent.canonical(tree), current, raw, claims,
+                                      floor_claims.MirrorIdentity(args.host, args.path))
             marker_owner = raw.get("owner")
+            repository, session = args.repository, args.session
+            if clone_scope is not None:
+                repo_name, session_name = raw.get("repo"), raw.get("session")
+                if (raw.get("kind") != "remote-mirror" or not isinstance(repo_name, str)
+                        or not isinstance(session_name, str) or not session_name):
+                    raise CopyError(f"{tree}: invalid clone marker")
+                repository, session = repo_name, session_name
+                selected_repository = SelectedRepository(repository)
+                _ = repository_scope(selected_repository)
             if (not isinstance(marker_owner, str) or copy_owner(marker_owner) != copy_owner(args.owner)
-                    or raw.get("repo") != args.repository):
+                    or raw.get("repo") != repository):
                 raise CopyError(f"{tree}: remote mirror belongs to another owner or repository")
-            if authority.exists():
-                pending = floor_claims.read_mirror_record(authority) if record.exists() else raw
-                recover_mirror_stage(tree, pending)
-            if tree.exists():
-                task_record = copy_record.record_path(tree)
+            if isinstance(clone_scope, SelectedRepository) and clone_scope.name != repository:
+                print(f"kept {tree}: repository {repository} is outside the selected scope")
+                return 0
+            if args.check:
+                return 0
+            if on_selected is not None:
+                on_selected(str(tree))
+            if parent.contains(authority.name):
+                pending = _read_checked_mirror_record(parent, authority.name)
+                recover_mirror_stage(tree, pending, parent)
+            task_clone = in_build
+            if parent.contains(tree.name):
+                info = parent.check_entry(tree.name)
+                if owner_source is None or not os.path.samestat(info, owner_source):
+                    raise CopyError(f"{tree}: mirror changed after the owner check")
+                location = parent.canonical(tree)
+                with parent.open_child(tree.name, info) as child:
+                    task = scratch.read_checked_task_record(child, copy_record.RECORD)
+                    freed = mirror_blocks(child)
+                if isinstance(task, copy_record.UnreadableRecord):
+                    raise CopyError(task.reason)
+                session_folder = scratch.in_session_folder(location)
                 clone_path = (args.host == "localhost" and OWNER.fullmatch(args.owner) is not None
                               and (tree.name.startswith(clone_owner_prefix(args.owner))
                                    or tree.name.startswith(clone_owner_prefix(marker_owner)))
-                              and (tree.resolve().parent == copy_record.root().resolve() or scratch.in_session_folder(tree)))
-                if task_record is None and scratch.in_session_folder(tree):
-                    candidate = tree / copy_record.RECORD
-                    task = copy_record.read_record(candidate)
-                    if (isinstance(task, copy_record.Registered) and task.fields.get("test_hana_clone") is True
-                            and task.fields.get("clone_path") == str(tree.resolve())):
-                        task_record = candidate
+                              and (in_scratch or session_folder or in_build))
+                task_clone = (isinstance(task, copy_record.Registered)
+                              and task.fields.get("test_hana_clone") is True
+                              and (in_scratch or (session_folder or in_build) and task.fields.get("clone_path") == str(location)))
+                if clone_scope is not None and not clone_path:
+                    raise CopyError(f"{tree}: clone path differs from the marker")
                 if clone_path:
-                    task = scratch.task_of(tree)
-                    if (tree.is_symlink() or not isinstance(task, copy_record.Registered)
-                            or task.fields.get("test_hana_clone") is not True
+                    if clone_scope is not None and not in_build and isinstance(task, copy_record.NotRegistered):
+                        task_clone = True
+                    elif (not task_clone or not isinstance(task, copy_record.Registered)
                             or (task.fields.get("clone_path"), task.fields.get("clone_repository"),
                                 task.fields.get("clone_session"), raw.get("session"))
-                            != (str(tree.resolve()), args.repository, args.session, args.session)
+                            != (str(location), repository, session, session)
                             or copy_owner(str(task.fields.get("clone_owner", ""))) != copy_owner(args.owner)):
                         raise CopyError(f"{tree}: clone registration changed")
-                    task_record = tree / copy_record.RECORD
-                freed = 0 if tree.is_symlink() else mirror_blocks(tree)
-                # A task clone or a temporary gate goes as one task folder; an editable copy keeps its folder rules.
-                if task_record is not None and copy_record.copy_folder(tree) != tree.resolve():
-                    task_folder = task_record.parent
-                    if task_folder != tree.resolve():
-                        check_mirror_removal(task_folder)
-                    write_text_atomic(authority, json.dumps(raw) + "\n")
-                    scratch.remove_marked(task_folder)
-                    # A task clone is its task folder, so its lock files sit in the scratch root.
-                    if task_folder == tree.resolve():
-                        released = build_folders.release_removed_folder(tree.resolve())
-                        if released not in (build_folders.FolderPairRelease.RELEASED,
-                                            build_folders.FolderPairRelease.PAIR_ABSENT,
-                                            build_folders.FolderPairRelease.PARENT_ABSENT):
-                            raise CopyError(f"{tree}: {released.value}")
-                        for lock in (floor_claims.mirror_lock_path(tree), floor_claims.record_lock_path(tree)):
-                            lock.unlink(missing_ok=True)
-                else:
-                    write_text_atomic(authority, json.dumps(raw) + "\n")
-                    _remove_mirror_tree(tree, raw)
-                if freed and not tree.exists():
+                gate = (scratch.read_checked_task_record(parent, copy_record.TEMPORARY_GATE_RECORD)
+                        if tree.name == "checkout" else copy_record.NotRegistered())
+                if isinstance(gate, copy_record.UnreadableRecord):
+                    raise CopyError(gate.reason)
+                if not os.path.samestat(info, parent.check_entry(tree.name)):
+                    raise CopyError(f"{tree}: mirror changed after the owner check")
+                with ExitStack() as clone_locks:
+                    if clone_scope is not None:
+                        idle = clone_locks.enter_context(scratch.removal_lock(
+                            location, parent=parent, reserved_stage=parent.canonical(stage)))
+                        if not idle:
+                            raise CopyError(f"{tree}: busy; the clone folder lock is held")
+                        require_ended_clone_lease(tree, parent, args.owner)
+                    build_folders.write_checked_removal_text(parent, authority.name, json.dumps(raw) + "\n")
+                    if isinstance(gate, copy_record.Registered) and gate.task.startswith("gate:"):
+                        with parent.enclosing_parent() as enclosing:
+                            check_mirror_removal(tree.parent, enclosing)
+                            scratch.remove_marked(tree.parent, removal_parent=enclosing,
+                                                  expected_source=os.fstat(parent.directory), reserved_stage=gate_stage)
+                        if freed:
+                            record_mirror_removal(tree, freed)
+                        return 0
+                    if task_clone:
+                        scratch.remove_marked(location, removal_parent=parent, expected_source=info,
+                                              reserved_stage=parent.canonical(stage))
+                    else:
+                        _remove_mirror_tree(tree, raw, parent, expected=info, reserved_stage=stage)
+                if freed and not parent.contains(tree.name):
                     record_mirror_removal(tree, freed)
-            if scratch.removal_mark(tree).exists() or scratch.cargo_removal_mark(tree).exists():
-                scratch.remove_marked(tree)
-            authority.unlink(missing_ok=True)
+            if parent.contains(scratch.removal_mark(tree).name) or parent.contains(scratch.cargo_removal_mark(tree).name):
+                scratch.remove_marked(parent.canonical(tree), removal_parent=parent,
+                                      reserved_stage=parent.canonical(stage))
+            if task_clone or clone_scope is not None:
+                _release_mirror_clone(tree, parent)
+                _ = scratch.release(tree)
+            if clone_scope is not None:
+                print(f"removed {tree}")
+            parent.unlink(authority.name)
     return 0
 
 
@@ -3427,79 +4411,105 @@ TERMINATED_EXIT = 128 + signal.SIGTERM
 
 @dataclass
 class RunStop:
-    """The TERM state of one copies run and the command child that TERM reaches first."""
+    """The first stop request and the command group that receives it."""
 
-    child: subprocess.Popen[str] | None = None
-    # True while the command child starts: TERM then waits for the child instead of ending the run.
+    child: process_supervisor.ManagedProcess[str] | None = None
+    # A stop during startup waits for the command group.
     starting: bool = False
-    requested: bool = False
-    forwarded: bool = False
+    requested: signal.Signals | None = None
+    forwarded: set[signal.Signals] = field(default_factory=set[signal.Signals])
 
-    def forward(self) -> None:
-        """Send TERM to the command child once."""
-        if self.child is not None and not self.forwarded:
-            self.forwarded = True
-            self.child.send_signal(signal.SIGTERM)
+    def forward(self, signum: signal.Signals) -> None:
+        """Send the signal to the command group once."""
+        if (child := self.child) is not None and signum not in self.forwarded:
+            self.forwarded.add(signum)
+            child.send_group_signal(signum)
+
+    def finish(self) -> None:
+        """Finish with the result for the first stop signal."""
+        if self.requested is signal.SIGTERM:
+            cancellation.stop(RunTerminated())
+        elif self.requested is signal.SIGINT:
+            cancellation.stop(KeyboardInterrupt())
+        elif self.requested is signal.SIGHUP:
+            cancellation.stop(SystemExit(128 + signal.SIGHUP))
 
 
-RUN_STOP: ContextVar[RunStop] = ContextVar("run_stop", default=RunStop())
+RUN_STOP: ContextVar[RunStop | None] = ContextVar("run_stop", default=None)
 
 
 @contextmanager
 def term_ends_run() -> Generator[None]:
-    """End the run on TERM: stop the command child first, then leave the queue and free the copy."""
+    """Stop the command group before the run leaves the queue and frees the copy."""
     stop = RunStop()
 
-    def terminate(_number: int, _frame: object) -> None:
-        if stop.requested:
-            # A second TERM must not cut the cleanup of the first.
+    def terminate(number: int, _frame: object) -> None:
+        if stop.requested is not None:
+            # Keep the cleanup for the first stop.
             return
-        stop.requested = True
+        signum = signal.Signals(number)
+        stop.requested = signum
         if stop.child is not None or stop.starting:
-            stop.forward()
+            stop.forward(signum)
             return
-        cancellation.stop(RunTerminated())
+        stop.finish()
 
     token = RUN_STOP.set(stop)
-    previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        yield
+        with ExitStack() as handlers:
+            for signum in cancellation.CANCELLATION_SIGNALS:
+                _ = handlers.callback(signal.signal, signum, signal.signal(signum, terminate))
+            yield
     finally:
-        _ = signal.signal(signal.SIGTERM, previous)
         RUN_STOP.reset(token)
 
 
-def wait_command_child(start: Callable[[], subprocess.Popen[str]]) -> int:
-    """Wait for the command child; after a TERM, end the run once the child has exited."""
-    stop = RUN_STOP.get()
-    # Start the child with TERM open: a child keeps a blocked signal mask, and bash never opens it again.
+def wait_command_child(start: Callable[[], process_supervisor.ManagedProcess[str]], *,
+                       wait: Callable[[process_supervisor.ManagedProcess[str], Callable[[], None]], int] | None = None) -> int:
+    """Wait for the command and let the guardian clear its session before release."""
+    stop = RUN_STOP.get() or RunStop()
+    # Leave stop signals open so the command inherits an open signal mask.
     stop.starting = True
     try:
         child = start()
         stop.child = child
     finally:
         stop.starting = False
-    if stop.requested:
-        stop.forward()
     try:
-        status = child.wait()
-    except BaseException:
-        with cancellation.defer_cleanup_signals():
-            child.kill()
-            _ = child.wait()
-        raise
+        if (requested := stop.requested) is not None:
+            stop.forward(requested)
+        status = child.wait() if wait is None else wait(child, lambda: stop.forward(signal.SIGTERM))
     finally:
-        stop.child = None
-    if stop.requested:
-        raise RunTerminated
+        with cancellation.defer_cleanup_signals():
+            try:
+                child.close()
+            finally:
+                stop.child = None
+    stop.finish()
     return status
 
 
+def command_write_paths(cwd: Path, env: Mapping[str, str]) -> tuple[Path, ...]:
+    if output := env.get("COPIES_STEP_OUTPUT"):
+        return (cwd, cwd / output)
+    return (cwd,)
+
+
 def launch_command(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
-                   env: dict[str, str], text: bool) -> subprocess.CompletedProcess[str]:
-    """Run a command that is not the canonical gate; a TERM reaches it before the run ends."""
-    return subprocess.CompletedProcess(arguments, wait_command_child(lambda: subprocess.Popen(
-        arguments, cwd=cwd, pass_fds=pass_fds, env=env, text=text)))
+                   env: dict[str, str], text: Literal[True]) -> subprocess.CompletedProcess[str]:
+    """Run a supervised command under its reserved names."""
+    from scripts.lib import build_folders, process_supervisor
+
+    paths = command_write_paths(cwd, env)
+    hold = build_folders.command_publication_hold(paths)
+    inherited = build_folders.command_publication_descriptors(paths, pass_fds, hold)
+    build_folders.check_command_output_links(cwd, env, arguments)
+    with ExitStack() as pinned:
+        if env.get("COPIES_STEP_SOURCE") == str(cwd):
+            inherited = (*inherited, pinned.enter_context(build_folders.pin_publication_checkout(cwd, *paths[1:])))
+        env["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, inherited))
+        return subprocess.CompletedProcess(arguments, wait_command_child(lambda: process_supervisor.launch(
+            arguments, cwd=cwd, pass_fds=inherited, env=env, text=text)))
 
 
 def command_tail(command: list[str]) -> list[str]:
@@ -3507,40 +4517,94 @@ def command_tail(command: list[str]) -> list[str]:
     return command[1:] if command[:1] == ["--"] else command
 
 
-def take_prepared_gate_handoff() -> bool:
-    """Consume the pipe token passed to the prepared gate."""
-    # The pipe skips placement. Only the queue can confirm an AWS assignment.
-    try:
-        reader = int(os.environ.pop(PREPARED_GATE_FD, "0"))
-        if reader < 3 or not stat.S_ISFIFO(os.fstat(reader).st_mode):
-            return False
-        with os.fdopen(reader, "rb", buffering=0) as pipe:
-            return pipe.read(32) == f"{os.getpid()}\n".encode("ascii")
-    except (OSError, ValueError, OverflowError):
-        return False
+def gate_program_start(command: Sequence[str]) -> int:
+    """Find the program after an env prefix with assignments."""
+    if not command or Path(command[0]).name != "env":
+        return 0
+    start = 1
+    while start < len(command) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", command[start]):
+        start += 1
+    return start
 
 
-def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
-                      environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def gate_assignments(prefix: Sequence[str]) -> dict[str, str]:
+    """Read assignments from an env prefix."""
+    assignments = dict(word.split("=", 1) for word in prefix[1:])
+    for key in (*CALLER_ROUTE_VARIABLES, NIGHTLY_REPLACES_ENV, *SUPERVISOR_VARIABLES):
+        _ = assignments.pop(key, None)
+    return assignments
+
+
+def supervised_command(words: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Read the child assignments before the command separator."""
+    start = gate_program_start(words)
+    if start and words[start:start + 1] == ["--"]:
+        command = words[start + 1:]
+        if command_program(command) not in GATE_SCRIPTS:
+            raise CopyError("an env prefix before -- requires a gate command")
+        return command, gate_assignments(words[:start])
+    return command_tail(words), {}
+
+
+@contextmanager
+def hold_gate_publication(paths: Iterable[Path]) -> Generator[None]:
+    """Report a publication refusal before gate placement."""
+    from scripts.lib import build_folders
+
+    with ExitStack() as held:
+        try:
+            _ = held.enter_context(build_folders.hold_path_changes(paths))
+        except (OSError, ValueError) as error:
+            raise build_folders.CommandPublicationRefused(str(error)) from error
+        yield
+
+
+def absolute_gate_outputs(environment: Mapping[str, str]) -> tuple[Path, ...]:
+    output = Path(environment.get("COPIES_STEP_OUTPUT", ""))
+    return (output,) if output.is_absolute() else ()
+
+
+def start_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
+                        environment: dict[str, str]) -> process_supervisor.ManagedProcess[str]:
     """Bind the prepared gate token to the child process."""
+    from scripts.lib import build_folders, process_supervisor
+
     with ExitStack() as pipes:
         reader, writer = os.pipe()
         _ = pipes.callback(os.close, reader)
         _ = pipes.callback(os.close, writer)
         environment[PREPARED_GATE_FD] = str(reader)
+        paths = command_write_paths(cwd, environment)
+        hold = build_folders.command_publication_hold(paths)
+        inherited = build_folders.command_publication_descriptors(paths, descriptors, hold)
+        build_folders.check_command_output_links(cwd, environment, command)
+        environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, inherited))
 
-        def start() -> subprocess.Popen[str]:
-            child = subprocess.Popen(command, cwd=cwd, pass_fds=(*descriptors, reader), env=environment, text=True)
-            try:
-                _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
-                pipes.close()
-            except BaseException:
-                child.kill()
-                _ = child.wait()
-                raise
-            return child
+        child = process_supervisor.launch(command, cwd=cwd, pass_fds=(*inherited, reader), env=environment, text=True)
+        try:
+            _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
+            pipes.close()
+        except BaseException:
+            with cancellation.defer_cleanup_signals():
+                child.close()
+            raise
+        return child
 
+
+type PreparedGateWait = Callable[[process_supervisor.ManagedProcess[str], Path, Callable[[], None]], int]
+
+
+def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
+                      environment: dict[str, str], wait: PreparedGateWait | None = None
+                      ) -> subprocess.CompletedProcess[str]:
+    """Keep the copy until the prepared gate wait ends."""
+    def start() -> process_supervisor.ManagedProcess[str]:
+        return start_prepared_gate(command, cwd=cwd, descriptors=descriptors, environment=environment)
+
+    if wait is None:
         return subprocess.CompletedProcess(command, wait_command_child(start))
+    status = wait_command_child(start, wait=lambda child, terminate: wait(child, cwd, terminate))
+    return subprocess.CompletedProcess(command, status)
 
 
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
@@ -3557,10 +4621,223 @@ def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ..
     return tuple(runs)
 
 
-def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy) -> int:
-    """Run verify from a snapshot and other commands under a numbered copy lease."""
+def start_copy_wait(state: CopyRunWait) -> NoReturn:
+    from scripts.lib import build_folders
+    from scripts.build_queue import admission_wire, first_step
+    from scripts.copies import copy_wait
+
+    state.status.unlink(missing_ok=True)
+    state.status.with_suffix(".error").unlink(missing_ok=True)
+    child_environment = {**os.environ, **state.assignments, **state.environment}
+    _ = child_environment.pop(PREPARED_GATE_FD, None)
+    if not is_type_gate(state.command):
+        _ = child_environment.pop("COPIES_RUN_PID", None)
+    if NIGHTLY_REPLACES_ENV not in state.environment:
+        _ = child_environment.pop(NIGHTLY_REPLACES_ENV, None)
+    paths = command_write_paths(state.tree, child_environment)
+    hold = build_folders.command_publication_hold(paths)
+    child_fds = build_folders.command_publication_descriptors(paths, state.locks, hold)
+    build_folders.check_command_output_links(state.tree, child_environment, state.command)
+    with ExitStack() as opened:
+        if child_environment.get("COPIES_STEP_SOURCE") == str(state.tree):
+            child_fds = (*child_fds, opened.enter_context(build_folders.pin_publication_checkout(state.tree, *paths[1:])))
+        child_environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, child_fds))
+        copy_wait.run(state.command, cwd=state.tree, environment=child_environment, child_fds=child_fds,
+                      retained_fds=state.retained, state=admission_wire.encode_record(state), pin=state.pin,
+                      original=state.original, original_args=state.arguments, status=state.status,
+                      prepared_gate=(not first_step.nightly_launch_command(state.command)
+                                   and gate_command_source_check(state.command, numbered_copy=True) is not None))
+
+
+def save_copy_admission(admission: first_step.FirstStepAdmission) -> CopyAdmissionRelease | None:
+    from scripts.copies.copy_run_state import CopyAdmissionRelease
+    from scripts.build_queue import admission_wire, first_step
+
+    grant = admission.grant
+    if isinstance(grant, (first_step.HandedOff, first_step.InheritedGatePlacement)):
+        return None
+    request = admission_wire.encode_request(grant.request) if isinstance(grant, first_step.OwnedGatePlacement) else ""
+    reply = admission_wire.encode_reply(grant.grant if isinstance(grant, first_step.OwnedGatePlacement) else grant)
+    return CopyAdmissionRelease(admission.assignment_file, admission.queue_position.episode,
+                                admission.queue_position.since, reply, request)
+
+
+def load_copy_admission(saved: CopyAdmissionRelease) -> first_step.FirstStepAdmission:
+    from scripts.build_queue import admission_wire, first_step
+    from scripts.lib.build_copies import CopyQueuePosition
+
+    grant = admission_wire.parse_reply(saved.grant)
+    position = CopyQueuePosition(saved.episode, saved.since)
+    if saved.gate_request:
+        request = admission_wire.parse_request(saved.gate_request)
+        if (not isinstance(request, admission_wire.PlacementRequest)
+                or not isinstance(grant, (admission_wire.LocalPlacementGranted, admission_wire.Assignment))):
+            raise CopyError("invalid saved gate request")
+        return first_step.FirstStepAdmission(position, first_step.OwnedGatePlacement(grant, request), saved.path)
+    if not isinstance(grant, (admission_wire.Admitted, admission_wire.LocalPlacementGranted, admission_wire.Assignment)):
+        raise CopyError("invalid saved copy admission")
+    return first_step.FirstStepAdmission(position, grant, saved.path)
+
+
+def finish_copy_result(result: subprocess.CompletedProcess[str], scope: ExitStack, *,
+                       tree: Path, command: Sequence[str], paths: Sequence[str],
+                       before: Sequence[PublicationCandidates], captured: str) -> int:
     from scripts.build_queue import first_step
 
+    if result.stderr:
+        _ = sys.stderr.write(result.stderr)
+    command_exit = result.returncode if result.returncode >= 0 else 128 - result.returncode
+    selection = PublicationSelection.CHANGED
+    if command_exit == 0 and not isinstance(verify_command(command), VerifyCommand):
+        tool = tuple(build_call_arguments(command)[:1])
+        if tool in (("cargo",), ("cargo-nextest",)) or isinstance(command_job(command), StepJob):
+            selection = PublicationSelection.AVAILABLE
+
+    def publish() -> None:
+        publish_files(tree, paths, before, command_exit, selection=selection, captured=captured)
+
+    if first_step.is_gate_placement_exit(command_exit) and command_program(command) in GATE_SCRIPTS:
+        first_step.close_gate_preserving_status(publish)
+        first_step.close_gate_preserving_status(scope.close)
+    else:
+        publish()
+    return command_exit
+
+
+def finish_copy_run(args: CopyArguments, descriptor: int) -> int:
+    from scripts.lib import build_folders
+    from scripts.lib.folder_publication import LockedPublicationHold
+    from scripts.copies.copy_run_state import CopyPlacementRetry, CopyRunWait
+    from scripts.build_queue import admission_wire, first_step, placement, queue_place
+    from scripts.copies import copy_wait
+
+    if descriptor < 3:
+        raise CopyError("invalid copy wait descriptor")
+    try:
+        with os.fdopen(descriptor, encoding="utf-8") as source:
+            state = admission_wire.parse_record(source.read(), CopyRunWait)
+    except (OSError, ValueError) as error:
+        raise CopyError(f"cannot read the copy wait state: {error}") from error
+    if state.owner != os.getpid() or Path(__file__).resolve().parents[1] != state.pin:
+        raise CopyError("the copy wait state has a different owner or script tree")
+    for fd in state.retained:
+        os.set_inheritable(fd, False)
+    end = os.environ.pop("WAIT_END", "")
+    with ExitStack() as scope:
+        _ = scope.enter_context(term_ends_run())
+        hold = state.publication
+        if hold is not None:
+            _ = scope.enter_context(build_folders.borrow_publication_hold(
+                LockedPublicationHold(frozenset(hold.keys), hold.state, hold.descriptors)))
+        _ = scope.enter_context(_command_locks(state.locks))
+        admission: first_step.FirstStepAdmission | None = None
+
+        def close_admission() -> None:
+            if admission is not None:
+                if admission.preserve_exit_status:
+                    first_step.close_gate_preserving_status(admission.close)
+                else:
+                    admission.close()
+
+        with cancellation.defer_cleanup_signals(), cancellation.deferred_stops():
+            for release in state.releases:
+                cancellation.check()
+                _ = scope.callback(build_folders.finish_folder_release, release)
+                if state.admission is not None and state.admission.path.parent == release.path:
+                    _ = scope.callback(close_admission)
+            if state.admission is not None:
+                admission = load_copy_admission(state.admission)
+        if end == "stopped TERM":
+            raise RunTerminated
+        if end in ("stopped INT", "stopped HUP"):
+            return 130 if end == "stopped INT" else 129
+        if state.retry is not None:
+            if admission is None or not isinstance(admission.grant, first_step.OwnedGatePlacement):
+                raise CopyError("the placement retry has no original gate request")
+            request = admission.grant.request
+            files = queue_place.PlaceOnceFiles(state.status.with_suffix(".request"), admission.assignment_file)
+            try:
+                grant = queue_place.read_placement_end(files, end)
+                if not isinstance(grant, (admission_wire.Assignment, admission_wire.LocalPlacementGranted)):
+                    raise admission_wire.AdmissionUnavailable("the caller left before first-step admission")
+                if (not first_step.assignment_matches_request(grant.assignment, request)
+                        or grant.assignment.attempt == state.retry.previous_attempt):
+                    raise admission_wire.AdmissionUnavailable("the queue did not provide a replacement assignment")
+            except (OSError, ValueError, admission_wire.AdmissionUnavailable) as error:
+                status = state.retry.gate_status
+                if status in (GATE_MACHINE_FAILURE_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
+                    message = f"Gate placement blocked during launch settlement. {error}\n"
+                else:
+                    status = GATE_PRELAUNCH_REFUSED_STATUS
+                    message = f"Gate placement blocked. {error}\n"
+                result = subprocess.CompletedProcess(state.command, status, stderr=message)
+            else:
+                admission.grant = first_step.OwnedGatePlacement(grant, request)
+                admission.handoff(state.tree)
+                if state.retry.notice:
+                    print(state.retry.notice, flush=True)
+                start_copy_wait(replace(state, admission=save_copy_admission(admission), retry=None))
+        else:
+            if end != "ended":
+                raise CopyError(f"invalid copy wait result: {end}")
+            if (error_file := state.status.with_suffix(".error")).exists():
+                raise CopyError(error_file.read_text())
+            try:
+                result = subprocess.CompletedProcess(state.command, copy_wait.read_status(state.status), stderr="")
+            except (OSError, ValueError) as error:
+                raise CopyError(f"cannot read the copy command status: {error}") from error
+            if admission is not None and isinstance(admission.grant, first_step.OwnedGatePlacement):
+                assignment_file = admission.assignment_file
+                gate_result = result
+
+                def place_again(request: admission_wire.PlacementRequest) -> NoReturn:
+                    previous = admission_wire.read_assignment(assignment_file).assignment
+                    notice = ""
+                    if gate_result.returncode == GATE_PRELAUNCH_REFUSED_STATUS:
+                        refusal = first_step.read_gate_claim_failure(assignment_file, request)
+                        reason = {
+                            placement.MAC_LINUX_NO_ANSWER: "did not answer",
+                            placement.MAC_LINUX_START_UNCONFIRMED: "did not confirm a start",
+                        }.get(refusal.reason, refusal.reason)
+                        destination = previous.destination
+                        notice = (f"placement: retry — {destination.host} ({destination.target}) {reason}. "
+                                  "Received a replacement assignment.")
+                    retry = CopyPlacementRetry(previous.attempt, gate_result.returncode, notice)
+                    saved = replace(state, retry=retry)
+                    files = queue_place.PlaceOnceFiles(state.status.with_suffix(".request"), assignment_file)
+                    with copy_wait.resume_command(admission_wire.encode_record(saved), state.pin, state.arguments) as (finish, fd):
+                        command = queue_place.placement_wait_command(
+                            files, request, "the caller left before first-step admission", finish, team_hint=True)
+                        copy_wait.place(command, original=state.original, original_args=state.arguments,
+                                        retained=(*state.retained, fd))
+
+                result = first_step.run_gate_with_placement(lambda: gate_result, assignment_file,
+                                                            admission.grant.request, place_again)
+        if admission is not None:
+            admission.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)
+        before: list[PublicationCandidates] = [{Path(name): PublicationState[value] if value in PublicationState.__members__
+                                               else bytes.fromhex(value) for name, value in group.items()}
+                                               for group in state.before]
+        return finish_copy_result(result, scope, tree=state.tree, command=state.command,
+                                  paths=args.publish, before=before, captured=state.output)
+
+
+def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy, *,
+             assignments: Mapping[str, str] | None = None, wait_args: Sequence[str] | None = None,
+             wait_for_gate: PreparedGateWait | None = None) -> int:
+    """Run verify from a snapshot and other commands under a numbered copy lease."""
+    from scripts.lib import build_folders
+    from scripts.lib.folder_publication import LockedPublicationHold, publication_hold
+    from scripts.copies.copy_run_state import CopyPublicationHold, CopyRunWait
+    from scripts.build_queue.admission_records import checked_owner
+    from scripts.build_queue import first_step, placement
+    from scripts.build_targets.gate_targets import aws_first_holds, gate_reason_labels
+
+    assignments = assignments or {}
+    command = rebase_gate_launcher(command)
+    if args.merge_test and not is_test_gate(command):
+        raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
+    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -3570,19 +4847,40 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 tests_only="--tests-only" in arguments, affected="--affected" in arguments)
             if error:
                 raise CopyError(error)
-    owner = checked_owner(args.owner) if args.owner else caller_owner()
     source = Path(args.repo or "").expanduser().resolve()
-    check_source = gate_command_source_check(command, numbered_copy=True)
     verification = verify_command(command)
+    value, run = args.item, None
+    if isinstance(verification, VerifyCommand):
+        value, run = verify_item_options(verification.arguments, value, run)
+    item = resolve_item(value, command, owner=args.owner, run=run,
+                        commit=policy.revision if not isinstance(policy, StagedSource) else "",
+                        merge_source=source, merge=merge.revision if isinstance(merge, MergeRevision) else "")
+    owner = checked_owner(args.owner) if args.owner else caller_owner()
+    assignments = {**assignments, **item_environment(item)}
+    check_source = gate_command_source_check(command, numbered_copy=True)
+    launcher = parse_command_program(command, keep_path=True)
+    installed_gate = (check_source is not None and not isinstance(launcher, OtherCommand)
+                      and Path(launcher[0]).is_absolute())
+    nightly_launcher = first_step.nightly_launch_command(command)
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
         raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
+        scope.enter_context(export_item(item))
         starting_directory = Path.cwd()
+        releases = scope.enter_context(build_folders.capture_folder_releases()) if wait_args is not None else {}
+        original = Path(__file__).resolve()
 
         def release_source(snapshot: Path) -> None:
+            if wait_args is not None:
+                pin = snapshot.parent / "run-code"
+                root = original.parents[2]
+                with build_folders.hold_path_changes((pin,)):
+                    _ = shutil.copytree(root / "scripts", pin / "scripts", symlinks=True,
+                                        ignore=shutil.ignore_patterns("__pycache__"))
+                    _ = shutil.copytree(root / "config", pin / "config", symlinks=True)
             os.chdir(snapshot)
             _ = scope.callback(restore_copy_cwd)
             if os.environ.get("UNIT_DETACHED_RECORD"):
@@ -3600,7 +4898,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 git_dir = str(checkout.git_dir) if checkout.git_dir != checkout.common_dir else ""
             except git_files.NotACheckout:
                 git_dir = ""
-            tree = scope.enter_context(requested_source(source, policy, merge, release=release_source))
+            command_use = build_folders.AllocateCommandFolder()
+            tree = scope.enter_context(requested_source(source, policy, merge, release=release_source,
+                                                        command_use=command_use))
             prepared = DirectCommandCopy(tree)
             environment = {"COPIES_STEP_SOURCE": str(tree), "COPIES_STEP_POOL": str(copy_source(tree)),
                            "COPIES_STEP_REPOSITORY": str(source), "COPIES_STEP_GIT_DIR": git_dir,
@@ -3616,23 +4916,33 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 _ = (output / "paths.json").write_text(json.dumps(args.publish))
                 captured = environment["COPIES_STEP_OUTPUT"] = str(output)
         else:
+            if command_program(command) in GATE_SCRIPTS:
+                _ = scope.enter_context(hold_gate_publication(absolute_gate_outputs({**os.environ, **assignments})))
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
-            targets = first_step.gate_targets(source_arguments, source, args.targets)
-            if targets.names and not launches_copy_gate(command):
-                # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
+            prepares_gate = not nightly_launcher and check_source is not None
+            targets = None if nightly_launcher else first_step.gate_targets(source_arguments, source)
+            no_handoff = False
+            if targets is not None and targets.names and not prepares_gate:
+                no_handoff = True
                 direct = first_step.direct_gate_targets(targets.names)
-                if not direct:
-                    raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
-                targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
+                other = tuple(name for name in targets.names if name not in direct)
+                local = placement.LOCAL_GATE_REASON_LABEL
+                with suppress(first_step.FirstStepRefused):
+                    local = first_step.local_gate_name()
+                reason = f"a gate outside the copy requires {local} or {placement.GUEST_GATE_REASON_LABEL}"
+                if not direct or aws_first_holds(conf.read("build_targets"), other):
+                    raise CopyError(reason.capitalize())
+                targets = targets.restrict(direct, reason, retained_labels=gate_reason_labels(direct))
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
-                                                         gate_targets=targets, check_source=check_source,
-                                                         replaces=replaces, release_source=release_source))
+                                                         gate_targets=targets, no_handoff=no_handoff, check_source=check_source,
+                                                         replaces=replaces, release_source=release_source,
+                                                         place_unnamed_gate=prepares_gate,
+                                                         hold_command=True, run_kind=run_kind))
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
-            if args.targets and command_program(source_arguments) not in GATE_SCRIPTS:
-                # A program before gate.py hides the gate from placement, so a gate inside reads the named targets.
-                environment["BUILDLOG_GATE_TARGETS"] = args.targets
+            if is_type_gate(command):
+                environment["COPIES_RUN_PID"] = str(os.getpid())
             target = tree / "target"
             locks = COMMAND_LOCKS.get()
         arguments = [part.replace("{tree}", str(tree)) for part in command]
@@ -3644,62 +4954,113 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 arguments[len(arguments) - len(options) - 1] = str(tree / "scripts/direct/verify.sh")
         environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, locks))
         before = publication_candidates(tree, target, arguments, args.publish)
+        if nightly_launcher and replaces:
+            environment[NIGHTLY_REPLACES_ENV] = " ".join(f"{run.pid}:{run.start_time}" for run in replaces)
+
+        if wait_args is not None:
+            pin = Path.cwd().parent / "run-code"
+            hold = publication_hold.get()
+            publication = (CopyPublicationHold(tuple(hold.keys), hold.state, hold.descriptors)
+                           if isinstance(hold, LockedPublicationHold) else None)
+            retained = tuple(dict.fromkeys((*locks, *build_folders.held_build_folder_descriptors(),
+                                           *build_folders.held_publication_descriptors())))
+            before_record = tuple({str(path): value.hex() if isinstance(value, bytes) else value.name
+                                   for path, value in group.items()} for group in before)
+            admission = save_copy_admission(prepared.admission) if isinstance(prepared, AdmittedCommandCopy) else None
+            state = CopyRunWait(os.getpid(), original, tuple(wait_args), tuple(arguments), tree, pin / "scripts",
+                                captured, pin.parent / "command.status", locks, retained, dict(assignments), environment,
+                                before_record, tuple(releases.values()), admission, publication)
+            start_copy_wait(state)
 
         def launch() -> subprocess.CompletedProcess[str]:
-            child_environment = {**os.environ, **environment}
+            child_environment = {**os.environ, **assignments, **environment}
             _ = child_environment.pop(PREPARED_GATE_FD, None)
-            if not first_step.canonical_gate_command(arguments, tree):
+            if NIGHTLY_REPLACES_ENV not in environment:
+                _ = child_environment.pop(NIGHTLY_REPLACES_ENV, None)
+            if nightly_launcher or not (installed_gate or first_step.canonical_gate_command(arguments, tree)):
                 return launch_command(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
-            return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment)
+            return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment,
+                                     wait=wait_for_gate)
 
         if isinstance(prepared, AdmittedCommandCopy):
             result = prepared.admission.run_gate(launch)
-            if result.stderr:
-                _ = sys.stderr.write(result.stderr)
         else:
             result = launch()
-        command_exit = result.returncode if result.returncode >= 0 else 128 - result.returncode
-        selection = PublicationSelection.CHANGED
-        if command_exit == 0 and not isinstance(verification, VerifyCommand):
-            tool = tuple(build_call_arguments(command)[:1])
-            if tool in (("cargo",), ("cargo-nextest",)) or isinstance(command_job(command), StepJob):
-                selection = PublicationSelection.AVAILABLE
-        def publish() -> None:
-            publish_files(tree, args.publish, before, command_exit, selection=selection, captured=captured)
-
-        if first_step.is_gate_placement_exit(command_exit) and command_program(command) in GATE_SCRIPTS:
-            first_step.close_gate_preserving_status(publish)
-            first_step.close_gate_preserving_status(scope.close)
-        else:
-            publish()
-        return command_exit
+        return finish_copy_result(result, scope, tree=tree, command=command,
+                                  paths=args.publish, before=before, captured=captured)
 
 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     """Place and run a gate in the caller's prepared checkout."""
-    source = Path(args.repo or "").resolve()
-    from scripts.build_queue import first_step
-    from scripts.build_targets.gate_targets import uses_parent_reservation
+    from scripts.lib import build_folders
 
+    source = Path(args.repo or "").expanduser().absolute()
+    from scripts.build_queue import admission_client, admission_records, first_step, placement
+    from scripts.build_queue.admission_protocol import NoParentReservation
+    from scripts.build_targets.gate_targets import parent_reservation
+
+    command, assignments = supervised_command(list(command))
     if command_program(command) not in GATE_SCRIPTS:
         raise CopyError("gate-step requires a gate command")
-    expanded = [part.replace("{tree}", str(source)) for part in command]
-    if check := gate_command_source_check(expanded):
-        check(source)
-        command = expanded
-    targets = first_step.gate_targets(command, source, args.targets)
+    if is_type_gate(command):
+        require_nightly_type_check()
+        assignments["COPIES_RUN_PID"] = str(os.getpid())
+    if args.merge_test and not is_test_gate(command):
+        raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
+    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    item = resolve_item(args.item, command, merge_source=source, commit="HEAD")
+    assignments.update(item_environment(item))
+    paths = command_write_paths(source, {**os.environ, **assignments})
+
+    def check_checkout() -> None:
+        try:
+            if (source.resolve(strict=True) != source
+                    or not os.path.samestat(source.stat(follow_symlinks=False), os.fstat(checkout_fd))):
+                raise ValueError(f"{source}: the gate checkout changed or is an alias")
+        except (OSError, ValueError) as error:
+            raise build_folders.CommandPublicationRefused(str(error)) from error
 
     def run() -> subprocess.CompletedProcess[str]:
-        environment = {**os.environ, "BUILDLOG_PREPARED_COPY": str(source)}
-        return run_prepared_gate(command, cwd=source, descriptors=tuple(args.lease_fd), environment=environment)
+        check_checkout()
+        environment = {**os.environ, **assignments, "BUILDLOG_PREPARED_COPY": str(source)}
+        return run_prepared_gate(command, cwd=source, descriptors=descriptors, environment=environment)
 
-    if not targets.names and uses_parent_reservation(tuple(command)):
-        result = run()
-    else:
-        with first_step.admitted_run(command, source, targets=targets) as admitted:
-            admitted.handoff(source)
-            result = run()
-            admitted.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)
+    with ExitStack() as held:
+        held.enter_context(export_item(item))
+        try:
+            checkout_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as error:
+            raise build_folders.CommandPublicationRefused(str(error)) from error
+        _ = held.callback(os.close, checkout_fd)
+        check_checkout()
+        _ = held.enter_context(hold_gate_publication(paths))
+        check_checkout()
+        try:
+            claims = held.enter_context(build_folders.build_folder_use(source))
+        except (OSError, ValueError) as error:
+            raise build_folders.CommandPublicationRefused(str(error)) from error
+        descriptors = tuple(dict.fromkeys((*args.lease_fd, *claims)))
+        expanded = [part.replace("{tree}", str(source)) for part in command]
+        if check := gate_command_source_check(expanded):
+            check(source)
+            command = expanded
+        with ExitStack() as placement_scope:
+            admitted = None
+            if not first_step.nightly_launch_command(command):
+                targets = first_step.gate_targets(command, source)
+                if targets.names or isinstance(parent_reservation(tuple(command)), NoParentReservation):
+                    _ = placement_scope.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
+                    admitted = placement_scope.enter_context(first_step.admitted_run(command, source, targets=targets,
+                                                                                         run_kind=run_kind))
+                    admitted.handoff(source)
+            if admitted is None:
+                result = run()
+            else:
+                try:
+                    result = admitted.run_gate(run, machine_failure_only=True)
+                except build_folders.CommandPublicationRefused:
+                    admitted.preserve_exit_status = True
+                    raise
     if result.stderr:
         _ = sys.stderr.write(result.stderr)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode
@@ -3734,26 +5095,15 @@ def publication_digest(path: Path) -> bytes | PublicationState:
         return hashlib.file_digest(source, "sha256").digest()
 
 
-def explicit_target_directory(command: Sequence[str]) -> str:
-    """Read a target directory argument before Cargo's argument separator."""
-    arguments = iter(command[1:])
-    for word in arguments:
-        if word == "--":
-            break
-        if word == "--target-dir":
-            return next(arguments, "")
-        if word.startswith("--target-dir="):
-            return word.removeprefix("--target-dir=")
-    return ""
-
-
 PublicationCandidates = dict[Path, bytes | PublicationState]
 
 
 def publication_candidates(tree: Path, target: Path, command: Sequence[str],
                            paths: Sequence[str]) -> list[PublicationCandidates]:
     """Record each candidate in target precedence order before the command runs."""
-    explicit = explicit_target_directory(command) if paths else ""
+    from scripts.lib import build_folders
+
+    explicit = build_folders.explicit_target_directory(command) if paths else ""
     groups: list[PublicationCandidates] = []
     for word in paths:
         relative = Path(word)
@@ -3818,10 +5168,10 @@ def capture_step_files(output: Path, paths: Sequence[str], before: Sequence[Publ
 def publish_files(tree: Path, paths: Sequence[str], before: Sequence[PublicationCandidates],
                   command_exit: int, *, selection: PublicationSelection, captured: str = "") -> None:
     """Copy requested build files into one scratch folder with a deadline."""
-    from scripts.lib import scratch
-
     if not paths:
         return
+    from scripts.lib import scratch
+
     try:
         sources: list[Path] = []
         for number, (path, candidates) in enumerate(zip(paths, before, strict=True)):
@@ -3865,6 +5215,8 @@ def step_owner(source: Path) -> str:
 
 def run_copy_step(source: Path, args: CopyArguments) -> int:
     """Run the step under a numbered copy's lease."""
+    from scripts.lib import build_folders
+
     command = command_tail(args.command)
     if not command or not args.tree:
         raise CopyError("a copy step needs a tree and command")
@@ -3875,7 +5227,7 @@ def run_copy_step(source: Path, args: CopyArguments) -> int:
         raise CopyError(f"{source}: cannot read the HEAD commit and tree")
     head, head_tree = revisions
     policy = CommittedSource(head) if head_tree == args.tree else StagedSource(args.tree)
-    with standing(step_owner(source), source, policy, step=args.step) as checkout:
+    with standing(step_owner(source), source, policy, step=args.step, hold_command=True) as checkout:
         if args.step == "doc" and staged_tree(source) != args.tree:
             print("verify.sh: the staged tree changed before doc ran; no doc pass record was written.", file=sys.stderr)
             return 77
@@ -3897,7 +5249,7 @@ def run_copy_step(source: Path, args: CopyArguments) -> int:
             _ = Path(args.target_file).write_text(f"{target}\n")
         before = publication_candidates(checkout, target, command, paths)
         status = build_folders.run_build_command(command, path=checkout, environment=os.environ,
-                                                 pass_fds=COMMAND_LOCKS.get())
+            pass_fds=COMMAND_LOCKS.get(), publication=build_folders.command_publication_hold((checkout,)))
         capture_step_files(output, paths, before)
         return status
 
@@ -3926,38 +5278,79 @@ def watch_copy_owner(owner: int, verify: int) -> None:
                 pass
 
 
+@dataclass(frozen=True)
+class RecoveredRemovalAuthority:
+    """The receive can retire this authority once the transfer succeeds."""
+
+    name: str
+    identity: os.stat_result
+
+
+class ReceiveAuthorityUnchanged(Enum):
+    KEEP = "the receive has no authority to retire"
+
+
+@dataclass(frozen=True)
+class ReceiveContext:
+    """Keep the checked directories and authority for the prepared receive."""
+
+    parent: build_folders.AuthorizedRemovalParent
+    checkout: build_folders.AuthorizedRemovalParent
+    authority: RecoveredRemovalAuthority | ReceiveAuthorityUnchanged
+
+    def finish(self) -> None:
+        from scripts.lib import build_folders
+
+        if isinstance(self.authority, RecoveredRemovalAuthority):
+            name = self.authority.name
+            if not os.path.samestat(self.authority.identity, self.parent.check_entry(name)):
+                raise build_folders.RemovalTreeChanged(f"{self.parent.path / name}: the recovery authority changed")
+            self.parent.unlink(name)
+
+
 def receive_metadata(tree: Path, args: CopyArguments) -> None:
-    """Finish pending removal and publish all metadata before deleting its authority."""
+    with (mirror_removal_parent(tree) as parent,
+          hold_mirror_removal(tree, parent) as (stage, _, _hold),
+          _receive_metadata(tree, args, parent, stage) as received):
+        received.finish()
+
+
+@contextmanager
+def _receive_metadata(tree: Path, args: CopyArguments, parent: build_folders.AuthorizedRemovalParent, stage: Path
+                      ) -> Generator[ReceiveContext]:
+    """Recover the saved stage and publish the receiver's intent."""
+    from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
-    authority = floor_claims.removal_authority_path(tree)
-    record = tree / floor_claims.MIRROR_RECORD
-    try:
-        fixed = build_folders.is_fixed_build_folder(tree)
-    except ValueError as error:
-        raise CopyError(str(error)) from error
-    # The receiver can delete files in the destination during a transfer.
-    check_mirror_removal(tree, include_root=not fixed)
-    previous = floor_claims.read_mirror_record(record) if record.exists() else {}
+    authority = floor_claims.removal_authority_path(tree).name
+    fixed = build_folders.is_fixed_build_folder(tree, parent=parent)
+    check_mirror_removal(tree, parent, include_root=not fixed)
+    previous: dict[str, object] = {}
     keep_authority = False
-    if authority.exists():
-        pending = floor_claims.read_mirror_record(authority)
+    with suppress(FileNotFoundError):
+        with parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
+            previous = _read_checked_mirror_record(child, floor_claims.MIRROR_RECORD)
+    if parent.contains(authority):
+        pending = _read_checked_mirror_record(parent, authority)
         if fixed:
-            # Preserve the stage record if an earlier command moved the checkout.
             keep_authority = "removal_stage" in pending
         else:
-            recover_mirror_stage(tree, pending)
-            # A different record identifies a complete replacement. Keep its content.
-            if tree.exists() and (not record.exists() or previous == pending):
-                clear_mirror_content(tree, pending)
-        if not previous and not fixed:
-            previous = pending
-    tree.mkdir(exist_ok=True)
-    mark_mirror(tree, cast(str, previous.get("owner", args.owner)),
-                cast(str, previous.get("repo", args.repository)), args.session,
-                last_use=time.time(), process_group=os.getpgrp())
-    if not keep_authority:
-        authority.unlink(missing_ok=True)
+            recover_mirror_stage(tree, pending, parent)
+            # A different record identifies a complete replacement.
+            if parent.contains(tree.name) and (not previous or previous == pending):
+                _remove_mirror_tree(tree, pending, parent, reserved_stage=stage)
+            if not previous:
+                previous = pending
+    with suppress(FileExistsError):
+        os.mkdir(tree.name, dir_fd=parent.directory)
+    with parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
+        mark_mirror(tree, cast(str, previous.get("owner", args.owner)),
+                    cast(str, previous.get("repo", args.repository)), args.session,
+                    checked_tree=child, last_use=time.time(), process_group=os.getpgrp())
+        recovered: RecoveredRemovalAuthority | ReceiveAuthorityUnchanged = ReceiveAuthorityUnchanged.KEEP
+        if not keep_authority and parent.contains(authority):
+            recovered = RecoveredRemovalAuthority(authority, parent.check_entry(authority))
+        yield ReceiveContext(parent, child, recovered)
 
 
 def receiver_channel_closed(channel: int, lifetime: int) -> bool:
@@ -3982,61 +5375,468 @@ def receiver_channel_closed(channel: int, lifetime: int) -> bool:
     return any(descriptor == channel for descriptor, _ in events.poll())
 
 
+def active_process_groups() -> set[int]:
+    """Require a complete scan that includes the receiver's own group."""
+    try:
+        table = subprocess.check_output(["ps", "-A", "-o", "pgid=", "-o", "stat="],
+                                        text=True, timeout=REMOTE_MIRROR_PROBE_TIMEOUT_S)
+        groups: set[int] = set()
+        for row in table.splitlines():
+            number, state = row.split()
+            if not state.startswith("Z"):
+                groups.add(int(number))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise CopyError(f"cannot inspect receiver process groups: {error}") from error
+    if os.getpgrp() not in groups:
+        raise CopyError("cannot inspect receiver process groups: incomplete process table")
+    return groups
+
+
+def finish_receiver_group(group: int, disconnected: bool) -> bool:
+    """Return whether a disconnect interrupted the transfer."""
+    from scripts.lib import process_group
+
+    deadline = math.inf
+    while group in active_process_groups():
+        if time.monotonic() >= deadline:
+            raise CopyError(f"cannot confirm the exit of receiver group {group}")
+        if deadline == math.inf and (disconnected or receiver_disconnected(0)):
+            with suppress(ProcessLookupError):
+                process_group.send_process_group(group, signal.SIGKILL)
+            deadline = time.monotonic() + process_group.STOP_WAIT_SECONDS
+        time.sleep(process_group.LEADER_CHECK_SECONDS)
+    return deadline != math.inf
+
+
+def receiver_disconnected(channel: int) -> bool:
+    mode = os.fstat(channel).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        return False
+    if sys.platform == "darwin":
+        with closing(select.kqueue()) as queue:
+            kind = select.KQ_FILTER_WRITE if stat.S_ISFIFO(mode) else select.KQ_FILTER_READ
+            change = select.kevent(channel, kind, select.KQ_EV_ADD)
+            return any(event.flags & select.KQ_EV_EOF for event in queue.control([change], 1, 0))
+    events = select.poll()
+    events.register(channel, select.POLLRDHUP)
+    return bool(events.poll(0))
+
+
+def receiver_lease_keeper(descriptors: tuple[int, ...]) -> subprocess.Popen[bytes]:
+    """Keep independent copies of the leases if the receiver cannot prove group exit."""
+    from scripts.lib import process_group
+
+    # A zero signal checks for group existence even when ps fails. Never signal a reused ID.
+    program = process_group.process_group_signal_source() + """
+import os, sys, time
+print("ready", flush=True)
+line = sys.stdin.buffer.readline()
+if line and sys.stdin.buffer.read(1) != b"D":
+    group = int(line)
+    while True:
+        try:
+            send_process_group(group, 0)
+        except ProcessLookupError:
+            break
+        except OSError:
+            pass
+        time.sleep(float(sys.argv[1]))
+"""
+    keeper = subprocess.Popen([sys.executable, "-IS", "-c", program, str(process_group.LEADER_CHECK_SECONDS)],
+                              pass_fds=descriptors, start_new_session=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/")
+    assert keeper.stdout is not None and keeper.stdin is not None
+    with keeper.stdout:
+        if keeper.stdout.readline() != b"ready\n":
+            keeper.stdin.close()
+            _ = keeper.wait()
+            raise CopyError("cannot start the receiver lease keeper")
+    return keeper
+
+
 def run_mirror_receiver(command: list[str], descriptors: tuple[int, ...], environment: dict[str, str]) -> int:
     """Keep the mirror lease through cleanup of the receiver group."""
+    from scripts.lib import build_folders
+    from threading import Thread
     from scripts.lib import process_group
 
     reading, writing = os.pipe()
-    with os.fdopen(reading, "rb", buffering=0) as lifetime, os.fdopen(writing, "wb") as inherited:
-        with subprocess.Popen(command, pass_fds=(*descriptors, writing), env=environment, process_group=0) as child:
-            group = child.pid
-            inherited.close()
-            disconnected = True
-            try:
-                disconnected = receiver_channel_closed(0, reading)
-            finally:
-                if disconnected:
-                    # Keep the leader PID until after the signal, so the group ID cannot be reused.
+    with (os.fdopen(reading, "rb", buffering=0) as lifetime, os.fdopen(writing, "wb") as inherited,
+          build_folders.child_publication_descriptors((), descriptors) as held):
+        keeper = receiver_lease_keeper(held)
+        assert keeper.stdin is not None
+        try:
+            with keeper.stdin:
+                child = subprocess.Popen(command, pass_fds=(*held, writing), env=environment, process_group=0)
+                group = child.pid
+                try:
+                    _ = keeper.stdin.write(f"{group}\n".encode())
+                    keeper.stdin.flush()
+                    inherited.close()
+                    disconnected = receiver_channel_closed(0, reading)
+                    if not disconnected:
+                        _ = lifetime.read(1)
+                    interrupted = finish_receiver_group(group, disconnected)
+                except BaseException:
+                    # The unreaped leader reserves the group ID through this signal.
                     with suppress(ProcessLookupError):
                         process_group.send_process_group(group, signal.SIGKILL)
-                # Every inherited pipe writer must close before the lease can end.
-                _ = lifetime.read(1)
-            return child.wait()
+                    Thread(target=child.wait, daemon=True).start()
+                    raise
+                status = child.wait()
+                _ = keeper.stdin.write(b"D")
+        except BaseException:
+            # EOF without proof leaves the leases with the keeper until the kernel reports no group.
+            Thread(target=keeper.wait, daemon=True).start()
+            raise
+        _ = keeper.wait()
+        return 1 if interrupted and status == 0 else status
+
+
+def is_rsync_receiver(command: list[str]) -> bool:
+    return (len(command) > 1 and Path(command[0]).name == "rsync" and command[1] == "--server"
+            and "--sender" not in command)
+
+
+def checked_receiver_executable(command: list[str], tree: Path) -> Path:
+    """Find the executable before the receiver can change the destination."""
+    executable = shutil.which(command[0]) if command else None
+    if executable is None:
+        name = command[0] if command else ""
+        raise FileNotFoundError(f"{tree}: receiver command is unavailable: {name}")
+    return Path(executable).absolute()
+
+
+def check_rsync_destination(command: list[str], requested: Path, canonical: Path) -> None:
+    """Check the destination before a receive can recover an old stage."""
+    from scripts.mac_test import floor_claims
+
+    if len(command) < 4 or command[-2] != "." or "." in command[2:-2]:
+        raise CopyError(f"{requested}: rsync must name one mirror destination")
+    if floor_claims.mirror_local_path(command[-1]) not in (requested, canonical):
+        raise CopyError(f"{requested}: rsync names a different mirror destination")
+
+
+RECEIVER_LAUNCH = """\
+import os, sys
+
+descriptor = int(sys.argv[1])
+requested, path, executable, *command = sys.argv[2:]
+os.fchdir(descriptor)
+os.close(descriptor)
+if os.getcwd() != path or os.path.realpath(requested) != path:
+    sys.exit(f"{requested}: the mirror moved before receiver startup")
+os.execv(executable, command)
+"""
+
+
+def pinned_receiver(command: list[str], executable: Path, tree: Path,
+                    checkout: build_folders.AuthorizedRemovalParent) -> list[str]:
+    """Start the command in the checked checkout."""
+    arguments = [*command[:-1], "."] if is_rsync_receiver(command) else command
+    return [sys.executable, "-IB", "-c", RECEIVER_LAUNCH, str(checkout.directory),
+            str(tree), str(checkout.path), str(executable), *arguments]
+
+
+@dataclass(frozen=True)
+class ReceiveDestination:
+    """Keep the verified ancestor open until the receiver has its leases."""
+
+    requested: Path
+    canonical: Path
+    boundary: Path
+    checked_name: Path
+    parent: build_folders.AuthorizedRemovalParent
+
+    def receive_names(self) -> tuple[build_folders.PublicationName, ...]:
+        names = tuple(name for name in mirror_publication_names(self.requested, self.requested)
+                      if name.path == self.canonical)
+        if not names:
+            raise CopyError(f"{self.requested}: the receiver has no publication name for the move lease")
+        return names
+
+    def verify_hold(self, publication: build_folders.PublicationHold) -> None:
+        from scripts.lib import build_folders
+
+        if not all(publication.covers(key) for key in build_folders.publication_keys(self.receive_names())):
+            raise CopyError(f"{self.requested}: missing move lease")
+
+    def recheck(self) -> None:
+        from scripts.lib import build_folders
+
+        self.parent.recheck(self.checked_name)
+        if self.requested != self.canonical and self.requested.resolve() != self.canonical:
+            raise build_folders.RemovalTreeChanged(f"{self.requested}: the configured mirror root changed")
+
+
+@contextmanager
+def check_receive_destination(tree: Path) -> Generator[ReceiveDestination]:
+    """Walk the destination without creating directories or following links."""
+    from scripts.lib import build_folders
+
+    canonical, boundary = mirror_removal_location(tree)
+    if ".." in tree.parts:
+        raise build_folders.RemovalTreeChanged(f"{tree}: a mirror path cannot contain '..'")
+    build = build_folders.build_root().absolute().resolve()
+    if build.is_relative_to(canonical):
+        raise CopyError(f"{tree}: mirror-receive cannot replace the build root")
+    if isinstance(boundary, UseConfiguredValue):
+        from scripts.lib import folder_publication
+
+        roots = (build, build_folders.inherited_temporary_parent().absolute(),
+                 *folder_publication.configured_removal_roots(
+                     "scratch", "copies", "workspace", "session", "temporary", "system"))
+        configured_root = next((root for root in roots if root in canonical.parents), None)
+        if configured_root is None:
+            raise build_folders.RemovalTreeChanged(f"{tree}: the mirror is outside the configured roots")
+        boundary = configured_root
+    with ExitStack() as opened:
+        checked_name = canonical
+        try:
+            parent = opened.enter_context(build_folders.authorized_removal_parent(canonical, root=boundary))
+        except FileNotFoundError as error:
+            filename = cast(object, error.filename)
+            if not isinstance(filename, str):
+                raise
+            checked_name = Path(filename)
+            if checked_name not in canonical.parents:
+                raise
+            root = boundary if boundary in checked_name.parents else UseConfiguredValue.CURRENT
+            parent = opened.enter_context(build_folders.authorized_removal_parent(checked_name, root=root))
+        if parent.canonical(checked_name) != checked_name:
+            raise build_folders.RemovalTreeChanged(f"{tree}: an unconfigured mirror alias")
+        try:
+            info = parent.check_entry(checked_name.name)
+        except FileNotFoundError:
+            pass
+        else:
+            with parent.open_child(checked_name.name, info):
+                pass
+        selected = ReceiveDestination(tree, canonical, boundary, checked_name, parent)
+        selected.recheck()
+        yield selected
+
+
+@contextmanager
+def mirror_receive_parent(destination: ReceiveDestination) -> Generator[build_folders.AuthorizedRemovalParent]:
+    """Open the destination parent after the read-only walk."""
+    from scripts.lib import build_folders
+
+    destination.recheck()
+    if destination.checked_name == destination.canonical:
+        yield destination.parent
+        return
+    tree = destination.canonical
+    # Reserve the name before making its missing parents.
+    names = mirror_publication_names(destination.requested, destination.checked_name, tree)
+    with ExitStack() as opened:
+        with build_folders.hold_publication_names(names, extend=True) as publication:
+            destination.verify_hold(publication)
+            destination.recheck()
+            parent = opened.enter_context(
+                build_folders.authorized_removal_parent(tree, root=destination.boundary, create=True))
+            if parent.canonical(tree) != tree:
+                raise build_folders.RemovalTreeChanged(f"{tree}: the mirror parent changed")
+        destination.recheck()
+        yield parent
+
+
+@dataclass(frozen=True)
+class FixedReceiveAuthorization:
+    """Bind a receive to the checkout and fence of its confirmed holder."""
+
+    receipt: Path
+    fence: int
+    checkout: os.stat_result
+
+    def recheck(self, tree: Path, parent: build_folders.AuthorizedRemovalParent) -> None:
+        from scripts.lib import build_folders
+
+        fence = self.receipt.with_suffix(".lock")
+        current = parent.check_entry(tree.name)
+        if (not build_folders.inherited_flock_matches(self.fence, fence.lstat(), exclusive=True)
+                or not fixed_receipt_names_checkout(self.receipt, tree)
+                or not os.path.samestat(current, self.checkout)
+                or not build_folders.is_fixed_build_folder(tree, parent=parent)):
+            raise CopyError(f"{tree}: the confirmed holder checkout changed")
+
+
+class UnboundReceive(Enum):
+    NO_HOLDER = "no fixed receive holder"
+
+
+def fixed_receipt_names_checkout(receipt: Path, tree: Path) -> bool:
+    """Read the confirmed checkout from the holder receipt."""
+    descriptor = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        expected = os.fsencode(tree) + b"\n"
+        return (stat.S_ISREG(info.st_mode) and os.read(descriptor, len(expected) + 1) == expected
+                and os.path.samestat(receipt.lstat(), info))
+    finally:
+        os.close(descriptor)
+
+
+def receive_holder(destination: ReceiveDestination) -> FixedReceiveAuthorization | UnboundReceive:
+    """Check the exact holder receipt before taking any destination lock."""
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    tree = destination.canonical
+    value = os.environ.get(floor_claims.FIXED_RECEIVE_RECEIPT, "")
+    if not value:
+        parent = destination.parent if destination.checked_name == tree else None
+        if ((build_folders.mac_build_host() or tree.name == "mac-linux")
+                and build_folders.is_fixed_build_folder(tree, parent=parent)):
+            raise CopyError(f"{tree}: a fixed receive needs its confirmed holder receipt")
+        return UnboundReceive.NO_HOLDER
+    receipt = Path(value)
+    state = Path.home().resolve() / ".local/state"
+    if not receipt.is_relative_to(state) or receipt.resolve() != receipt or receipt.suffix != ".folder":
+        raise CopyError(f"{tree}: invalid fixed receive holder receipt")
+    relative = receipt.relative_to(state)
+    parts = relative.parts
+    if (len(parts) != 4 or parts[:2] != ("mac-test", "dispatch-fences")) and (
+            len(parts) != 5 or parts[0] != "build-targets" or parts[2] != "dispatch-fences"):
+        raise CopyError(f"{tree}: invalid fixed receive holder receipt")
+    if not fixed_receipt_names_checkout(receipt, tree):
+        raise CopyError(f"{tree}: the holder receipt names a different checkout")
+    if destination.checked_name != tree or destination.requested != tree:
+        raise CopyError(f"{tree}: the confirmed holder checkout is unavailable")
+    fence = receipt.with_suffix(".lock")
+    identity = fence.lstat()
+    if stat.S_ISREG(identity.st_mode):
+        for descriptor in floor_claims.inherited_mirror_descriptors():
+            if build_folders.inherited_flock_matches(descriptor, identity, exclusive=True):
+                authorization = FixedReceiveAuthorization(receipt, descriptor, destination.parent.check_entry(tree.name))
+                authorization.recheck(tree, destination.parent)
+                return authorization
+    raise CopyError(f"{tree}: the fixed receive has no held dispatch fence")
+
+
+class RetryExclusiveReceive(Exception):
+    """The remote launcher must release its inherited shared descriptor before recovery."""
+
+    def __init__(self, descriptor: int) -> None:
+        super().__init__("recovery needs the exclusive group lease")
+        self.descriptor: int = descriptor
+
+
+def _receive_mirror(tree: Path, args: CopyArguments, command: list[str]) -> int:
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    mode = build_folders.MacMirrorHold.SHARED
+    while True:
+        executable = checked_receiver_executable(command, tree)
+        with check_receive_destination(tree) as destination:
+            if is_rsync_receiver(command):
+                check_rsync_destination(command, tree, destination.canonical)
+            holder = receive_holder(destination)
+            _ = active_process_groups()
+            try:
+                return _receive_at_destination(destination, args, command, executable, holder, mode)
+            except RetryExclusiveReceive as retry:
+                # Close only the launcher copy. Another owner must still block recovery.
+                keep = [str(fd) for fd in floor_claims.inherited_mirror_descriptors() if fd != retry.descriptor]
+                os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(keep)
+                os.close(retry.descriptor)
+                mode = build_folders.MacMirrorHold.EXCLUSIVE
+
+
+def _receive_at_destination(destination: ReceiveDestination, args: CopyArguments, command: list[str],
+                            executable: Path, holder: FixedReceiveAuthorization | UnboundReceive,
+                            mode: build_folders.MacMirrorHold) -> int:
+    from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
+
+    tree = destination.requested
+    authority = floor_claims.removal_authority_path(tree).name
+    checked_parent = destination.parent if destination.checked_name == destination.canonical else None
+    recover = checked_parent is not None and checked_parent.contains(authority)
+    while True:
+        with ExitStack() as opened:
+            destination.recheck()
+            floor = opened.enter_context(build_folders.mac_mirror_hold(
+                tree, mode, removal_parent=checked_parent))
+            if mode is build_folders.MacMirrorHold.EXCLUSIVE and not isinstance(floor, int):
+                raise CopyError(f"{tree}: the recovery group changed")
+            if isinstance(floor, int) and recover and mode is build_folders.MacMirrorHold.SHARED:
+                if floor in floor_claims.inherited_mirror_descriptors():
+                    if not build_folders.inherited_flock_held(floor, exclusive=True):
+                        raise RetryExclusiveReceive(floor)
+                else:
+                    _ = opened.enter_context(build_folders.mac_mirror_hold(
+                        tree, build_folders.MacMirrorHold.UPGRADE, shared=floor, removal_parent=checked_parent))
+            parent = opened.enter_context(mirror_receive_parent(destination))
+            parent.recheck(destination.canonical)
+            fixed = build_folders.is_fixed_build_folder(tree, parent=parent)
+            enclosing, name = opened.enter_context(_mirror_lease_parent(tree, parent))
+            stage, _, publication = opened.enter_context(hold_mirror_removal(tree, parent, enclosing.path / name))
+            destination.verify_hold(publication)
+            _ = opened.enter_context(build_folders.use_selected_removal_parent(tree, parent))
+            _ = opened.enter_context(local_mirror_lease(tree, args.session, create_tree=False,
+                                                       ignore_system_processes=True))
+            with mirror_metadata_locks(tree, parent=parent):
+                if isinstance(floor, int) and not recover and parent.contains(authority):
+                    recover = True
+                    continue
+                destination.recheck()
+                parent.recheck(destination.canonical)
+                if isinstance(holder, FixedReceiveAuthorization):
+                    holder.recheck(tree, parent)
+                elif fixed and (build_folders.mac_build_host() or tree.name == "mac-linux"):
+                    raise CopyError(f"{tree}: a fixed receive needs its confirmed holder receipt")
+                received = opened.enter_context(_receive_metadata(tree, args, parent, stage))
+            checkout = received.checkout
+            descriptors = COMMAND_LOCKS.get()
+            if fixed:
+                descriptors = (*descriptors, *floor_claims.inherited_mirror_descriptors())
+            if isinstance(floor, int):
+                descriptors = (*descriptors, floor)
+            descriptors = tuple(dict.fromkeys((*descriptors, *publication.descriptors)))
+            environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
+            _ = environment.pop(floor_claims.MIRROR_REFUSAL_KEY, None)
+            _ = environment.pop(floor_claims.FIXED_RECEIVE_RECEIPT, None)
+            launch = pinned_receiver(command, executable, tree, checkout)
+            status = run_mirror_receiver(launch, (*descriptors, checkout.directory), environment)
+            if status == 0:
+                destination.recheck()
+                checkout.recheck(checkout.path / floor_claims.MIRROR_RECORD)
+                if isinstance(received.authority, RecoveredRemovalAuthority):
+                    with mirror_metadata_locks(tree, parent=parent):
+                        received.finish()
+            return status
 
 
 def mirror_run(args: CopyArguments) -> int:
+    from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
     tree = floor_claims.mirror_local_path(args.path)
-    receiving = args.action == "mirror-receive"
-    if receiving and build_folders.build_root().resolve().is_relative_to(tree.resolve()):
-        raise CopyError(f"{tree}: mirror-receive cannot replace the build root")
+    command = command_tail(args.command)
+    if not command:
+        raise CopyError("remote mirror requires a command")
+    if args.action == "mirror-receive":
+        return _receive_mirror(tree, args, command)
     with ExitStack() as leases:
         floor = leases.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.SHARED))
-        _ = leases.enter_context(local_mirror_lease(tree, args.session, create_tree=not receiving))
+        fetch = leases.enter_context(hold_fetch_cleanup(tree, args.clear_fetch)) if args.clear_fetch else None
+        # The command can take its own hold on a child of the checkout.
+        _ = leases.enter_context(local_mirror_lease(tree, args.session, ignore_system_processes=True,
+                                                   hold_tree=False))
         with mirror_metadata_locks(tree):
-            if receiving:
-                if isinstance(floor, int) and floor_claims.removal_authority_path(tree).exists():
-                    with build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.UPGRADE, shared=floor):
-                        receive_metadata(tree, args)
-                else:
-                    receive_metadata(tree, args)
-            else:
-                mark_mirror(tree, args.owner, args.repository, args.session,
-                            last_use=time.time(), process_group=os.getpgrp())
-        command = command_tail(args.command)
-        if not command:
-            raise CopyError("remote mirror requires a command")
-        descriptors = COMMAND_LOCKS.get()
-        if not receiving or build_folders.is_fixed_build_folder(tree):
-            descriptors = tuple(dict.fromkeys((*descriptors, *floor_claims.inherited_mirror_descriptors())))
+            mark_mirror(tree, args.owner, args.repository, args.session,
+                        last_use=time.time(), process_group=os.getpgrp())
+        descriptors = tuple(dict.fromkeys((*COMMAND_LOCKS.get(), *floor_claims.inherited_mirror_descriptors())))
         if isinstance(floor, int) and floor not in descriptors:
             descriptors = (*descriptors, floor)
         environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
         _ = environment.pop(floor_claims.MIRROR_REFUSAL_KEY, None)
-        if args.action == "mirror-receive":
-            return run_mirror_receiver(command, descriptors, environment)
-        return subprocess.run(command, pass_fds=descriptors, env=environment).returncode
+        if fetch is not None:
+            _clear_leased_fetch(tree, *fetch, descriptors)
+        with build_folders.child_publication_descriptors((), descriptors) as inherited:
+            return subprocess.run(command, pass_fds=inherited, env=environment).returncode
 
 
 class CopyParser(argparse.ArgumentParser):
@@ -4053,14 +5853,19 @@ class CopyArguments(argparse.Namespace):
     session: str = ""
     action: str = ""
     owner: str = ""
+    clear_fetch: str = ""
     cleanup_token: str = ""
     cleanup_machine: str = ""
+    check: bool = False
     repo: str | None = None
     commit: str = ""
+    item: str | None = None
+    session_dir: Path | None = None
     apply_uncommitted: str | None = None
     merge: str | None = None
     publish: list[str] = []
     targets: str = ""
+    merge_test: bool = False
     replaces: list[str] = []
     lease_fd: list[int] = []
     command: list[str] = []
@@ -4105,10 +5910,13 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
             _ = remote.add_argument("--host", default="")
             _ = remote.add_argument("--cleanup-token", default="")
             _ = remote.add_argument("--cleanup-machine", default="")
+            _ = remote.add_argument("--check", action="store_true")
         _ = remote.add_argument("--path", required=True)
         _ = remote.add_argument("--owner", required=True)
         _ = remote.add_argument("--repository", required=True)
         _ = remote.add_argument("--session", required=True)
+        if action == "mirror-use":
+            _ = remote.add_argument("--clear-fetch", default="")
         if action != "mirror-remove":
             _ = remote.add_argument("command", nargs=argparse.REMAINDER)
     for action in ("register-remote", "unregister-remote"):
@@ -4132,7 +5940,8 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     run = commands.add_parser("run", help="run a command in a private source copy")
     gate = commands.add_parser("gate-step", help="place a gate in a prepared checkout")
     _ = gate.add_argument("--repo", required=True)
-    _ = gate.add_argument("--targets", default="")
+    _ = gate.add_argument("--item", metavar="LNNNN")
+    _ = gate.add_argument(MERGE_TEST_FLAG, action="store_true")
     _ = gate.add_argument("--lease-fd", action="append", type=int, default=[])
     _ = gate.add_argument("command", nargs=argparse.REMAINDER)
     hold = commands.add_parser("hold", help="run a step in a numbered copy or hold a remote source copy")
@@ -4154,10 +5963,11 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = remove.add_argument("--copy", default="", metavar="PATH",
                             help="remove an owned numbered copy, leftover folder pair, ended test run or empty copy parent")
     _ = run.add_argument("--commit", required=True)
+    _ = run.add_argument("--item", metavar="LNNNN")
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
-    _ = run.add_argument("--targets", default="", help="name the gate targets in a comma-separated list")
+    _ = run.add_argument(MERGE_TEST_FLAG, action="store_true", help="mark a test gate as a merge test run (List 1670)")
     _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_ID", dest="replaces",
                          help="replace a waiting run of your unit and keep the earliest place (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",
@@ -4166,28 +5976,42 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = commands.add_parser("list", help="list standing trees and their busy state")
     types = commands.add_parser("basedpyright", help="type check origin/<branch> through the queue")
     _ = types.add_argument("--repo", required=True)
+    _ = types.add_argument("--item", metavar="LNNNN")
     _ = types.add_argument("--branch", default=CopyArguments.branch)
     _ = types.add_argument("--production", required=True, help="the production staff id or name that gets a red")
     _ = types.add_argument("--owner", default="", help="select a fixed owner or staff member ID (default: nightly)")
+    item = commands.add_parser("resolve-item", help="resolve the List item for a build command")
+    _ = item.add_argument("--item", metavar="LNNNN")
+    _ = item.add_argument("--session-dir", type=Path)
     return parser.parse_args(argv, namespace=CopyArguments())
 
 
 def run_type_check(args: CopyArguments) -> int:
-    """Fetch origin/<branch> and type check it through the queue. A run with no result tells the owner."""
+    """Type check the advertised branch commit through the queue. Tell the owner if the run gives no result."""
+    from scripts.build_queue.admission_records import default_owner
     from scripts.production import nightly_run
     from scripts.production.gate_modules import GateRefused
+
+    require_nightly_type_check()
 
     def tell(reason: str) -> None:
         nightly_run.tell_not_run(args.branch, args.production, reason)
 
     source = Path(args.repo or "").expanduser().resolve()
     try:
-        _ = nightly_run.git(source, "check-ref-format", f"refs/heads/{args.branch}")
-        _ = nightly_run.git(source, "fetch", "origin", f"+refs/heads/{args.branch}:refs/remotes/origin/{args.branch}")
-        commit = nightly_run.git(source, "rev-parse", f"refs/remotes/origin/{args.branch}")
+        ref = f"refs/heads/{args.branch}"
+        _ = nightly_run.git(source, "check-ref-format", ref)
+        reply = nightly_run.git(source, "ls-remote", "origin", ref, strip_output=False)
+        commit, _, advertised_ref = reply.removesuffix("\n").partition("\t")
+        if advertised_ref != ref or not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+            raise GateRefused(f"nightly git ls-remote: expected one full commit ID for origin {ref}")
+        _ = nightly_run.git(source, "fetch", "--no-write-fetch-head", "--no-tags", "--no-prune", "--refmap=",
+                            "--no-recurse-submodules", "origin", commit)
         args.owner = args.owner or fallback_owner("nightly")
         command = list(type_check_command(args.branch, args.production))
-        status = run_copy(args, command, CommittedSource(commit), NO_MERGE)
+        # A timer job says no owner, so the queue refuses its steps; the run names its own owner.
+        with default_owner(args.owner):
+            status = run_copy(args, command, CommittedSource(commit), NO_MERGE)
     except GateRefused as error:
         tell(nightly_run.not_run_reason(error))
         raise CopyError(str(error)) from error
@@ -4200,8 +6024,8 @@ def run_type_check(args: CopyArguments) -> int:
     return status
 
 
-# These exits of detached_runs.py start end the call: started, at the live-run limit, or refused by its gate.
-DETACH_END_STATUSES = (0, 4, 125, 126)
+# A successful start or a failed pin transfer ends the call.
+DETACH_END_STATUSES = (0, 125, 126)
 # detached_runs.py start exit 3: the caller is not a worker, unit director or showrunner.
 RUN_ATTACHED_STATUS = 3
 
@@ -4230,16 +6054,53 @@ def detach_run(arguments: list[str]) -> int | None:
     return None
 
 
+def _descriptor_open(descriptor: int) -> bool:
+    try:
+        _ = os.fstat(descriptor)
+    except OSError:
+        return False
+    return True
+
+
+@contextmanager
+def recorder_source_publication(source: Path, *, when_passed: bool = False) -> Generator[None]:
+    """Use the source hold passed by Verify.
+
+    With when_passed, a caller that did not inherit the lease descriptors takes its own names.
+    """
+    if str(source) != os.environ.get("COPIES_STEP_SOURCE"):
+        yield
+        return
+    from scripts.lib import build_folders
+
+    try:
+        descriptors = tuple(int(fd) for fd in os.environ.get("COPIES_COMMAND_LEASE_FDS", "").split(",") if fd)
+    except ValueError as error:
+        raise build_folders.CommandPublicationRefused("invalid command lease descriptors") from error
+    if when_passed and not all(_descriptor_open(fd) for fd in descriptors):
+        yield
+        return
+    hold = build_folders.inherited_publication_hold((source,), descriptors)
+    with build_folders.borrow_publication_hold(hold), _command_locks(descriptors):
+        _ = build_folders.command_publication_hold((source,))
+        yield
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_copy_arguments(argv)
+        if argv is None and args.action == "run":
+            from scripts.copies import copy_wait
+
+            if resumed := os.environ.pop(copy_wait.RESUME_FD, ""):
+                return finish_copy_run(args, int(resumed))
         if args.action in ("register-remote", "unregister-remote"):
             if args.action == "unregister-remote":
                 unregister_remote(args.host, args.path)
             else:
                 mirror = RemoteMirror(args.owner, SelectedRepository(args.repository), args.host, args.path, args.session)
                 if args.shell_lease:
-                    remote_registry().mkdir(parents=True, exist_ok=True)
+                    remote_copy_records.remote_registry().mkdir(parents=True, exist_ok=True)
                     print(remote_lease_path(mirror))
                 else:
                     register_remote(mirror)
@@ -4247,10 +6108,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "hold":
             if not args.tree:
                 raise CopyError("hold requires --tree. Run verify.sh again.")
-            source = Path(args.repo or "").expanduser().resolve()
+            source = Path(os.path.abspath(Path(args.repo or "").expanduser()))
             if not args.scratch:
-                return run_copy_step(source, args)
-            with requested_source(source, StagedSource(args.tree), NO_MERGE) as checkout:
+                # A step can run in a systemd scope that did not inherit the run's lease descriptors.
+                with recorder_source_publication(source, when_passed=True):
+                    return run_copy_step(source.resolve(), args)
+            with (recorder_source_publication(source),
+                  requested_source(source.resolve(), StagedSource(args.tree), NO_MERGE) as checkout):
                 if command := command_tail(args.command):
                     return subprocess.run(command, cwd=checkout).returncode
                 print(checkout, flush=True)
@@ -4269,6 +6133,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.action in ("mirror-receive", "mirror-use"):
             return mirror_run(args)
         if args.action == "clone":
+            from scripts.build_queue.admission_records import checked_owner
             from scripts.lib import scratch
 
             task = scratch.parsed_until(args.until) if args.until else args.task
@@ -4289,20 +6154,34 @@ def main(argv: list[str] | None = None) -> int:
             print(checkout)
             return 0
         if args.action == "run":
-            command = command_tail(args.command)
+            command, assignments = supervised_command(args.command)
             if not command:
                 raise CopyError("run requires a command after --")
+            if is_type_gate(command):
+                require_nightly_type_check()
             policy: SourcePolicy = (WorktreeSource(args.commit, args.apply_uncommitted) if args.apply_uncommitted else
                                     CommittedSource(args.commit))
             merge: MergePolicy = MergeRevision(args.merge) if args.merge else NoMerge()
             detached = detach_run(sys.argv[1:] if argv is None else argv)
             if detached is not None:
                 return detached
-            return run_copy(args, command, policy, merge)
+            wait_args = sys.argv[1:] if argv is None and sys.platform == "linux" else None
+            return run_copy(args, command, policy, merge, assignments=assignments, wait_args=wait_args)
         if args.action == "gate-step":
-            return run_gate_step(args, command_tail(args.command))
+            from scripts.lib import build_folders
+
+            try:
+                with term_ends_run():
+                    return run_gate_step(args, args.command)
+            except (build_folders.CommandPublicationRefused, build_folders.PublicationNameHeld) as error:
+                print(f"copies: {error}", file=sys.stderr)
+                return GATE_PRELAUNCH_REFUSED_STATUS
         if args.action == "basedpyright":
             return run_type_check(args)
+        if args.action == "resolve-item":
+            item = resolve_item(args.item, run=args.session_dir)
+            print(item.item or "MISSING", item.source)
+            return 0
         if args.action == "list":
             list_trees()
         elif args.copy:
@@ -4311,8 +6190,18 @@ def main(argv: list[str] | None = None) -> int:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
             owner = caller_owner_row()
-            release_unit_copies(owner.name, None if args.repo is None else Path(args.repo).expanduser().resolve())
-            remove_trees(str(owner.id), scope)
+            selected = False
+
+            def report_selection(path: str) -> None:
+                nonlocal selected
+                selected = True
+                print(f"selected {path}")
+
+            release_unit_copies(owner.name, None if args.repo is None else Path(args.repo).expanduser().resolve(),
+                                on_selected=report_selection)
+            remove_trees(str(owner.id), scope, on_selected=report_selection)
+            if not selected:
+                print("No copies selected. Use copies.py remove --copy PATH to request a specific copy.")
     except RunTerminated:
         print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
         return TERMINATED_EXIT
@@ -4325,22 +6214,24 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{floor_claims.MIRROR_REFUSAL_RESULT}{key} {json.dumps(error.holder_fields)}",
                   file=sys.stderr, flush=True)
         return error.exit_code
-    except _reported_errors() as error:
-        from scripts.build_queue import first_step
-
+    except SystemExit:
+        raise
+    except (CopyError, FirstStepRefused) as error:
         print(f"copies: {error}", file=sys.stderr)
-        return error.exit_code if isinstance(error, (CopyError, first_step.FirstStepRefused)) else COPY_ERROR_STATUS
+        return error.exit_code
+    except _reported_errors() as error:
+        print(f"copies: {error}", file=sys.stderr)
+        return COPY_ERROR_STATUS
     return 0
 
 
 def _reported_errors() -> tuple[type[Exception], ...]:
-    """Errors that main reports; first_step loads only when an error needs this check."""
-    from scripts.build_queue import first_step
-    from scripts.lib import scratch
+    """Load the folder errors only for failures outside the command parser."""
+    from scripts.lib import build_folders, scratch
     from scripts.lib.build_copies import CopyGitFailure
 
-    return (CopyError, first_step.FirstStepRefused, OSError, git_files.GitFilesError, scratch.ScratchError, build_folders.InvalidFolderForm,
-            CopyGitFailure, conf.Unusable, subprocess.SubprocessError)
+    return (OSError, git_files.GitFilesError, scratch.ScratchError, build_folders.InvalidFolderForm,
+            build_folders.CommandPublicationRefused, CopyGitFailure, conf.Unusable, subprocess.SubprocessError)
 
 
 if __name__ == "__main__":

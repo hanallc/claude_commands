@@ -81,7 +81,7 @@ state: live
 summary: A number row shows the live value arriving through its cable.
 tags: [feature-log]
 unit:
-  - organon
+  - <unit name>
 ---
 <behavior>
 
@@ -225,13 +225,13 @@ Release refusals, each checked before any write:
 | `drop --review ROW --verdict TEXT` | becomes dropped | refused | `unchanged: <ROW>` | refused |
 
 A feature-log review ID uses `A<n>` or `C<n>` on hana's list.
-Other lists use `<list>/C<n>`, where `<list>` comes from `change-review - <list>.md`, such as `natedev/C3`.
+Other lists use `<list>/C<n>`, where `<list>` comes from `change-review - <list>.md`.
 Each list numbers its rows from 1.
 The qualifier separates equal row numbers in different lists.
 The proposal path is `proposals/<list>/<ROW>.json`.
 `propose` refuses a bare row for projects other than hana.
 `add`, `supersede`, and `drop` use the ID that `propose` saved.
-These stored IDs remain valid when the review page or `/next` displays the responsible showrunner, such as `sdlc/C3`.
+These stored IDs remain valid when the reply argument names another showrunner, such as `--row <showrunner>/C3`.
 
 A verb that differs from the proposal's fails and names the right verb. `propose` also requires every `--old` note to exist and be live.
 

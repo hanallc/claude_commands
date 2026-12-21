@@ -67,7 +67,7 @@ def tell_showrunner(staff_id: str, summary: str, text: str) -> bool:
             result = subprocess.run(session_send.send_argv("--to", address,
                                      "--from", "bevy-upgrade", "--key", instance(staff_id),
                                      "--summary", summary, "--text", text, send_script=Path(sender),
-                                     python_interpreter=session_send.PYTHON_LAUNCHER),
+                                     python_interpreter=session_send.PYTHON_LAUNCHER, urgent=False),
                                     capture_output=True, text=True, check=False)
         except OSError as error:
             outcome = f"FAILED: {error}"
@@ -88,7 +88,7 @@ def retire_message(staff_id: str) -> None:
         sender = os.environ.get("BEVY_UPGRADE_SEND", str(session_send.SEND_SCRIPT))
         result = subprocess.run(session_send.send_argv("retire", "--to", address,
                                  "--from", "bevy-upgrade", "--key", instance(staff_id), send_script=Path(sender),
-                                 python_interpreter=session_send.PYTHON_LAUNCHER),
+                                 python_interpreter=session_send.PYTHON_LAUNCHER, urgent=False),
                                 capture_output=True, text=True, check=False)
     except OSError as error:
         outcome = str(error)

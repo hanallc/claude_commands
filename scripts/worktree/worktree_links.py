@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from scripts.lib import session_folder
+from scripts.lib import build_folders, session_folder
 from scripts.lib.transcripts import config_dirs, transcript_paths
 
 
@@ -171,9 +171,10 @@ def conversation_move(session: str, launch: Path) -> ConversationMove:
     steps: list[ConversationStep] = []
     for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
         destination = projects / target
+        resolved_destination = destination.resolve()
         planned = False
         for project in sorted({path.parent for path in transcript_paths(projects, f"*/{session}.jsonl")}):
-            if project == destination:
+            if project.resolve() == resolved_destination:
                 continue
             if not planned and not os.path.lexists(destination):
                 steps.append(CreatedFolder(destination))
@@ -231,7 +232,16 @@ class TranscriptMoves:
         if temp_sources:
             _require_idle_temp_folders(temp_sources)
 
+    def publication_names(self) -> tuple[build_folders.PublicationName, ...]:
+        return build_folders.path_change_names(
+            path for folder in self.folders if folder.kind is _ProjectKind.TEMP
+            for path in (folder.source, folder.destination))
+
     def apply(self) -> None:
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._apply()
+
+    def _apply(self) -> None:
         self.require_idle()
         for folder in self.folders:
             folder.require_ready()
@@ -247,6 +257,10 @@ class TranscriptMoves:
             raise
 
     def restore(self) -> None:
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._restore()
+
+    def _restore(self) -> None:
         errors: list[str] = []
         while self.applied:
             folder = self.applied.pop()
@@ -259,23 +273,24 @@ class TranscriptMoves:
 
     @contextmanager
     def renaming(self) -> Generator[None]:
-        self.apply()
-        try:
-            yield
-        except BaseException:
-            self.restore()
-            raise
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._apply()
+            try:
+                yield
+            except BaseException:
+                self._restore()
+                raise
 
 
 def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.lint import tmp_sweep
 
     prefixes = tuple(map(str, sources))
     if sys.platform == "darwin":
         uses = tmp_sweep.lsof_paths(prefixes)
     else:
-        uses = tmp_sweep.process_paths(str(herdr.proc_root()), prefixes)
+        uses = tmp_sweep.process_paths(str(pane_reader.proc_root()), prefixes)
     if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
         raise ValueError(f"{sources[0]}: cannot check for live processes that use the session temp folders")
     for name, pid, how in uses.paths:
@@ -300,16 +315,16 @@ class BackgroundJobsUnknown:
 
 def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | BackgroundJobsUnknown:
     """Name the session's running background tasks, which end when the session stops."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.lint import tmp_sweep
 
     temp_name = f"claude-{os.getuid()}"
-    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.configured_root().glob(f"*/{temp_name}"))
+    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.scratch_trees(temp_name))
     folders = tuple(str(tasks) for parent in parents for tasks in parent.glob(f"*/{session}/tasks") if tasks.is_dir())
     if not session or not folders:
         return ()
     uses = (tmp_sweep.lsof_paths(folders) if sys.platform == "darwin"
-            else tmp_sweep.process_paths(str(herdr.proc_root()), folders))
+            else tmp_sweep.process_paths(str(pane_reader.proc_root()), folders))
     if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
         return BackgroundJobsUnknown(f"cannot read the processes that use {folders[0]}")
     holders: dict[str, int] = {}
@@ -321,10 +336,10 @@ def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | Backgro
 
 
 def _process_command(pid: int) -> str:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     try:
-        arguments = (herdr.proc_root() / str(pid) / "cmdline").read_bytes().split(b"\0")
+        arguments = (pane_reader.proc_root() / str(pid) / "cmdline").read_bytes().split(b"\0")
     except OSError:
         return f"pid {pid}"
     command = " ".join(argument.decode(errors="replace") for argument in arguments if argument)
@@ -341,9 +356,7 @@ def transcript_moves(old: Path, new: Path, *, session: str = "") -> TranscriptMo
     legacy_temp = _LEGACY_TEMP_PARENT / temp_name
     if legacy_temp.is_dir():
         roots[legacy_temp.resolve()] = _ProjectKind.TEMP
-    for temp in session_folder.configured_root().glob(f"*/{temp_name}"):
-        if not temp.parent.name.startswith(".") and not temp.parent.is_symlink() and temp.is_dir():
-            roots[temp.resolve()] = _ProjectKind.TEMP
+    roots.update(dict.fromkeys((temp.resolve() for temp in session_folder.scratch_trees(temp_name)), _ProjectKind.TEMP))
     folders: list[ProjectFolderRename] = []
     for projects, kind in sorted(roots.items()):
         source, destination = projects / old_name, projects / new_name
@@ -394,7 +407,7 @@ def _linux_agents(root: Path) -> dict[int, dict[str, str] | OSError]:
 
 
 def _darwin_agents() -> dict[int, dict[str, str] | OSError]:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     listed = subprocess.run(["ps", "-axo", "uid=,pid=,comm="], check=True, capture_output=True, text=True)
     found: dict[int, dict[str, str] | OSError] = {}
@@ -404,7 +417,7 @@ def _darwin_agents() -> dict[int, dict[str, str] | OSError]:
             continue
         pid = int(pid_text)
         try:
-            found[pid] = herdr.darwin_process_environment(pid)
+            found[pid] = pane_reader.darwin_process_environment(pid)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             found[pid] = OSError(str(error))
     return found
@@ -412,7 +425,7 @@ def _darwin_agents() -> dict[int, dict[str, str] | OSError]:
 
 def live_session_starts() -> SessionStarts:
     """Read lexical start paths. Unreadable evidence protects every old link."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.message import session_records
 
     directories = {session_records.sessions_dir().resolve()}
@@ -427,7 +440,7 @@ def live_session_starts() -> SessionStarts:
             record = observation.record
             if session_records.running_session(record):
                 records.setdefault(record["pid"], []).append(record)
-    agents = _darwin_agents() if sys.platform == "darwin" else _linux_agents(herdr.proc_root())
+    agents = _darwin_agents() if sys.platform == "darwin" else _linux_agents(pane_reader.proc_root())
     sessions: list[SessionStart] = []
     for pid in sorted(agents.keys() | records.keys()):
         environment = agents.get(pid, {})

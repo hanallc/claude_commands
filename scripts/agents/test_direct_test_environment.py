@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from scripts.herdr import herdr
-from scripts.lib.python_startup import sitecustomize
+from scripts.lib.python_startup import runtime_test_proof
 from scripts.production import staff
 
 
@@ -19,7 +19,7 @@ class DirectTestEnvironmentTests(unittest.TestCase):
         prepared = herdr.PreparedAgentEnvironment(root, {"PYTHONPATH": inherited})
         for kind in ("claude", "codex"):
             with (self.subTest(kind=kind),
-                  mock.patch.object(sitecustomize, "_verified_gate", return_value=True),
+                  mock.patch.object(runtime_test_proof, "_verified_gate", return_value=True),
                   mock.patch("scripts.herdr.herdr.models_registry.claude_arguments", return_value=[]),
                   mock.patch.object(herdr, "trust_claude_launch"),
                   mock.patch("scripts.herdr.herdr._tab_staff", return_value=staff.StaffSnapshot(())),

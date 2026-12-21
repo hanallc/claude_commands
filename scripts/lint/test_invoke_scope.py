@@ -6,12 +6,16 @@ from __future__ import annotations
 import errno
 import os
 import select
+import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from dataclasses import dataclass
 from typing import cast
@@ -20,6 +24,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lint.memory_test_support import config_environment, memory_gate_shell_environment, write_config_fixture
 from scripts.lib import test_hang_guard
+from scripts.build_queue import step_unit
 
 from scripts.buildlog.cgroup_test_support import write_cgroup
 from scripts.buildlog.test_memory_window import write_lint_config
@@ -28,6 +33,7 @@ from scripts.buildlog.test_memory_window import write_lint_config
 INVOKE = Path(__file__).with_name("invoke.sh")
 LINT_CONFIG_READER = INVOKE.with_name("lint_config.sh")
 OOM_SCORE_ADJ = "/proc/self/oom_score_adj"
+UNIT_STEP_LIMIT_SECS = 30
 COPY_LEASE_DESCRIPTOR_VARIABLES = (
     "COPIES_COMMAND_LEASE_FDS",
     "COPIES_MIRROR_LEASE_FDS",
@@ -465,7 +471,8 @@ buildlog_sample_anon "$1" "$2" "$$"
                     shell.kill()
                     _ = shell.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                 if sampler_pid and self.process_running(sampler_pid):
-                    os.kill(sampler_pid, signal.SIGKILL)
+                    with suppress(ProcessLookupError):
+                        os.kill(sampler_pid, signal.SIGKILL)
                 if shell.stdout is not None:
                     shell.stdout.close()
 
@@ -478,7 +485,8 @@ buildlog_sample_anon "$1" "$2" "$$"
         except PermissionError:
             return True
         try:
-            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z"
+            # The parent's wait shows a reaped process as X before its /proc entry goes (L2912).
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] not in ("Z", "X")
         except (FileNotFoundError, ProcessLookupError):
             # With procfs, a missing stat file means that the process was reaped after the signal check.
             return not Path("/proc/self/stat").exists()
@@ -514,6 +522,63 @@ buildlog_sample_anon "$1" "$2" "$$"
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(list(root.glob("*.peak.cgroup")), [])
+
+
+    def test_a_step_with_a_unit_runs_as_that_transient_unit(self) -> None:
+        # List 2681: the queue reads the status of a lint step from this unit, not from the caller.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shell = (
+                'BUILDLOG_UNIT_SH=wrapper; BUILDLOG_PEAK="$TMPDIR/step.peak"; '
+                'BUILDLOG_STEP_UNIT=build-step-fixture.service; export STEP_FIXTURE_VALUE=imported; '
+                # The bash of nix develop has no compgen; an exported function is no variable.
+                'enable -n compgen; step_fixture_function() { :; }; export -f step_fixture_function; '
+                'systemd-run() { printf "%s\\n" "$@" > "$TMPDIR/unit-argv"; '
+                'while [[ "$1" != -- ]]; do shift; done; shift 5; : > "$BUILDLOG_PEAK"; "$@" || true; return 1; }; '
+                'systemctl() { printf "%s\\n" "$*" > "$TMPDIR/systemctl-argv"; printf "ExecMainCode=1\\nExecMainStatus=7\\n"; }; '
+                'buildlog_exec sh -c \'exit 7\''
+            )
+            result = BuildAdmissionTests(methodName="runTest").run_invoke(root, shell, [])
+            self.assertEqual(result.returncode, 7, "the step status comes from the unit, not from systemd-run: "
+                             + result.stdout + result.stderr)
+            self.assertEqual((root / "systemctl-argv").read_text(),
+                             "--user show -p ExecMainCode -p ExecMainStatus -- build-step-fixture.service\n")
+            argv = (root / "unit-argv").read_text().splitlines()
+            options, command = argv[:argv.index("--")], argv[argv.index("--") + 1:]
+            for option in ("--user", "--pipe", "--wait", "--unit=build-step-fixture.service",
+                           'ExecStopPost=/bin/sh -c "exit 1"'):
+                self.assertIn(option, options)
+            self.assertNotIn("RemainAfterExit=yes", options, "an active ended unit keeps systemd-run --wait waiting")
+            imports = {options[index + 1] for index, option in enumerate(options) if option == "-E"}
+            self.assertNotIn("compgen", result.stderr)
+            self.assertLessEqual({"STEP_FIXTURE_VALUE", "PATH"}, imports, "the unit takes the caller's environment")
+            self.assertFalse([name for name in imports if name.startswith("BASH_FUNC_")], imports)
+            self.assertEqual(command, ["/bin/sh", "-c", "wrapper", str(root / "step.peak"), "sh", "-c", "exit 7"])
+
+    @unittest.skipUnless(Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent"), "systemd/private").is_socket()
+                         and shutil.which("systemd-run") and shutil.which("busctl"), "needs a systemd user manager")
+    def test_a_lint_step_unit_returns_after_its_step_exits_and_keeps_its_status(self) -> None:
+        # builds 12-12 line stop: with RemainAfterExit=yes a step that exited 0 kept systemd-run --wait waiting.
+        # The last step proves that an exported value reaches the unit from a bash with no compgen.
+        imported = ("sh", "-c", 'test "$STEP_FIXTURE_VALUE" = imported || exit 9')
+        for step, status in ((("true",), 0), (("sh", "-c", "exit 7"), 7), (imported, 0)):
+            unit = f"build-step-test-{uuid.uuid4().hex}.service"
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                shell = (f'enable -n compgen; export STEP_FIXTURE_VALUE=imported; '
+                         f'BUILDLOG_PEAK="$TMPDIR/step.peak"; BUILDLOG_STEP_UNIT={unit}; '
+                         f'buildlog_exec_unit {shlex.join(step)} && echo "status=0" || echo "status=$?"')
+                try:
+                    started = time.monotonic()
+                    result = BuildAdmissionTests(methodName="runTest").run_invoke(
+                        Path(directory), shell, [], environment={"DETACHED_RUN_SLICE": "build-step-test.slice"})
+                    self.assertLess(time.monotonic() - started, UNIT_STEP_LIMIT_SECS)
+                    self.assertIn(f"status={status}", result.stdout, result.stdout + result.stderr)
+                    reading = step_unit.read(unit)
+                    self.assertIsInstance(reading, step_unit.UnitExit, "the queue reads the ended unit")
+                    self.assertEqual(cast(step_unit.UnitExit, reading).status, status)
+                    self.assertTrue(step_unit.ran_command(cast(step_unit.UnitExit, reading), step))
+                finally:
+                    step_unit.remove(unit)
 
 
 @dataclass(frozen=True)
