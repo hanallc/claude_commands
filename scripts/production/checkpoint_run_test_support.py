@@ -681,6 +681,17 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
     raise SystemExit(1)
 """)
 
+    def wait_in_validation_while(self, marker: str) -> None:
+        """Keep the push validation in its wait while the tested tree holds the marker file."""
+        self.push = "validate_and_push"
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+        write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + f"""
+if Path({marker!r}).is_file():
+    import time
+    time.sleep(30)
+    _ = (state / "validation-waited").write_text("", encoding="utf-8")
+""")
+
     def legacy_refusal(self, *rows: GroupRow) -> AbstractContextManager[object]:
         """Refuse the merge record of each row whose commit names no item, at the gate merge.
 

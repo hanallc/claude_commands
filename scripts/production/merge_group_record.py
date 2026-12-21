@@ -422,6 +422,10 @@ class GroupRecord:
                      if member.row.commit == commit and member.row not in refused)
 
     @property
+    def pending_rows(self) -> frozenset[Row]:
+        return frozenset(member.row for member in self.members if member.outcome is bisect.Outcome.PENDING)
+
+    @property
     def refused_inputs(self) -> frozenset[Row]:
         return frozenset(entry.row for entry in self.returns if entry.input_refusal and entry.receipt)
 
