@@ -1486,6 +1486,7 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     name `repo` resolves to the recorded commit. The recorded commit remains in the release marker
     until enrollment restores the phase. An `Active` record clears without a marker if Berth shows
     release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
+    A Berth release whose disposition proves integration, rewritten or not, confirms it for any phase.
     For ad hoc edit work, which has no phase history, Berth confirms the release at `released` or a later tip.
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim.
     Pass `dropped_claim` after Berth confirms release for a dropped ticket. Its phase can still have an active record.
@@ -1709,6 +1710,8 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
         raise StateRefused(detail)
     if phase_name(directory).startswith(EDIT_WORK_PREFIX) and _state_phase(state) == phase_name(directory):
         return _adhoc_release_checkpoint(repo, found, reservation, released)
+    if (tip := _string(found.get("protected_tip"))) and _proves_integration(found):
+        return tip
 
     phase = _state_phase(state)
     checkpoints = _finished_checkpoints(directory, phase)
@@ -1722,6 +1725,13 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
                 and _checkpoint_matches(repo, found, checkpoint, merged)):
             return checkpoint
     raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
+
+
+def _proves_integration(found: dict[str, object]) -> bool:
+    """Whether Berth released the reservation because Git proved its work integrated, rewritten or not."""
+    disposition = _object(found.get("disposition"))
+    kind = _string(disposition.get("kind"))
+    return kind == "integrated" or kind == "rewritten_integration" and bool(_string(disposition.get("evidence")))
 
 
 def _phase_receipts(phase: str) -> Generator[tuple[str, str]]:
