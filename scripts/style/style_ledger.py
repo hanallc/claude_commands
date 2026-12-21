@@ -11621,10 +11621,31 @@ class Ledger:
 
     def _rust_build(self, operation: str, inputs: dict[str, object]) -> dict[str, object]:
         """Commit the checked effects together. A blocked rename keeps its evidence on refusal."""
-        inputs["policy"] = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
+        writer = self._ticket_writer
+        if writer is None:
+            raise LedgerError("the build reader needs the ticket extension")
 
         def attempt() -> dict[str, object]:
-            reply = self._ticket_read("build", decision={operation: inputs})
+            try:
+                selected = json_object(_decision(writer, "build-inputs", {operation: inputs}))
+            except LedgerError:
+                # The command checks the merge before it checks the finding names.
+                if operation == "mark_built_at_merge":
+                    merge = text(inputs["merge"])
+                    try:
+                        commit = _git(self.repo, "rev-parse", "--verify", f"{merge}^{{commit}}")
+                    except CheckCouldNotRun as error:
+                        raise LedgerError(f"{merge}: no such commit") from error
+                    tip = self.synced_commit()
+                    if not self._is_ancestor(commit, tip):
+                        raise LedgerError(f"{merge} is not on the synced branch at {tip[:7]}")
+                raise
+            if "effects" in selected:
+                return selected
+            reply = self._ticket_read("build_proof", inputs=selected)
+            if reply.get("status") == "binding_proof":
+                policy = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
+                reply = self._ticket_read("build", decision={operation: {**inputs, "policy": policy}})
             effects = [json_object(item) for item in json_list(reply["effects"])]
             ids: list[str] = []
             for effect in effects:
