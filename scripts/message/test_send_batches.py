@@ -1995,13 +1995,20 @@ class SendTests(SendFixture):
         row["initial_receipt"] = send.relay_body_receipt(message, row["recipient_session"], send.now().isoformat())
         send._rewrite_queue(path, [send._new_queue_row(row)])
         start = current
+
+        def check_attempt(message: send.Message, *args: object, **kwargs: object) -> bool:
+            nonlocal current
+            if message.key in row["handoff_history"]:
+                current += operation_deadline.remaining(0.05)
+            return False
+
         def scan(receipt: send.RelayTranscriptReceipt) -> bool:
             nonlocal current
             current += operation_deadline.remaining()
             return False
 
         with (mock.patch.object(time, "monotonic", new=lambda: current),
-              mock.patch.object(send, "recover_relay_body", miss),
+              mock.patch.object(send, "recover_relay_body", check_attempt),
               mock.patch.object(send, "relay_transcript_received", scan),
               send.operation_deadline.within(start + 30)):
             send.deliver_kept(director)
@@ -2045,6 +2052,7 @@ class SendTests(SendFixture):
               mock.patch.object(send, "keep_for_reader", side_effect=OSError("disk"))):
             with mock.patch.object(send, "_send", return_value=send.Result("failed", "offline")):
                 send.deliver_kept(worker.id)
+            send.resume_run_results(worker.id)
             self.assertIn(body, send.pending("staff:recipient"))
             send.deliver_kept(worker.id)
         send.deliver_kept(worker.id)

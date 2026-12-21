@@ -751,8 +751,10 @@ A queue entry, a worker read or a duty notice cannot confirm director delivery.
 After worker delivery, a matching director queue entry can hold the consumed source.
 A consumed result cannot open a pane or extend an interrupted reply.
 The sender retries uncertain delivery with a new attempt key. A crash can cause a duplicate.
-The release worker checks receipts for at most four recent attempts before it sends another copy.
-It gives each waiting group a turn, including ordinary messages.
+The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
+It reserves the rest for delivery.
+The first turn uses the queue time. Each later turn uses the time of the last attempt.
+The startup scan checks the worker copy count before it converts a result from the old queue format.
 The director queue can take the source only after a successful release request.
 The duty reader receives the full message if the director cannot receive it.
 A failed duty request stays pending after director delivery. A duty error cannot stop a director retry.
