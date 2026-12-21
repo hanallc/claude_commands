@@ -2518,7 +2518,9 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             members = staff.snapshot()
         except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
             checkpoint_diagnostic(str(error))
-            return []
+            if any(row.destination and not row.published_branch for row in queue):
+                return []
+            queue = [row for row in queue if not row.published_branch]
     fetched: dict[Path, bool] = {}
     evidence = stranded_checkpoints.MergeEvidence(
         queue, line.deferred_repositories,
@@ -2537,8 +2539,10 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             repo = resolve_saved_path(record.repository)
             if evidence.deferred(repo, record_deadline):
                 continue
-            carried = record.reported is None and evidence.carried(repo, commit, record_deadline)
-            if record.reported is None and not carried:
+            carrier = stranded_checkpoints.Carrier.NONE
+            if record.reported is None:
+                carrier = evidence.carried(repo, commit, record_deadline)
+            if record.reported is None and carrier is not stranded_checkpoints.Carrier.QUEUED:
                 stranded_checkpoints.require_checkpoint_commit(repo, commit, record_deadline)
                 if repo not in fetched:
                     fetched[repo] = False
@@ -2552,7 +2556,7 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
                 _ = evidence.carried(repo, commit, record_deadline, on_main=True)
             if on_main:
                 closures.append(record)
-            elif record.reported is None and not carried:
+            elif record.reported is None and carrier is stranded_checkpoints.Carrier.NONE:
                 deliveries.append(record)
         except stranded_checkpoints.CheckpointScopeUnavailable as error:
             if not scope_unavailable:
