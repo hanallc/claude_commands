@@ -236,7 +236,7 @@ def _guard_test_children() -> None:
     hook = os.path.dirname(os.path.realpath(__file__))
 
     @wraps(initialize)
-    def launch(process: object, *args: object, **options: object) -> None:
+    def launch(self: object, *args: object, **options: object) -> None:
         positional = len(args) > position
         supplied = args[position] if positional else options.get("env")
         environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
@@ -250,7 +250,7 @@ def _guard_test_children() -> None:
                 args = (*args[:position], child, *args[position + 1:])
             else:
                 options["env"] = child
-        initialize(process, *args, **options)
+        initialize(self, *args, **options)
 
     setattr(subprocess.Popen, "__init__", launch)
 
