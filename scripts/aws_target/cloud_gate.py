@@ -55,7 +55,7 @@ from scripts.lib import conf
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib.process_start import process_start, Started, Unreadable
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
-from scripts.lib.file_lock import exclusive
+from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
 from scripts.build_queue import admission_records
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
@@ -120,6 +120,7 @@ class RegionalLiveSpotRead:
 
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
+GATE_SOURCE_UPLOAD_LOCK = 'cloud-gate-source-upload.lock'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
 NO_SCALER_RESULT = 'The scaler service has no final result'
 
@@ -1128,6 +1129,40 @@ class GateWorker:
         for write in writes:
             write.result()
 
+    def _upload_current_files(self, folder: Path, request: dict[str, object], deployment: dict[str, object],
+                              remaining: Callable[[], float]) -> None:
+        bucket = ledger.text(deployment, 'bucket')
+        pack, *inputs = self._uploads(folder, request)
+
+        def upload_input(key: str, path: Path) -> None:
+            with self._launch_access(request, deployment):
+                self.upload(bucket, key, path)
+
+        def upload_pack(key: str, path: Path) -> None:
+            state = target_config.build_targets_state_root()
+            state.mkdir(parents=True, exist_ok=True)
+            refusal = 'The gate request expired before the source pack upload'
+            wait_s = remaining()
+            if wait_s <= 0:
+                raise ValueError(refusal)
+            # Never hold the shared stack lock while another worker uploads its pack.
+            with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, wait_s) as access:
+                if access is LockResult.BUSY:
+                    raise ValueError(refusal)
+                with self._launch_access(request, deployment):
+                    seconds = remaining()
+                    if seconds <= 0:
+                        raise ValueError(refusal)
+                    _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
+                                      service='s3api', timeout_s=max(self.api.timeout_s, seconds))
+
+        with ThreadPoolExecutor(max_workers=1 + len(inputs)) as pool:
+            writes = [pool.submit(upload_input, *item) for item in inputs]
+            source = pool.submit(upload_pack, *pack)
+        source.result()
+        for write in writes:
+            write.result()
+
     def download(self, bucket: str, key: str, path: Path) -> bool:
         try:
             _ = self.api.call('get-object', '--bucket', bucket, '--key', key, str(path), service='s3api')
@@ -1831,22 +1866,139 @@ class GateWorker:
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
         for variant in candidates:
             _ = self.dropped_offer_evidence.pop((variant.region, variant.instance_type, variant.zone), None)
+        history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
+        saved_placement = request.get(GATE_PLACEMENT)
+        gate_job = saved_gate_job(request)
+        unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
+
+        @cache
+        def startup_seconds() -> float | GateStartupUnmeasured:
+            window = conf.read(self.settings_path).whole('run_cost_days') * 86400
+            with self._cli_timing.step('startup_history'):
+                return gate_startup_seconds(self.book.directory, self.clock(), window)
+
+        @cache
+        def history_limit(vcpus: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
+            if request.get('task') == 'paired':
+                return gate_record.NoGateTimeLimit('paired trial')
+            if request.get('named_modules') is True:
+                return gate_record.NoGateTimeLimit('named modules')
+            targeted = mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False)
+            with self._cli_timing.step(f'history_limit_{vcpus}'):
+                jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
+                return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), jobs, targeted)
+
+        modules = cast(list[str], request.get('modules', []))
+
+        @cache
+        def slow_history(vcpus: int) -> dict[str, float]:
+            with self._cli_timing.step(f'slow_history_{vcpus}'):
+                return slow_module_seconds(modules, vcpus)
+
+        full_run = _is_full_gate(gate_job, history_mode)
+        affected = (gate_job.step if isinstance(gate_job, StepJob) else history_mode) == gate_routes.SuiteMode.TARGETED.value
+
+        @cache
+        def full_history(vcpus: int) -> float:
+            with self._cli_timing.step(f'full_history_{vcpus}'):
+                return _full_gate_seconds(vcpus, slow_history(vcpus) if affected else {})
+
+        def run_estimate(vcpus: int, estimate_factor: float) -> tuple[float, float, float]:
+            budget = history_limit(vcpus)
+            use_slow_history = not (paired or request.get('named_modules') is True)
+            slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
+            seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
+            factor = 0.0
+            if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
+                assert isinstance(budget.history_factor, float)
+                factor = budget.history_factor
+            history_run_s = seconds / factor if factor else 0.0
+            missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
+            times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
+            full_run_s = 0.0
+            if ((full_run or affected) and not request.get('split')
+                    and slow and len(slow) == len(modules)):
+                full_run_s = full_history(vcpus)
+            expected_run_s = (module_run_estimate(list(times.values()), vcpus, estimate_factor, full_run_s=full_run_s)
+                              if slow else history_run_s)
+            return seconds, factor, expected_run_s
+
+        def estimate_refusal(estimate: float, reserve: float) -> CloudDeclined:
+            lifetime = values.whole('lifetime_minutes') * 60
+            remaining = max(0, int(expires - self.clock()))
+            return CloudDeclined(
+                f'The one-box estimate is {ceil(estimate)} s plus {ceil(reserve)} s of reserve. '
+                + f'The box lifetime is {lifetime} s with {remaining} s left.', 'run_ends')
+
+        placement = None if saved_placement is None else run_cost.GatePlacement.from_payload(ledger.mapping(saved_placement))
+        if private_source and (start.uploads_pending or launch.get('uploads_pending') is True):
+            if placement is None:
+                with self._cli_timing.step('read_launch_history'):
+                    history = ledger.GateSpendingReader(self.book.directory).read_ranking_launch_history(expires, self.clock)
+                placement = read_gate_placement(history, candidates, history_mode, values, conf.read(self.settings_path),
+                                                self.api.region, self.clock())
+            # Any eligible offer can launch without headroom after the first pass.
+            sizes_to_time = {row.instance_type for row in placement.eligible(candidates)
+                             if row.instance_type not in unauthorized and (row.region, row.zone) not in placement.interrupted_zones}
+            shortest = float('inf')
+            slow_estimate = False
+            for size in sizes_to_time:
+                if self.clock() >= min(expires, booking.expires):
+                    break
+                cpus = ledger.gate_vcpus(size, values) or CPU_TRIAL_VCPUS.get(size, 0)
+                estimate = run_estimate(cpus, 1.0)[2]
+                if estimate < shortest:
+                    shortest = estimate
+                    slow_estimate = bool(estimate and slow_history(cpus))
+            startup_before = startup_seconds() if 0 < shortest < float('inf') else GateStartupUnmeasured()
+
+            def reserve_seconds() -> float:
+                if not shortest:
+                    return 0.0
+                startup_s = 0.0 if isinstance(startup_before, GateStartupUnmeasured) else startup_before
+                return self.api.timeout_s + settings().number('result_margin_s') + startup_s
+
+            def remaining() -> float:
+                return min(booking.expires, expires - reserve_seconds() - shortest) - self.clock()
+
+            if remaining() <= 0:
+                record_lifetime_stop(request, 'launch refused')
+                if slow_estimate and self.clock() <= last_valid_send:
+                    return estimate_refusal(shortest, reserve_seconds())
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            self._upload_current_files(folder, request, deployment, remaining)
+            start.uploads_pending = False
+            _ = launch.pop('uploads_pending', None)
+            if self.clock() > last_valid_send:
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            if request.get('placement_claim') is not None:
+                with self._cli_timing.step('check_booking_after_upload'):
+                    reason = self.book.recheck_gate_booking(self.settings_path, attempt, int(self.clock()))
+                if reason:
+                    return CloudDeclined(reason)
+            booking = self.book.require_gate_launchable(attempt)
+            values = settings()
+            current = trial_spot_policy(values) if paired else gate_spot_policy(values)
+            offer_policy = replace(offer_policy, cap=min(current.cap, booking.usd_per_hour))
+            startup_seconds.cache_clear()
+            if shortest:
+                startup_before = startup_seconds()
+                if self.clock() > expires - reserve_seconds() - shortest:
+                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+
         prepared = start.inputs
         readings = (prepared.prices if isinstance(prepared, _LaunchInputs) and prepared.candidates == candidates
                     else self.live_spot_prices(candidates))
         self.price_read_evidence = tuple({'region': row.region, 'seconds': row.seconds, 'used': row.used}
                                          for row in readings)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
-        history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
         deferred_spot_variants: list[GateLaunchVariant] = []
         launch_placements: dict[GateLaunchVariant, dict[str, object]] = {}
-        saved_placement = request.get(GATE_PLACEMENT)
-        gate_job = saved_gate_job(request)
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
             gate_job=gate_job, live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants,
             launch_placements=launch_placements,
             dropped_offers=self.dropped_offer_evidence,
-            placement=None if saved_placement is None else run_cost.GatePlacement.from_payload(ledger.mapping(saved_placement)))
+            placement=placement)
         if not eligible:
             if self.clock() >= expires:
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
@@ -1866,7 +2018,6 @@ class GateWorker:
 
         launch.update(launch_order(next_variant))
         save(path, launch)
-        unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
         regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
         offer_prices = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
         unreachable: set[str] = set()
@@ -1879,43 +2030,11 @@ class GateWorker:
         }
         fresh_assignment = request.get('placement_claim') is not None
 
-        @cache
-        def startup_seconds() -> float | GateStartupUnmeasured:
-            window = conf.read(self.settings_path).whole('run_cost_days') * 86400
-            with self._cli_timing.step('startup_history'):
-                return gate_startup_seconds(self.book.directory, self.clock(), window)
-
-        @cache
-        def history_limit(vcpus: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
-            if request.get('task') == 'paired':
-                return gate_record.NoGateTimeLimit('paired trial')
-            if request.get('named_modules') is True:
-                return gate_record.NoGateTimeLimit('named modules')
-            targeted = mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False)
-            with self._cli_timing.step(f'history_limit_{vcpus}'):
-                jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
-                return gate_record.read_time_limit(vcpus, cast(list[str], request['modules']), jobs, targeted)
-
         def record_deadline(offers: Sequence[GateLaunchVariant]) -> None:
             for offer in offers:
                 key = (offer.region, offer.instance_type, offer.zone)
                 _ = self.dropped_offer_evidence.setdefault(key, {'region': offer.region,
                     'instance_type': offer.instance_type, 'zone': offer.zone, 'reason': 'launch_deadline'})
-
-        modules = cast(list[str], request.get('modules', []))
-
-        @cache
-        def slow_history(vcpus: int) -> dict[str, float]:
-            with self._cli_timing.step(f'slow_history_{vcpus}'):
-                return slow_module_seconds(modules, vcpus)
-
-        full_run = _is_full_gate(gate_job, history_mode)
-        affected = (gate_job.step if isinstance(gate_job, StepJob) else history_mode) == gate_routes.SuiteMode.TARGETED.value
-
-        @cache
-        def full_history(vcpus: int) -> float:
-            with self._cli_timing.step(f'full_history_{vcpus}'):
-                return _full_gate_seconds(vcpus, slow_history(vcpus) if affected else {})
 
         # Only offers skipped for time can benefit from a second pass.
         without_headroom: list[int] = []
@@ -1935,11 +2054,7 @@ class GateWorker:
                     return
                 if estimate + reserve < shortest_s:
                     shortest_s = estimate + reserve
-                    lifetime = values.whole('lifetime_minutes') * 60
-                    remaining = max(0, int(expires - self.clock()))
-                    time_refusal = CloudDeclined(
-                        f'The one-box estimate is {ceil(estimate)} s plus {ceil(reserve)} s of reserve. '
-                        + f'The box lifetime is {lifetime} s with {remaining} s left.', 'run_ends')
+                    time_refusal = estimate_refusal(estimate, reserve)
 
             skipped_for_time = False
             offsets = without_headroom if not with_headroom and without_headroom else range(next_variant, launch_end)
@@ -1981,32 +2096,12 @@ class GateWorker:
                     skipped_for_time = True
                     record_deadline(variants[offset:launch_end])
                     break
-                budget = history_limit(vcpus)
-                use_slow_history = not (paired or request.get('named_modules') is True)
-                slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
+                seconds, factor, expected_run_s = run_estimate(vcpus, estimate_factor)
                 if self.clock() >= expires:
                     skipped_for_time = True
                     record_deadline(variants[offset:launch_end])
                     break
-                seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
                 latest_launch = last_valid_send
-                factor = 0.0
-                if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
-                    assert isinstance(budget.history_factor, float)
-                    factor = budget.history_factor
-                history_run_s = seconds / factor if factor else 0.0
-                missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
-                times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
-                full_run_s = 0.0
-                if ((full_run or affected) and not request.get('split')
-                        and slow and len(slow) == len(modules)):
-                    full_run_s = full_history(vcpus)
-                    if self.clock() >= expires:
-                        skipped_for_time = True
-                        record_deadline(variants[offset:launch_end])
-                        break
-                expected_run_s = (module_run_estimate(list(times.values()), vcpus, estimate_factor, full_run_s=full_run_s)
-                                  if slow else history_run_s)
                 reserve_s = 0.0
                 if expected_run_s:
                     reserve_s = self.api.timeout_s + values.number('result_margin_s')
@@ -2312,7 +2407,7 @@ class GateWorker:
                         prices = pool.submit(self.live_spot_prices, candidates)
                         credentials = pool.submit(self._credentials)
                     return _LaunchInputs(candidates, prices.result(), credentials.result())
-                if request.get('placement_claim') is None:
+                if request.get('placement_claim') is None and request.get('source_form') != gate_source.SOURCE_FORM:
                     self.upload_all(bucket, self._uploads(folder, request))
         return 'serial'
 
@@ -2322,6 +2417,8 @@ class GateWorker:
             prepared = self._prepare_inputs(folder, request, deployment, new_launch=new_launch, parallel=False)
             if isinstance(prepared, CloudDeclined):
                 return prepared
+        if new_launch and request.get('source_form') == gate_source.SOURCE_FORM:
+            start.uploads_pending = True
         return self._launch(folder, request, deployment, start)
 
     @contextmanager
@@ -2453,7 +2550,8 @@ class GateWorker:
                             booking.saved_charges(self.settings_path)
                     # The compact ledger releases its reservation lock before this check.
                     start.uploads_pending = True
-                    parallel = (not paired and not self.cpu_trial_type and 'retry_launch' not in request
+                    parallel = (request.get('source_form') != gate_source.SOURCE_FORM
+                                and not paired and not self.cpu_trial_type and 'retry_launch' not in request
                                 and not saved_pin(request).pinned and self.book.requires_gate_history())
                     with ExitStack() as work:
                         preparation = None

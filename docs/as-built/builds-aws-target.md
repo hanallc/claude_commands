@@ -996,6 +996,16 @@ With form C, gate setup checks the pinned Linux tool paths in the Nix binary cac
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
+A lock in the build-targets state folder permits one source pack upload per host at a time.
+Other inputs upload in parallel with their usual timeout.
+The scaler excludes variants that the placement history rules out.
+It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
+The scaler takes the host lock before the shared account stack lock.
+Then it reads the current result margin and calculates the time left again.
+If no time remains, the scaler refuses the upload.
+Otherwise, the upload timeout is the greater of the remaining time and `api_timeout_s`.
+After the upload, the scaler reads live Spot offers and checks the launch deadline again.
+It limits the bid to the lower of the current Spot cap and the reserved hourly rate.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.
@@ -1560,10 +1570,10 @@ A manifest without the list keeps every configured type.
 An `UnauthorizedOperation` refusal skips that type for the rest of the launch while another type remains.
 `launch.json` saves the skipped types in `unauthorized_types`.
 For a new unpinned CPU gate, the assigned worker reserves costs before it uploads the inputs.
-With the compact ledger, it checks the booking while it reads Spot prices and exports credentials.
+For gates without a source pack, the compact ledger checks the booking while the worker reads Spot prices and exports credentials.
 With either ledger, the assigned worker checks the booking before it uploads the inputs in parallel.
 It checks the booking again after the uploads because the spending cap or bill can change during transfer.
-The worker saves `uploads_pending` in `launch.json` so a restart can complete the uploads before launch.
+If the worker ranks offers before upload, it saves `uploads_pending` in `launch.json` so a restart can complete the uploads before launch.
 Trials and retries keep the serial order.
 Before its first ranking, it reads live Spot prices in parallel from each deployed region.
 Each region receives one Linux/UNIX request for the types of the run's deployed variants.
