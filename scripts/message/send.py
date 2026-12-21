@@ -5823,7 +5823,7 @@ def _staff_recipient_match(
         for row in matches.values():
             addresses = ", ".join(dict.fromkeys(
                 entry.reach.address for entry in _staff_transport_matches(row, list(observed))
-                if isinstance(entry.reach, roster.Messageable))) or f"session:{row.current_session}"
+                if isinstance(entry.reach, roster.Addressable))) or f"session:{row.current_session}"
             details.append(f"{paths[row.id]} (--to staff:{row.id}, {addresses})")
         return AmbiguousStaffName(f"ambiguous staff row for {target!r}: {', '.join(details)}")
     return NoStaffRecipient()
