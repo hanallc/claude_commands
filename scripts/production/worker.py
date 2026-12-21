@@ -3737,6 +3737,7 @@ class RestoreReport:
 
 @herdr.process_action()
 @herdr.restore_pane_evidence_run()
+@worker_panes.defer_worker_anomalies()
 def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             only: frozenset[StaffId] | Literal["all"] = "all", account: str | accounts.AccountSelection = "",
             started_panes: dict[StaffId, str] | Literal["discard"] = "discard",
@@ -3802,10 +3803,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         if report is not None:
             report.failures[row.id] = row.name, reason
             report.failure_actions[row.id] = action
-        elif action is RestoreFailureAction.INSPECT_WORKER:
-            print(f"{row.name}: {reason}", file=sys.stderr)
-        elif notice:
-            print(notice, file=sys.stderr)
+        else:
+            message = notice or f"{row.name}: {reason}"
+            print(" ".join(message.splitlines()), file=sys.stderr)
 
     def read_locked_pane(current: staff.StaffRow, current_holder: staff.StaffRow, record: staff.StaffSnapshot,
                          selection: frozenset[StaffId] | worker_panes.SelectedWorkerRows | Literal["all"]
@@ -3948,12 +3948,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         if waiting_result:
                             restored = restore_parked_worker(current, parent, hold, request=request)
                             if isinstance(restored, str):
-                                reason = " ".join(restored.splitlines())
-                                failed(current, reason, notice=f"{current.name}: {reason}")
+                                failed(current, restored)
                                 continue
                             if not clear_result_park(current, park):
-                                reason = "The worker pass changed before park clearance"
-                                failed(current, reason, notice=f"{current.name}: {reason}")
+                                failed(current, "The worker pass changed before park clearance")
                                 continue
                             if isinstance(started_panes, dict) and current.id in reaped_panes:
                                 started_panes[current.id] = reaped_panes[current.id]
@@ -4071,8 +4069,6 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         arm_launch_cleanup(cleanup, before, result)
                         if not isinstance(result, worker_panes.OpenWorker):
                             code, reason = _startup_failure(result)
-                            if report is None:
-                                _ = startup_result(WorkerName.parse(name), result)
                             failed(state.row, reason, code)
                             continue
                         if isinstance(started_panes, dict):

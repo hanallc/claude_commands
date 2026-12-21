@@ -720,7 +720,8 @@ The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETR
 If a pane starts or changes, the sender retries for up to two seconds.
 It releases the worker lock between attempts.
 If the worker cannot resume, the sender logs the last reason and sends the result to the director immediately.
-The delivery timer also tries to resume a matching parked pass if the finisher stops before the report.
+If the finisher stops before it requests delivery, the result stays in the queue.
+The next delivery attempt tries to resume the matching parked pass.
 The notice includes the run ID, exit status, log path and reason.
 The worker queue keeps the result. Each delivery attempt checks the same pass and pane ownership before it tries to resume the worker.
 The sender uses one director receipt for the result across retries.

@@ -2903,8 +2903,10 @@ def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
 
 def retry_pane_change(reason: str, start: float) -> bool:
     """Give a changing pane two seconds to settle. The caller must release the worker lock first."""
+    from scripts.herdr import worker_panes
+
     remaining = start + 2.0 - time.monotonic()
-    if remaining <= 0 or not reason.endswith("absence is unproved"):
+    if remaining <= 0 or not isinstance(reason, worker_panes.PaneTransition):
         return False
     time.sleep(min(0.2, remaining))
     return True

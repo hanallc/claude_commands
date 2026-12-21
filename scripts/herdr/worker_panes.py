@@ -616,10 +616,14 @@ def _uncertain(row: staff.StaffRow, reason: str) -> UncertainWorker:
     return UncertainWorker(row, reason)
 
 
+class PaneTransition(str):
+    """The scan saw a pane start or change. A fresh scan can resolve its identity."""
+
+
 def _worker_reuse_reason(pane: herdr.UnknownPane) -> str:
-    if pane.codex_identity_pending:
-        return f"{pane.pane}: {pane_reader.PaneSessionsStarting.CODEX_IDENTITY.value}"
-    return pane.reason
+    reason = (f"{pane.pane}: {pane_reader.PaneSessionsStarting.CODEX_IDENTITY.value}"
+              if pane.codex_identity_pending else pane.reason)
+    return PaneTransition(reason) if pane.starting or pane.changing else reason
 
 
 def agent_name(owner: staff.StaffRow, name: str) -> str:
@@ -745,11 +749,11 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
             if incomplete:
                 states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
             elif any(item.changing for item in blocking):
-                states.append(UncertainWorker(row, "a pane is changing; absence is unproved"))
+                states.append(UncertainWorker(row, PaneTransition("a pane is changing; absence is unproved")))
             else:
                 pending_codex = next((item for item in blocking if item.codex_identity_pending), None)
                 cause = "a pane is starting" if pending_codex is None else _worker_reuse_reason(pending_codex)
-                states.append(UncertainWorker(row, f"{cause}; absence is unproved"))
+                states.append(UncertainWorker(row, PaneTransition(f"{cause}; absence is unproved")))
         else:
             states.append(ClosedWorker(row))
     terminals: frozenset[str] = frozenset()
