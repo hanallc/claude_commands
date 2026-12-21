@@ -4309,6 +4309,36 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertIn(action, detached_runs.prune_finished(path.parent))
                 self.assertFalse(path.exists())
 
+    def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
+        row = self.fixture.worker("impl", family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+        self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
+        record = self.record(row, "parent-absent")
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.fixture.world.remove_pane("w1:p0")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(finish(path, 23), 0)
+        reason = "parent pane is unavailable or duplicated"
+        with self.subTest("first failure"):
+            self.assertIn(reason, errors.getvalue())
+            self.assertEqual(len(self.notices), 1)
+            target, text = self.notices[0]
+            self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
+            for detail in (reason, record["run_id"], "exit 23", record["log"]):
+                self.assertIn(detail, text)
+            self.assertEqual(self.inputs, [])
+        self.fixture.world.add(self.fixture.parent, "w1:p0")
+        self.assertEqual(send.deliver_kept(row.id), 0)
+        self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+        (worker, result), = self.inputs
+        self.assertEqual(worker, row.id)
+        self.assertIn(record["run_id"], result)
+        self.assertEqual(send.deliver_kept(row.id), 0)
+        self.assertEqual(len(self.notices), 1)
+
     def test_parked_result_follows_only_its_linked_dispatch_after_a_move(self) -> None:
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
