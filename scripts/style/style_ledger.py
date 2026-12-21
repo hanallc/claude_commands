@@ -11586,10 +11586,19 @@ class Ledger:
         with self.on_demand_tip_facts():
             return retry_on_change(attempt)
 
+    def _rust_marks(self, writer: style_reader.TicketWriter, operation: str, inputs: dict[str, object]) -> dict[str, object]:
+        """Read and apply the marks under one write lock."""
+        with self._connection:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            reply = json_object(_decision(writer, "finding-marks", {operation: inputs}))
+            now = _now()
+            for effect in json_list(reply["effects"]):
+                self._write_build_change(now, json_object(effect))
+            return reply
+
     def _rust_build(self, operation: str, inputs: dict[str, object]) -> dict[str, object]:
         """Commit the checked effects together. A blocked rename keeps its evidence on refusal."""
-        if operation in ("mark_built", "mark_built_at_merge"):
-            inputs["policy"] = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
+        inputs["policy"] = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
 
         def attempt() -> dict[str, object]:
             reply = self._ticket_read("build", decision={operation: inputs})
@@ -11597,10 +11606,8 @@ class Ledger:
             ids: list[str] = []
             for effect in effects:
                 row = json_object(next(iter(effect.values())))
-                if "unbuilt" in effect:
-                    ids.extend(map(text, json_list(row["identities"])))
-                else:
-                    ids.append(text(row["identity"]))
+                ids.append(text(row["identity"]))
+
             def rows() -> tuple[HeldFindingRow, ...]:
                 return self._held_rows("WHERE h.finding_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
 
@@ -11675,8 +11682,8 @@ class Ledger:
 
     def mark_unbuilt(self, names: tuple[str, ...], reading: ReadByPerson) -> tuple[str, ...]:
         """Release filed findings from merged proposal tickets after a person finds their changes absent."""
-        if self._ticket_snapshot_available():
-            reply = self._rust_build("mark_unbuilt", {"names": names, "by": reading.by})
+        if self._ticket_writer is not None:
+            reply = self._rust_marks(self._ticket_writer, "mark_unbuilt", {"names": names, "by": reading.by})
             effect, = json_list(reply["effects"])
             return tuple(map(text, json_list(json_object(json_object(effect)["unbuilt"])["identities"])))
         with self._connection:
@@ -11693,10 +11700,6 @@ class Ledger:
                 if ticket["state"] != "merged" or ticket["kind"] != "proposal":
                     raise LedgerError(f"{finding.finding_id}: no merged build ticket")
             now = _now()
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                identities = tuple(item.finding_id for item in findings)
-                self._write_build_change(now, {"unbuilt": {"identities": identities, "person": reading.by}})
-                return identities
             _ = self._connection.executemany(
                 "UPDATE held_findings SET build_ticket='',person_read_by=?,updated_at=? WHERE finding_id=?",
                 [(reading.by, now, finding.finding_id) for finding in findings],
@@ -11803,12 +11806,19 @@ class Ledger:
 
     def _refuse_open_build_ticket(self, finding: HeldFinding) -> None:
         if isinstance(finding.build_ticket, BuildTicket):
+            if self._ticket_writer is not None:
+                _ = _decision(self._ticket_writer, "finding-open-build", finding.finding_id, finding.build_ticket.ticket)
+                return
             ticket = self._ticket(finding.build_ticket.ticket)
             _refuse_open_ticket(finding.finding_id, ticket["id"], ticket["state"])
 
     def _linked_tickets(self, finding: HeldFinding) -> tuple[LinkedTicket, ...]:
         """The tickets that built or hold the finding: its build ticket and each ticket whose finding ids list it."""
         build_ticket = finding.build_ticket.ticket if isinstance(finding.build_ticket, BuildTicket) else ""
+        if self._ticket_writer is not None:
+            rows = json_list(_decision(self._ticket_writer, "finding-links", finding.finding_id, build_ticket))
+            return tuple((text(ticket), cast(TicketState, text(state)), text(checkpoint))
+                         for ticket, state, checkpoint in map(json_list, rows))
         return tuple(cast(list[LinkedTicket], self._connection.execute(
             "SELECT id,state,checkpoint FROM tickets "
             + "WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id",
@@ -11936,8 +11946,8 @@ class Ledger:
         refilings maps each finding to who found the change not in the code: the applied check, or a person.
         A person's reading stays on the row after later changes.
         """
-        if self._ticket_snapshot_available() and refilings:
-            _ = self._rust_build("return_to_filed", {
+        if self._ticket_writer is not None and refilings:
+            _ = self._rust_marks(self._ticket_writer, "return_to_filed", {
                 identity: item.by if isinstance(item, ReadByPerson) else None for identity, item in refilings.items()
             })
             return
@@ -11948,10 +11958,6 @@ class Ledger:
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
                 reading = refilings[finding_id]
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    person = {"by": reading.by} if isinstance(reading, ReadByPerson) else "preserve"
-                    self._write_build_change(now, {"refile": {"identity": finding_id, "person": person}})
-                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET state='filed',build_ticket='',built_at='',updated_at=? WHERE finding_id=?", (now, finding_id),
                 )
@@ -11962,8 +11968,8 @@ class Ledger:
 
     def record_person_applied(self, readings: Mapping[str, ReadByPerson]) -> None:
         """Record each person who read the code and found the change of a built finding in it; the findings stay built."""
-        if self._ticket_snapshot_available() and readings:
-            _ = self._rust_build("record_person_applied", {identity: item.by for identity, item in readings.items()})
+        if self._ticket_writer is not None and readings:
+            _ = self._rust_marks(self._ticket_writer, "record_person_applied", {identity: item.by for identity, item in readings.items()})
             return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -11971,9 +11977,6 @@ class Ledger:
             for finding_id in sorted(readings):
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    self._write_build_change(now, {"confirm": {"identity": finding_id, "person": readings[finding_id].by}})
-                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET person_read_by=?,updated_at=? WHERE finding_id=?",
                     (readings[finding_id].by, now, finding_id),

@@ -1400,6 +1400,25 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_build_marks(self) -> None:
+        ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
+        self.assertEqual(ledger.ticket_merge("1"), ())
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            readings = {ids[0]: style_ledger.ReadByPerson("ana")}
+            self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.record_person_applied(readings))
+            copy.record_person_applied(readings)
+            copy.record_person_applied(readings)
+            replies.append(self._held_output(copy))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot mark a built finding unbuilt"):
+                _ = copy.mark_unbuilt((ids[0],), style_ledger.ReadByPerson("ana"))
+
+        self.compare_ticket_writers(ledger, ("build-change",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+        self.assertEqual(replies[0][0], 0)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())
