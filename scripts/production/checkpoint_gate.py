@@ -312,7 +312,7 @@ def _workspace_tests(checkout: Path, changed: set[Path], metadata: CargoMetadata
 
 def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                merge_tests: tuple[tuple[str, ...], ...]) -> list[CheckpointTestStep]:
-    checkout = production.checkout
+    checkout = production.checkout.resolve()
     manifests: dict[Path, CargoPackage | CargoWorkspace] = {}
     targets: dict[Path, tuple[tuple[str, Path], ...]] = {}
     packages: dict[Path, str] = {}

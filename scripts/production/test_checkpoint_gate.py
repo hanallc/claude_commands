@@ -605,6 +605,14 @@ class CheckpointPackageTests(unittest.TestCase):
         self.assertCountEqual(moved, (old, new))
         moved_steps = checkpoint_gate.test_steps(fixture.production, moved, (rule,))
         self.assertEqual([step.label for step in moved_steps], ["package consumer", "package indirect"])
+        alias = root / "checkout-link"
+        alias.symlink_to(root, target_is_directory=True)
+        linked = replace(fixture.production, checkout=alias)
+        for path in ("crates/indirect/src/lib.rs", "crates/indirect/README.md"):
+            with self.subTest(linked_checkout=path), mock.patch.object(checkpoint_gate, "tool", return_value=fixture.verify):
+                steps = checkpoint_gate.test_steps(linked, (path,), (rule,))
+                self.assertEqual(steps, [checkpoint_gate.CheckpointTestStep(
+                    "package indirect", ["bash", fixture.verify, "test", "indirect"], root / "crates/indirect")])
         shared = ["alpha", "beta", "build_user", "gamma", "indirect", "renamed"]
         members = sorted([*shared, "reader", "consumer", "chain"])
         for path, names in (
