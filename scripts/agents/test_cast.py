@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import unittest
+from pathlib import Path
 from collections.abc import Callable
 from typing import cast as typed
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,13 +13,20 @@ from unittest.mock import patch
 
 from scripts.accounts import accounts
 from scripts.agents import cast, pane_record, producer_creation, producer_lifecycle, remote, restart, shutdown, stop_resume
-from scripts.agents.test_stop_resume import producer_first_fixture, set_producer_profile
+from scripts.agents.test_stop_resume import producer_first_fixture, resume_dwight, set_producer_profile
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry, session_footer
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
+
+
+def fixture_version(key: str, home: Path, timeout: float) -> str:
+    del timeout
+    if home.name != ".claude3":
+        raise AssertionError(home)
+    return f"claude-{key}-4-6"
 
 
 class CastTests(unittest.TestCase):
@@ -69,12 +77,13 @@ class CastTests(unittest.TestCase):
                                 "tab_id": "w1:t8", "label": "manual", "session_id": world.identity})
             before = staff.initial_snapshot().rows
             with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  patch.object(restart, "claude_account_model", side_effect=fixture_version),
                   patch.object(restart, "claude_pane_profile", return_value=session_footer.ScreenModel("opus-4-6", "high")),
                   patch.object(producer_lifecycle, "prepare_folder") as prepare,
                   patch.object(stop_resume, "stop_producer") as stop):
                 status, text = self.invoke("dwight", "producer", "--dry-run")
             self.assertEqual(status, 0, text)
-            self.assertIn("producer.dwight=claude:claude-opus-4-6:high", text)
+            self.assertIn("producer.dwight=claude:opus:high", text)
             self.assertIn(str(world.home), text)
             self.assertIn("claude3", text.splitlines())
             self.assertIn(str(world.folder / "README.md"), text)
@@ -117,6 +126,7 @@ class CastTests(unittest.TestCase):
                 self.assertIn(f"codex2 -> codex1 (workers account); same conversation {world.identity}", text.splitlines())
 
     def test_manual_cast_uses_the_live_profile_and_reuses_an_interrupted_save(self) -> None:
+        name = "i1716-p7h-prod"
         for kind in ("codex", "claude"):
             for retry in (False, True):
                 with (self.subTest(kind=kind, retry=retry), producer_first_fixture(kind) as world,
@@ -124,40 +134,85 @@ class CastTests(unittest.TestCase):
                       patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
                       patch.object(accounts.WorkerModelRecorder, "codex_transcript_model",
                                    return_value=accounts.ObservedSessionModel("gpt-test", "medium")),
+                      patch.object(restart, "claude_account_model", side_effect=fixture_version),
                       patch.object(restart, "claude_pane_profile", return_value=session_footer.ScreenModel("opus-4-6", "high")),
                       patch.object(producer_lifecycle, "install_producer_media_rules"),
                       patch.object(producer_lifecycle, "tell_list_producer"),
                       patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(world.identity)),
                       patch.object(stop_resume, "resume", return_value=stop_resume.ClaudeUp(world.identity, world.pane, "fixture")),
                       patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"})):
+                    world.folder = world.folder.rename(world.folder.with_name(name))
                     world.active = True
                     client = world.case.client
                     variable = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
                     world.environment = {variable: str(world.home), "HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane}
                     client.rows.append({"pane_id": world.pane, "workspace_id": "w1", "terminal_id": "fixture",
-                                        "label": "dwight", "session_id": world.identity})
+                                        "label": name, "session_id": world.identity})
                     readme = world.folder / "README.md"
                     original = readme.read_text()
-                    profile = "codex:gpt-test:medium" if kind == "codex" else "claude:claude-opus-4-6:high"
-                    if kind == "claude":
-                        _ = write_registry(world.case.root / "configuration/models.conf",
-                                           {"claude.agents": {"claude-opus-4-6": "high"}}, update=True)
+                    profile = "codex:gpt-test:medium" if kind == "codex" else "claude:opus:high"
                     if retry:
-                        _ = cast.save_profile(cast.observe(client, world.pane, world.identity, "dwight").model_row("dwight"))
+                        _ = cast.save_profile(cast.observe(client, world.pane, world.identity, name).model_row(name))
                     else:
                         readme.unlink()
                     self.assertIsNone(staff.initial_snapshot().by_current_session(world.identity))
-                    self.assertFalse(producer_creation.cast_path("dwight").exists())
+                    self.assertFalse(producer_creation.cast_path(name).exists())
                     self.assertEqual(world.arguments, [])
                     with patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save:
-                        status, text = self.invoke("dwight", "producer")
+                        status, text = self.invoke(name, "producer")
                         self.assertEqual(status, 0, text)
                         self.assertEqual(save.call_count, 0 if retry else 1)
-                    self.assertIn("producer.dwight=" + profile, models_registry.current_launch_snapshot().text)
+                    self.assertIn(f"producer.{name}=" + profile, models_registry.current_launch_snapshot().text)
                     self.assertIsNotNone(staff.initial_snapshot().by_current_session(world.identity))
+                    self.assertTrue(pane_record.read(client.session)[world.pane].get("profile_revision"))
                     self.assertTrue(readme.is_file())
                     if retry:
                         self.assertEqual(readme.read_text(), original)
+
+    def test_unknown_claude_version_leaves_no_row_readme_or_journal(self) -> None:
+        with (producer_first_fixture("claude") as world,
+              patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              patch.object(restart, "claude_account_model", side_effect=fixture_version),
+              patch.object(restart, "claude_pane_profile", return_value=session_footer.ScreenModel("opus-4-5", "high"))):
+            world.active = True
+            client = world.case.client
+            world.environment = {"CLAUDE_CONFIG_DIR": str(world.home), "HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane}
+            client.rows.append({"pane_id": world.pane, "workspace_id": "w1", "terminal_id": "fixture",
+                                "label": "dwight", "session_id": world.identity})
+            readme = world.folder / "README.md"
+            readme.unlink()
+            before = models_registry.current_launch_snapshot().text
+            status, text = self.invoke("dwight", "producer")
+            self.assertEqual(status, 2, text)
+            self.assertIn("opus-4-5", text)
+            self.assertIn("/model", text)
+            self.assertEqual(models_registry.current_launch_snapshot().text, before)
+            self.assertFalse(readme.exists())
+            self.assertFalse(producer_creation.cast_path("dwight").exists())
+            self.assertIsNone(staff.initial_snapshot().by_current_session(world.identity))
+
+    def test_resume_by_name_checks_the_account_version(self) -> None:
+        for version, effort in (("opus-4-6", "high"), ("opus-4-6", ""), ("opus-4-5", "high")):
+            with (self.subTest(version=version, effort=effort), producer_first_fixture("claude") as world,
+                  patch.object(restart, "claude_account_model", side_effect=fixture_version),
+                  patch.object(restart, "claude_pane_profile", return_value=session_footer.ScreenModel(version, "high")),
+                  patch.object(stop_resume, "producer_conflicts", return_value=[(world.identity, world.pane)])):
+                _ = write_registry(world.case.root / "configuration/models.conf",
+                                   {"roles": {"producer.dwight": f"claude:opus:{effort}"}}, update=True)
+                world.active = True
+                client = world.case.client
+                world.environment = {"CLAUDE_CONFIG_DIR": str(world.home), "HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane}
+                client.rows.append({"pane_id": world.pane, "workspace_id": "w1", "terminal_id": "fixture",
+                                    "label": "dwight", "session_id": world.identity})
+                result = resume_dwight()
+                if version == "opus-4-6":
+                    self.assertIsInstance(result, stop_resume.ClaudeUp, result)
+                    self.assertIsNotNone(staff.initial_snapshot().by_current_session(world.identity))
+                else:
+                    self.assertIsInstance(result, stop_resume.ResumeFailed, result)
+                    self.assertIn(version, str(result))
+                    self.assertIsNone(staff.initial_snapshot().by_current_session(world.identity))
+                self.assertEqual(world.arguments, [])
 
     def test_changed_rollout_leaves_no_profile_readme_or_journal(self) -> None:
         with (producer_first_fixture("codex") as world,

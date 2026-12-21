@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest.mock import patch
 
+from scripts.accounts import accounts
 from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, shutdown_record, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
@@ -269,13 +270,16 @@ class CreateProducerTests(unittest.TestCase):
                     producer_creation.write_record(producer_creation.record_path(name), {
                         "creation_id": marker.creation_id, "opening_confirmed": world.identity})
                     _ = world.open_tab("agents", "producers", name, str(world.folder), {"CODEX_HOME": str(world.home)})
-                    world.record_start(world.pane, ["--model", model])
+                    world.record_start(world.pane, ["--model", "gpt-test"])
                     entry = pane_record.launch(world.pane, world.identity, str(world.folder), world.environment,
                                                [world.kind, *world.arguments[-1]], kind=world.kind)
                     entry["name"] = name
                     pane_record.write("agents", entry)
                 expected_snapshot = models_registry.launch_snapshot()
                 with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                      patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
+                      patch.object(accounts.WorkerModelRecorder, "codex_transcript_model",
+                                   return_value=accounts.ObservedSessionModel(model, "high")),
                       patch.object(world.case.client, "foreground_launch", side_effect=foreground),
                       patch.object(pane_record, "process_arguments", side_effect=native_arguments),
                       opening_transcript(world, [])):
@@ -285,7 +289,7 @@ class CreateProducerTests(unittest.TestCase):
                 row = staff.initial_snapshot().by_current_session(world.identity)
                 if model == "gpt-wrong":
                     self.assertNotEqual(code, 0)
-                    self.assertIn("Expected gpt-test:", errors)
+                    self.assertIn("the conversation uses codex:gpt-wrong:high. Expected codex:gpt-test:", errors)
                     self.assertIsNone(row)
                     self.assertEqual(pane_record.read("agents"), before)
                     continue

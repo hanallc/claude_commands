@@ -552,7 +552,7 @@ def producer_conversation_profile(client: herdr.Herdr, entry: pane_launch.Curren
     home = restart.process_account_home(process.process.environment, variable, kind)
     if kind == "claude":
         shown = restart.claude_pane_profile(client, pane, client.command_terminal(pane), identity)
-        model = "claude-" + shown.model if shown.model else ""
+        model = shown.model
         effort = shown.effort
     else:
         started = accounts.session_started_at(process.pid, process.process.started)
@@ -572,7 +572,10 @@ def _verify_producer_conversation(client: herdr.Herdr, entry: pane_launch.Curren
     current, actual_home = producer_conversation_profile(client, entry)
     if actual_home.resolve() != home.resolve():
         raise ValueError("the native process uses another account home")
-    if (current.kind, current.model, current.effort) != (settings.kind, settings.model, settings.effort):
+    from scripts.agents import restart
+
+    wanted = restart.claude_account_version(settings.model, home) if settings.kind == "claude" else settings.model
+    if current.kind != settings.kind or current.model != wanted or (settings.effort and current.effort != settings.effort):
         raise ValueError(f"the conversation uses {current.kind}:{current.model}:{current.effort}. "
                          + f"Expected {settings.kind}:{settings.model}:{settings.effort}.")
 
@@ -629,7 +632,10 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
                 with pane_launch.producer_launch_request(expectation):
                     if bound:
-                        with pane_launch.producer_publication_configuration(configuration):
+                        def verify_adoption(observed: pane_launch.CurrentLaunch) -> None:
+                            _verify_producer_conversation(client, observed, settings, configured_home)
+
+                        with pane_launch.producer_publication_configuration(configuration, verify_adoption=verify_adoption):
                             pane_record.write(client.session, entry)
                     else:
                         row = pane_launch.staff_admitted(row)

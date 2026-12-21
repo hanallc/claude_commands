@@ -77,9 +77,26 @@ def resolve(client: herdr.Herdr, session: str, by_id: bool) -> tuple[str, str, s
     return matches[0]
 
 
+def _claude_registry_key(version: str, home: Path) -> str:
+    from scripts.agents import restart
+
+    keys = [row.key for row in models_registry.current_launch_snapshot().rows if row.section == "claude.agents" and row.key]
+    for key in keys:
+        try:
+            resolved = restart.claude_account_version(key, home)
+        except ValueError:
+            continue
+        if resolved == version:
+            return key
+    raise ValueError(f"The producer row accepts only {', '.join(keys)}. No key selects {version}. "
+                     + "Use /model to change the session model first.")
+
+
 def observe(client: herdr.Herdr, pane: str, identity: str, tab: str) -> Target:
     entry = stop_resume.producer_adoption_launch(identity, pane, client)
     settings, home = stop_resume.producer_conversation_profile(client, entry)
+    if settings.kind == "claude":
+        settings = settings._replace(model=_claude_registry_key(settings.model, home))
     account = accounts.claude_config_label(home) if settings.kind == "claude" else agent_accounts.codex_home_role_label(home)
     return Target(pane, tab, identity, settings, home, account)
 

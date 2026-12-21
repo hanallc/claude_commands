@@ -227,13 +227,19 @@ _producer_publication_configuration = ContextVar[models_registry.LaunchModelConf
 )
 
 
+_adoption_check = ContextVar[Callable[[CurrentLaunch], None] | None]("producer_adoption_check", default=None)
+
+
 @contextmanager
-def producer_publication_configuration(configuration: models_registry.LaunchModelConfiguration) -> Generator[None]:
+def producer_publication_configuration(configuration: models_registry.LaunchModelConfiguration, *,
+                                        verify_adoption: Callable[[CurrentLaunch], None] | None = None) -> Generator[None]:
     """Use the launch configuration when publishing a producer pane."""
     scope = _producer_publication_configuration.set(configuration)
+    check = _adoption_check.set(verify_adoption)
     try:
         yield
     finally:
+        _adoption_check.reset(check)
         _producer_publication_configuration.reset(scope)
 
 
@@ -901,7 +907,9 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         if test_role and isinstance(request.settings, models_registry.LaunchSettings):
             if not request.revision or request.settings.kind != request.kind:
                 raise ValueError("producer publication has no bound profile revision")
-            if request.live_transfer:
+            if verify_adoption := _adoption_check.get():
+                verify_adoption(observed_launch)
+            elif request.live_transfer:
                 client = cast(Callable[[str], NativePaneServer], import_module("scripts.herdr.herdr").Herdr)(path.stem)
                 verify = cast(Callable[[NativePaneServer, str, str, models_registry.LaunchSettings], None],
                               import_module("scripts.agents.set_model").verify_live_pane_profile)
