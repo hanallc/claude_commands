@@ -627,10 +627,21 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         assert row is not None
         removed = staff.RemovedWorktree("natedev", self.root / "removed-worktree")
         _ = staff.set_worktree(row.id, removed, expected=row.worktree)
-        plain = b'plan = "docs/plans/worker.md"\nport = 8123\nresponsibilities = ["build-check", "nightly-review"]\n'
+        long_unit = replace(self.config(), responsibilities=(
+            "build-check", "build-report", "nightly-review", "release-check", "release-report",
+        ))
+        responsibilities = b"""responsibilities = [
+  "build-check",
+  "build-report",
+  "nightly-review",
+  "release-check",
+  "release-report",
+]
+"""
+        plain = b'plan = "docs/plans/worker.md"\nport = 8123\n' + responsibilities
         aligned = b'plan             = "docs/plans/worker.md"\nport             = 8123\nresponsibilities = ["build-check", "nightly-review"]\n'
         retired = b'\n[retired]\ndate = "2026-10-31"\nsession = "session-before-retire"\n'
-        saved_text = (aligned + b'taplo_config     = "[formatting]\\nalign_entries = true\\nreorder_keys = true\\n"\n'
+        saved_text = (plain + b'taplo_config = "[formatting]\\nalign_entries = true\\nreorder_keys = true\\n"\n'
                       + b'\n[retired]\ndate    = "2026-10-31"\nsession = "session-before-retire"\n')
         read_settings = config.repository_formatting
 
@@ -648,6 +659,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             ("parked saved", saved_text, 1),
         ):
             with self.subTest(case=name):
+                unit = long_unit if name == "no file" or name.startswith("parked") else self.config()
                 settings.unlink(missing_ok=True)
                 if name in ("taplo.toml", ".taplo.toml", "different"):
                     settings = write_aligning_config(self.worktree)
@@ -656,20 +668,20 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 with patch.object(build_folders, "tool_folder", wraps=build_folders.tool_folder) as calls:
                     if name.startswith("parked"):
                         formatting = saved if name == "parked saved" else config.DefaultTaploConfig()
-                        value = replace(self.config(), retired=self.retirement(), formatting=formatting)
+                        value = replace(unit, retired=self.retirement(), formatting=formatting)
                         _ = config.write_parked(self.unit, value)
                         output = self.parked
                     else:
                         reader = change_after_read if name == "different" else read_settings
                         with patch.object(config, "repository_formatting", reader):
-                            _ = config.write(self.worktree, self.config())
+                            _ = config.write(self.worktree, unit)
                         output = self.source
                 self.assertEqual(output.read_bytes(), expected)
                 self.assertEqual(calls.call_count, folders)
 
         with self.subTest(case="missing worktree"), patch.object(
                 build_folders, "tool_folder", wraps=build_folders.tool_folder) as calls:
-            self.assertTrue(config.needs_write(removed.path, self.config()))
+            self.assertTrue(config.needs_write(removed.path, long_unit))
             calls.assert_not_called()
 
     def test_preview_read_keeps_abandoned_files_until_a_recovery_read(self) -> None:
