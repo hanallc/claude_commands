@@ -1085,9 +1085,10 @@ class SendTests(SendFixture):
         self.session("recipient", "Recipient")
         key = folder_publication.PublicationKey(self.root, (session_folder.HOLDS,))
         held = folder_publication.PublicationNameHeld(key)
-        args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body", "--review-delivery"]
-        for result, code, line in ((send.Result("sent", "Accepted"), 0, "SENT: Accepted"),
-                                   (send.Result("failed", "Rejected"), 3, "FAILED: Rejected")):
+        args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body",
+                "--summary", "Preview", "--review-delivery", "--key"]
+        for reply, code, line in ((OK, 0, "SENT:"), ('{"success":false,"message":"Rejected"}', 3, "FAILED:")):
+            events = stream(INIT, call(STAND_IN), answer(reply))
             with (self.subTest(line=line), redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors,
                   mock.patch.object(send, "relay", REAL_RELAY),
                   mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
@@ -1095,10 +1096,13 @@ class SendTests(SendFixture):
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(session_folder, "configured_root", return_value=self.root),
                   mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
-                  mock.patch.object(send, "_bound_relay", return_value=result)):
-                self.assertEqual(send.main(args), code, output.getvalue() + errors.getvalue())
+                  mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
+                  mock.patch.object(send, "run", return_value=(0, events, ""))):
+                self.assertEqual(send.main([*args, f"review:held-{code}"]), code, output.getvalue() + errors.getvalue())
                 publication.assert_called_once()
                 self.assertIn(line, output.getvalue())
+                if code:
+                    self.assertIn("Rejected", output.getvalue())
                 self.assertNotIn(str(held), errors.getvalue() + output.getvalue())
 
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
