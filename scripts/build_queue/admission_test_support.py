@@ -11,6 +11,7 @@ from scripts.build_queue import admission_alerts
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.production.staff_test_support import duty_holder_fixture
 
+import atexit
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
@@ -318,7 +319,10 @@ class TestProcesses:
         self.fixture_owners: dict[int, str] = {}
 
     def spawn(self, used: int = GIB) -> wire.Owner:
+        l643 = time.thread_time()
         child = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        L643["spawns"] += 1
+        L643["spawn"] += time.thread_time() - l643
         self.children[child.pid] = child
         start = str(child.pid) if self.private or self.private_child_starts else records.process_start_time(child.pid)
         if start is None:
@@ -531,12 +535,42 @@ def fixture_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placem
     return service._configured_candidates(request, pin)  # pyright: ignore[reportPrivateUsage]
 
 
+L643 = {"fixtures": 0, "init": 0.0, "close": 0.0, "socket open": 0.0, "socket close": 0.0, "spawns": 0, "spawn": 0.0}
+
+
+L643_LOG = os.environ.get("L643_FIXTURE_LOG")
+
+
+def l643_report(pid: int) -> None:
+    if os.getpid() == pid and (path := L643_LOG):
+        with open(path, "a") as output:
+            print("L643FIXTURE", sys.argv, json.dumps(L643), file=output)
+
+
+atexit.register(l643_report, os.getpid())
+
+
+class L643SocketFolder:
+    def __enter__(self) -> str:
+        started = time.thread_time()
+        self.folder = short_socket_directory()
+        name = self.folder.__enter__()
+        L643["socket open"] += time.thread_time() - started
+        return name
+
+    def __exit__(self, *error: object) -> None:
+        started = time.thread_time()
+        self.folder.cleanup()
+        L643["socket close"] += time.thread_time() - started
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
                  state_dir: Path | None = None, skip_idle_spacing: bool = False, private: bool = False,
                  private_child_starts: bool = False) -> None:
         super().__init__()
+        L643["fixtures"] += 1
         if not hasattr(os, "pidfd_open") or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
             raise unittest.SkipTest("admission service needs Linux pidfd and cgroup v2")
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
@@ -590,7 +624,7 @@ class AdmissionFixture(ExitStack):
             _ = os.environ.pop("BUILD_TARGETS_STATE_DIR", None)
             (self.root / ".local/state").mkdir(parents=True, exist_ok=True)
             # Use private settings for socket allocation. AF_UNIX limits the path length.
-            self.socket_dir: Path = Path(self.enter_context(short_socket_directory()))
+            self.socket_dir: Path = Path(self.enter_context(L643SocketFolder()))
             self.socket_path: Path = self.socket_dir / "admission.sock"
             os.environ["ADMISSION_SOCKET"] = str(self.socket_path)
             if not (self.root / "build_admission.conf").exists():

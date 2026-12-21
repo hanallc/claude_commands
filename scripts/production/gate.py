@@ -2602,18 +2602,22 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                imports: tuple[str, ...] = (),
                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT,
                fail_fast: bool = False) -> GateRun:
-    cost_modules = ("build_queue/test_admission_service.py", "build_queue/test_placement.py",
-                    "build_queue/test_memory_feed_render.py")
+    cost_modules = ("build_queue/test_admission_service.py", "build_queue/test_placement.py")
     if (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
             and isinstance(selected, SelectedModules)
             and set(selected.paths) == {"scripts/" + module for module in cost_modules}):
         for module in cost_modules:
             print("L643 AWS module_cost start", module, flush=True)
+            fixture_log = Path(tempfile.gettempdir()) / f"l643-fixture-{os.getpid()}.log"
+            fixture_log.write_text("")
             result = subprocess.run([
                 sys.executable, "-c",
                 "import sys; sys.path.insert(0, sys.argv[3]); from scripts.test_times.module_cost import box_cost; box_cost()",
                 str(suite_location.path), "--tree", str(repo), "--tests", "20", "--commands", "40", module,
-            ], cwd=repo, stdout=sys.stdout, stderr=sys.stderr, check=False)
+            ], cwd=repo, stdout=sys.stdout, stderr=sys.stderr, check=False,
+                env={**os.environ, "L643_FIXTURE_LOG": str(fixture_log)})
+            print(fixture_log.read_text(), flush=True)
+            fixture_log.unlink()
             print("L643 AWS module_cost exit", module, result.returncode, flush=True)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
