@@ -3835,16 +3835,17 @@ def settings_report_scope() -> Generator[None]:
         yield
 
 
-def producer_settings() -> models_registry.LaunchSettings | InvalidProducerSettings:
-    """Read the settings of all producers; invalid settings exclude each producer."""
-    resolved = _scoped_settings.get(None)
+def producer_settings(row: staff.StaffRow | None = None) -> models_registry.LaunchSettings | InvalidProducerSettings:
+    """Cache only the default profile. Resolve each named producer separately."""
+    resolved = _scoped_settings.get(None) if row is None else None
     if resolved is not None and resolved.producer is not None:
         return resolved.producer
     try:
         settings: models_registry.LaunchSettings | InvalidProducerSettings = (
-            models_registry.producer_launch_settings())
+            models_registry.producer_launch_settings() if row is None else
+            models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind))
     except ValueError as error:
-        account_anomaly(f"producers: {error}")
+        account_anomaly(f"producers: {error}" if row is None else f"producer {row.name}: {error}")
         settings = InvalidProducerSettings()
     if resolved is not None:
         resolved.producer = settings
@@ -3879,7 +3880,7 @@ def _eligible_session_rows(membership: staff.StaffSnapshot, rows: Sequence[staff
                 and (not isinstance(row.doc, staff.LiveDoc) or row.doc.machine == machine)
                 and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)):
             if base_kind(row.kind) == "producer":
-                settings = producer_settings()
+                settings = producer_settings(row)
             else:
                 if scope.configuration_failed or row.id in scope.failed_staff_ids:
                     continue

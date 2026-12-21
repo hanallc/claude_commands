@@ -168,7 +168,8 @@ class LaunchEnvironmentTests(unittest.TestCase):
                  "wrong identity", "wrong backend", "wrong folder", "unread flags", "ended", "stale process",
                  "stale publication", "repeated publication", "requested account", "wrong requested account", "separate wrong requested account", "compaction after clear", "staff facts removed", "closed prior pane", "foreign prior pane",
                  "bound profile", "wrong model", "wrong effort", "changed owner", "fork", "changed fork source",
-                 "live transfer", "wrong live transfer profile", "live request differs from default")
+                 "live transfer", "wrong live transfer profile", "live request differs from default",
+                 "named family", "unnamed family")
         for kind in ("claude", "codex"):
             for case in cases:
                 with self.subTest(kind=kind, case=case), tempfile.TemporaryDirectory() as directory:
@@ -188,9 +189,15 @@ class LaunchEnvironmentTests(unittest.TestCase):
                     record = staff.StaffSnapshot((owner, other, member))
                     model = "opus" if kind == "claude" else "gpt-test"
                     default = f"{kind}:{model}:high"
-                    if case == "live request differs from default":
-                        default = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
-                    registry = write_registry(root / "models.conf", {'roles': {'producer': default}})
+                    alternate = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
+                    roles = {"producer": default}
+                    if case in ("live request differs from default", "named family"):
+                        roles["producer"] = alternate
+                    if case == "named family":
+                        roles[f"producer.{owner.name}"] = default
+                    if case == "unnamed family":
+                        roles[f"producer.{other.name}"] = alternate
+                    registry = write_registry(root / "models.conf", {"roles": roles})
                     source = root / "source.json"
                     destination = root / "destination.json" if case in ("different records", "interrupted records", "interrupted then unit write") else source
                     observation = pane_launch.launch("old", owner.id, str(root), {}, [kind], kind=kind)
@@ -226,6 +233,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
                         {"HERDR_PANE_ID": target, "HERDR_SESSION": destination.stem,
                          "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR": str(
                              root / "destination-account" if case in ("requested account", "compaction after clear",
+                                                                     "named family", "unnamed family",
                                                                      "live request differs from default") else root / "account")})
                     request = pane_launch.ProducerLaunchRequest(owner.id, owner.current_session, kind,
                                                                root, root / "destination-account")
@@ -272,7 +280,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
                                        [{"pane_id": "old"}]),
                           pane_launch.producer_launch_request(request)
                           if bound or case in ("requested account", "wrong requested account", "compaction after clear",
-                                               "live request differs from default") else nullcontext()):
+                                               "named family", "unnamed family", "live request differs from default") else nullcontext()):
                         if case == "separate wrong requested account":
                             environment = {"HERDR_PRODUCER_LAUNCH_REQUEST" + owner.id.encode().hex(): json.dumps({
                                 "member": request.member, "session": request.session, "kind": request.kind,
