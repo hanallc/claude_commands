@@ -80,7 +80,6 @@ import os
 from pathlib import Path
 import shlex
 import sys
-from unittest.mock import patch
 
 from scripts.agents import remote
 from scripts.mac_test import mac_queue_worker
@@ -95,10 +94,10 @@ def record_checkout(path, text, **kwargs):
     if path == Path.home() / record:
         (fixture / "fixed-checkout").write_text(text)
 
-with patch.object(remote, "this_machine", return_value=machine), \
-     patch.object(mac_queue_worker, "write_text_atomic", side_effect=record_checkout):
-    status = mac_queue_worker.main(["hold-offload-folder", machine, repository, unit, str(record)])
-    sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
+remote.this_machine = lambda: machine
+mac_queue_worker.write_text_atomic = record_checkout
+status = mac_queue_worker.main(["hold-offload-folder", machine, repository, unit, str(record)])
+sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
 '''
 
 OFFLOAD_COMMAND_STUB = r'''

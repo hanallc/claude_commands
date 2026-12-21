@@ -111,16 +111,17 @@ fi
                 else:
                     self.fixture.update(run_cleanup_line="mac_cleanup=0 32715571 59", run_ssh_status=0)
                     _ = ssh.write_text(source)
-                    _ = holder.write_text(holder_source.replace(
-                        '    status = mac_queue_worker.main(', f'''
-    from scripts.mac_test import offload
+                    main_call = "status = mac_queue_worker.main("
+                    self.assertIn(main_call, holder_source)
+                    _ = holder.write_text(holder_source.replace(main_call, f'''
+from scripts.mac_test import offload
 
-    def lose_clearance(checkout):
-        (fixture / "boot-uuid").write_text({self.second_boot!r} + "\\n")
-        raise BlockingIOError(str(checkout) + ": the Mac restarted during folder clearance")
+def lose_clearance(checkout):
+    (fixture / "boot-uuid").write_text({self.second_boot!r} + "\\n")
+    raise BlockingIOError(str(checkout) + ": the Mac restarted during folder clearance")
 
-    patch.object(offload, "check_fixed_folder_clearance", lose_clearance).start()
-    status = mac_queue_worker.main(''', 1))
+offload.check_fixed_folder_clearance = lose_clearance
+{main_call}''', 1))
                 self.sync_fixture()
 
                 if reply == "delayed":
