@@ -6860,10 +6860,11 @@ class Ledger:
                 "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
                 + "WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
             ).fetchall())
-            if reply["revision"] != self.revision() or ids != [identity for identity, in current]:
+            revision = self.revision()
+            if reply["revision"] != revision or ids != [identity for identity, in current]:
                 raise ChangedBeforeLock("the merged findings changed before the recheck")
             if ids:
-                self._write_build_change(_now(), effect)
+                self._apply_rust_ticket("build-change", {"revision": revision, "recorded_at": _now(), "effect": effect})
         return tuple(failures)
 
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
