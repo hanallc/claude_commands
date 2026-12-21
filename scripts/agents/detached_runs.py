@@ -2372,6 +2372,14 @@ def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, ru
     return copies.resolve_item(value, command, run=run)
 
 
+def _new_supervisor_log(runs: Path, owner: str) -> IO[str]:
+    """Create the supervisor log of a new run ID. The ID of an earlier run would replace the record of that run."""
+    while True:
+        run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}{owner}"
+        with contextlib.suppress(FileExistsError):
+            return (runs / f"{run_id}.supervisor").open("x", encoding="utf-8")
+
+
 def command_start(args: argparse.Namespace) -> int:
     command = [str(part) for part in cast(list[object], getattr(args, "command", []) or [])]
     if command and command[0] == "--":
@@ -2466,13 +2474,11 @@ def command_start(args: argparse.Namespace) -> int:
             if refusal := _start_refusal(Path(session_dir)):
                 print(f"detached_runs: {session_dir}: {refusal}", file=sys.stderr)
                 return 2
-            run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}"
-            if isinstance(target, PaneRunSeat):
-                run_id += f"@{identity}"
+            cleanup_log = _new_supervisor_log(runs, f"@{identity}" if isinstance(target, PaneRunSeat) else "")
+            supervisor_log = Path(cleanup_log.name)
+            run_id = supervisor_log.stem
             record_path = runs / f"{run_id}.json"
             log_path = runs / f"{run_id}.log"
-            supervisor_log = record_path.with_suffix(".supervisor")
-            cleanup_log = supervisor_log.open("a", encoding="utf-8")
             reaped = _reap_orphans_locked(runs)
             pin = _verify_command_pin(command)
             if isinstance(pin, verify_script_pin.VerifyScriptPin):
