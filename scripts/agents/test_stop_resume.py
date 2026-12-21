@@ -598,6 +598,11 @@ def profile_switch_configuration() -> FixtureConfiguration:
         return FixtureConfiguration.capture(configuration)
 
 
+STOP_GRACE_SECONDS = 2
+KILL_GRACE_SECONDS = 5
+STOP_BUDGET_SECONDS = STOP_GRACE_SECONDS + KILL_GRACE_SECONDS
+
+
 def write_stop_resume_configuration(configuration: Path) -> None:
     for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
         _ = write_config_fixture(configuration / source.name)
@@ -605,7 +610,10 @@ def write_stop_resume_configuration(configuration: Path) -> None:
     _ = write_config_fixture(configuration / "send.conf", "release_worker_max_seconds=1\n")
     write_machine_config(configuration)
     _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-    _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
+    _ = write_config_fixture(configuration / "shutdown.conf", f"""start_seconds=20
+stop_grace_seconds={STOP_GRACE_SECONDS}
+kill_grace_seconds={KILL_GRACE_SECONDS}
+""")
     _ = write_registry(configuration / "models.conf", {'roles': {'producer': 'claude:opus:max'}})
 
 
@@ -1823,8 +1831,8 @@ class StopResumeTests(unittest.TestCase):
 
     def test_codex_stop_accepts_proof_at_the_budget_boundaries(self) -> None:
         identity = self.entry["session_id"]
-        grace = stop_resume.stop_grace_seconds()
-        budget = grace + float(conf.read("shutdown").text("kill_grace_seconds"))
+        grace = STOP_GRACE_SECONDS
+        budget = STOP_BUDGET_SECONDS
         for exit_time, drop_time, read_time in ((grace, grace + 1, 0), (0, 0, budget + 1), (budget + 1, 0, 0)):
             self.clock.elapsed = 0.0
 
@@ -1850,8 +1858,8 @@ class StopResumeTests(unittest.TestCase):
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("stable-row"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
-        grace = stop_resume.stop_grace_seconds()
-        budget = grace + float(conf.read("shutdown").text("kill_grace_seconds"))
+        grace = STOP_GRACE_SECONDS
+        budget = STOP_BUDGET_SECONDS
         for rows, name, limit in (((row,), "alpha", grace / 2), ((), identity, budget * 2)):
             self.clock.elapsed = 0.0
             self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]

@@ -16,9 +16,11 @@ from unittest.mock import patch
 
 from scripts.accounts import accounts
 from scripts.agents import cast, pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, stop_resume
-from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture, set_producer_profile
+from scripts.agents.test_stop_resume import (
+    STOP_BUDGET_SECONDS, STOP_GRACE_SECONDS, ProducerAdmissionWorld, producer_first_fixture, set_producer_profile,
+)
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import conf, models_registry, session_footer
+from scripts.lib import models_registry, session_footer
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster
 from scripts.production import staff
@@ -658,13 +660,12 @@ class CastTests(unittest.TestCase):
                 self.assertEqual(status, 2, text)
                 self.assertIn("agents resume dwight", text)
                 start.assert_not_called()
-                budget = stop_resume.stop_grace_seconds() + float(conf.read("shutdown").text("kill_grace_seconds"))
-                self.assertAlmostEqual(case.clock.elapsed, budget)
+                self.assertAlmostEqual(case.clock.elapsed, STOP_BUDGET_SECONDS)
                 return
             self.assertEqual(status, 0, text)
             start.assert_called_once()
             self.assertAlmostEqual(case.clock.elapsed, 0.2)
-            self.assertLessEqual(case.clock.elapsed, stop_resume.stop_grace_seconds())
+            self.assertLessEqual(case.clock.elapsed, STOP_GRACE_SECONDS)
 
     def test_cast_reports_an_unconfirmed_source_close(self) -> None:
         with self.journal_fixture() as world:
