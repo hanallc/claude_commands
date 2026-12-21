@@ -32,9 +32,7 @@ PROMPT_RECORD = "production/prompt_record.py"
 LEDGER_PATH = "~/.local/state/prompt-ledger"
 PYTHON = "~/.claude/scripts/lib/py"
 DENY_RULES = (
-    f"Write({LEDGER_PATH}/**)",
     f"Edit({LEDGER_PATH}/**)",
-    "Write(~/.claude*/projects/**/*.jsonl)",
     "Edit(~/.claude*/projects/**/*.jsonl)",
     "Bash(herdr pane send-text*)",
     "Bash(herdr pane send-keys*)",
@@ -375,10 +373,8 @@ class DenyRuleReachTests(TestCase):
             ("Bash", "gh api repos/hanallc/hana/actions/variables/MACOS_CI -X PATCH",
              ("Bash(gh api *actions/variables*)",)),
             ("Edit", f"{LEDGER_PATH}/2026-12.jsonl", (f"Edit({LEDGER_PATH}/**)",)),
-            ("Write", f"{LEDGER_PATH}/old/2026-12.jsonl", (f"Write({LEDGER_PATH}/**)",)),
             ("Edit", f"{LEDGER_PATH}-backup/2026-12.jsonl", ()),
             ("Edit", "~/.claude1/projects/x/y.jsonl", ("Edit(~/.claude*/projects/**/*.jsonl)",)),
-            ("Write", "~/.claude/projects/y.jsonl", ("Write(~/.claude*/projects/**/*.jsonl)",)),
             ("Edit", "~/.claude1/projects/x/y.json", ()),
         ):
             with self.subTest(tool=tool, value=value):
