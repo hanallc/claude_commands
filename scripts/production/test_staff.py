@@ -50,6 +50,7 @@ from scripts.production.staff_test_support import (
     previous_main_staff_store,
 )
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.python_startup.message_test_guard import protect_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 
@@ -134,14 +135,16 @@ with patch.object(review_hold, "release_log_directory", return_value=Path(sys.ar
                 self.assertFalse((self.outside / operation).exists())
 
     def test_direct_release_refuses_a_redirect(self) -> None:
-        with (self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
               isolated_staff_file(self.private / "staff.json", {}),
               mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
             _ = review_hold.release_request(["python", "send.py", "deliver-kept", "fixture"])
         self.assertFalse(self.outside.exists())
 
     def test_failed_notice_refuses_a_redirect(self) -> None:
-        with (self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"),
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
               isolated_staff_file(self.private / "staff.json", {}),
               mock.patch.object(send, "STATE", self.outside),
               mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
@@ -158,12 +161,13 @@ with patch.object(review_hold, "release_log_directory", return_value=Path(sys.ar
                 self.assertTrue(Path(folder.strip()).is_relative_to(self.private))
 
     def test_director_notice_refuses_a_redirect_before_enqueue(self) -> None:
-        with (self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"),
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
               isolated_staff_file(self.private / "staff.json", {})):
             director = fixture_member("showrunner", name="director")
             with (mock.patch.object(send, "STATE", self.outside),
                   mock.patch.object(review_hold, "request_kept_delivery"),
-                  mock.patch.object(send, "locked", side_effect=AssertionError("Reached queue lock"))):
+                  mock.patch.object(fcntl, "flock", side_effect=AssertionError("Reached queue lock"))):
                 _ = send.queue_reader_notice(director, staff.initial_snapshot(), "missing-recipient:director:r",
                                              "target", "sender", "reason", "body")
         self.assertFalse(self.outside.exists())
@@ -183,7 +187,8 @@ with patch.object(review_hold, "release_log_directory", return_value=Path(sys.ar
         archive.parent.mkdir(parents=True)
         self.outside.mkdir()
         archive.symlink_to(self.outside, target_is_directory=True)
-        with (self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"),
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
               isolated_staff_file(self.private / "staff.json", {}),
               mock.patch.object(send, "STATE", archive.parent),
               mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
@@ -192,7 +197,8 @@ with patch.object(review_hold, "release_log_directory", return_value=Path(sys.ar
 
     def test_guard_reports_a_caught_failure_when_the_body_raises(self) -> None:
         identity = staff.StaffId("fixture")
-        with (self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
               isolated_staff_file(self.private / "staff.json", {}),
               mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
             with self.assertRaises(AssertionError):
@@ -215,7 +221,8 @@ with patch.object(review_hold, "release_log_directory", return_value=Path(sys.ar
         outside = root / "outside"
         private = root / "private"
         with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(outside)}),
-              self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+              self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(outside)),
               isolated_staff_file(private / "staff.json", {})):
             owner = fixture_member("showrunner", name="style-owner")
             unit = fixture_member("unit", name="names", parent=owner.id,

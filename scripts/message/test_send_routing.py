@@ -54,7 +54,7 @@ from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.staff_test_support import (
     duty_holder_fixture, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
-    guard_unread_notices, isolated_staff_file,
+    isolated_staff_file,
 )
 from scripts.message.send_test_support import (
     INIT, OK, REAL_RELAY, RELAY, RecipientStaffFixture, STAND_IN, SendFixture, answer,
@@ -2124,7 +2124,6 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.local = self.recipient_roster([], [])
         self.relayed, self.daemon_calls = [], []
         _ = self.enterContext(mock.patch.object(send, "STATE", self.root / "state"))
-        _ = self.enterContext(guard_unread_notices(self.root))
         _ = self.enterContext(mock.patch.object(roster, "roster", side_effect=self.read_local))
         _ = self.enterContext(mock.patch.object(send, "relay", side_effect=self.relay))
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))

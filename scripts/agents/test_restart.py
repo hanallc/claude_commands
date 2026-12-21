@@ -357,7 +357,7 @@ class RestartTestCase(ShutdownTestCase):
             "UNIT_RUN_DIR": str(home / "run"), "PLAN_DELEGATE_BOARD_DIR": "",
             "XDG_STATE_HOME": str(home / "state"), "SHUTDOWN_STATE_DIR": str(home / "shutdown"),
         })))
-        _ = self.enterContext(isolated_unread_requests(home))
+        _ = self.enterContext(isolated_unread_requests())
         seed_restart_accounts(home)
         _ = self.enterContext(patch.object(pane_reader, "_PLATFORM", "linux"))
         _ = cast(object, self.enterContext(patch.multiple(unit_runs, RUN_ROOT=home / "runs",
@@ -1729,7 +1729,7 @@ class RestartTests(RestartTestCase):
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
         _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
-        _ = self.enterContext(isolated_unread_requests(self.root))
+        _ = self.enterContext(isolated_unread_requests())
         seed_restart_accounts(self.root)
         settings = config / ".claude.json"
         fields = cast(dict[str, object], json.loads(settings.read_text()))

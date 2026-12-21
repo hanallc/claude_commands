@@ -61,7 +61,8 @@ if TYPE_CHECKING:
 
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py",
-                 "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py")
+                 "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py",
+                 "scripts/lib/python_startup/message_test_guard.py")
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
@@ -302,6 +303,10 @@ def start_process(arguments: list[str]) -> str:
             and "dataclasses" not in sys.modules
             and not any(type(finder).__name__ == DataclassCodeFinder.__name__ for finder in sys.meta_path)):
         sys.meta_path.insert(0, DataclassCodeFinder())
+    if os.environ.get(_TEST_RUN_FOLDER_ENV) or os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        from scripts.lib.python_startup.message_test_guard import install
+
+        install()
     _install_unittest_boundary()
     return selected
 
@@ -520,6 +525,10 @@ def _unittest_boundary(module: ModuleType) -> None:
         @wraps(method)
         def run(test: TestCase | BaseTestSuite, /, *args: object, **kwargs: object) -> object:
             check(test, entering=owner is TestCase)
+            if owner is TestCase and isinstance(test, TestCase):
+                from scripts.lib.python_startup.message_test_guard import check_failures
+
+                test.addCleanup(check_failures)
             return method(test, *args, **kwargs)
 
         setattr(owner, method.__name__, run)
@@ -584,6 +593,12 @@ def _has_inherited_test_folder() -> bool:
 
 
 def _prepare_test_process() -> None:
+    from scripts.lib.python_startup.message_test_guard import install
+
+    install()
+    os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
+    if os.environ.get("PYTHONPATH"):
+        os.environ["PYTHONPATH"] = startup_pythonpath(os.environ["PYTHONPATH"])
     # Clear the inherited registry pin so tests can select their own configuration.
     _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True
