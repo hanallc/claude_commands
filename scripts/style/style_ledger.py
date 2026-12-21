@@ -8815,16 +8815,12 @@ class Ledger:
         Workers judge outside this transaction. Their hold/record writes check pins and ticket state under
         their own write locks, so cancellation cannot race an old-body finding back into the ledger.
         """
-        def read(rust: bool, revision: int) -> tuple[Withdrawal, tuple[TicketRecord, ...], tuple[RuleGenerationChange, ...]]:
-            if not rust:
+        def read(reply: dict[str, object] | None) -> tuple[Withdrawal, tuple[TicketRecord, ...], tuple[RuleGenerationChange, ...]]:
+            if reply is None:
                 plan = self._superseded(definitions)
                 return plan, self._obsolete_tickets(definitions, plan), self._rule_generation_changes(definitions)
-            reply = self._ticket_read("withdrawal")
             if reply["rule_pins"] != {key: rule.blob for key, rule in definitions.items()}:
                 raise ChangedBeforeLock("the rule pins changed during withdrawal")
-            if (json_object(reply["observed"])["ledger_revision"] != {"revision": revision}
-                    or self.revision() != revision):
-                raise ChangedBeforeLock("the ledger changed during withdrawal")
 
             def reason(row: dict[str, object]) -> RuleBodyChanged | SupersedingJudgment:
                 evidence = json_object(row["reason"])
@@ -8855,8 +8851,11 @@ class Ledger:
         def attempt() -> Withdrawal:
             rust = (self._ticket_snapshot_available() and not self._rule_checkouts
                     and definitions == {rule.rule_id: rule for rule in self._load_rules()})
-            revision = self.revision() if rust else 0
-            plan, cancelled, generations = read(rust, revision)
+            reply = self._ticket_read("withdrawal") if rust else None
+            revision = self.revision() if reply is not None else 0
+            if reply is not None and json_object(reply["observed"])["ledger_revision"] != {"revision": revision}:
+                raise ChangedBeforeLock("the ledger changed during withdrawal")
+            plan, cancelled, generations = read(reply)
             if not plan.withdrawn and not cancelled and not generations:
                 return plan
             with self._connection:
@@ -8864,7 +8863,7 @@ class Ledger:
                 if rust:
                     if self.revision() != revision or definitions != {rule.rule_id: rule for rule in self._load_rules()}:
                         raise ChangedBeforeLock("the ledger or rules changed during withdrawal")
-                elif read(False, revision) != (plan, cancelled, generations):
+                elif read(None) != (plan, cancelled, generations):
                     raise ChangedBeforeLock("the findings or tickets changed while they were withdrawn; rerun")
                 now = _now()
                 for ticket in cancelled:
