@@ -6077,11 +6077,29 @@ class Ledger:
             raise ChangedBeforeLock("the finding changed while Rust read its rename proofs; rerun")
         return reply.rows
 
+    def _merge_proofs(self, findings: tuple[HeldFinding, ...], checkpoint: str) -> tuple[dict[str, object], ...]:
+        revision = self.revision()
+        ids = tuple(item.finding_id for item in findings)
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        edits = [{"kind": item.kind, "path": item.path, "line": item.line, "text": item.text,
+                  "before": item.before, "after": item.after} for item in findings]
+        reply = self._ticket_read("rename_proofs", ids=ids, commit=checkpoint, policy=str(policy), merge_edits=edits)
+        rows = tuple(map(json_object, json_list(reply["findings"])))
+        if (tuple(row["id"] for row in rows) != ids or self.revision() != revision
+                or self._requested_findings(ids) != findings
+                or ("observed" in reply and json_object(reply["observed"])["ledger_revision"] != {"revision": revision})):
+            raise ChangedBeforeLock("the findings changed during merge; rerun")
+        return rows
+
     def _held_built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
         if not self._ticket_snapshot_available() and (self._finding_source == style_config.ReaderSource.PYTHON
                                                       or self._connection.in_transaction):
             return self._built_check(finding, commit)
         row, = self._rust_rename_proofs((finding,), commit)
+        return self._built_evidence(row)
+
+    @staticmethod
+    def _built_evidence(row: dict[str, object]) -> BuiltEntryEvidence:
         try:
             admission = json_object(row["rename_admission"])
             match admission["status"]:
@@ -6384,7 +6402,12 @@ class Ledger:
                     actual = self.ticket_changed_paths({**ticket, "base": base}, checkpoint)
             building = target == "merged" and ticket["kind"] == "proposal"
             findings = self.filed_build_findings(id) if building else ()
-            checks = tuple((finding.finding_id, self._built_check(finding, checkpoint)) for finding in findings)
+            if findings and self._ticket_snapshot_available():
+                proofs = self._merge_proofs(findings, checkpoint)
+                checks = tuple((finding.finding_id, self._built_evidence(row))
+                               for finding, row in zip(findings, proofs, strict=True))
+            else:
+                checks = tuple((finding.finding_id, self._built_check(finding, checkpoint)) for finding in findings)
             carry = self.binding_carry_forward(ticket, checkpoint) if building else BindingCarryForward()
             not_built: list[FindingNotBuilt] = []
             holder_release_pending = ""
