@@ -17,6 +17,7 @@ import json
 import posixpath
 import subprocess
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal, TypedDict, cast, final, override
@@ -25,11 +26,12 @@ from scripts.lib import git_files
 from scripts.lib.git_blob import git_blob_id
 from scripts.style.git_process import GitBlob, read_batch_blob
 
-from scripts.style import style_rules
+from scripts.style import _rule_request, style_config, style_rules
+from scripts.style.style_reader import ReaderError, json_list, json_object, json_text
+from scripts.style._rule_family import Family as Family
 from scripts.style.candidate_generators import CandidatesSpec
 
 Tier = Literal["A", "B", "C", "D", "E"]
-Family = Literal["names", "values", "types", "modules"]
 InputScope = Literal["file", "crate", "manifest"]
 RuleOrigin = Literal["global", "local"]
 
@@ -124,6 +126,9 @@ class RuleText:
     def read_text(self) -> str:
         return self.text
 
+    def read_bytes(self) -> bytes:
+        return self.text.encode()
+
     @override
     def __str__(self) -> str:
         return str(self.path)
@@ -206,46 +211,77 @@ def _judgment_identity(text: bytes) -> str:
 
 @final
 class ValidatedRuleHistory:
-    """Validated judgment identities, read through one batch process for this rule repository."""
+    """Cache validated identities for one repository and reader."""
 
-    def __init__(self, repo: Path) -> None:
+    def __init__(self, repo: Path, repository: RuleRepositoryIdentity, source: style_config.ReaderSource) -> None:
         self.identities: dict[tuple[str, RuleOrigin], str] = {}
         self.lock = threading.Lock()
-        self.process: subprocess.Popen[bytes] = subprocess.Popen(
+        self._repo: Path = repo
+        self._store: tuple[int, int] = repository.object_store_identity
+        self._read: Callable[[list[str], Rule], dict[str, str]] = self._rust_identities
+        self._close: Callable[[], None] = lambda: None
+        if source is style_config.ReaderSource.PYTHON:
+            read, self._close = self._git_reader(repo)
+            def read_pins(pins: list[str], rule: Rule) -> dict[str, str]:
+                values: dict[str, str] = {}
+                for pin in pins:
+                    try:
+                        values[pin] = read(pin, rule)
+                    except (OSError, ValueError):
+                        values[pin] = ""
+                return values
+
+            self._read = read_pins
+            _ = atexit.register(self.close)
+
+    def close(self) -> None:
+        self._close()
+
+    def _rust_identities(self, pins: list[str], rule: Rule) -> dict[str, str]:
+        reply = _rule_request.read("rule_evaluation", evaluation="pins", path=str(rule.path), origin=rule.origin,
+                                   root=str(self._repo), store=self._store, blobs=pins)
+        return {pin: json_text(value) for pin, value in json_object(reply["identities"]).items()}
+
+    @staticmethod
+    def _git_reader(repo: Path) -> tuple[Callable[[str, Rule], str], Callable[[], None]]:
+        process = subprocess.Popen(
             ["git", "-C", str(repo), "cat-file", "--batch"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        _ = atexit.register(self.close)
+        assert process.stdin is not None and process.stdout is not None
+        requests = cast(BinaryIO, process.stdin)
+        responses = cast(BinaryIO, process.stdout)
 
-    def close(self) -> None:
-        if self.process.stdin is not None and not self.process.stdin.closed:
-            self.process.stdin.close()
-        if self.process.stdout is not None and not self.process.stdout.closed:
-            self.process.stdout.close()
-        _ = self.process.wait()
+        def close() -> None:
+            requests.close()
+            responses.close()
+            _ = process.wait()
 
-    def identity(self, blob: str, rule: Rule) -> str:
-        if not re.fullmatch(r"[0-9a-f]{40}", blob):
+        def read(blob: str, rule: Rule) -> str:
+            _ = requests.write(blob.encode() + b"\n")
+            requests.flush()
+            reply = read_batch_blob(responses)
+            if isinstance(reply, GitBlob):
+                return _rule_from_text(rule.path, rule.origin, rule.path.parent, rule.reach,
+                                       reply.content, blob).judgment_identity
             return ""
-        key = (blob, rule.origin)
+
+        return read, close
+
+    def validated(self, pins: set[str], rule: Rule) -> dict[str, str]:
         with self.lock:
-            if key not in self.identities:
-                identity = ""
+            missing = [pin for pin in pins if (pin, rule.origin) not in self.identities
+                       and re.fullmatch(r"[0-9a-f]{40}", pin)]
+            if missing:
                 try:
-                    assert self.process.stdin is not None and self.process.stdout is not None
-                    requests = cast(BinaryIO, self.process.stdin)
-                    responses = cast(BinaryIO, self.process.stdout)
-                    _ = requests.write(blob.encode() + b"\n")
-                    requests.flush()
-                    reply = read_batch_blob(responses)
-                    if isinstance(reply, GitBlob):
-                        identity = _rule_from_text(
-                            rule.path, rule.origin, rule.path.parent, rule.reach, reply.content, blob,
-                        ).judgment_identity
+                    values = self._read(missing, rule)
+                except ReaderError:
+                    return dict.fromkeys(pins, "")
                 except (OSError, ValueError):
-                    pass
-                self.identities[key] = identity
-            return self.identities[key]
+                    values = {}
+                for pin in missing:
+                    self.identities[pin, rule.origin] = values.get(pin, "")
+            return {pin: self.identities.get((pin, rule.origin), "") for pin in pins}
 
 
 @dataclass(frozen=True)
@@ -266,30 +302,42 @@ class RuleRepositoryIdentity:
         return cls(common_dir, (object_stat.st_dev, object_stat.st_ino))
 
 
-_RULE_BODIES: dict[RuleRepositoryIdentity, ValidatedRuleHistory] = {}
+_RULE_BODIES: dict[tuple[RuleRepositoryIdentity, style_config.ReaderSource], ValidatedRuleHistory] = {}
 _RULE_BODIES_LOCK = threading.Lock()
 
 
 def _validated_rule_history(repo: Path, repository: RuleRepositoryIdentity) -> ValidatedRuleHistory:
+    source = style_config.ticket_source()
+    key = (repository, source)
     with _RULE_BODIES_LOCK:
-        if repository not in _RULE_BODIES:
-            _RULE_BODIES[repository] = ValidatedRuleHistory(repo)
-        return _RULE_BODIES[repository]
+        if key not in _RULE_BODIES:
+            _RULE_BODIES[key] = ValidatedRuleHistory(repo, repository, source)
+        return _RULE_BODIES[key]
 
 
 def historical_judgment_identity(blob: str, rule: Rule) -> str:
     """Read the validated identity of one rule pin. An empty identity gives no proof."""
-    if blob == rule.blob:
-        return rule.judgment_identity
+    return historical_identities({blob}, rule)[blob]
+
+
+def historical_identities(pins: set[str], rule: Rule) -> dict[str, str]:
+    """Validate the old pins of one rule against the same object store."""
+    result = dict.fromkeys(pins, "")
+    if rule.blob in pins:
+        result[rule.blob] = rule.judgment_identity
+    old = pins - {rule.blob}
+    if not old:
+        return result
     repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
-    if repo is None:
-        return ""
-    try:
-        repository = RuleRepositoryIdentity.at(repo)
-        identity = _validated_rule_history(repo, repository).identity(blob, rule)
-        return identity if repository == RuleRepositoryIdentity.at(repo) else ""
-    except OSError:
-        return ""
+    if repo is not None:
+        try:
+            repository = RuleRepositoryIdentity.at(repo)
+            values = _validated_rule_history(repo, repository).validated(old, rule)
+            if repository == RuleRepositoryIdentity.at(repo):
+                result.update(values)
+        except OSError:
+            pass
+    return result
 
 
 def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = "") -> bool:
@@ -302,17 +350,8 @@ def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = 
     current = compared_blob or rule.blob
     if judged_blob == current == rule.blob:
         return bool(rule.judgment_identity)
-    repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
-    if repo is None:
-        return False
-    try:
-        repository = RuleRepositoryIdentity.at(repo)
-        history = _validated_rule_history(repo, repository)
-        old = rule.judgment_identity if judged_blob == rule.blob else history.identity(judged_blob, rule)
-        body = rule.judgment_identity if current == rule.blob else history.identity(current, rule)
-        return bool(old and body and old == body and repository == RuleRepositoryIdentity.at(repo))
-    except OSError:
-        return False
+    identities = historical_identities({judged_blob, current}, rule)
+    return bool(identities[judged_blob] and identities[judged_blob] == identities[current])
 
 
 class RuleValidationError(ValueError):
@@ -531,7 +570,35 @@ def global_rule_paths() -> tuple[Path, ...]:
     return tuple(path.resolve() for path in sorted(global_dir.glob("*.md")) if path.is_file())
 
 
-def load_rules(repo_root: Path | None) -> tuple[Rule, ...]:
+def _catalog_rule(row: dict[str, object]) -> Rule:
+    path = Path(json_text(row["path"]))
+    member = row["member"]
+    reach = RepoReach() if member is None else MemberReach(json_text(member), Path(json_text(row["directory"])))
+    family = cast(Family | None, row["family"])
+    approval = AlwaysApproved(family) if row["approval"] and family else UserApproves()
+    candidates = None
+    metadata = json_object(row["metadata"])
+    _rule_request.remember(path, json_text(row["blob"]), metadata)
+    block = json_object(metadata["fields"]).get("candidates")
+    if block is not None:
+        fields = style_rules.RuleFrontmatter(cast(style_rules.MetadataFields, json_object(block)))
+        candidates = CandidatesSpec(
+            kind=json_text(fields.fields["kind"]), origin=str(path),
+            surface=cast(Literal["whole", "partial", "unclassified"], row["surface"]),
+            uncovered=json_text(fields.fields.get("uncovered", "")), pattern=json_text(fields.fields.get("pattern", "")),
+            exclude_pattern=json_text(fields.fields.get("exclude_pattern", "")),
+            field_type_pattern=json_text(fields.fields.get("field_type_pattern", "")),
+            globs=tuple(fields["globs"]), paths=tuple(fields["paths"]),
+            paths_exempt=tuple(fields["paths_exempt"]), structs=tuple(fields["structs"]),
+        )
+    return Rule(json_text(row["rule_id"]), reach, json_text(row["name"]), path,
+                cast(Tier | Literal["unclassified"], row["tier"]), family, cast(InputScope, row["input_scope"]),
+                row["mode_propose"] is True, candidates, json_text(metadata["pre_filter"]) or None,
+                json_text(row["blob"]), json_text(row["body_identity"]), json_text(row["judgment_identity"]),
+                cast(RuleOrigin, row["origin"]), approval)
+
+
+def load_rules(repo_root: Path | None, *, catalog: dict[str, object] | None = None) -> tuple[Rule, ...]:
     """Read every global rule, then root and member rules in a repository.
 
     Global rules predating classification metadata remain unclassified.
@@ -540,6 +607,12 @@ def load_rules(repo_root: Path | None) -> tuple[Rule, ...]:
     this registry includes tool-enforced and Bevy rules for every repository.
     """
     global_root = style_rules.NATE_STYLE_DIR.resolve()
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = catalog if catalog is not None else _rule_request.read("rule_catalog", global_root=str(global_root),
+                                   repository=str(repo_root.expanduser().resolve()) if repo_root else None)
+        if "invalid" in reply:
+            raise RuleValidationError(Path(json_text(reply["path"])), json_text(reply["invalid"]))
+        return tuple(_catalog_rule(json_object(row)) for row in json_list(reply["rules"]))
     rules = [_load_rule(path, "global", global_root, RepoReach()) for path in global_rule_paths()]
     if repo_root is not None:
         repo_root = repo_root.expanduser().resolve()
