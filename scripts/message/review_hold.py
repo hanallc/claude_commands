@@ -1078,6 +1078,10 @@ def kept_command(identity: StaffId) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
 
 
+def request_unread_delivery(identity: StaffId, previous: StaffId) -> None:
+    _start_release([*kept_command(identity), "--unread", previous])
+
+
 def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> None:
     command = kept_command(identity)
     if timer:
