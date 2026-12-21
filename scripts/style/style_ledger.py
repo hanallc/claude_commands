@@ -12036,8 +12036,8 @@ class Ledger:
         checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
         self._loaded_catalog = UnloadedRuleCatalog()
         reply = _rule_request.read("rule_catalog", global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
-                                   repository=str(checkout.resolve()), names=[rule])
-        self._catalog = rule_catalog.load_rules(checkout, catalog=reply)
+                                   repository=None if rule.startswith("global:") else str(checkout.resolve()), names=[rule])
+        self._catalog = rule_catalog._selected_rules(reply)
         try:
             return self._component_rule(rule)
         finally:

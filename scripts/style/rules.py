@@ -617,6 +617,12 @@ class _Catalog(tuple[Rule, ...]):
     uncovered: dict[str, Rule]
 
 
+def _selected_rules(reply: dict[str, object]) -> _Catalog:
+    if "invalid" in reply:
+        raise RuleValidationError(Path(json_text(reply["path"])), json_text(reply["invalid"]))
+    return _Catalog([json_object(row) for row in json_list(reply["rules"])])
+
+
 def load_rules(repo_root: Path | None, *, catalog: dict[str, object] | None = None) -> tuple[Rule, ...]:
     """Read every global rule, then root and member rules in a repository.
 
@@ -629,9 +635,7 @@ def load_rules(repo_root: Path | None, *, catalog: dict[str, object] | None = No
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
         reply = catalog if catalog is not None else _rule_request.read("rule_catalog", global_root=str(global_root),
                                    repository=str(repo_root.expanduser().resolve()) if repo_root else None)
-        if "invalid" in reply:
-            raise RuleValidationError(Path(json_text(reply["path"])), json_text(reply["invalid"]))
-        return _Catalog([json_object(row) for row in json_list(reply["rules"])])
+        return _selected_rules(reply)
     rules = [_load_rule(path, "global", global_root, RepoReach()) for path in global_rule_paths()]
     if repo_root is not None:
         repo_root = repo_root.expanduser().resolve()
