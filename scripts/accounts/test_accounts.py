@@ -11074,7 +11074,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 if name.startswith("parked"):
                     self.dispatch(row)
                     # The fixture writes the pass directly. Add the link that begin_dispatch creates.
-                    progress_history._link_dispatch_state(row.id, self.run_dir)  # pyright: ignore[reportPrivateUsage]
+                    progress_history.link_dispatch_state(row.id, self.run_dir)
                     pane = next(pane for pane, process in self.world.foreground.items()
                                 if self.world.processes[process[0]].current_identity == row.current_session)
                     self.world.foreground[pane][2].extend(saved_options)
