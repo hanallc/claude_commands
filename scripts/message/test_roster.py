@@ -249,6 +249,8 @@ class RosterTests(unittest.TestCase):
         ]
         self.addCleanup(pane_patches.clear)
         self._complete_roster()
+        self._herdr_process(991098, 1, ["codex", "resume", "eaa2b2bc-f66c-5ac8-98a1-ed9d5a1eb539"],
+                            CODEX_HOME=str(self.root.parent))
         self._herdr_process(991099, 0, ["herdr", "--session", "native", "server"])
         self._herdr_process(991100, 991099, ["claude"], HERDR_PANE_ID="w1:p1", SHOWRUNNER_UNIT="alpha", SHOWRUNNER_UNIT_ID="unit-one")
 

@@ -188,7 +188,13 @@ class CannotReceiveMessages:
     reason: str
 
 
-MessageReach = Messageable | CannotReceiveMessages
+@dataclass(frozen=True)
+class WaitingForCodexClient:
+    address: str
+
+
+Addressable = Messageable | WaitingForCodexClient
+MessageReach = Addressable | CannotReceiveMessages
 
 
 class WorkerClosure(Enum):
@@ -416,6 +422,10 @@ class UnreadableSessionRecordProblem(str):
     """The diagnostic for a session record that the registry could not read."""
 
 
+class CodexClientWarning(str):
+    """Send keeps the daemon route when the roster cannot determine client ownership."""
+
+
 class PeerNotReachedProblem(str):
     """The diagnostic for a peer machine that did not answer the roster read."""
 
@@ -448,7 +458,7 @@ TaggedSnapshotState = (MessageReach | ShowrunnerRelationship | DirectorRelations
                        | RegistryName | NoRegistryName)
 SnapshotState = TaggedSnapshotState | WorkerAssignment
 _SNAPSHOT_STATES: tuple[type[TaggedSnapshotState], ...] = (
-    Messageable, CannotReceiveMessages, UnderShowrunner, RunsProduction,
+    Messageable, WaitingForCodexClient, CannotReceiveMessages, UnderShowrunner, RunsProduction,
     ProductionWithoutRunningShowrunner, NoShowrunner, UnderDirector, DirectsUnit,
     UnitWithoutRunningDirector, NoDirector, NotAWorker, CodexThread, NoCodexThread,
     ClaudeSession, NoClaudeSession, AccountLabel, AccountUnread, AccountAttributionUnavailable,
@@ -588,7 +598,7 @@ def _decode_entry(value: object) -> RosterEntry:
                 raise ValueError("invalid snapshot daemon fields")
             daemon = codex_daemon.CodexDaemon(Path(_snapshot_string(owner, "home")),
                                              Path(_snapshot_string(owner, "socket")))
-    if not (isinstance(reach, Messageable | CannotReceiveMessages)
+    if not (isinstance(reach, MessageReach)
             and isinstance(showrunner, ShowrunnerRelationship)
             and isinstance(director, DirectorRelationship)
             and isinstance(assignment, Assignment)
@@ -733,7 +743,7 @@ def is_top_level(entry: RosterEntry) -> bool:
 
 
 def _address(entry: RosterEntry) -> str:
-    return (entry.staff_address or entry.reach.address) if isinstance(entry.reach, Messageable) else ""
+    return (entry.staff_address or entry.reach.address) if isinstance(entry.reach, Addressable) else ""
 
 
 def native_session_address(entry: RosterEntry) -> str:
@@ -1527,12 +1537,35 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                                     codex=readers.codex, worker_threads=worker_threads, membership=membership, participants=participants)
     # Send uses the foreground pane when the daemon also lists its thread.
     pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
+
+    @cache
+    def client_claims() -> tuple[dict[Path, dict[int, str]], list[str]]:
+        from scripts.herdr import pane_reader
+
+        claims, errors = pane_reader.codex_process_scan().client_claims
+        if errors:
+            warnings.append(CodexClientWarning("Cannot check Codex clients: " + ", ".join(errors)))
+        return claims, errors
+
     codex_sessions: list[RosterEntry] = []
     for result in codex_daemon.read_daemons(environment):
         owner, daemon = result.owner, result.sessions
         if isinstance(daemon, codex_daemon.DaemonUnreadable):
             _problem(problems, f"Codex daemon {agent_accounts.codex_home_display(owner.home)}", daemon.reason)
             continue
+        visible = [session for session in daemon
+                   if session.thread_id not in worker_threads and session.thread_id not in pane_threads
+                   and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)]
+        if not visible:
+            continue
+        by_home, errors = client_claims()
+        claims = set(by_home.get(owner.home, {}).values())
+        loaded = {session.thread_id for session in daemon}
+        # A fresh client can own a thread without a resume claim.
+        if errors or claims - loaded:
+            if not errors and len(loaded - claims) > 1:
+                warnings.append(CodexClientWarning(f"Cannot match a Codex client to one thread in {owner.home}"))
+            claims = loaded
         codex_sessions.extend(
             RosterEntry(
                 machine=machine,
@@ -1540,7 +1573,9 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 role="freestanding",
                 name=member.name if (member := membership.by_current_session(session.thread_id)) is not None else "",
                 status=session.status,
-                reach=Messageable(f"codex:{session.thread_id}"),
+                reach=(Messageable(f"codex:{session.thread_id}")
+                       if session.thread_id in claims
+                       else WaitingForCodexClient(f"codex:{session.thread_id}")),
                 cwd=session.cwd,
                 showrunner=NoShowrunner(),
                 director=NoDirector(),
@@ -1549,9 +1584,7 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 account=readers.codex(owner.home),
                 daemon=owner,
             )
-            for session in daemon
-            if session.thread_id not in worker_threads and session.thread_id not in pane_threads
-            and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)
+            for session in visible
         )
     problems.extend(interactive.problems)
     excluded = diagnostics.excluded_sessions

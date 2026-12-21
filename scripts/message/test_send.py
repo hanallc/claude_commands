@@ -57,6 +57,7 @@ from scripts.message.test_review_hold import FakeProducerTimers
 from scripts.message import codex_daemon
 from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply, write_codex_account
 from scripts.message import roster
+from scripts.message.roster import roster as read_roster
 from scripts.message import sessions
 from scripts.accounts import accounts, role_map
 from scripts.agents import remote, shutdown, worker_lifecycle
@@ -5958,20 +5959,31 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
     def test_known_thread_waits_for_the_codex_daemon_to_restart(self) -> None:
-        thread = self.daemon_row("restart")
-        identity = staff.StaffId("codex:restart")
-        with (mock.patch.object(roster, "roster", return_value=roster.Roster([], [])) as lookup,
-              mock.patch.object(review_hold, "start_kept_delivery") as start,
-              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
-            result = send.send(local_options(["--to", identity, "--from", "fixture", "--text", "Thread report."]))
-            self.assertEqual(result.outcome, "kept", result.detail)
-            start.assert_called_once_with(identity)
-            self.assertEqual(len(send.read_queue(send.queue_for(identity))), 1)
-            queue.assert_not_called()
-            lookup.return_value = self.recipient_roster([thread], [])
-            _ = send.release_waiting_batches({})
-            queue.assert_called_once()
-            self.assertEqual(send.read_queue(send.queue_for(identity)), [])
+        home = self.daemon_owner().home
+        environment = {**fake_unit_host.environment(self.root), "ROSTER_RUN_ROOT": str(self.root / "runs"),
+                       "ROSTER_CODEX_SOCKET": str(self.daemon_owner().socket)}
+        Path(environment["HERDR_PROC"]).mkdir(exist_ok=True)
+        for loaded in (True, False):
+            thread = fixture_runtime_id(f"restart-{loaded}")
+            self.staff_member(thread, thread)
+            identity = staff.StaffId(f"codex:{thread}")
+            sessions_here = [codex_daemon.DaemonSession(thread, str(self.root), "idle", user_thread=True)]
+            with (self.subTest(loaded=loaded), mock.patch.dict(os.environ, environment),
+                  mock.patch.object(roster, "roster", read_roster),
+                  mock.patch.object(codex_daemon, "loaded_sessions", return_value=sessions_here if loaded else []) as daemon,
+                  mock.patch.object(review_hold, "start_kept_delivery") as start,
+                  mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+                result = send.send(local_options(["--to", identity, "--from", "fixture", "--text", "Thread report."]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                start.assert_called_once_with(identity)
+                self.assertEqual(len(send.read_queue(send.queue_for(identity))), 1)
+                queue.assert_not_called()
+                daemon.return_value = sessions_here
+                fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(home)})
+                _ = send.release_waiting_batches({})
+                queue.assert_called_once()
+                self.assertEqual(queue.call_args.args[1], thread)
+                self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
     def test_kept_message_uses_the_peer_when_its_roster_recovers(self) -> None:
         peer = replace(self.claude_row("recipient", "Recipient"), machine="mac")
@@ -7647,6 +7659,9 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_send_config(self.root / "config/send.conf", "")
         binaries = self.root / "bin"
         binaries.mkdir()
+        for pid, home in enumerate(self.homes, 1001):
+            fake_unit_host.process({"HERDR_PROC": str(self.root / "proc")}, pid, 1,
+                                   ["codex", "resume", "account-thread"], {"CODEX_HOME": str(home)})
         # The fake ps prints an empty process table.
         # On macOS, the start of one process comes from /bin/ps, because process_start reads it with ps.
         ps = binaries / "ps"
@@ -7677,6 +7692,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **interpreter_cache_environment(self.root / "cache"),
             "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(notes),
+            "HERDR_PROC": str(self.root / "proc"), "HERDR_PLATFORM": "linux",
             session_folder.ROOT_ENV: str(self.root / "session"),
             "CONF_DIR": str(self.root / "config"),
             "PROCESS_TABLE_PS": shlex.quote(str(ps)), "XDG_STATE_HOME": str(self.root / "state"),

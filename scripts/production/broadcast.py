@@ -411,7 +411,7 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
             return True
         if roster.is_closed_worker(entry):
             return False
-        if isinstance(entry.reach, roster.Messageable):
+        if isinstance(entry.reach, roster.Addressable):
             return bool(entry.reach.address)
         if entry.role == "worker":
             if entry.reach.reason == "blind reviewer":
@@ -423,18 +423,18 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
         if entry.kind == "codex" and not entry.name:
             return bool(_native_id(entry))
         return True
-    return entry.role != "worker" or isinstance(entry.reach, roster.Messageable)
+    return entry.role != "worker" or isinstance(entry.reach, roster.Addressable)
 
 
 def _session_key(entry: roster.RosterEntry, *, recorded_test: bool) -> tuple[str, str]:
-    address = entry.reach.address if isinstance(entry.reach, roster.Messageable) else ""
+    address = entry.reach.address if isinstance(entry.reach, roster.Addressable) else ""
     return entry.kind, (entry.staff_address if recorded_test else _native_id(entry)) or address
 
 
 def _worker_key(entry: roster.RosterEntry) -> tuple[str, ...]:
     assignment = entry.assignment
     run = assignment.session_dir if isinstance(assignment, roster.WorkerAssignment) else ""
-    address = entry.reach.address if isinstance(entry.reach, roster.Messageable) else ""
+    address = entry.reach.address if isinstance(entry.reach, roster.Addressable) else ""
     name = entry.name or (assignment.slot if isinstance(assignment, roster.WorkerAssignment) else "")
     if name:
         unit = unit_labels.unit_of(entry.director)
@@ -620,7 +620,7 @@ def _broadcast(
                 if entry.staff_address in staff_recipients:
                     continue
                 staff_recipients.add(entry.staff_address)
-            elif is_producer and isinstance(entry.reach, roster.Messageable):
+            elif is_producer and isinstance(entry.reach, roster.Addressable):
                 if entry.reach.address in producer_addresses:
                     continue
                 producer_addresses.add(entry.reach.address)
@@ -661,7 +661,7 @@ def _broadcast(
                 return DeliveryAttempt(Delivery(recipient, "no live session", _unreachable(entry, entry.reach)))
             case roster.Messageable("") if announcement:
                 return DeliveryAttempt(Delivery(recipient, "not reached", "no roster address"), True)
-            case roster.Messageable(address):
+            case roster.Messageable(address) | roster.WaitingForCodexClient(address):
                 try:
                     options = ("--here",)
                     if receipt:
@@ -691,7 +691,7 @@ def _broadcast(
     with ThreadPoolExecutor(max_workers=AT_ONCE) as pool:
         attempts = list(pool.map(deliver, chosen))
         for (entry, body, _, _), attempt in zip(chosen, attempts, strict=True):
-            if attempt.reader_notice and isinstance(entry.reach, roster.Messageable):
+            if attempt.reader_notice and isinstance(entry.reach, roster.Addressable):
                 failures.setdefault(body, []).append(entry.reach.address)
         results = [attempt.delivery for attempt in attempts]
         if refresh_workers:

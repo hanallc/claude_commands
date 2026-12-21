@@ -1404,6 +1404,10 @@ class RecipientLookupFailed:
     temporary: bool = field(default=False, compare=False)
 
 
+class CodexClientAbsent(RecipientLookupFailed):
+    """The daemon still lists the thread after its client exits."""
+
+
 class AmbiguousStaffName(RecipientLookupFailed):
     """The sender must select a staff row."""
 
@@ -5641,7 +5645,7 @@ def _ambiguous_name(name: str, entries: list[roster.RosterEntry]) -> NoReturn:
     for entry in entries:
         recipient = (
             f"--to {entry.reach.address}"
-            if isinstance(entry.reach, roster.Messageable)
+            if isinstance(entry.reach, roster.Addressable)
             else f"(cannot take messages: {entry.reach.reason})"
         )
         account = f", {entry.account.label}" if isinstance(entry.account, roster.AccountLabel) else ""
@@ -5841,7 +5845,7 @@ def _native_address_matches(to: str, entries: list[roster.RosterEntry]) -> list[
 
     if to.startswith(("session:", "worker:", "codex:")):
         return [entry for entry in entries if (
-            isinstance(entry.reach, roster.Messageable) and entry.reach.address == to
+            isinstance(entry.reach, roster.Addressable) and entry.reach.address == to
             or to.startswith("session:") and isinstance(entry.session, roster.ClaudeSession)
             and to == f"session:{entry.session.session_id}"
             or to.startswith("session:") and isinstance(entry.thread, roster.CodexThread)
@@ -5867,6 +5871,11 @@ def _matched_recipient(
 ) -> SessionRecipient | RemoteDelivery | RecipientLookupFailed:
     from scripts.message import roster
 
+    matches = [row for row in matches if not isinstance(row.reach, roster.WaitingForCodexClient)]
+    if not matches:
+        if isinstance(destination, NamedMachine):
+            return RemoteDelivery(destination.host, to)
+        return CodexClientAbsent(f"{to} waits for a Codex client", temporary=True)
     entry = matches[0]
     if len(matches) > 1:
         if (not isinstance(entry.reach, roster.Messageable)
@@ -13032,6 +13041,9 @@ def _message_roster(options: Options, target: str, membership: staff.StaffSnapsh
     observed = (roster.roster(os.environ, roster.ThisMachine(), membership=roster_membership, registry=registry,
                              participants=participants) if needs_recipient_roster or needs_sender_roster
                 else roster.Roster([], []))
+    for warning in observed.warnings:
+        if isinstance(warning, roster.CodexClientWarning):
+            print(f"send.py: {warning}", file=sys.stderr)
     return observed, roster_worker
 
 
@@ -13686,7 +13698,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 kept = _keep_relay_reply(replace(message, review_queue_recipient=stable.value), started, mailbox)
                 record_acceptance(identity, started)
                 return kept
-            if route.temporary and ordinary_delivery and not options.skip_closed and not fixed:
+            if (isinstance(route, CodexClientAbsent)
+                    or route.temporary and ordinary_delivery and not options.skip_closed and not fixed):
                 if options.kept_entry is not None:
                     return KeptLookupMiss("retry", route.reason)
                 address = options.to
