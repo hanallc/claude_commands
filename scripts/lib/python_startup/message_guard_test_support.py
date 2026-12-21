@@ -328,7 +328,7 @@ def _adopt(roots: tuple[str, ...], journal: str, identity: tuple[int, int]) -> N
     if _file_identity(journal) != identity:
         raise AssertionError("The test refusal report changed")
     _report, _identity = journal, identity
-    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD") or os.environ.get("DEVTOOLS_TEST_RUN_FOLDER"):
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
         if extra := os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"):
             roots = (*roots, os.path.realpath(extra) + "/")
     if not _live:
@@ -370,7 +370,32 @@ def _run_target(mode: str, target: str, options: list[str]) -> None:
     exec(code, namespace)
 
 
-def _python_command(command: object, executable: object = None) -> object:
+def _native_script(environment: Mapping[str, str]) -> bool:
+    # Gate ownership checks read the script name from the operating system.
+    # Keep that name only when startup installs the same guard and report.
+    if not environment.get("DEVTOOLS_TEST_MESSAGE_GUARD") or environment.get(_REPORT) != _report:
+        return False
+    state = environment.get(_LIVE_STATE)
+    if state is None or not set(_live).issubset(_roots(state, environment.get("DEVTOOLS_TEST_MESSAGE_ROOT"))):
+        return False
+    startup = environment.get("PYTHONPATH", "").split(os.pathsep, 1)[0]
+    if not os.path.isabs(startup) or not os.path.isfile(os.path.join(startup, "sitecustomize.py")):
+        return False
+    directory = os.path.dirname(_guard_path)
+    try:
+        if os.path.realpath(startup) != directory:
+            # A numbered copy can supply the same hook from another checkout.
+            for name in ("sitecustomize.py", "message_guard_test_support.py"):
+                with open(os.path.join(startup, name), "rb") as candidate:
+                    with open(os.path.join(directory, name), "rb") as source:
+                        if candidate.read() != source.read():
+                            return False
+        return _file_identity(_report) == _identity
+    except OSError:
+        return False
+
+
+def _python_command(command: object, executable: object, environment: Mapping[str, str]) -> object:
     if not isinstance(command, (tuple, list)) or not command:
         return command
     from typing import cast
@@ -421,7 +446,10 @@ def _python_command(command: object, executable: object = None) -> object:
             raise AssertionError(detail)
         flags.append(word)
         index += 1
-    share_report()
+    if _identity == (0, 0):
+        share_report()
+    if mode == "file" and all(flag in ("-P", "-B", "-u") for flag in flags) and _native_script(environment):
+        return command
     context = (_guard_path, _live, _report, _identity)
     original = words[1:index]
     if mode == "command" and original[-1] == target:
@@ -438,7 +466,11 @@ def _guard_replacements() -> None:
     def wrap(operation: Callable[..., object]) -> None:
         @wraps(operation)
         def launch(executable: object, arguments: object, *args: object, **kwargs: object) -> object:
-            return operation(executable, _python_command(arguments, executable), *args, **kwargs)
+            from typing import cast
+
+            supplied = args[0] if args else kwargs.get("env")
+            environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
+            return operation(executable, _python_command(arguments, executable, environment), *args, **kwargs)
 
         setattr(os, operation.__name__, launch)
 
@@ -461,18 +493,6 @@ def _guard_test_children() -> None:
 
     @wraps(initialize)
     def launch(self: object, *args: object, **options: object) -> None:
-        shell = args[8] if len(args) > 8 else options.get("shell")
-        if not shell:
-            executable = args[2] if len(args) > 2 else options.get("executable")
-            original = args[0] if args else options.get("args")
-            guarded = _python_command(original, executable)
-            if guarded is not original:
-                if args:
-                    args = (guarded, *args[1:])
-                else:
-                    options["args"] = guarded
-                initialize(self, *args, **options)
-                return
         position = len(args)
         if len(args) > 1:
             from inspect import signature
@@ -481,9 +501,22 @@ def _guard_test_children() -> None:
         positional = len(args) > position
         supplied = args[position] if positional else options.get("env")
         environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
+        shell = args[8] if len(args) > 8 else options.get("shell")
+        if not shell:
+            executable = args[2] if len(args) > 2 else options.get("executable")
+            original = args[0] if args else options.get("args")
+            guarded = _python_command(original, executable, environment)
+            if guarded is not original:
+                if args:
+                    args = (guarded, *args[1:])
+                else:
+                    options["args"] = guarded
+                initialize(self, *args, **options)
+                return
         marked = environment.get("DEVTOOLS_TEST_MESSAGE_GUARD")
         inherited = environment.get("PYTHONPATH", "")
-        if (marked or environment.get("DEVTOOLS_TEST_RUN_FOLDER")) and (
+        test_folder = os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD") and environment.get("DEVTOOLS_TEST_RUN_FOLDER")
+        if (marked or test_folder) and (
                 not marked or not inherited or _LIVE_STATE not in environment):
             child = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
             _ = child.setdefault(_LIVE_STATE, _configured_state)
@@ -507,17 +540,22 @@ def install() -> None:
             state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
             _live += (os.path.realpath(os.path.join(state, "message")) + "/",)
         return
-    state = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local/state")
-    roots = [os.path.join(state, "message"), os.path.join(state, "adhoc_review/.pause-holds")]
     configured = os.environ.get(_LIVE_STATE, os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
     if configured:
         configured = os.path.realpath(configured)
-        roots.append(os.path.join(configured, "message"))
     _configured_state = configured
     os.environ[_LIVE_STATE] = configured
-    if extra := os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"):
+    _activate(_roots(configured, os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT")))
+
+
+def _roots(configured: str, extra: str | None) -> tuple[str, ...]:
+    state = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local/state")
+    roots = [os.path.join(state, "message"), os.path.join(state, "adhoc_review/.pause-holds")]
+    if configured:
+        roots.append(os.path.join(configured, "message"))
+    if extra:
         roots.append(extra)
-    _activate(tuple(os.path.realpath(root) + "/" for root in roots))
+    return tuple(os.path.realpath(root) + "/" for root in roots)
 
 
 def _activate(roots: tuple[str, ...]) -> None:

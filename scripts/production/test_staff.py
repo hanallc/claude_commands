@@ -122,7 +122,8 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
         del marked["PYTHONPATH"]
         replaced = dict(marked, PYTHONPATH=str(self.private))
         for child in (environment, marked, replaced):
-            with self.subTest(marker=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")), private_report():
+            with (self.subTest(marker=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")),
+                  protect_fixture(str(self.outside)), private_report()):
                 result = subprocess.run([sys.executable, "-c", """import os, sys
 os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
 """, str(self.outside)], env=child, capture_output=True, text=True)
