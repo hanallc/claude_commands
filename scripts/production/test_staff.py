@@ -111,6 +111,66 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
 """, self.outside)
         self.assertFalse(self.outside.exists())
 
+    def test_folder_only_child_keeps_the_guard_for_a_grandchild(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment({"DEVTOOLS_TEST_RUN_FOLDER": str(self.private),
+                                           "DEVTOOLS_TEST_MESSAGE_ROOT": str(self.outside)}, inherit=False)
+        environment["PYTHONPATH"] = str(Path(environment["PYTHONPATH"]).resolve())
+        result = subprocess.run([sys.executable, "-c", """import os, sys
+os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
+""", str(self.outside)], env=environment, capture_output=True, text=True)
+        self.assertIn("Unsafe message write", result.stderr)
+        self.assertFalse(self.outside.exists())
+
+    def test_old_checkout_runs_a_case_without_a_guard_module(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        library = self.private / "scripts/lib"
+        library.mkdir(parents=True)
+        (library.parent / "__init__.py").touch()
+        (library / "py").touch()
+        result = subprocess.run([sys.executable, "-c", """import unittest
+class Example(unittest.TestCase):
+    def test_sample(self):
+        print("ran sample")
+unittest.main()
+"""], cwd=self.private, env=startup_environment(inherit=False), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ran sample", result.stdout)
+
+    def test_first_class_setup_reports_a_caught_child_refusal(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment(inherit=False)
+        environment.pop("DEVTOOLS_TEST_MESSAGE_REPORT", None)
+        environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
+        result = subprocess.run([sys.executable, "-c", """import os, subprocess, sys, unittest
+class Example(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run([sys.executable, "-c", '''import os
+try:
+    open(os.environ["DEVTOOLS_TEST_MESSAGE_ROOT"], "w").close()
+except AssertionError:
+    print("caught")
+'''], check=True)
+    def test_sample(self):
+        pass
+unittest.main()
+"""], env=environment, capture_output=True, text=True)
+        self.assertIn("caught", result.stdout)
+        self.assertIn("Unsafe message write", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_child_cannot_create_a_socket_or_database_in_live_state(self) -> None:
+        self.outside.mkdir()
+        for name, command in (("socket", "import socket; socket.socket(socket.AF_UNIX).bind('socket')"),
+                              ("database", "import sqlite3; sqlite3.connect('database').close()")):
+            with self.subTest(name=name):
+                self.check_child_write("import os, sys; os.chdir(sys.argv[1]); " + command, self.outside)
+                self.assertFalse((self.outside / name).exists())
+
     def test_remove_and_rename_check_the_link_location(self) -> None:
         self.outside.mkdir()
         target = self.private / "target"
