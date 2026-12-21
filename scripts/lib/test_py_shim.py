@@ -10,6 +10,7 @@ import unittest
 from typing import final
 
 from scripts.lib.py_floor_test_support import cache_file_name
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIM = ROOT / "scripts/lib/py"
@@ -106,7 +107,7 @@ class PythonShimTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(),
-                         [str(script.parent), inherited])
+                         [str(script.parent), startup_pythonpath(inherited)])
 
 
 if __name__ == "__main__":
