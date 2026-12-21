@@ -42,7 +42,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, isolated_staff_file, isolated_source_readers, source_environment,
     fixture_member, fixture_worker, fixture_runtime_id, fixture_session, recorded_showrunner, recorded_unit,
 )
-from scripts.direct import phase_reservation, phase_table, plan_history, progress_history, recorder_state
+from scripts.direct import phase_paths, phase_reservation, phase_table, plan_history, progress_history, recorder_state, work_record
 # These regressions check the private verifier's semantic result before wait closure.
 from scripts.direct.progress_history import _supplier_message  # pyright: ignore[reportPrivateUsage]
 from scripts.direct.recorder_fixture import invoke_recorder
@@ -4729,7 +4729,7 @@ with patch.object(fcntl, "flock", admission):
             "finish-pass", "--session-dir", str(session_dir), "--status", "completed", at=20_030
         )
         self.assertNotEqual(unowned.returncode, 0)
-        self.assertIn("launcher", unowned.stderr)
+        self.assertIn("killed a launcher, or a launcher ended before its prompt arrived", unowned.stderr)
         wrong_status = self.run_unowned_command(
             "finish-pass",
             "--session-dir",
@@ -4740,7 +4740,8 @@ with patch.object(fcntl, "flock", admission):
             at=20_040,
         )
         self.assertNotEqual(wrong_status.returncode, 0)
-        self.assertIn("--status canceled", wrong_status.stderr)
+        self.assertIn("that the unit director killed or that ended before its prompt arrived, so it takes --status canceled",
+                      wrong_status.stderr)
         self.assertEqual(status.read_text(), "running\n")
         canceled = self.run_unowned_command(
             "finish-pass",
@@ -5155,7 +5156,7 @@ with patch.object(fcntl, "flock", admission):
                 run_id="detached-1", reason="The supervisor ended before the command.")
         self.assertIsInstance(notice, progress_history.StoppedPassNotice)
         self.assertEqual(self.pass_slots(session)["impl"]["status"], "canceled")
-        self.assertEqual(status.read_text(), "error\n")
+        self.assertEqual(status.read_text(), "canceled\n")
 
     def test_invalid_launcher_arguments_leave_the_active_pass_unchanged(self) -> None:
         session = self.start_run("invalid-launcher", 41_000)
@@ -9531,7 +9532,6 @@ with patch.object(fcntl, "flock", admission):
         session_dir = self.start_run("still-open-57c", 40_000)
         self.start_numbered_phase(session_dir, "57c", 40_010)
         directory = phase_reservation.phase_directory(session_dir, "57c")
-        directory.mkdir(parents=True)
         worktree = directory / phase_reservation.WORKTREE_FILE
         _ = worktree.write_text(str(self.working_dir) + "\n", encoding="utf-8")
         scratch = self.root / "scratch"
@@ -9693,6 +9693,45 @@ with patch.object(fcntl, "flock", admission):
         finished = self.phase_events("finish-older-phase", "phase_finished")[-1]
         self.assertEqual(finished.get("phase_id"), "6")
         self.assertNotIn("pass_instance_id", finished)
+
+    def test_a_phase_records_its_work_and_its_end(self) -> None:
+        started_at = 42_000
+        session_dir = self.start_run("work-record", started_at)
+        plan = self.working_dir / "docs" / "work-record.md"
+        _ = plan.write_text(plan.read_text(encoding="utf-8") + "\n## Phases\n\n### Phase 6 — Work  · status: todo\n",
+                            encoding="utf-8")
+        order = self.root / "order.md"
+        _ = order.write_text("Goal\n\nList 2899\n", encoding="utf-8")
+
+        def saved(phase_id: str) -> work_record.WorkRecord:
+            record = work_record.read(phase_paths.phase_directory(session_dir, phase_id))
+            assert isinstance(record, work_record.WorkRecord), record
+            return record
+
+        for phase_id, extra, kind, item in (
+                ("6", ("--work-order-file", str(order)), "phase", "L2899"),
+                ("l2217fail", (), "item", "L2217"),
+                ("ticket-1", ("--kind", "style"), "style", ""),
+                ("oGrp415", ("--kind", "merge", "--item", "L12"), "merge", "L12"),
+                ("adhoc", (), "task", "")):
+            with self.subTest(phase=phase_id):
+                self.start_numbered_phase(session_dir, phase_id, started_at + 10, *extra)
+                self.assertEqual(saved(phase_id), work_record.WorkRecord(
+                    work_record.WorkKind(kind), phase_id, item, pass_recorder.iso_time(started_at + 10)))
+        self.finish_numbered_phase(session_dir, started_at + 20, "--phase-id", "6")
+        self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 20))
+        self.start_numbered_phase(session_dir, "6", started_at + 30)
+        self.assertEqual((saved("6").start, saved("6").end), (pass_recorder.iso_time(started_at + 30), ""))
+        _ = self.run_command("finish-phase", "--session-dir", str(session_dir), "--phase-id", "6",
+                             "--status", "stopped", at=started_at + 40)
+        self.assertEqual(saved("6").end, "")
+        for at in (started_at + 50, started_at + 60):
+            _ = self.run_command("drop-phase", "--session-dir", str(session_dir), "--phase-id", "6",
+                                 "--reason", "No work remains", at=at)
+            self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 50))
+        refused = self.run_failing_command("start-phase", "--session-dir", str(session_dir), "--phase-id", "l9",
+                                           "--phase-title", "Work", "--item", "9", at=started_at + 70)
+        self.assertIn("is not a List item name", refused.stderr)
 
     def test_finish_phase_naming_a_phase_that_is_not_open_is_refused(self) -> None:
         started_at = 42_000

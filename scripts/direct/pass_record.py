@@ -309,7 +309,7 @@ PASS_OWNERSHIP_RULE = (
     "review.sh it runs record pass_started and pass_finished. findings.py gate "
     "counts these passes for convergence. Manual pass records can falsely stop "
     "a run. Launch the work through assign.sh. Exception: if the unit director "
-    "killed a launcher, close its open pass with "
+    "killed a launcher, or a launcher ended before its prompt arrived, close its open pass with "
     "'finish-pass --status canceled --orphaned-launcher'."
 )
 
@@ -814,6 +814,15 @@ def record_event(
     return event
 
 
+def settle_pass_results(passed: dict[str, object]) -> None:
+    worker = string(passed.get("worker_id"))
+    instance = string(passed.get("instance_id"))
+    if worker and instance:
+        from scripts.message import send
+
+        send.reconcile_run_results(staff.StaffId(worker), ended=instance)
+
+
 def close_slot_pass(
     session_dir: Path,
     state: dict[str, object],
@@ -845,6 +854,7 @@ def close_slot_pass(
     current_pass["status"] = status
     current_pass["finished_at"] = number(event.get("timestamp_epoch"), now)
     write_state(session_dir, state)
+    settle_pass_results(current_pass)
     return True
 
 
@@ -1525,8 +1535,8 @@ def _finish_pass(args: argparse.Namespace) -> CanceledWorkerPass | NoCanceledPan
             raise SystemExit(f"finish-pass is the launcher's to record. {PASS_OWNERSHIP_RULE}")
         if status != "canceled":
             raise SystemExit(
-                "--orphaned-launcher closes the pass of a launcher the unit director "
-                + f"killed, so it takes --status canceled, not {status}"
+                "--orphaned-launcher closes the pass of a launcher that the unit director killed "
+                + f"or that ended before its prompt arrived, so it takes --status canceled, not {status}"
             )
     # The launcher that finishes is the launcher that started, so the slot comes
     # from the environment here rather than from the record. Resolving it any
@@ -1645,8 +1655,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = finish_pass.add_argument(
         "--orphaned-launcher",
         action="store_true",
-        help="close this slot's open pass when the unit director killed its "
-        + "launcher (--status canceled only)",
+        help="close this slot's open pass when the unit director killed its launcher "
+        + "or the launcher ended before its prompt arrived (--status canceled only)",
     )
     # Earlier shell launchers passed this option before 2026-10-15 18:00 EDT.
     # Accept and ignore it for those recorded commands.

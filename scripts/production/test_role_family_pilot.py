@@ -719,7 +719,9 @@ status.accounts.age_limit_seconds=45
             self.assert_fresh_launch(kind, options)
             if kind == "claude":
                 destination = staff.native_id(options[options.index("--session-id") + 1])
-                self.assertEqual(Path(environment["TMPDIR"]), session_folder.folder_for(self.root / "sessions", destination))
+                folder = session_folder.folder_for(self.root / "sessions", destination)
+                assert folder is not None
+                self.assertEqual(Path(environment["TMPDIR"]), session_folder.temp_folder(folder))
             self.assertEqual(permission_arguments(options), expected_permissions)
             native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(destination), "fixture-start", environment.copy())
             foreground.append(herdr.ForegroundLaunch(native, 123, str(directory), [kind, *options]))

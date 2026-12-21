@@ -1128,7 +1128,7 @@ for path in paths:
         new = old.parent.with_name("renamed-unit") / old.name
         projects = self.home / ".claude/projects"
         shown = self.root / "session-root/fixture-unit"
-        temp = shown / f"claude-{os.getuid()}"
+        temp = shown / f"unit/tmp/claude-{os.getuid()}"
         for checkout in (old, sibling):
             name = worktree_links.project_folder(checkout)
             project = projects / name

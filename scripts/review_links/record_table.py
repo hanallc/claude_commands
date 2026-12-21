@@ -1415,6 +1415,7 @@ function apply(write=true,layout={}){
  applyRows(write,layout);
 }
 function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=false,pushPlace=false,top}={}){
+ const textSelection=options.readTextSelection?.(query);
  const previousReveal=revealedLinkedItem;
  const motion=animate && !matchMedia('(prefers-reduced-motion: reduce)').matches;
  if(!motion) for(const item of rowMotion.keys()) stopMotion(item);
@@ -1449,6 +1450,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   filters[name]=filterSelection(name).set(filters[name]);
  options.filtersSelected?.(filters);
  const active=currentSelection({now});
+ fuzzyPairsFor(active.query);
  const counts=options.filterFacets && Object.fromEntries(options.filterFacets.map(([name])=>[name,Object.create(null)]));
  const column=columns.indexOf(sort);
  const windowMotions=options.mount && rowMotion.size ? motionsByKey() : null;
@@ -1573,7 +1575,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
  if(!options.mount) showHiddenActionResults(items);
  restoreLog();
- options.applied?.(selection,active,{rows,matches,count});
+ options.applied?.(selection,active,{rows,matches,count,textSelection});
  const reset=options.emptyFilters && noResults ? resetSelection(active.now) : null;
  const canResetToResults=reset!==null && rows.some(item=>matches(item,reset));
  const filteredEmpty=options.emptyFilters && updateEmptyResult(table,{

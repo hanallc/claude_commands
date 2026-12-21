@@ -198,7 +198,7 @@ class ScheduledRunsTests(unittest.TestCase):
         sync = jobs[f"{SYNC}.timer"]
         self.assertEqual(sync["schedule"], "Every 15min from the end of the last run on fixture-linux,"
                          + " and when its watched files change")
-        self.assertEqual(jobs["usage-collect.timer"]["description"], "Records model usage from the Laptop and fixture-linux.")
+        self.assertEqual(jobs["usage-collect.timer"]["description"], "Usage reports collect local data on fixture-linux when you request them.")
         self.assertEqual(jobs["buildlog-disk.timer"]["description"], "Records disk usage on fixture-linux for the build report.")
         self.assertEqual(sync["week"]["count"], 2)
         self.assertNotIn("watched", jobs[f"{NIGHTLY}.timer"]["schedule"])

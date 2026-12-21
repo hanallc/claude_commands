@@ -10,19 +10,22 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from typing import cast
 from unittest import mock
 from scripts.production import staff
+from scripts.agents import remote
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint import ended_work
 from scripts.lint.memory_test_support import write_config_fixture
 
 
@@ -157,7 +160,7 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
             "owner_staff_id": SESSION,
             "working_dir": str(root),
             "main_agent": {"session_id": SESSION},
-            "open_phases": [{"id": "1", "instance_id": "fixture-phase", "status": "active"}],
+            "open_phases": [{"id": "1", "instance_id": "fixture-phase", "status": "active", "started_at": time.time()}],
             "pass": {},
         }), encoding="utf-8")
         config = root / "models.conf"
@@ -443,6 +446,27 @@ class DirectorStopTests(unittest.TestCase):
             fixture.set_unit_type("direct")
             self.assert_blocked(fixture.call())
 
+    def test_direct_unit_with_only_waiting_or_old_phases_stops_without_a_wake(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            old = time.time() - 2 * ended_work.keep_seconds() - 86400
+            fixture.update_progress(open_phases=[{"id": "1", "instance_id": "fixture-phase", "status": "active", "started_at": old}])
+            self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc"))
+            history = fixture.root / "history" / "run.jsonl"
+            _ = history.write_text(json.dumps({"schema_version": 1, "event_type": "wait_started", "wait_id": "W1",
+                                               "phase_instance_id": "fixture-phase", "timestamp_epoch": time.time()}) + "\n")
+            fixture.update_progress(open_phases=[{"id": "1", "instance_id": "fixture-phase", "status": "active",
+                                                  "started_at": time.time()}])
+            self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc"))
+            fixture.update_progress(open_phases=[{"id": "1", "instance_id": "fixture-phase", "status": "active",
+                                                  "started_at": time.time() - 60}])
+            _ = history.write_text(json.dumps({"schema_version": 1, "event_type": "wait_started", "wait_id": "W2",
+                                               "wait_kind": "WaitingForSupplier", "phase_instance_id": "",
+                                               "target_work": "Waiting on sdlc for the next item",
+                                               "timestamp_epoch": time.time()}) + "\n")
+            self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc for the next item"))
+            self.assertFalse((fixture.run / "compaction_wake_line").exists())
+
     def test_direct_unit_with_an_active_dispatch_still_wakes(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("direct")
@@ -455,6 +479,24 @@ class DirectorStopTests(unittest.TestCase):
             _ = (fixture.root / "plan.md").write_text("## Phase 2 — Check the result · status: todo\n")
             fixture.update_progress(open_phases=[], plan_doc="plan.md")
             self.assert_blocked(fixture.call())
+
+    def test_direct_unit_reads_its_plan_through_the_staff_worktree(self) -> None:
+        with director_stop_fixture() as fixture:
+            fixture.set_unit_type("direct")
+            document = cast(dict[str, object], json.loads(fixture.staff_file.read_text()))
+            rows = cast(list[dict[str, object]], document["rows"])
+            row = replace(staff.StaffRow.from_json(rows[0]),
+                                      worktree=staff.PresentWorktree(remote.local_machine(), fixture.root))
+            rows[0] = row.to_json()
+            _ = fixture.staff_file.write_text(json.dumps(document))
+            plan = fixture.root / ".unit-plan.md"
+            _ = plan.write_text("## Phase 2 — Check the result · status: done\n")
+            fixture.update_progress(open_phases=[], working_dir=None, project_plan_doc=plan.name)
+            self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc"))
+            _ = plan.write_text("## Phase 2 — Check the result · status: todo\n")
+            self.assert_blocked(fixture.call())
+            plan.unlink()
+            self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc for the next order"))
 
     def test_direct_unit_with_queued_work_still_wakes_when_phase_state_is_unknown(self) -> None:
         with director_stop_fixture() as fixture:

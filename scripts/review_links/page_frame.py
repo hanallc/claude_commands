@@ -456,7 +456,7 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 
 
 # Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
-ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"), "feature": ("zap", "#78b8fa"),
                     "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
                     "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
 
@@ -1618,6 +1618,7 @@ border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#1
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
 [data-send-undo][hidden]{display:none}
 [data-send-undo] span{min-width:0;overflow-wrap:anywhere}
+[data-report-receipt] span{white-space:pre-line}
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
 [data-send-undo] button:is(:hover,:focus-visible){background:#fff2}
@@ -1818,10 +1819,11 @@ function fadeSendToast(toast,duration){
 function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
+const SEND_MESSAGE_MS=3000;
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
- fadeSendToast(toast,3000).finished.then(remove,remove);
+ fadeSendToast(toast,SEND_MESSAGE_MS*message.split('\n').length).finished.then(remove,remove);
 }
 async function showImmediateReceipt(response,filedReceipt,isCurrent){
  if(!filedReceipt || !response.ok || !isCurrent()) return;
@@ -1882,7 +1884,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
      : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
    countdown.cancel();toast.hidden=false;
-   removalTimer=view.setTimeout(remove,3000);
+   removalTimer=view.setTimeout(remove,SEND_MESSAGE_MS);
   };
   const close=()=>{
    remove();
@@ -1942,7 +1944,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
     return;
    }
    text.textContent=failed;
-   const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
+   const warning=pause(SEND_MESSAGE_MS,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
    resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
   });
  });

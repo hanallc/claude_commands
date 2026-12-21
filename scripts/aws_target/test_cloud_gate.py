@@ -6025,6 +6025,33 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     with self.assertRaisesRegex(ValueError, 'The result has a different module list'):
                         cloud_gate.validate_run_modules(run, request)
 
+    def test_only_a_failed_fast_gate_can_omit_modules(self) -> None:
+        failed = gate.GateJobResult('fixture', 'test_ok.py', 1, 1, 'Failed')
+        passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK')
+        extra = gate.GateJobResult('fixture', 'test_extra.py', 0, 1, 'OK')
+        check = gate.GateJobResult('imports', 'python', 0, 1, '', kind=gate.GateJobKind.IMPORT_CHECK)
+        request = {**self.request, 'modules': ['scripts/fixture/test_ok.py', 'scripts/fixture/test_pending.py']}
+        fast = {**request, 'fail_fast': True}
+        imports = {**fast, 'imports': ['scripts/fixture/item.py']}
+        for jobs, settings, accepted in (
+            ((failed,), fast, True),
+            ((failed,), request, False),
+            ((passed,), fast, False),
+            ((failed, extra), fast, False),
+            ((failed, failed), fast, False),
+            ((failed,), imports, True),
+            ((failed, check), imports, True),
+            ((failed, check, check), imports, False),
+            ((failed, check), fast, False),
+        ):
+            with self.subTest(jobs=jobs, request=settings):
+                run = gate.GateRun(jobs, 1, 1)
+                if accepted:
+                    cloud_gate.validate_run_modules(run, settings)
+                else:
+                    with self.assertRaises(ValueError):
+                        cloud_gate.validate_run_modules(run, settings)
+
     def test_result_requires_the_requested_import_check(self) -> None:
         test = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK')
         check = gate.GateJobResult('imports', 'python', 1, 1, 'Import failed', kind=gate.GateJobKind.IMPORT_CHECK)
@@ -8838,6 +8865,8 @@ print('200', end='')
             if lost_log and fake.state == 'shutting-down':
                 fake.log = lost_log
             requested = cast(list[str], request['modules'])
+            if status and request.get('fail_fast') is True:
+                requested = requested[:1]
             run = gate.GateRun(tuple(gate.GateJobResult('fixture', path.name, status, 1, '') for _, path in self.modules
                                      if str(path.relative_to(self.repo)) in requested), 1, 1)
             row: dict[str, object] = {key: request[key] for key in ('attempt', 'commit', 'tree')}
@@ -9280,6 +9309,21 @@ print('200', end='')
         self.assertIn('--wait', command)
         environment = cast(dict[str, str], start.call_args.kwargs.get('env', {}))
         self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+
+    def test_short_fail_fast_result_records_one_failure_without_retry(self) -> None:
+        token = gate.GATE_FAIL_FAST.set(True)
+        self.addCleanup(gate.GATE_FAIL_FAST.reset, token)
+        outcome, folders, fakes = self.run_spot_route(0, status=1)
+        self.assertEqual(sum(len(fake.launches) for fake in fakes), 1)
+        folder, = folders
+        self.assertEqual(cloud_gate.read(folder / 'request.json')['modules'],
+                         ['scripts/fixture/test_one.py', 'scripts/fixture/test_two.py'])
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted), outcome
+        self.assertFalse(outcome.run.passed)
+        self.assertEqual([(job.module, job.returncode) for job in outcome.run.jobs], [('test_one.py', 1)])
+        record = cloud_gate.read(self.root / 'remote-record.jsonl')
+        self.assertEqual(record['status'], 1)
+        self.assertEqual([row['module'] for row in ledger.rows(record, 'modules')], ['test_one.py'])
 
     def test_normal_gate_failure_does_not_retry(self) -> None:
         outcome, folders, _ = self.run_spot_route(0, status=1)

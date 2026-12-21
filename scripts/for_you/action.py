@@ -272,6 +272,10 @@ class ActionStore:
     def _write(self, record: UserAction) -> UserAction:
         path = self.folder / f"{action_id(record.key)}.json"
         atomic_file.write_text_atomic(path, json.dumps(record.record_fields(), indent=2) + "\n", new_file_mode=0o600)
+        if record.status == "open" and record.dedupe_key == "github-access":
+            from scripts.whoami import github_unlock
+
+            github_unlock.request_check(record.machine)
         return record
 
     def _refile_open(self, existing: UserAction, request: UserAction) -> UserAction:

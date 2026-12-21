@@ -2164,6 +2164,11 @@ class ListPageTests(ListPageFixture):
             assert isinstance(receipt.what, list_records.MarkedReadKeepingUpdates)
             self.assertEqual((receipt.time, receipt.what.through), (NOW, shown_time))
             self.assertEqual(read.unread_at, NOW)
+            log = list_page.item_log(list_page.ListRecord(row.keeper, read), NOW, staff_names.read(), frozenset()).markup
+            unread_lines = [match.group(0) for match in re.finditer(r'<li class="log-unread".*?</li>', log)]
+            self.assertEqual(len(unread_lines), 1)
+            self.assertIn("Parked", unread_lines[0])
+            self.assertIn('<span class="list-state state-needs-me log-unread-tag">Unread</span>', unread_lines[0])
 
         with self.subTest(change="park after Go clears the retained ask"):
             _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
@@ -2175,6 +2180,9 @@ class ListPageTests(ListPageFixture):
             read = list_records.load(row.keeper, identity)
             self.assertIs(read.state, list_records.ItemState.WORKING)
             self.assertTrue(the_list.question_read_kept_updates(read))
+            log = list_page.item_log(list_page.ListRecord(row.keeper, read), NOW, staff_names.read(), frozenset()).markup
+            unread_line, = [match.group(0) for match in re.finditer(r'<li class="log-unread".*?</li>', log)]
+            self.assertIn("Asked nate for a go", unread_line)
             granted = the_list.give_go(row.keeper, identity, ask.ask_id, "0" * 32, source="nate")
             self.assertIs(granted.item.unread_at, list_records.NoTimestamp.UNSET)
             parked = the_list.park(row.keeper, identity, list_records.ParkUntilDelivered.DELIVERED, source=MORTY.name)
@@ -2288,6 +2296,18 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_filed_words_name_their_author(self) -> None:
+        # List 5767: an agent's words never show as Nate's words.
+        agent = new_item_dialog.CommandFiling(new_item_dialog.SessionFiler("fixture-session"),
+                                              new_item_dialog.FilingWords.FILER)
+        self.assertEqual(new_item_dialog.append_feedback("Notice.", "Fix it.",
+                                                         author=new_item_dialog.filing_author(agent)),
+                         "Notice.\n\nsession fixture-session's words:\nFix it.")
+        for nate in (replace(agent, words=new_item_dialog.FilingWords.NATE), new_item_dialog.NoCommandFiling.RECORDED):
+            self.assertEqual(new_item_dialog.append_feedback("Notice.", "Fix it.",
+                                                             author=new_item_dialog.filing_author(nate)),
+                             "Notice.\n\nNate's words:\nFix it.")
+
     def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
         owner = replace(OWNER, doc=staff.LiveDoc("natedev", self.root / "sdlc.md"))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
@@ -2482,8 +2502,9 @@ class ListPageTests(ListPageFixture):
 """)
         send.assert_called_once()
         self.assertEqual(send.call_args.args[1], (DWIGHT.id,))
-        self.assertEqual(send.call_args.args[2], new_item_dialog.append_feedback(
-            "New Task List item 6. You are the assignee.", "Which margin fits?\n\nUse 16 pixels."))
+        # List 5767: the answer names the agent that wrote it, and only Nate's own words say Nate.
+        self.assertEqual(send.call_args.args[2], new_item_dialog.append_feedback(new_item_dialog.append_feedback(
+            "New Task List item 6. You are the assignee.", "Which margin fits?"), "Use 16 pixels.", author=OWNER.name))
         for identity, kind, title, tags in (
             ("L1", list_records.ItemType.INVESTIGATION, "Which width?", {"investigation"}),
             ("L2", list_records.ItemType.PROPOSAL, "Which width fits?", {"proposal"}),

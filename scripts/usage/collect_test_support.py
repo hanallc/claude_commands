@@ -12,11 +12,9 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import closing
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import ClassVar, Literal, Protocol, TypedDict, cast, override
-from collections.abc import Iterable, Iterator
+from typing import ClassVar, Literal, Protocol, cast, override
 from unittest.mock import patch
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -34,10 +32,6 @@ THREAD = "a1b2c3d4-2222-4222-8222-222222222222"
 CHILD = "a0123456789abcdef"
 COLLISION = "facefeed-4444-4444-8444-444444444444"
 BOUNDARY = datetime(2026, 10, 10, 21, 35, tzinfo=timezone.utc)
-MAC_PARENT = "00000001-1111-4111-8111-111111111111"
-MAC_SECOND = "00000002-2222-4222-8222-222222222222"
-MAC_THREAD = "00000003-3333-4333-8333-333333333333"
-MAC_CHILD = "a0000000000000001"
 READABLE_SESSION = "11223344-3333-4333-8333-333333333333"
 ACTIVITY_THREAD = "a1b2c3d4-5555-4555-8555-555555555555"
 ACTIVITY_SESSION = "a1b2c3d4-6666-4666-8666-666666666666"
@@ -51,13 +45,6 @@ CLAUDE_ACTIVITIES: list[tuple[object, ...]] = [
     ("wait", "sleep"), ("wait", "Read *.output"), ("status", None), ("work", None), ("work", None),
 ]
 BLOCKED_SESSION = "55667788-4444-4444-8444-444444444444"
-SshBehavior = Literal["complete", "cut_after_first_cursor", "cut_inside_second_file",
-                      "cut_inside_first_file", "cut_before_status", "cut_inside_record",
-                      "unreachable", "early_disconnect", "wait_for_release", "python_error", "malformed_record", "unknown_measurement",
-                      "missing_output", "oversized_output", "missing_evidence_field", "malformed_evidence_field",
-                      "cut_inside_history", "cut_after_history_cursor", "missing_outcome_field",
-                      "missing_opening_time", "invalid_edit_time", "missing_folder", "invalid_folder",
-                      "invalid_activity", "wait_without_action", "missing_activity"]
 SourceState = Literal["ready", "missing", "unreadable", "partial", "skipped", "unreachable"]
 
 
@@ -88,41 +75,6 @@ def snapshot_connect(*args, **kwargs):
     kwargs['factory'] = CommitBetweenQueries
     return original_connect(*args, **kwargs)
 """
-
-
-class CommittedRoleSnapshot(TypedDict):
-    problems: int
-    state: str
-    read_at: str
-
-
-class MacStreamReport(TypedDict):
-    measurement_records: int
-    cursor_records: int
-    forwarded_bytes: int
-    stdin_bytes: int
-    options: list[str]
-    turn_records: int
-    compaction_records: int
-    opening_records: int
-    edit_records: int
-    folder_records: int
-    outcome_records: int
-    history_cursor_records: int
-    altered_outcome_records: int
-    altered_lifecycle_records: int
-    role_snapshots: list[CommittedRoleSnapshot]
-    director_records: int
-    history_file_records: int
-    history_chunks: int
-    metadata_chunks: int
-    altered_evidence_records: int
-
-
-@dataclass(frozen=True)
-class MacRun:
-    output: str
-    stream: MacStreamReport
 
 
 class WeightReader(Protocol):
@@ -197,8 +149,7 @@ class CollectorFixture(unittest.TestCase):
         self.agents_path = destination / "agents.jsonl"
 
     def collector_invocation(self, *, db: Path, machine: str = "natedev",
-            history_override: Literal["configured", "empty"] = "configured",
-            mac_pass: Literal["skipped", "fixture"] = "skipped") -> tuple[list[str], dict[str, str]]:
+            history_override: Literal["configured", "empty"] = "configured") -> tuple[list[str], dict[str, str]]:
         environment = os.environ.copy()
         environment["USAGE_STATE_DIR"] = str(self.state)
         environment["HOME"] = str(self.root)
@@ -214,44 +165,13 @@ class CollectorFixture(unittest.TestCase):
                    "--account-roles", str(self.root / "account-roles.jsonl"),
                    "--claude-repo", str(self.root / "fixture-repository"),
                    "--production-docs", str(self.root / "production-docs")]
-        if mac_pass == "skipped":
-            command.append("--no-mac")
-        else:
-            configuration = self.root / "ssh-configuration.json"
-            self.assertTrue(configuration.is_file(), "Mac tests require the fake SSH configuration")
-            self.assertTrue((self.root / "bin/ssh").is_file(), "Mac tests require the fake SSH executable")
-            environment["USAGE_TEST_SSH_CONFIG"] = str(configuration)
-            environment["PYTHONPATH"] = os.pathsep.join(
-                (str(REPOSITORY / "scripts/lib/python_startup"), environment.get("PYTHONPATH", ""))
-            )
         return command, environment
 
     def cli(self, *, db: Path, machine: str = "natedev",
-            history_override: Literal["configured", "empty"] = "configured",
-            mac_pass: Literal["skipped", "fixture"] = "skipped") -> subprocess.CompletedProcess[str]:
+            history_override: Literal["configured", "empty"] = "configured") -> subprocess.CompletedProcess[str]:
         command, environment = self.collector_invocation(db=db, machine=machine,
-                                                        history_override=history_override, mac_pass=mac_pass)
-        # The iterator resumes after consume_remote has processed its previous
-        # record. Signal the fixture after the real attribution transaction,
-        # then let its independent connection inspect the committed snapshot.
-        records = collector.remote_records
-        event = self.root / "role-commit-event"
-        os.mkfifo(event)
-        descriptor = os.open(event, os.O_RDWR | os.O_NONBLOCK)
-        environment["USAGE_TEST_ROLE_COMMIT_EVENT"] = str(event)
-
-        def remote_records(stream: Iterable[str]) -> Iterator[dict[str, object]]:
-            for record in records(stream):
-                yield record
-                if record.get("type") == "attribution_ready":
-                    _ = os.write(descriptor, b"1")
-
-        try:
-            with patch.object(collector, "remote_records", remote_records):
-                return invoke_cli(collector, lambda: collector.main(command[2:]), command[2:], environment, REPOSITORY)
-        finally:
-            os.close(descriptor)
-            event.unlink()
+                                                        history_override=history_override)
+        return invoke_cli(collector, lambda: collector.main(command[2:]), command[2:], environment, REPOSITORY)
 
     def assert_cli_durability(self, selection: list[str], expected: str) -> None:
         command, environment = self.collector_invocation(db=self.db_path)
@@ -283,9 +203,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertGreater(len(self.rows("SELECT * FROM turns")), 0)
 
     def collect(self, *, machine: str = "natedev",
-                history_override: Literal["configured", "empty"] = "configured",
-                mac_pass: Literal["skipped", "fixture"] = "skipped") -> str:
-        result = self.cli(db=self.db_path, machine=machine, history_override=history_override, mac_pass=mac_pass)
+                history_override: Literal["configured", "empty"] = "configured") -> str:
+        result = self.cli(db=self.db_path, machine=machine, history_override=history_override)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.db_path.is_file(), result.stdout + result.stderr)
         return result.stdout
@@ -451,145 +370,3 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         turn_offset, edit_offset = self.write_codex_session(first)
         self.assertEqual(self.write_codex_session(second), (turn_offset, edit_offset))
         return first, second, turn_offset, edit_offset
-
-
-
-class MacCollectorFixture(CollectorFixture):
-    mac_home: Path  # pyright: ignore[reportUninitializedInstanceVariable]
-    execution_directory: Path  # pyright: ignore[reportUninitializedInstanceVariable]
-
-    @override
-    def build_fixture(self) -> None:
-        super().build_fixture()
-        self.mac_home = self.root / "fixture-mac-home"
-        _ = shutil.copytree(FIXTURES / "mac/home", self.mac_home)
-        self.execution_directory = self.root / "outside-checkout"
-        self.execution_directory.mkdir()
-        binary_directory = self.root / "bin"
-        binary_directory.mkdir()
-        ssh = binary_directory / "ssh"
-        _ = ssh.write_text((FIXTURES / "mac/fake_ssh.py").read_text().replace(
-            "${HOME}/.claude/scripts/lib/py", str(REPOSITORY / "scripts/lib/py")))
-        ssh.chmod(0o700)
-        self.claude_root: Path = self.root / "local/claude"
-        self.codex_root: Path = self.root / "local/codex"
-        self.claude_root.mkdir(parents=True)
-        self.codex_root.mkdir()
-        self.agents_path: Path = self.root / "local/agents.jsonl"
-        _ = self.agents_path.write_bytes(b"")
-
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        self.mac_home = self.root / "fixture-mac-home"
-        self.execution_directory = self.root / "outside-checkout"
-        self.claude_root = self.root / "local/claude"
-        self.codex_root = self.root / "local/codex"
-        self.agents_path = self.root / "local/agents.jsonl"
-
-    def mac_collect(self, behavior: SshBehavior = "complete") -> MacRun:
-        report_path = self.root / "ssh-report.json"
-        self.assertFalse(report_path.exists(), "Read and remove each SSH report before another pass")
-        previous = self.mac_rows("role_log_sources") if self.db_path.is_file() else []
-        configuration = {
-            "home": str(self.mac_home), "execution_directory": str(self.execution_directory),
-            "report": str(report_path), "behavior": behavior,
-            "database": str(self.db_path),
-            "previous_role_read_at": cast(str, previous[0]["read_at"]) if previous else "",
-        }
-        _ = (self.root / "ssh-configuration.json").write_text(json.dumps(configuration), encoding="utf-8")
-        output = self.collect(mac_pass="fixture")
-        self.assertTrue(report_path.is_file(), "The configured fake SSH must receive every Mac read")
-        report = cast(MacStreamReport, json.loads(report_path.read_text(encoding="utf-8")))
-        report_path.unlink()
-        return MacRun(output, report)
-
-
-    def mac_transcript(self, agent_id: str) -> Path:
-        return self.mac_home / ".claude/projects/project" / f"{agent_id}.jsonl"
-
-
-    def mac_rollout(self) -> Path:
-        return self.mac_home / ".codex/sessions/2026/10/10/rollout-mac.jsonl"
-
-
-    def mac_ledger(self) -> Path:
-        return self.mac_home / ".local/state/usage-model/agents.jsonl"
-
-
-    def mac_history(self) -> Path:
-        return self.mac_home / ".local/state/plan-delegate/runs"
-
-
-    def mac_rows(self, table: str) -> list[sqlite3.Row]:
-        order = {"turns": "family, parent_id, agent_id, turn_key", "compactions": "family, parent_id, agent_id, at",
-                 "cursors": "path", "role_log_sources": "machine"}[table]
-        scope = " AND path NOT LIKE '%/plan-delegate/runs/%'" if table == "cursors" else ""
-        return self.rows(f"SELECT * FROM {table} WHERE machine = 'mac'{scope} ORDER BY {order}")
-
-
-    def source_rows(self, machine: str) -> list[sqlite3.Row]:
-        return self.rows("SELECT * FROM turn_sources WHERE machine = ? AND family IN ('claude', 'codex') ORDER BY family",
-                         (machine,))
-
-
-    def assert_source_states(self, output: str, machine: str, expected: SourceState) -> None:
-        sources = self.source_rows(machine)
-        self.assertEqual(self.values(sources, "family", "state"), [("claude", expected), ("codex", expected)])
-        for family in ("claude", "codex"):
-            lines = [line for line in output.splitlines() if line.startswith(f"{machine} {family}:")]
-            self.assertEqual(len(lines), 1, output)
-            self.assertRegex(lines[0], rf"; {expected}(?:\b|$)")
-        for source in sources:
-            stamp = datetime.fromisoformat(cast(str, source["read_at"]))
-            self.assertEqual(stamp.utcoffset(), timedelta(0))
-            if expected == "ready":
-                complete = datetime.fromisoformat(cast(str, source["last_complete_at"]))
-                self.assertEqual(complete.utcoffset(), timedelta(0))
-
-
-    def complete_times(self, machine: str) -> list[tuple[object, ...]]:
-        return self.values(self.source_rows(machine), "family", "last_complete_at")
-
-
-    def assert_committed_role_snapshot_is_preserved(self, run: MacRun) -> None:
-        observed = run.stream["role_snapshots"]
-        self.assertEqual(len(observed), 1, "Observe the snapshot before the stream is cut")
-        expected = observed[0]
-        self.assertEqual((expected["problems"], expected["state"]), (2, "ready"))
-        self.assertEqual(self.values(self.mac_rows("role_log_sources"), "problems", "state", "read_at"),
-                         [(expected["problems"], expected["state"], expected["read_at"])])
-        shared = self.rows("SELECT role, lens, attribution FROM turns WHERE machine = 'mac' AND output = 73")
-        self.assertEqual(self.values(shared, "role", "lens", "attribution"), [("review", "craft", "recorded")])
-        agents = [line for line in run.output.splitlines() if line.startswith("mac agents:")]
-        self.assertEqual(agents, ["mac agents: 0 turns added; ready; 2 problems"])
-
-
-    def assert_first_file_is_committed(self) -> None:
-        turns = self.mac_rows("turns")
-        self.assertEqual(self.values(turns, "agent_id", "output", "before_first_edit"), [
-            (MAC_PARENT, 2, 1), (MAC_PARENT, 1, 1),
-        ])
-        cursors = self.mac_rows("cursors")
-        self.assertEqual(self.values(cursors, "path", "offset"), [
-            (str(self.mac_transcript(MAC_PARENT)), self.mac_transcript(MAC_PARENT).stat().st_size),
-        ])
-        compactions = self.mac_rows("compactions")
-        self.assertEqual(self.values(compactions, "agent_id"), [(MAC_PARENT,)])
-
-
-    def assert_mac_fixture_totals(self) -> None:
-        totals = self.rows("SELECT family, COUNT(*) AS turns, SUM(input) AS input, "
-                           + "SUM(cache_write_5m) AS cache_write_5m, SUM(cache_write_1h) AS cache_write_1h, "
-                           + "SUM(cache_read) AS cache_read, SUM(output) AS output FROM turns "
-                           + "WHERE machine = 'mac' GROUP BY family ORDER BY family")
-        self.assertEqual(self.values(totals, "family", "turns", "input", "cache_write_5m", "cache_write_1h",
-                                     "cache_read", "output"), [
-            ("claude", 4, 32, 2, 4, 7, 87), ("codex", 2, 45, 0, 0, 25, 5),
-        ])
-        shared = self.rows("SELECT * FROM turns WHERE machine = 'mac' AND output = 73")
-        self.assertEqual(self.values(shared, "kind", "parent_id", "agent_id", "model", "effort",
-                                     "before_first_edit", "role", "attribution"), [
-            ("session", "", MAC_PARENT, "claude-opus-4-6", "high", 0, "interactive", "recorded"),
-        ])

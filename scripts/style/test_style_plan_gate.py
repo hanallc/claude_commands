@@ -394,6 +394,12 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
         self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
 
+    def test_gate_accepts_an_expanded_shorthand_use(self) -> None:
+        from scripts.style.test_approved_renames import LINT_RUN, RENAMED_LINT_RUN
+        ticket, _, _, _, path = self.outer_binding_ticket(LINT_RUN, line=1, old="status", new="lint_run_status")
+        self.write(path, RENAMED_LINT_RUN)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
     def test_gate_and_checkpoint_accept_a_precisely_proved_format_capture_rename(self) -> None:
         from scripts.style.test_approved_renames import CAPTURE_BINDING_ITEM
         ticket, ledger, finding, issue, path = self.outer_binding_ticket(CAPTURE_BINDING_ITEM)
@@ -514,7 +520,25 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.database.read_bytes(), before)
         self.assertEqual(self.ledger().named_held((finding.finding_id,))[0].rename_disposition, current.rename_disposition)
 
-    def outer_binding_ticket(self, source: str) -> tuple[str, style_ledger.Ledger, style_ledger.HeldFinding, Path, str]:
+    def test_gate_accepts_temp_dir_in_another_test_function(self) -> None:
+        source = """#[test]
+fn lint_idle_before_lint_secs_defaults_when_missing_and_round_trips() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let path = temp_dir.path().join("config.toml");
+}
+#[test]
+fn lint_commands_parse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    assert_eq!(path, expected);
+}
+"""
+        ticket, _, _, _, path = self.outer_binding_ticket(source, line=8, old="dir", new="temp_dir")
+        self.write(path, source.replace("let dir =", "let temp_dir =").replace("= dir.path()", "= temp_dir.path()"))
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def outer_binding_ticket(self, source: str, *, line: int = 2, old: str = "g",
+                             new: str = "checkout_info") -> tuple[str, style_ledger.Ledger, style_ledger.HeldFinding, Path, str]:
         path = self.sources[0]
         self.write(path, source)
         self.commit_to_every_checkout()
@@ -527,7 +551,7 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_add(judging, ticket_owner_id("judging"), "read", "names", ".", [path], [rule])
         ledger.ticket_assign(judging, "main")
         _ = ledger.ticket_base(judging)
-        finding = ledger.hold(rule, path, 2, source.splitlines()[1], "rename", "g", "checkout_info", blob, judging)
+        finding = ledger.hold(rule, path, line, source.splitlines()[line - 1], "rename", old, new, blob, judging)
         ledger.file_held(finding.finding_id, issue)
         ledger.ticket_drop(judging)
         ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],

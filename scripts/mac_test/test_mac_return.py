@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import cast
 import unittest
@@ -21,8 +22,20 @@ from scripts.direct import runner_result
 from scripts.lib import build_folders, test_hang_guard
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.offload_test_commands import write_shell
-from scripts.mac_test.offload_test_support import RemoteClaimRecord
+from scripts.mac_test.offload_test_support import ClaimChild, RemoteClaimRecord, claim_action
 from scripts.mac_test.mac_return_test_support import MacReturnFixture
+
+
+class _ReconnectProcesses:
+    """The offload launcher owns the claim. Each local helper gets a separate process."""
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(subprocess, name))
+
+    def Popen(self, arguments: Sequence[str], **options: object) -> object:
+        if claim_action(arguments) is None or threading.active_count() != 1:
+            return cast(Callable[..., object], subprocess.Popen)(arguments, **options)
+        return ClaimChild.fork(arguments, options)
 
 
 class MacReturnTests(MacReturnFixture):
@@ -184,20 +197,22 @@ cat source > "$HOME/installed-berth-source"
         self.install_boot_transport()
         run = cast(Callable[..., subprocess.CompletedProcess[bytes]], subprocess.run)
 
+        # Only the forked launcher changes the outage reply for a retry.
+        self.fixture.update(run_lines=[{"stream": "ssh_stderr", "text": "client_loop: send disconnect: Broken pipe"}],
+                            run_status_reported=False, run_ssh_status=255)
+        self.set_leftover_answer("clean")
+        admission = caller_admission(self, self.root, self.environment)
+        outage_wait = eligibility.unreachable_wait_seconds()
+        processes = _ReconnectProcesses()
         scenarios = ("finished", "live_then_finished", "live_at_deadline", "identity_missing", "slow", "restart",
                      "live_then_no_reply", "live_then_fetch", "restart_cleanup_timeout", "restart_folder_held")
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
                 self.reset_leftover_case()
                 self.set_fixture_boot(self.first_boot)
-                self.fixture.update(run_lines=[{"stream": "ssh_stderr",
-                                               "text": "client_loop: send disconnect: Broken pipe"}],
-                                    run_status_reported=False, run_ssh_status=255)
-                self.set_leftover_answer("clean")
                 probes = 0
                 cleanups = 0
                 offset = 0.0
-                outage_wait = eligibility.unreachable_wait_seconds()
 
                 def advance(seconds: float) -> None:
                     nonlocal offset
@@ -283,7 +298,6 @@ cat source > "$HOME/installed-berth-source"
                         return run(command, **options)
 
                 clock = mock.Mock(wraps=time, monotonic=lambda: time.monotonic() + offset, sleep=advance)
-                admission = caller_admission(self, self.root, self.environment)
                 handle = admission.server.handle_request
                 losses: list[placement.PlacementAssignment] = []
 
@@ -294,7 +308,11 @@ cat source > "$HOME/installed-berth-source"
                         losses.append(request.assignment)
                     return handle(request, connection)
 
-                with (mock.patch.object(offload, "time", clock),
+                # Keep the first claim and release on the normal launcher.
+                commands = subprocess if scenario == "finished" else processes
+                with (mock.patch.object(offload, "subprocess", commands),
+                      mock.patch.object(command_capture, "subprocess", commands),
+                      mock.patch.object(offload, "time", clock),
                       mock.patch.object(subprocess, "run", side_effect=reconnect),
                       mock.patch.object(admission.server, "handle_request", side_effect=record_loss)):
                     options = ("--fetch", "report") if scenario == "live_then_fetch" else ()

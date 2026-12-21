@@ -340,7 +340,9 @@ The relay logs model input that differs from the prompt (target, summary or stan
 The log limits the target length, shows short excerpts at the first difference from the stand-in, and marks summary changes.
 The `SENT` line reports when the guard set the approved input for a changed call.
 If the model makes several calls, the `SENT` line gives the call count and reports one proxy forward.
-It saves the tool stream in `STATE/relay/<to>.jsonl`.
+The relay saves the tool stream in `STATE/relay/<to>.jsonl` unless it uses the Mac fallback token.
+If another process holds the session folder name, the relay writes a `session_folder` record before the tool stream.
+This record contains the lock warning. The send command omits this warning from its output.
 `--timeout` defaults to 40 s for every transport.
 If `~/.config/claude/oauth-token.gpg` exists, the relay decrypts it for authentication.
 A cold GPG agent causes queueing with `gpg-agent is cold on <machine>: run github-warmup there`.
@@ -487,7 +489,42 @@ The key file replacement syncs its content and directory before the next step st
 | `relay-unconfirmed` | The relay started or completed a recipient write without confirmed acceptance. This stage prevents another send with the same key. |
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
-For an unconfirmed agent relay, each retry checks for a receipt without another relay.
+For an unconfirmed Claude socket write, the recipient queue keeps the first relay receipt with the message.
+This includes account move prompts and messages without keys.
+Older workers preserve the `receipt_message` row for a worker that can check the receipt.
+The sender saves the mailbox marker after the queue write. It starts the worker after it releases the locks.
+Each relay submission has a unique delivery ID in the Sent line.
+The receipt records that ID, the conversation, the start time and the encoded body hash.
+Only an uncertain write needs a transcript search.
+The worker reads the live transcript backwards to the send time. A compressed archive gives no proof.
+The release worker checks each receipt separately. A matching later user entry confirms delivery.
+If one transcript entry matches several old receipts without delivery IDs, the worker marks all those receipts as ambiguous.
+Each message stays in recovery. A later retry cannot use that entry as proof.
+For a confirmed receipt, the worker logs a `sent` event and removes the copy.
+For a move, the retry timer allows `receipt_scan_max_seconds` for the session to resume.
+Other sends keep their normal retry schedule.
+If the receipt is missing, the worker keeps one delay notice until the send path accepts it.
+The transcript scan can use one third of the remaining release time.
+If the scan times out, delivery remains unconfirmed.
+The worker retries the message before it sends the notice.
+If the retry succeeds, the notice reports success.
+If the retry uses the available time, the sender queue keeps the notice for the next release.
+For ordinary messages without a receipt, the worker tries the delay notice once.
+If the sender cannot receive the notice or a lock blocks it, the recovery reader takes the notice.
+The first write counts toward `delivery_copy_limit` (default three).
+If the sender has no address, the notice goes to the duty holder.
+At the limit, the director or the recovery reader takes the message.
+A `kept` event records that transfer. It does not confirm delivery to the original recipient.
+For a pending postmaster claim, the release timer checks the result by entry ID with or without a message key.
+The ten-minute cleanup preserves each pending watch, claim and result until the worker handles the receipt.
+The worker checks for a matching receipt before it applies the `receipt_scan_max_seconds` deadline.
+At the deadline, the reader keeps the unresolved message. The worker logs `kept` and removes the watch and timer.
+If the watch disappears, the worker stops the timer. The original reader notice remains in effect.
+A late delivery receipt adds a final `sent` event. The check never sends another copy.
+A peer receipt can confirm delivery after a reader receives a notice.
+The log marks these updates with `kept_event`. They do not add send attempts or Review Asks.
+
+For an unconfirmed agent relay with a pending key claim, each retry checks for a receipt without another relay.
 Review calls `send.py` once per recipient.
 For Review, `send.py` counts unconfirmed relay attempts up to `delivery_tries` in `review_links.conf`.
 The default is three attempts, including the first send.
@@ -521,7 +558,8 @@ A claim gives the postmaster ownership until a receipt proves delivery or nondel
 
 A delivered result's hash sets `verbatim`. A mismatched hash still reports delivery with `NOT VERBATIM`. Unreadable result files remain pending. The client retries an unparsable heartbeat up to three times, 20 milliseconds apart, because an overwrite can produce incomplete JSON. An invalid heartbeat or a heartbeat without a non-empty `run` counts as `stale`.
 
-The client saves and syncs `resolved` before it removes a definite receipt. A failed stage write keeps that receipt for a retry. Confirmed outcomes then attempt entry cleanup before removing temporary files, claims, and results. An unconfirmed outcome retains its claim and result evidence. A failed entry removal also retains that evidence, which prevents another mod send. Each published attempt first prunes old files through the existing retention rules. Outbox entries, claims, and results expire after 10 minutes; claims and results stay while their entry exists. Delivered reply routes expire after 30 minutes. `postmaster.py status` also removes errors older than seven days. It prints heartbeat status, worker identity, error and reply counts, and today's route counts in `user_zone()`. It exits 0 for a fresh live heartbeat and 1 otherwise.
+The client saves and syncs `resolved` before it removes a definite receipt. A failed stage write keeps that receipt for a retry. Confirmed outcomes then attempt entry cleanup before removing temporary files, claims, and results. An unconfirmed outcome retains its claim and result evidence. A failed entry removal also retains that evidence, which prevents another mod send. Each published attempt first prunes old files through the existing retention rules. Outbox entries, claims, and results expire after 10 minutes; claims and results stay while their entry exists. Delivered reply routes expire after 30 minutes. `postmaster.py status` also removes expired errors and archived batch events.
+The `error_retention_days` setting in `config/postmaster.conf` sets their retention period. The default is seven days. It prints heartbeat status, worker identity, error and reply counts, and today's route counts in `user_zone()`. It exits 0 for a fresh live heartbeat and 1 otherwise.
 
 `RELAY_ONLY_SENDERS = frozenset({"shutdown"})` bypasses all postmaster file access. Shutdown messages use the relay's explicit `Shown sender: shutdown` attribution; these messages keep the relay during the trial. The mod delivery share below excludes them. Removing `shutdown` from the set is the one change once recipients are shown to read the real sender from the first line.
 
@@ -895,7 +933,11 @@ Release recalculates the priority of a kept decision.
 - `uds:` is always this machine's socket, even with `--machine`.
 - A worker keeps its staff identity between turns. Current pane evidence determines whether it can receive a message.
 - Staff worker delivery resolves the observed pane and its holder.
-- An unknown pane status keeps a detached run result in the worker queue until delivery or the retry deadline.
+- A closed, stopped or unknown pane keeps the detached result in the worker queue. The timer stops at the retry deadline.
+- A director notice leaves the worker copy in the queue. A resume checks the staff ID, run ID and pass ID before delivery.
+- When the pass ends or changes, cleanup requires director acceptance. A failed handoff or unknown ownership keeps the result.
+- After a resume, the timer retries the retained result for one more period. Cancellation before submission does not confirm delivery.
+- At the deadline, the sender retries the handoff with the same receipt unless the director already accepted the result.
 - At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.

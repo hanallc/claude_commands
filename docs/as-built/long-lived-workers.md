@@ -573,7 +573,7 @@ A full restore reaps once per held run folder.
 A limited restore reaps once per selected worker in each held run folder.
 It preserves excluded workers and workers with unknown pane evidence.
 It prints each reaped run id.
-Restore reopens only workers with active dispatches.
+Restore reopens workers with active dispatches, and the unit's own workers in the restart record.
 It reads each worker's dispatch record and transcript once to select the resume step.
 An accepted dispatch gets a continuation prompt only when the worker is idle.
 Restore holds the dispatch lock across the record read, receipt read, and prompt delivery.
@@ -613,9 +613,9 @@ See [production rename](production-rename.md) for unit branch moves.
 
 ### Measurement: `scripts/whoami/worker_usage.py`
 
-`worker_usage.py` reads the usage store through `usage_report.open_read_store` without changing it.
-It reads no rollout, SSH, git or account readings file.
-The collector stores requests, compactions, edits, checkpoints, account readings and role changes from both machines.
+`worker_usage.py` requests local collection before it reads the default usage store.
+With `--db`, it reads only the specified store.
+The collector reads local files. The report includes earlier Mac records when the store contains them.
 The [usage design](usage-ledger.md) defines the worker report, dated model weights and source states.
 The report compares before and after windows, or daily windows around `DEFAULT_T_LIVE`.
 It reports usage per checkpointed phase and names incomplete source evidence.
@@ -704,22 +704,38 @@ The shell starts the stop command, which sends TERM to the command group.
 The stop command checks the identity again before it sends KILL after the grace period.
 The waiter saves the exit status with an atomic rename.
 The launcher waits for the waiter to exit and starts `finish` from the saved source checkout.
-The command cleans the slice and marks the run finished under the record lock.
-The command sends the result once through `send.py`. The reaper does the same when it finishes a running orphan.
-A run that the worker canceled before receipt sends no result.
+The command cleans the slice and puts the result in the queue before it marks the run finished.
+The reaper uses the same queue when it finishes a running orphan.
 The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
-The sender restores the pane if the worker parked for this run.
-The sender does not wait for idle or a transcript receipt.
-If an open worker pane has unknown status, the queue keeps the result. This check uses no delivery copy.
-The release timer retries the worker until the existing deadline. An idle worker receives the result once.
-At the deadline, the director takes the result. The log records this handoff as `kept`.
-Ordinary messages still go directly to the holder when the worker status is unknown.
-If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
-For a stopped or closed worker, `send.py` routes the message to the holder.
-The run record saves only the outcome line from `send.py`.
-If `send.py` raises an exception, the command writes one line to stderr. It saves no delivery outcome.
-The reaper never sends a result again.
-A closed, absent or refusing recipient causes one log entry.
+The park guard tries the delivery and transport locks without waiting. It holds both through the pane close.
+The finisher takes the transport lock after it releases the run record lock.
+If the worker parked for this run, the finisher checks the pass again under the worker lock.
+For an ordinary result, both worker locks share the deadline from `staff.conf` (`operation_lock_seconds`).
+A stopped run keeps its blocking wait.
+On timeout, the finisher and the orphan reaper request delivery after they release their locks.
+The finisher removes the exit file, the signal marker and the Verify pin even on the first worker lock timeout.
+The launcher runs the next attempt from the original repository. It reads the finished record and uses the same queue entry.
+The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETRY` (75).
+The delivery timer can notify the director even if the pane stays closed after both attempts or after orphan recovery.
+Worker restore uses the queued result to open the pane.
+It restores the pane and clears the park marker before it requests delivery at unlock.
+A repeated finish can restore a still parked pass for the same queued result. It adds no second queue entry.
+A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
+The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
+At the deadline, the director receives a separate notice. The log records the handoff as `kept`.
+The timer stops. The worker queue keeps the result while its pass remains open.
+Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
+A failed handoff keeps the worker copy and the run record.
+A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
+Restore opens a parked pane when the queue contains a matching result for a finished run.
+After the worker lock opens, resume requests immediate delivery even if a retry marker exists.
+An active result keeps its deadline. An inactive result gets one bounded retry period.
+The timer uses the same interval and deadline rules.
+If cancellation precedes submission, the sender keeps the result until the worker or director accepts it (L5787).
+At the deadline, the sender retries a failed handoff with the same receipt. It skips a handoff that the director already accepted.
+The sender checks the staff ID, run ID and pass ID under the worker lock before delivery.
+After a folder move, the current dispatch link must identify the new folder. The message uses the current log path.
+Ordinary messages still go to the holder if the worker cannot receive them.
 Reap removes old queue links and logs each old `completion_pending` flag that it clears without sending.
 Old delivery commands exit successfully without sending.
 The worker can complete its pass without a run result.
@@ -792,15 +808,26 @@ A build hold records the run as stopped after the same slice stop confirms the e
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
-A committed slice stop cancels the verified owning pass unless the worker parked for the result.
+A director stop cancels the verified owning pass even if the worker parked for the result.
+The recorder writes `canceled` to the assignment status file and the pass history.
+The turn hook keeps the staff row even when the assignment requests `end_worker`.
+The default roster hides closed workers. Use `roster.py --all` to see them.
 Parking saves confirmation in each pending run record after the pane closes.
 A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
 A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
 A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
 The stop reads this confirmation under the worker lock.
-A confirmed park keeps the pass active.
-The sender restores the pane for the result and keeps the park confirmation in the run record.
-The worker completes the pass with a DONE reply.
+The sender restores a confirmed parked pane and requests delivery before it closes the pass.
+The worker can still act on the stop message after the recorder closes the pass.
+If the worker starts a run before it accepts another assignment, the run record saves `after_stop`.
+At finish, the recorder checks the saved stop for the worker ID and the original pass ID.
+If the director canceled that pass, the recorder also sets `after_stop`.
+An active pass keeps the usual worker delivery route.
+The queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
+The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
+The sender sends the result to the director immediately, even if another pass has started.
+If the director cannot accept the result, the sender retries on the usual schedule.
+The message-owner duty receives neither the result nor a late notice.
 A worker that stops its own command keeps its pass active.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.
@@ -968,7 +995,11 @@ Wait for the result unless you intend to cancel the run.
 The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
-An interrupted pass permits closure under the same conditions before the matching DONE arrives.
+Recovery saves a matching DONE for an interrupted pass as a late reply and follows the normal notice procedure.
+A live detached run keeps the reply wait open.
+Otherwise, a stopped worker or a closed pane ends the wait.
+An idle pane ends the wait only if the transcript shows no live turn and the queue holds no matching result.
+Restore closes the released pane. Release without a reply sends no notice.
 Pruning uses the age of the finished run.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
@@ -1003,11 +1034,21 @@ An account move resumes an open or stopped worker in its same pane and closes no
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
 The helper starts in `/` so the retirement check sees no helper in the unit worktree.
 The pane shell keeps its working directory.
-The helper waits for the worker lock, so a move or restart that starts the next agent in the pane keeps it.
+The helper waits for the worker lock for up to `upkeep_row_wait_seconds` in `config/shutdown.conf`, so a stop, move or restart that starts the next agent in the pane keeps it.
+If the lock stays held, it logs a `kept:` outcome, and the next upkeep sweep checks the pane again.
 It keeps the pane for an account move claim, a planned restart, a live detached run, or unfinished test work outside no-worker mode.
 Otherwise it closes the pane. The pass record stays, and a later restore resumes the worker in a new pane.
 For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
-Restore reopens only workers with active dispatches.
+Each outcome line goes to `pane_end.log` in the launch record folder.
+Herdr upkeep applies the same check to each launched pane that shows no agent, so a missed close is corrected on the next upkeep run.
+The sweep also closes, at its shell, an ended probe pane and a pane with no launch record whose label is the `agent_name` of a staff owner and a worker; a failed start leaves that label.
+Any other pane with no launch record stays open.
+An agent start that opens a pane writes a start record, with the agent name and the start deadline, before the agent starts.
+A start in an existing pane writes no start record and removes an old one.
+After that deadline, the sweep closes, at its shell, a pane with a start record and no launch record.
+The sweep also closes, at its shell, an ended pane whose launch record names a staff row that is gone.
+Restore reopens workers with active dispatches, and the unit's own workers in the restart record.
+When no restart is active, a unit's restore resumes those workers and removes their restart entries.
 Idle workers stay closed until their next assign.
 Account moves preserve closed idle workers.
 After restore, the command lists completed passes in open phases, newest first.

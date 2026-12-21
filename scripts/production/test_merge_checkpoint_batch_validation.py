@@ -1,8 +1,8 @@
 """Land ordered checkpoint batches against private Git repositories."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import redirect_stdout
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -11,8 +11,11 @@ from unittest.mock import Mock, call, patch
 import os
 import subprocess
 import sys
+import threading
+import time
 import unittest
 
+from scripts.build_queue import first_step, placement
 from scripts.lib import code_pin, main_push_lock
 from scripts.production import (
     checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, promotion,
@@ -60,23 +63,19 @@ raise SystemExit(merge_checkpoint.main())
         self.assert_group_entries(alpha)
 
     def test_carried_ancestor_and_descendant_each_get_their_own_entry(self) -> None:
-        alpha = self.row("alpha", 1)
-        delta = self.row("delta", 2)
+        # Plain halving sends delta back first. The rows left then run as one part, so beta carries alpha.
+        delta = self.row("delta", 1)
+        alpha = self.row("alpha", 2)
         beta = self.row("beta", 3, ancestor=alpha)
 
-        def gate(call: GroupGateCall) -> tuple[int, str]:
-            return self.red(*(name for name, failed in ((GROUP_X, "delta" in call.present),
-                                                          (GROUP_Y, "alpha" in call.present and "beta" not in call.present))
-                               if failed))
-
-        with self.gate(gate):
-            _ = self.batch(alpha, delta, beta)
+        with self.gate(lambda call: self.red(GROUP_X) if "delta" in call.present else self.red()):
+            _ = self.batch(delta, alpha, beta)
         group = self.group()
-        self.assertEqual([member.row.commit for member in group.members], [alpha.commit, delta.commit, beta.commit])
+        self.assertEqual([member.row.commit for member in group.members], [delta.commit, alpha.commit, beta.commit])
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.SENT_BACK,
                       beta=merge_bisect.Outcome.MERGED)
         self.assert_group_entries(alpha, beta)
-        alpha_record, _, beta_record = group.members
+        _, alpha_record, beta_record = group.members
         self.assertEqual(alpha_record.published_tip, beta_record.published_tip)
         self.assertNotEqual(alpha_record.entry_receipts, beta_record.entry_receipts)
         self.assertNotEqual(alpha_record.completion_receipt, beta_record.completion_receipt)
@@ -114,7 +113,7 @@ raise SystemExit(merge_checkpoint.main())
             if call.present == frozenset({"alpha"}) and not new_main:
                 new_main.append(self.push_main_change(main_path, "Main test fails.\n"))
             if main_path in call.present:
-                self.assertEqual(call.present, {main_path})
+                # The parts on the new main run together with the new main, and fail as main fails.
                 return self.red(GROUP_MAIN)
             return self.red(GROUP_X) if "beta" in call.present else self.red()
 
@@ -229,6 +228,53 @@ if not changed.exists():
         self.assertGreater(len(self.gates), 1)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
 
+    def test_a_search_run_takes_its_folder_only_after_queue_admission(self) -> None:
+        # List 2714 (a): admission comes first, so the numbered search folders never outnumber the admitted runs.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.production_doc(merge_tests_line="- **Merge tests:** `verify.sh test p`", change_review=self.review)
+        self.queue_rows(alpha, beta)
+        gate_checkout = self.gate_checkout
+        held: list[tuple[str, ...]] = []
+        admitted: list[int] = []
+        lock = threading.Lock()
+
+        def numbered() -> int:
+            return sum(1 for path in gate_checkout.parent.glob(f"{gate_checkout.name}-search*")
+                       if path.is_dir() and path.name != f"{gate_checkout.name}-search0")
+
+        class AdmittedStep:
+            adopted: bool = False
+
+            def wait(self, leave: Callable[[], bool]) -> None:
+                del leave
+                with lock:
+                    admitted.append(numbered())
+
+            def handoff(self) -> dict[str, str]:
+                return {}
+
+        @contextmanager
+        def hold(command: Sequence[str], source: Path, environment: Mapping[str, str]) -> Generator[AdmittedStep]:
+            self.assertTrue(source.is_relative_to(gate_checkout.with_name(f"{gate_checkout.name}-search0")), source)
+            self.assertEqual(environment, {placement.MERGE_TEST_RUN_ENV: "1"})
+            with lock:
+                held.append(tuple(command))
+            yield AdmittedStep()
+
+        def verdict(call: GroupGateCall) -> tuple[int, str]:
+            if "beta" in call.present:
+                return (1, "        FAIL [   1.000s] (1/2) fixture::tests beta_red\n")
+            return (0, "")
+
+        with self.gate(verdict), patch.object(first_step, "held_verify_step", side_effect=hold):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assertTrue(held)
+        self.assertTrue(all(command[:2] == ("verify.sh", "test") for command in held), held)
+        # The folders that existed at each admission came from earlier admissions only.
+        self.assertTrue(all(count <= index for index, count in enumerate(sorted(admitted))), admitted)
+
     def test_green_group_with_a_filing_failure_does_not_push(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
@@ -342,11 +388,13 @@ if not changed.exists():
         returned, = group.returns
         self.assertEqual((returned.row.commit, returned.item, returned.failures), (beta.commit, beta.item, (GROUP_X,)))
         self.assertTrue(returned.log and returned.time)
-        first_tip = group.members[0].published_tip
-        second_tip = group.members[-1].published_tip
-        self.assertNotEqual(first_tip, second_tip)
-        second_gate = next(call for call in self.gates if call.commit == second_tip)
-        self.assertEqual((second_gate.main, second_gate.promoted), (first_tip, first_tip))
+        # delta is the one green part of the first level, so it merges at once. alpha merges on the next level, on
+        # the tip that holds delta (List 2714).
+        tips = {member.row.commit: member.published_tip for member in group.members}
+        delta_gate = next(call for call in self.gates if call.commit == tips[delta.commit])
+        self.assertEqual((delta_gate.main, delta_gate.present), (self.start, frozenset({"delta"})))
+        alpha_gate = next(call for call in self.gates if call.commit == tips[alpha.commit])
+        self.assertEqual((alpha_gate.main, alpha_gate.present), (tips[delta.commit], frozenset({"alpha", "delta"})))
 
     def test_a_requested_return_takes_one_claimed_row_out_and_the_rest_merge(self) -> None:
         # Group 8 (Dec 12): the line asks the running group to return beta. The group returns it after its step.
@@ -376,6 +424,93 @@ if not changed.exists():
             self.assertEqual(land_queue.read_items(), [])
         self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta", "delta"}))
         self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates[1:]))
+
+    @contextmanager
+    def return_before_first_gate(self, label: str) -> Generator[None]:
+        """Ask the group to return the row after its claim and before its first test run."""
+        original = merge_checkpoint._with_member_items  # pyright: ignore[reportPrivateUsage]
+        asked: list[str] = []
+
+        def with_member_items(batch: merge_checkpoint._GroupBatch,  # pyright: ignore[reportPrivateUsage]
+                              group: merge_group_record.GroupRecord) -> merge_checkpoint._GroupBatch:  # pyright: ignore[reportPrivateUsage]
+            if not asked:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    asked.append(land_queue.return_member(label))
+            return original(batch, group)
+
+        with patch.object(merge_checkpoint, "_with_member_items", side_effect=with_member_items):
+            yield
+        self.assertEqual(len(asked), 1)
+
+    def test_a_return_requested_before_the_first_test_run_returns_the_row_with_no_test_run(self) -> None:
+        # List 5821 (Dec 20): the request on the group of devtools-l5699f waited for a full first test run.
+        beta = self.row("beta", 2)
+        with self.gate(lambda _: self.red()), self.return_before_first_gate("beta 2"):
+            result = self.batch(beta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertEqual(self.gates, [])
+        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
+        group = self.group()
+        self.assertIs(group.step, merge_group_record.Step.DONE)
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.receipt, returned.requested), (beta.commit, beta.commit, True))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
+            self.assertEqual(land_queue.read_items(), [])
+        # The row left the claim clean, so the line takes a fresh add of it.
+        self.queued_commits.clear()
+        self.queue_rows(beta)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            items = land_queue.read_items()
+            assert isinstance(items, list)
+            row, = items
+            self.assertFalse(row.get("claimed_by") or row.get("return_requested"))
+
+    def test_a_return_requested_before_the_first_test_run_leaves_that_row_out_of_every_gate(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        with self.gate(lambda _: self.red()), self.return_before_first_gate("beta 2"):
+            result = self.batch(alpha, beta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        self.assertTrue(self.gates)
+        self.assertTrue(all(call.present == frozenset({"alpha"}) for call in self.gates), self.gates)
+        returned, = self.group().returns
+        self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+
+    def test_a_return_requested_during_the_first_test_run_stops_it_and_the_rest_gate_again(self) -> None:
+        # List 5821 (Dec 20): the request on group g-20261220T151057-31352310 came 35 min into its first run
+        # and waited 43 min more for the run to end. The first run tests every row, so it stops at once.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        stopped: list[bool] = []
+
+        def gate(_call: GroupGateCall) -> tuple[int, str]:
+            if len(self.gates) == 1:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    _ = land_queue.return_member("beta 2")
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    time.sleep(0.01)
+                stopped.append(False)
+            return self.red()
+
+        with self.gate(gate), patch.object(merge_checkpoint, "_return_poll_seconds", return_value=0.01):
+            result = self.batch(alpha, beta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertEqual(stopped, [])
+        self.assertIn("the line asked for a return, so the first test run stopped", self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta"}))
+        self.assertTrue(self.gates[1:])
+        self.assertTrue(all(call.present == frozenset({"alpha"}) for call in self.gates[1:]), self.gates)
+        group = self.group()
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.failures, returned.requested), (beta.commit, (), True))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_queue.read_items(), [])
 
     def test_a_push_validation_failure_in_one_row_returns_that_row_and_the_rest_merge(self) -> None:
         # Group 52 (Dec 13): a cargo-mend warning in the row's own file stopped the group at adding_entries.

@@ -34,7 +34,7 @@ Older actions without the three sentences show their reason.
 The page shares one staff snapshot and producer map. Count reads skip the producer map.
 `for_you_page.card` adds the same sender, item and time block after each layout builds its controls.
 
-Each card shows the requester above **Requested**. This includes refusal questions and Go requests.
+Each row shows the requester and how long the request waits. This includes refusal questions and Go requests.
 The console resolves a staff ID, a session ID or a unique name against staff records.
 
 - A producer request shows the producer.
@@ -143,7 +143,10 @@ The file name starts with `question-<asker-id>-refusal-`.
 
 The watch starts when the job or a command first reads a member state without a cutoff.
 The scan reads local Claude main and helper transcripts.
-It saves each refusal by staff ID, session ID, and tool-use ID.
+The scan matches refusals by staff ID and tool-use ID across sessions.
+The refusal ID keeps the staff ID, original session ID, and tool-use ID.
+If a new session copies a helper transcript, the scan skips resumed calls.
+It updates pending refusals without sending a second notice.
 The staff registry retains the outgoing session at each handoff until the scan saves it.
 The unit can use refusal IDs from its earlier sessions.
 The archive decoder keeps its output between passes while the scan rotates through transcripts.

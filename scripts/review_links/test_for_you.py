@@ -522,6 +522,12 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
         self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
+    def review_card(self, row: for_you.ForYouRow) -> str:
+        members = staff.snapshot()
+        inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
+                                              {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
+        return review_page.details(for_you.review_item(row, members), inputs)
+
     def test_row_waits_from_the_original_request_time(self) -> None:
         key = self.add_action()
         saved = replace(self.store.get(key), created_at="2026-11-19T01:00:00+00:00",
@@ -533,9 +539,12 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page.card(row)
 
         self.assertIn('data-stop-at="1795050000.0"', markup)
-        self.assertIn('<span class="stop-waits">waits ', markup)
+        self.assertIn('<span class="stop-waits old-request">waits ', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
 
     def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
+        _ = self.github_observation_folder()
         key = self.add_action("github-access")
         other = self.add_action("other")
         saved = self.store.get(key)
@@ -640,6 +649,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(snapshot.rows[0].reason, "Update the editor · Update the shell")
         self.assertEqual(snapshot.rows[0].created_at, "")
         self.assertNotIn("data-stop-at=", for_you_page.card(snapshot.rows[0]))
+        self.assertIn("<dt>Asked at</dt><dd>Not recorded</dd>", self.review_card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
 
     def test_completed_needs_leave_for_you_and_do_not_set_the_age(self) -> None:
@@ -661,6 +671,8 @@ class ForYouTests(unittest.TestCase):
                          ["Apply the oldest open request.", "Apply new settings."])
         self.assertEqual(row.requested_by, "Alice")
         self.assertEqual(row.created_at, oldest)
+        self.assertIn(f'<dt>Asked at</dt><dd><time datetime="{oldest}">Nov 18, 2026, 04:00 PST</time></dd>',
+                      self.review_card(row))
         self.assertEqual(for_you.review_item(row, staff.snapshot()).times.filed,
                          datetime.fromisoformat(oldest))
 
@@ -672,10 +684,7 @@ class ForYouTests(unittest.TestCase):
         del value["reason"]
         _ = source.write_text(json.dumps(value))
         row, = self.read().rows
-        members = staff.snapshot()
-        inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
-                                              {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
-        markup = review_page.details(for_you.review_item(row, members), inputs)
+        markup = self.review_card(row)
         self.assertIn("<h3>Why</h3>", markup)
         self.assertIn('<span class="rebuild-secondary">No reason given</span>', markup)
         self.assertIn("Let you see when the &lt;toolchain&gt; test fails.", markup)
@@ -728,6 +737,8 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page.card(row)
         self.assertEqual(markup.count("data-stop-at="), 1)
         self.assertIn('data-stop-at="1795050000.0"', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
 
     def test_damaged_open_record_keeps_valid_requests_and_marks_the_count(self) -> None:
         _ = self.add_action()

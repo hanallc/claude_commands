@@ -82,9 +82,24 @@ PREPARE_SESSION_ENVIRONMENT = herdr.prepare_session_environment
 
 
 class ProfileSwitchPaneTests(unittest.TestCase):
+    def test_unit_move_uses_the_destination_command(self) -> None:
+        self.check_move_command("unit", "Resume the unit with /unit:direct.", "Resume the unit with $unit-direct.")
+
+    def test_showrunner_move_uses_the_destination_command(self) -> None:
+        self.check_move_command("showrunner", "Resume the production with /showrunner:produce /doc.md resume.",
+                                "Resume the production with $showrunner-produce /doc.md resume.")
+
     def test_producer_move_uses_the_destination_command(self) -> None:
-        member = staff.StaffRow(staff.StaffId(fixture_runtime_id("producer")), "producer", "dwight", staff.STAFF_ROOT,
+        self.check_move_command("producer", "Resume the producer with /producer:produce.",
+                                "Resume the producer with $producer-produce.")
+
+    def check_move_command(self, role: staff.Kind, claude_text: str, codex_text: str) -> None:
+        member = staff.StaffRow(staff.StaffId(fixture_runtime_id(role)), role, "dwight", staff.STAFF_ROOT,
                                 current_session=staff.native_id(fixture_runtime_id("dwight")))
+        if role == "unit":
+            member = replace(member, unit_type=staff.UnitDetails("direct"))
+        elif role == "showrunner":
+            member = replace(member, doc=staff.LiveDoc("natedev", Path("/doc.md")))
         client = herdr.Herdr("fixture")
         pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
         at = datetime.now(timezone.utc)
@@ -102,10 +117,10 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                       patch.object(client, "submit_opening_prompt", return_value=herdr.PromptSubmitted(at)) as claude):
                     _ = restart.resume_profile_work(launch, member, pane.pane, member, "claude", "move", at, client)
                     if family == "codex":
-                        self.assertIn("Resume the producer with $producer-produce.", cast(str, codex.call_args.args[4]))
+                        self.assertIn(codex_text, cast(str, codex.call_args.args[4]))
                     else:
                         text = cast(herdr.OpeningPrompt, claude.call_args.args[1]).text
-                        self.assertIn("Resume the producer with /producer:produce.", text)
+                        self.assertIn(claude_text, text)
 
     def test_profile_switch_opens_a_new_pane_when_the_label_matches(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -4021,7 +4036,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertNotIn("CLAUDE_CODE_REMOTE_MEMORY_DIR", supplied)
         self.assertEqual(prepare.call_args.args[3], frozenset({"CLAUDE_CONFIG_DIR"}))
         prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
-        self.assertEqual(prepared.env, {"HOME": str(home)})
+        self.assertEqual(prepared.env, {"HOME": str(home), "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"})
         self.assertEqual(prepared.unset_environment, frozenset({"CLAUDE_CONFIG_DIR"}))
         self.assertEqual(prepared.claude_home, pane_launch.ImplicitClaudeHome(home))
 

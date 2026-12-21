@@ -202,7 +202,8 @@ def stop_senders(chain: tuple[ActionRequesterName | str, ...], names: staff_name
 
 def stop_state(kind: StopKind, stops: str, moment: datetime | None, today: datetime) -> str:
     """Show the kind, what stops until nate acts, and how long the row waits."""
-    waits = f'<span class="stop-waits">{waits_text(moment, today)}</span>' if moment is not None else ''
+    old = ' old-request' if moment is not None and today - moment >= for_you.OLD_REQUEST_AGE else ''
+    waits = f'<span class="stop-waits{old}">{waits_text(moment, today)}</span>' if moment is not None else ''
     stops_line = f'<span class="stop-stops">Stops: {html.escape(stops)}</span>' if stops and stops != "Not recorded" else ''
     return f'<span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span>' + stops_line + waits
 
@@ -465,6 +466,7 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-pill.stop-rebuild{color:var(--done,var(--ink));background:color-mix(in srgb,var(--done,var(--ink)) 16%,transparent)}
 .stop-stops{color:var(--error);font-weight:600}
 .stop-waits{color:var(--ink-3)}
+.stop-waits.old-request{color:var(--warning)}
 .stop-next{display:grid;gap:6px;align-content:start;font-size:13px}
 .stop-next p{margin:0;color:var(--ink-2)}
 .stop-next .refusal-card{font-size:13px}

@@ -3127,6 +3127,38 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(reader.call_count, 2)
         self.assertEqual(list_records.load(MORTY.id, item.id).next_step, step)
 
+    def test_two_new_items_of_one_caller_keep_their_own_refusal(self) -> None:
+        """List 2474: the refusal of one new item does not spend or clear the one refusal of another."""
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words.startswith("Refused"):
+                return review.QuestionReviewFailed(words, ("Name the check.",))
+            return review.QuestionAccepted(words)
+
+        first = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id,
+                 "--latest-status", "The page is slow.", "--next-step", "You do nothing.")
+        second = ("add", "--item-type", "Enhancement", "--source", "nate", "--owner", RUNNER.id,
+                  "--latest-status", "The row shows a token.", "--next-step", "Refused step.")
+        four = "The row is gone. The alert is gone. The token stays. The page is fast."
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", side_effect=answer) as reader):
+            code, _, errors = self.command(*first, "--title", "Refused title")
+            self.assertEqual(code, 1)
+            self.assertIn("title: Revise the list field draft. Name the check.", errors)
+            # The other item gets its own model review, so one refusal names the model and fixed-rule findings.
+            code, _, errors = self.command(*second, "--title", "Remove the token row", "--done-when", four)
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            self.assertIn("done_when: Revise the list field draft. point-at-most-three-sentences", errors)
+            calls = reader.call_count
+            code, out, errors = self.command(*first, "--title", "Make the page fast")
+            self.assertEqual((code, errors), (0, ""))
+            # The filed item clears only its own refusal, so the edit of the other item passes.
+            three = "The row is gone. The alert is gone. The token stays."
+            code, out, errors = self.command(*second, "--title", "Remove the token row", "--done-when", three)
+            self.assertEqual((code, errors), (0, ""))
+            self.assertEqual(reader.call_count, calls)
+            self.assertEqual(list_records.load(MORTY.id, out.strip()).next_step, "Refused step.")
+
     def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
         """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
         rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")
@@ -6292,6 +6324,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(list_records.item_type(stored), list_records.ItemType.ENHANCEMENT)
         expected = {list_records.ReportKind.BUG: list_records.ItemType.BUG, list_records.ReportKind.CHANGE: list_records.ItemType.BUG,
                     list_records.ReportKind.ENHANCEMENT: list_records.ItemType.ENHANCEMENT,
+                    list_records.ReportKind.FEATURE: list_records.ItemType.FEATURE,
                     list_records.ReportKind.INVESTIGATION: list_records.ItemType.INVESTIGATION,
                     list_records.ReportKind.VALIDATION: list_records.ItemType.TASK,
                     list_records.ReportKind.QUESTION: list_records.ItemType.QUESTION,
@@ -6307,7 +6340,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_title_type_reads_a_type_word_before_a_colon(self) -> None:
         cases = {"Bug: the page is slow": list_records.ItemType.BUG, "enhancement : a wider box": list_records.ItemType.ENHANCEMENT,
-                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.NoItemType.ABSENT,
+                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.ItemType.FEATURE,
+                 "Goal: a new page": list_records.NoItemType.ABSENT,
                  "Bug fix without a colon": list_records.NoItemType.ABSENT, "List: Bug: two words": list_records.NoItemType.ABSENT}
         for title, expected in cases.items():
             with self.subTest(title=title):

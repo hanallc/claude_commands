@@ -36,6 +36,9 @@ from unittest.mock import ANY, Mock, call, patch
 from typing import Literal, cast, override
 from urllib.parse import urlencode
 from uuid import uuid4
+from xml.etree import ElementTree
+from scripts.disks import disks_page
+from scripts.lib import session_folder
 from scripts.aws_target import aws_page, quota_amounts
 from scripts.accounts import login_sittings, moves
 from scripts.alerts import aws_reads
@@ -62,6 +65,205 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
+        from scripts.buildlog import filesystem
+        from scripts.disks import capacity, measure
+
+        drive = str(self.root)
+        published = self.root / "disks"
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={published}\ndrives={drive}\ndrives.natedev={drive}\n" +
+                                 f"tonnage_file.natedev={self.root / 'missing.json'}\ncache_seconds=600\n")
+        path = published / capacity.DATA_FILE
+        device = self.root.stat().st_dev
+        with (patch.object(conf, "local_host_key_name", return_value="mac"),
+              patch.object(measure.ReportSamples, "read") as samples,
+              patch.object(measure.ReportSamples, "last_complete") as cached,
+              patch.object(capacity, "drive_floors", return_value={device: 10}),
+              patch.object(filesystem, "filesystem_usage", side_effect=[
+                  filesystem.FilesystemUsage(used=50, free=40, total=100),
+                  filesystem.FilesystemUsage(used=60, free=30, total=100),
+              ]) as usage):
+            status, _, reply = self.head("/disks/sizes.json")
+            self.assertEqual(status, 404)
+            answer = cast(dict[str, object], json.loads(reply))
+            self.assertIs(answer["size_report_fault"], False)
+            self.assertIsNone(answer["last_report"])
+            samples.assert_not_called()
+            cached.assert_not_called()
+            status, headers, body = self.head("/disks/disks.json")
+            self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+            self.assertEqual(body, path.read_bytes())
+            self.assertEqual(json.loads(body)["drives"],
+                             [{"mount": drive, "total": 100, "used": 50, "free": 40, "floor": 10}])
+            self.assertEqual(self.head("/disks/disks.json")[2], body)
+            usage.assert_called_once_with(drive)
+            os.utime(path, (1, 1))
+            status, _, body = self.head("/disks/disks.json")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, path.read_bytes())
+            self.assertEqual(json.loads(body)["drives"],
+                             [{"mount": drive, "total": 100, "used": 60, "free": 30, "floor": 10}])
+            self.assertEqual(usage.call_count, 2)
+            self.assertEqual(self.head("/other/disks.json")[0], 404)
+
+    def test_the_disks_measure_uses_the_configured_report_and_force(self) -> None:
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\ncache_seconds=600\n")
+        report = measure.read_report(path)
+        fresh: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [], "failures": []}
+        report["publication_ns"] = str(path.stat().st_mtime_ns)
+        requested: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [
+            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
+             "attempt_id": 1},
+        ], "failures": []}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch("scripts.review_links.serve.time.time", return_value=report["updated_at"] + 60) as clock,
+              patch.object(measure, "rewalk", return_value=requested) as start):
+            status, body = self.post("/disks/measure", "")
+            self.assertEqual((status, json.loads(body)), (200, fresh))
+            self.assertNotEqual(self.post("/other/measure", "")[0], 200)
+            start.assert_not_called()
+            status, body = self.post("/disks/measure", "force=1")
+            self.assertEqual((status, json.loads(body)), (200, requested))
+            start.assert_called_once_with(report, conf.read("disks").whole("measure.timeout_seconds"))
+            clock.return_value = report["updated_at"] + 600
+            self.assertEqual(self.post("/disks/measure", "")[0], 200)
+            self.assertEqual(start.call_count, 2)
+
+    def test_the_disks_sizes_returns_the_report_when_sessions_are_unavailable(self) -> None:
+        from scripts.disks import measure, sessions
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(disks_page, "session_name_registry", return_value={}),
+              patch.object(session_folder, "session_root", return_value=self.root) as session_root,
+              patch.object(sessions, "session_report", side_effect=OSError("The sessions are unavailable."))):
+            self.assertEqual(self.head("/disks/sizes.json")[0], 404)
+            _ = path.write_text('{"version": 1}')
+            self.assertEqual(self.head("/disks/sizes.json")[0], 503)
+            report = measure.read_report(FIXTURES / "additive-fields.json")
+            report["updated_at"] = int(time.time())
+            _ = path.write_text(json.dumps(report))
+            for root in (self.root, None):
+                session_root.return_value = root
+                status, headers, response = self.head("/disks/sizes.json")
+                content = cast(dict[str, object], json.loads(response))
+                self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+                self.assertEqual(content.pop("sessions"), None)
+                self.assertEqual(content.pop("staff_names"), {})
+                self.assertEqual(content.pop("publication_ns"), str(path.stat().st_mtime_ns))
+                self.assertIsInstance(content.pop("render_seconds"), float)
+                self.assertEqual(content, report)
+            self.assertEqual(self.head("/other/sizes.json")[0], 404)
+
+    def test_the_disks_keep_complete_samples_after_the_server_restarts_during_a_walk(self) -> None:
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        ready = measure.read_report(path)["roots"][0]["folders"]
+        self.assertEqual(self.head("/disks/sizes.json")[0], 200)
+        _ = shutil.copyfile(FIXTURES / "rewalk.json", path)
+        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(change_page, "recover_pending"),
+              patch.object(list_page, "recover_pending"),
+              started_review_server(("127.0.0.1", 0), self.root) as restarted):
+            worker = threading.Thread(target=restarted.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker.start()
+            try:
+                with patch.object(self, "port", restarted.server_port):
+                    status, _, body = self.head("/disks/sizes.json")
+            finally:
+                restarted.shutdown()
+                worker.join(TEST_HANG_GUARD_SECS)
+        self.assertEqual(status, 200)
+        report = cast(measure.SizeReport, json.loads(body))
+        root = report["roots"][0]
+        self.assertEqual(root["state"], "walking")
+        self.assertEqual(root["folders"], ready)
+        self.assertEqual(self.head(f"/{measure.COMPLETE_SAMPLES_FILE}")[0], 404)
+
+    def test_disks_sizes_reports_a_fault_and_returns_the_last_complete_sizes(self) -> None:
+        from scripts.alerts import active, registry
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        report = measure.read_report(FIXTURES / "ready.json")
+        _ = path.write_text(json.dumps(report))
+        url = "/disks/sizes.json"
+        self.assertEqual(self.head(url)[0], 200)
+        path.unlink()
+        status, _, body = self.head(url)
+        self.assertEqual(status, 404)
+        reply = cast(dict[str, object], json.loads(body))
+        self.assertIs(reply["size_report_fault"], True)
+        saved = cast(measure.SizeReport, reply["last_report"])
+        self.assertEqual(saved["roots"][0]["folders"], report["roots"][0]["folders"])
+        self.assertIn(registry.DISKS_REPORT_ALERT, active.active())
+        report["updated_at"] = int(time.time())
+        _ = path.write_text(json.dumps(report))
+        self.assertEqual(self.head(url)[0], 200)
+        self.assertNotIn(registry.DISKS_REPORT_ALERT, active.active())
+
+    def test_the_disks_refresh_returns_the_role_color_for_a_new_session_folder(self) -> None:
+        from scripts.disks import measure, sessions
+        from scripts.disks.test_measure import FIXTURES
+
+        root = self.root.parent / "sessions"
+        root.mkdir()
+        path = self.root.parent / "tonnage.json"
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        report = measure.read_report(path)
+        report["publication_ns"] = str(path.stat().st_mtime_ns)
+        folders: sessions.SessionReport = {"root": str(root), "sessions": []}
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)})))
+        session_report = self.enterContext(patch.object(sessions, "session_report", return_value=folders))
+        scan = self.enterContext(patch.object(session_folder, "session_folders", wraps=session_folder.session_folders))
+        snapshot = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
+        status, _, body = self.head("/disks/sizes.json")
+        initial = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, initial["sessions"], initial["staff_names"]), (200, folders, {}))
+
+        name = "report-impl-2"
+        member = staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
+                                current_session=staff.StaffId("worker-session"))
+        path = root / name
+        path.mkdir()
+        session_folder.write_record(path, {"owner": member.id, "session_id": member.current_session})
+        snapshot.return_value = staff.StaffSnapshot((member,))
+        folders["sessions"].append({"name": name, "size": None, "measured_at": None, "state": "running", "held": []})
+
+        scan.reset_mock()
+        status, _, body = self.head("/disks/sizes.json")
+        answer = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, answer["sessions"]), (200, folders))
+        self.assertEqual(scan.call_count, 1)
+        session_report.assert_called_with(root, [(path, {"owner": member.id, "session_id": member.current_session})], report)
+        names = cast(dict[str, str], answer["staff_names"])
+        span = ElementTree.fromstring(names[name])
+        self.assertEqual((span.tag, span.text, span.get("data-color-text"), span.get("style")),
+                         ("span", name, "role.worker", "color:#ff0404"))
+
+        with patch.object(disks_page, "session_name_registry", side_effect=OSError("The staff names are unavailable.")):
+            status, _, body = self.head("/disks/sizes.json")
+        answer = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, answer["sessions"], answer["staff_names"]), (200, folders, None))
 
     def test_missing_proposal_card_opens_the_linked_list_item(self) -> None:
         keeper = self.configure_list_keeper()
@@ -3240,6 +3442,7 @@ class ServerAddressHealthTests(unittest.TestCase):
         folder = Path(root)
         configuration = folder / "config"
         _ = write_config_fixture(configuration / "review_links.conf", "tailscale_check_seconds=60\n")
+        _ = write_config_fixture(configuration / "disks.conf", "page.poll_seconds=5\n")
         _ = write_config_fixture(configuration / "statusline.conf", f"rebuild.cache={folder / 'rebuilds'}\n")
         staff_file = folder / "staff.json"
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
@@ -3251,6 +3454,7 @@ class ServerAddressHealthTests(unittest.TestCase):
         _ = self.enterContext(redirect_stdout(StringIO()))
         _ = cast(dict[str, str], self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration),
+            "XDG_STATE_HOME": str(folder / "key-state"),
             "REVIEW_LINKS_ROOT": root,
             "STAFF_FILE": str(staff_file),
             "CHANGE_REVIEW_DIR": str(folder / "changes"),
@@ -4021,6 +4225,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.mode = serve.ServerMode.LIVE
         server.next_attachment_retry = 105.0
         server.next_list_projection_check = 500.0
+        server.watch_disks = True
+        server.next_disks_check = 500.0
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
         server.send_holds = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))

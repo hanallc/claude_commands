@@ -403,10 +403,34 @@ class WorktreeAttributionTests(unittest.TestCase):
         claim.assert_called_once()
         self.assertIn("no holder overlaps", output.getvalue())
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
-        code, error = self.claim("1", self.first, "--after", "01a25692-9bbe-7182-b112-729e2bd6d7a8")
-        self.assertEqual(code, 1)
-        self.assertIn("order was not recorded", error)
-        self.assertIn("active", error)
+        before = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        after = "01a27284-a231-7fd2-a3b5-d05367b9e9d7"
+        order = ("--before", before, "--after", after)
+        files = directory / phase_reservation.FILES_FILE
+        _ = files.write_text("first.txt\nfolder/\nsecond file.txt\n")
+        with mock.patch.object(phase_reservation, "_run_claim") as retry:
+            code, error = self.claim("1", self.first, *order)
+            self.assertEqual(code, 1)
+            self.assertIn("order was not recorded because the phase has state active", error)
+            self.assertIn("phase worker's session", error)
+            self.assertIn(str(self.first), error)
+            self.assertIn("director session gets session_worktree_mismatch", error)
+            self.assertIn("Add the overlapping file if the command does not name it.", error)
+            command = ["cargo-berth", "claim", "--reservation", "r1", *order, "--overlap-why",
+                       f"reservation phase 1 integrates before {before} and after {after}."]
+            self.assertEqual(shlex.split(error.splitlines()[-1]),
+                             [*command, "--path", "file:first.txt", "--path", "file:second file.txt"])
+            _ = files.write_text("folder/\n")
+            code, error = self.claim("1", self.first, *order)
+            self.assertEqual(code, 1)
+            self.assertIn("Replace PATH with the overlapping file", error)
+            self.assertEqual(shlex.split(error.splitlines()[-1]), [*command, "PATH"])
+            phase_reservation.committed(directory, phase_reservation.commit_id(self.first, "HEAD"))
+            code, error = self.claim("1", self.first, *order)
+            self.assertEqual(code, 1)
+            self.assertEqual(error, "phase reservation: the order was not recorded because the phase has state "
+                             + phase_reservation.PENDING + "\n")
+        retry.assert_not_called()
 
     def test_order_requires_files_and_a_new_reservation(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
@@ -422,6 +446,10 @@ class WorktreeAttributionTests(unittest.TestCase):
             code, error = self.claim("1", self.first, *order)
         self.assertEqual(code, 1)
         self.assertIn("already holds", error)
+        self.assertNotIn("overlapping file", error)
+        self.assertEqual(shlex.split(error.splitlines()[-1]), [
+            "cargo-berth", "claim", "--reservation", "r1", *order, "--overlap-why",
+            f"reservation phase 1 integrates after {order[1]}.", "--path", "file:first.txt"])
         answer = phase_reservation.CheckAnswer(phase_reservation.UNCONFIGURED, "", None)
         with mock.patch.object(phase_reservation, "_run_claim", return_value=(answer, {})):
             code, error = self.claim("1", self.first, *order)
@@ -1093,6 +1121,31 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertTrue(phase_reservation.clear(directory, checkpoint[:11], self.first))
         self.assertFalse(state_file.exists())
         self.assertEqual(marker.read_text().strip(), checkpoint)
+
+    def test_clear_accepts_a_berth_release_that_proves_rewritten_integration_without_phase_history(self) -> None:
+        # widget phase 37: Berth proved the work integrated as a rewritten commit while the phase stayed open.
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.session / "history")})))
+        reservation = "01a290d9-c909-7dc2-9d4d-ba8a9a8dc727"
+        directory = phase_reservation.phase_directory(self.session, "37")
+        _ = phase_reservation.enroll(directory, "37", "board_ready")
+        checkpoint = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(reservation, "run-1", checkpoint)))
+
+        def board(disposition: dict[str, str]) -> dict[str, object]:
+            return {"reservation_id": reservation, "lifecycle": {"status": "released_after_checkpoint",
+                    "protected_tip": checkpoint, "disposition": disposition}}
+
+        kept = board({"kind": "kept_on_branch", "evidence": "The phase stopped."})
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=kept):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "No phase history proves closure"):
+                _ = phase_reservation.clear(directory, repo=self.first)
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+        rewritten = board({"kind": "rewritten_integration", "evidence": "af10008bd7fc5517831851d81f0c1cb7bd354a90"})
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=rewritten):
+            self.assertTrue(phase_reservation.clear(directory, repo=self.first))
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), checkpoint)
 
     def closed_phase_history(self, phase: str, checkpoint: str | None) -> Path:
         history = self.session / "history"

@@ -288,8 +288,8 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
               session_folder.prepare_launch(conversation, models_registry.agent_environment(loaded.env),
                                             turn.cwd, member=owner) as folder):
             start_env = folder.copy()
-            if fresh and session_folder.FOLDER_ENV in start_env:
-                pending = session_folder.PendingWorkerFolder(Path(start_env["TMPDIR"]), conversation.session_id)
+            if fresh and folder.folder is not None:
+                pending = session_folder.PendingWorkerFolder(folder.folder, conversation.session_id)
             for name in ("TMPDIR", session_folder.FOLDER_ENV):
                 if name in start_env:
                     settings[name] = start_env[name]

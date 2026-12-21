@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 from scripts.console_text.test_support import ConsoleEditingReviewer
-from scripts.lib import agent_program, models_registry
+from scripts.lib import agent_program, models_registry, session_folder
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -3246,9 +3246,8 @@ class LocalReviewTests(unittest.TestCase):
         launches = [call for call in runner.calls if Path(call.argv[0]).name == "claude"]
         self.assertTrue(launches)
         for launch in launches:
-            folder = Path(launch.environment["TMPDIR"])
-            self.assertEqual(folder.parent, session_root)
-            self.assertEqual(folder.name, launch.environment["CLAUDE_SESSION_FOLDER"])
+            folder = session_root / launch.environment["CLAUDE_SESSION_FOLDER"]
+            self.assertEqual(Path(launch.environment["TMPDIR"]), session_folder.temp_folder(folder))
             identity = launch.argv[launch.argv.index("--session-id") + 1]
             self.assertEqual(os.readlink(session_root / ".id" / identity), folder.name)
 

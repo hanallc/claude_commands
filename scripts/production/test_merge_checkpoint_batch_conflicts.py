@@ -80,7 +80,9 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
             self.assertEqual(row["label"], "beta 2")
             self.assertEqual(row.get("held_on"), [f"ancestor:{alpha.commit}"])
 
-    def test_failed_entry_add_stops_the_first_green_part_before_push(self) -> None:
+    def test_failed_entry_add_stops_the_good_rows_before_push(self) -> None:
+        # delta is the one green part of the first level and publishes first. Its List write fails, so the group
+        # holds before beta is decided (List 2714).
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
         delta = self.row("delta", 3)
@@ -127,19 +129,18 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.assertEqual(self.origin_tip(), self.start)
         self.assertEqual(self.entries(), set())
 
-    def test_pair_that_only_fails_together_returns_the_second_for_rebase(self) -> None:
+    def test_pair_that_only_fails_together_sends_back_the_second(self) -> None:
+        # Plain halving merges the first row, then the second row fails on that tip and goes back with the log.
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
         with self.gate(lambda call: self.red(GROUP_X) if {"alpha", "beta"} <= call.present else self.red()):
             _ = self.batch(alpha, beta)
-        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.NEEDS_REBASE)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
         self.assert_group_entries(alpha)
         returned, = self.group().returns
         self.assertEqual(returned.row.commit, beta.commit)
-        self.assertIn("passes on main", returned.detail.lower())
-        self.assertIn("rebase on main", returned.detail.lower())
+        self.assertIn("red tests", returned.detail.lower())
         log = Path(returned.log).read_text(encoding="utf-8")
-        self.assertIn(f" on {self.start}\n", log)
         self.assertIn(f"Merge check {beta.commit} exit=0\n", log)
         self.assertNotIn(f"Merge check {alpha.commit} ", log)
 
@@ -185,7 +186,9 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         failed = next(entry for entry in group.returns if entry.row.commit == delta.commit)
         self.assertIn(f"--- {GROUP_X} exit=1 ---", Path(failed.log).read_text(encoding="utf-8"))
 
-    def test_row_that_needs_a_row_in_the_other_half_can_merge(self) -> None:
+    def test_row_that_needs_a_later_row_merges_after_it(self) -> None:
+        # beta is the one green part of the first level and merges at once. alpha then passes on the tip that holds
+        # beta, so it merges too (List 2714).
         alpha = self.row("alpha", 1)
         delta = self.row("delta", 2)
         beta = self.row("beta", 3)
@@ -201,7 +204,7 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.SENT_BACK,
                       beta=merge_bisect.Outcome.MERGED)
         self.assert_group_entries(alpha, beta)
-        self.assertTrue(any(call.present == frozenset({"alpha"}) for call in self.gates))
+        self.assertEqual({entry.item: entry.failures for entry in self.group().returns}, {delta.item: (GROUP_X,)})
 
     def test_green_ancestor_merges_and_descendant_returns(self) -> None:
         alpha = self.row("alpha", 1)

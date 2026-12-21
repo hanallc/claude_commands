@@ -121,7 +121,7 @@ class _ChromeCommandError(RuntimeError):
 
 
 class Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
+    """Share the Chrome process and isolate each test."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
@@ -133,6 +133,7 @@ class Chrome(Browser):
         self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
+        self.page_scripts: set[str] = set()
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
@@ -187,8 +188,8 @@ class Chrome(Browser):
                     self.close_tab(opened["targetId"])
             if not self.blank:
                 self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
+            if self.session_storage_written or self.page_scripts:
+                # The new tab has no session storage or page scripts.
                 old_target = self.target
                 self.open_fixture_tab()
                 self.close_tab(old_target)
@@ -203,6 +204,7 @@ class Chrome(Browser):
             self.origins.clear()
             self.loaded.clear()
             self.session_storage_written = False
+            self.page_scripts.clear()
 
     def stall_text(self) -> str:
         message = chrome_stall_text(self.process, self.last_method, self.last_started)
@@ -275,7 +277,12 @@ class Chrome(Browser):
             if reply.get("id") == self.sequence:
                 if "error" in reply:
                     raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
+                result = cast(dict[str, object], reply["result"])
+                if method == "Page.addScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.add(cast(str, result["identifier"]))
+                elif method == "Page.removeScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.discard(cast(str, parameters["identifier"]))
+                return result
 
     def navigate(self, destination: str) -> None:
         self.blank = False
@@ -494,7 +501,8 @@ class MarionetteFirefox(Browser):
         profile.mkdir()
         _ = (profile / "user.js").write_text(
             FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
+        self.log: Path = root / "firefox.log"
+        with self.log.open("wb") as log:
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],

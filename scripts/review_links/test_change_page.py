@@ -2723,13 +2723,17 @@ class ChangePageTests(unittest.TestCase):
         request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-{kind}-{recipient.id}', kind,
                                                 recipient.id, 'Check the build.', new_item_dialog.NoEvidence())
         status = change_page.DeliveryStatus(self.root)
-        held = change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
+        held = change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True, kept=True)
         with (patch.object(change_page, 'send_to_staff', return_value=held) as send,
               patch.object(staff, 'delivery_recorded', return_value=False)):
             for _ in range(2):
                 delivery = review_actions.prepare_submission_delivery(review_submissions.submit(request),
                                                                       request.words, status)
                 change_page.deliver(delivery, status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                saved = status.metadata_page(delivery.page)
+                assert isinstance(saved, change_page.ReviewMessagePage)
+                self.assertFalse(saved.delivery_confirmed())
             change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
         owner_notices = [call for call in send.call_args_list if call.args[0] == recipient.id]
         self.assertEqual(len(owner_notices), 1)
@@ -2771,6 +2775,97 @@ class ChangePageTests(unittest.TestCase):
         status.record(replace(delivery, attempt=old),
                       change_page.FailedDelivery(old, self.page.review_list, 'C1', 'old error'))
         self.assertEqual(status.failed_delivery(self.page, 'C1'), failed)
+
+    def test_kept_submission_sends_no_alert_or_second_copy(self) -> None:
+        recipient = fixture_member("producer", name="producer")
+        kind = new_item_dialog.SubmissionKind.BUG
+        request = new_item_dialog.NewItemRequest(f"r1-{uuid4().hex}-{kind}-{recipient.id}", kind,
+                                                recipient.id, "Check the build.", new_item_dialog.NoEvidence())
+        status = change_page.DeliveryStatus(self.root)
+        delivery = review_actions.prepare_submission_delivery(review_submissions.submit(request), request.words, status)
+        self.check_kept_review_message(delivery, status)
+
+    def test_recovery_accepts_a_skipped_submission_only_with_proof_of_handoff(self) -> None:
+        recipient = fixture_member("producer", name="bob")
+        kind = new_item_dialog.SubmissionKind.BUG
+        for wait in ("batch", "resume", "queued", ""):
+            with self.subTest(wait=wait):
+                request = new_item_dialog.NewItemRequest(f"r1-{uuid4().hex}-{kind}-{recipient.id}", kind,
+                                                        recipient.id, "Check the build.", new_item_dialog.NoEvidence())
+                status = change_page.DeliveryStatus(self.root)
+                delivery = review_actions.prepare_submission_delivery(
+                    review_submissions.submit(request), request.words, status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                output = "SKIPPED: A previous send used this key."
+                if wait:
+                    output += f"\nSEND_HANDOFF: {wait}"
+                skipped = subprocess.CompletedProcess([], 0, output, "")
+                sent = subprocess.CompletedProcess([], 0, "SENT: accepted", "")
+                with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(subprocess, "run", side_effect=[skipped, sent]) as run):
+                    change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+                    change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+                command = cast(list[str], run.call_args_list[0].args[0])
+                self.assertIn(f"session:{recipient.current_session}", command)
+                failure = status.failed_delivery(delivery.page, delivery.row)
+                if wait:
+                    self.assertIsInstance(failure, change_page.NoFailedDelivery)
+                    run.assert_called_once()
+                else:
+                    self.assertIsInstance(failure, change_page.FailedDelivery)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertIn("Change review delivery needs attention", str(run.call_args))
+
+    def test_kept_feedback_sends_no_alert_or_second_copy(self) -> None:
+        key = self.file_user_question(asker=fixture_member("producer", name="bob"))
+        item, = review_items.read(self.root, members=staff.snapshot(), reply_target=key)
+        status = change_page.DeliveryStatus(self.root)
+        delivery, _ = review_actions.save_action_feedback(
+            item, "feedback", "Feedback", "Check the build.", lambda _delivery: "saved", status, revision="")
+        self.check_kept_review_message(delivery, status)
+
+    def check_kept_review_message(self, delivery: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                                  status: change_page.DeliveryStatus) -> None:
+        assert isinstance(delivery, change_page.MessageDelivery)
+        kept = subprocess.CompletedProcess([], 0, "KEPT: waiting for a batch\nSEND_HANDOFF: batch", "")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=kept) as run):
+            outcome = change_page.deliver_with_outcome(delivery, status)
+            change_page.deliver(delivery, status)
+            change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+        self.assertEqual(outcome, change_page.DeliveryUnconfirmed(held=True, kept=True))
+        self.assertIsInstance(status.failed_delivery(delivery.page, delivery.row), change_page.NoFailedDelivery)
+        run.assert_called_once()
+
+    def test_question_answer_alerts_only_without_a_handoff(self) -> None:
+        from scripts.review_links import delivery_stops
+
+        recipient = fixture_member("producer", name="bob")
+        status = change_page.DeliveryStatus(self.root)
+        browser = change_page.ReviewBrowser("fixture", kind="questions")
+        sent = subprocess.CompletedProcess([], 0, "SENT: accepted", "")
+        for code, output in ((0, "KEPT: waiting for a batch\nSEND_HANDOFF: batch"), (1, "QUEUED: absent"),
+                             (3, "FAILED: offline"), (2, "REFUSED: unavailable"), (5, "PENDING: unknown")):
+            with self.subTest(output=output):
+                key = self.file_user_question(f"Layout {code}", asker=recipient)
+                source = next(item for item in change_browser.prepare(browser, status).questions if item.key == key)
+                delivery, _ = change_browser.submit_question(source, "answer", "Use the tool clock.", status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                result = subprocess.CompletedProcess([], code, output, "")
+                with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(delivery_stops, "record"),
+                      patch.object(subprocess, "run", side_effect=[result, sent]) as run):
+                    outcome = change_page.deliver_with_outcome(delivery, status)
+                    change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
+                command = cast(list[str], run.call_args_list[0].args[0])
+                self.assertIn(f"session:{recipient.current_session}", command)
+                if code in (0, 1):
+                    self.assertEqual(outcome, change_page.DeliveryUnconfirmed(held=True, kept=True))
+                    run.assert_called_once()
+                else:
+                    self.assertIsInstance(outcome, change_page.FailedDelivery)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertIn("Change review delivery needs attention", str(run.call_args))
 
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         from scripts.review_links import delivery_stops
@@ -6519,7 +6614,7 @@ class ChangePageTests(unittest.TestCase):
         path = urlsplit(published.stdout.strip()).path
         page = change_page.page_at(self.root, path)
         cleanup = replace(change_review.PendingVerdictCleanup.for_row(self.root, self.review_list, "C1"),
-                          verdict="works", require_git_commit=False)
+                          verdict="works")
         with (patch.object(subprocess, "run", wraps=subprocess.run) as commands,
               patch.object(feature_log, "project_of", wraps=feature_log.project_of) as project,
               patch.object(feature_log, "land_review", wraps=feature_log.land_review) as land,
@@ -6540,10 +6635,12 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
         self.assertIn("C1 landed", self.messages[0][2])
         self.assertFalse((feature_log.state_dir() / "proposals/page-owner/C1.json").exists())
-        self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent, self.temporary), cleanup)
+        self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent, self.temporary),
+                         replace(cleanup, work=change_review.VerdictWork.SCRATCH))
         shutil.rmtree(self.root / path.split("/")[1])
         before = self.review_list.read_bytes()
-        with patch.object(scratch, "end", wraps=scratch.end) as end:
+        with (patch.object(scratch, "end", wraps=scratch.end) as end,
+              patch.object(change_review, "_commit") as commit):
             cleanup.intent.chmod(0o644)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             end.assert_not_called()
@@ -6551,6 +6648,7 @@ class ChangePageTests(unittest.TestCase):
             cleanup.intent.chmod(0o600)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             end.assert_called_once_with("row:page-owner-C1")
+            commit.assert_not_called()
         self.assertFalse(cleanup.intent.exists())
         self.assertEqual(self.review_list.read_bytes(), before)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])

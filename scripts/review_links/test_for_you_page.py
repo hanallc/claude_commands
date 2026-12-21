@@ -11,6 +11,7 @@ import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta
 from errno import EACCES, EAGAIN
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
@@ -195,6 +196,16 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("Type in the hana tab.", legacy)
         self.assertIn('data-stop-at="1795050000.0"', auto)
         self.assertIn('<span class="stop-pill stop-command">Command for you</span>', auto)
+
+    def test_wait_time_turns_gold_at_24_hours(self) -> None:
+        row = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
+                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+        zone = ZoneInfo("America/New_York")
+        boundary = datetime.fromisoformat("2026-11-20T01:00:00+00:00")
+        recent = for_you_page.card(row, zone=zone, today=boundary - timedelta(minutes=1))
+        old = for_you_page.card(row, zone=zone, today=boundary)
+        self.assertIn('<span class="stop-waits">waits 23 h</span>', recent)
+        self.assertIn('<span class="stop-waits old-request">waits 24 h</span>', old)
 
     def test_invalid_request_time_keeps_both_cards_on_the_page(self) -> None:
         settings = Path(self.enterContext(tempfile.TemporaryDirectory()))

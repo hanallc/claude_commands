@@ -22,6 +22,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, NamedTuple, NewType, NotRequired, TypedDict, cast, override
 from urllib.parse import parse_qs, parse_qsl, urlencode
+from weakref import ref
 from zoneinfo import ZoneInfo
 
 from scripts.production.list_destination import ListDestination
@@ -366,12 +367,30 @@ class NoSnapshotListHandoffs(Enum):
     UNAVAILABLE = 'The snapshot has no complete List handoff read.'
 
 
+@dataclass
+class StudioReviewReads:
+    """Keep the results of Studio lookups, including missing links."""
+
+    publication: ref[ReviewCardRecords]
+    links: dict[ListReviewKeys, dict[ListReviewKey, ReviewItem]] = field(default_factory=dict)
+    targets: dict[tuple[str, str], tuple[item_links.ItemLinkTarget, ...]] = field(default_factory=dict)
+
+    def current(self, records: Mapping[str, ReviewItem]) -> bool:
+        if not isinstance(records, ReviewCardRecords):
+            return False
+        if self.publication() is records:
+            return True
+        return (all(published_list_reviews(records, request) == saved for request, saved in self.links.items())
+                and all(records.inline_question_targets(*key) == saved for key, saved in self.targets.items()))
+
+
 @dataclass(frozen=True, eq=False)
 class ReviewCardRecords(Mapping[str, ReviewItem]):
     """Give the console the Review cards and a lookup for List detail."""
     cards: dict[str, ReviewItem]
     list_detail_records: Mapping[ListReviewKey, ReviewItem]
     item_targets: Mapping[int, item_links.ItemLinkTarget]
+    studio_reads: StudioReviewReads | None = None
 
     @override
     def __getitem__(self, key: str) -> ReviewItem:
@@ -390,6 +409,12 @@ class ReviewCardRecords(Mapping[str, ReviewItem]):
 
     def inline_question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget, ...]:
         """Give the targets used by the Review question on this Studio item."""
+        targets = self._question_targets(key, studio_item)
+        if self.studio_reads is not None:
+            self.studio_reads.targets[key, studio_item] = targets
+        return targets
+
+    def _question_targets(self, key: str, studio_item: str) -> tuple[item_links.ItemLinkTarget, ...]:
         item = self.cards.get(key)
         if (not self.item_targets or item is None or not studio_question_at(item, studio_item)
                 or not isinstance(item.source, review_items.QuestionSource)):
@@ -414,6 +439,9 @@ def published_list_reviews(records: Mapping[str, ReviewItem], request: ListRevie
         item = records.get(review_key(key))
         if item is not None and (isinstance(key, str) or report_review_source(item) == key):
             selected[key] = item
+    if isinstance(records, ReviewCardRecords) and records.studio_reads is not None:
+        # The caller can add copies from disk to the result.
+        records.studio_reads.links[request] = selected.copy()
     return selected
 
 
@@ -606,15 +634,6 @@ class ReviewSnapshot:
     def facts(self) -> dict[str, float | str]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
                 'sequence':self.sequence,'generation':page_frame.snapshot_generation()}
-
-    @cached_property
-    def list_version(self) -> str:
-        """Name the Review inputs that Studio renders."""
-        if not self.list_detail_records:
-            return self.version
-        keys = sorted(self.list_detail_records, key=repr)
-        retained = repr((self.version, [(key, self.list_detail_records[key]) for key in keys]))
-        return hashlib.sha256(retained.encode()).hexdigest()[:20]
 
     def index_response(self) -> bytes:
         return self.full_index.body
@@ -1961,7 +1980,7 @@ class ReviewSnapshotCache:
     # The live console writes one line for each worker build: its count, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     watch: SourceWatch | StampPolling = field(default=StampPolling.ACTIVE, kw_only=True)
-    on_review_version: Callable[[], None] = field(default=lambda: None, kw_only=True)
+    on_review_publication: Callable[[], None] = field(default=lambda: None, kw_only=True)
     question_queue: review_items.QuestionQueueCache = field(default_factory=review_items.QuestionQueueCache, init=False)
     _builds: int = field(default=0, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
@@ -2197,6 +2216,8 @@ class ReviewSnapshotCache:
                         filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT))
                     elif item.kind == "enhancement":
                         filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.ENHANCEMENT))
+                    elif item.kind == "feature":
+                        filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.FEATURE))
                     elif item.kind == "task":
                         filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.TASK))
                     elif item.kind == new_item_dialog.SubmissionKind.INVESTIGATION:
@@ -2356,8 +2377,7 @@ class ReviewSnapshotCache:
             self._snapshot = fresh
             if isinstance(self.watch, SourceWatch):
                 self.watch.notify()
-            if fresh.version != current.version:
-                self.on_review_version()
+            self.on_review_publication()
         return fresh
 
     def synchronize(self) -> None:
@@ -2460,8 +2480,8 @@ class ReviewSnapshotCache:
                     self._snapshot = fresh
                     retry_build = False
                     full_build_requested = False
-                    if not isinstance(snapshot, ReviewSnapshot) or fresh.version != snapshot.version:
-                        self.on_review_version()
+                    # The Review version excludes linked detail copies. Studio checks its own reads.
+                    self.on_review_publication()
                     self._condition.notify_all()
                 last_failure = None
             except Exception as error:
@@ -2840,7 +2860,11 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
     completion = 'Manual'
     if row.completion == 'automatic':
         completion = 'Automatic after rebuild' if rebuild else 'Automatic'
+    asked = for_you.requested_at(row, inputs.zone)
+    stamp = (f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
+             if asked else 'Not recorded')
     fields = (
+        ('Asked at', stamp),
         ('Machine', html.escape(row.machine)),
         ('Working directory', html.escape(row.cwd or 'Not recorded')),
         *request_fields,
@@ -4371,6 +4395,7 @@ function bindReviewForm(form,{zone,settings,send}){
   if(!editor.hidden) words.focus();
  });
  choices.forEach(choice=>choice.addEventListener('change',()=>{words.value=choice.value;update();words.focus();}));
+ later?.addEventListener('input',event=>{if(event.detail?.edited!==false) editedReviewLater.add(form);});
  [words,later,assignee].filter(Boolean).forEach(field=>{
   field.addEventListener('input',update);field.addEventListener('change',update);
  });
@@ -4387,12 +4412,14 @@ function bindReviewForm(form,{zone,settings,send}){
  if(later) bindDateTimePicker(form,{zone,settings,summaryPrefix:'Hides until '});
  return send;
 }
+// The Later picker writes its default time when it opens. Only a time that the user sets is part of a draft.
+const editedReviewLater=new WeakSet();
 function readReviewDraft(form){
  if(!form?.elements.feedback) return null;
  const choices=[...reviewFormScope(form).querySelectorAll('input[name=choice]')];
  const assignee=form.elements.assignee?.selectedOptions[0];
  const feedback=form.elements.feedback.value;
- return {feedback:blankReviewWords.test(feedback) ? '' : feedback,later:form.elements.later?.value ?? '',
+ return {feedback:blankReviewWords.test(feedback) ? '' : feedback,later:editedReviewLater.has(form) ? form.elements.later.value : '',
   assignee:assignee?.value ?? '',assigneeName:assignee?.dataset.assigneeName ?? assignee?.textContent ?? '',
   choice:choices.find(choice=>choice.checked)?.value || ''};
 }
@@ -4443,9 +4470,17 @@ function confirmReviewDraft(key,submitted,words,form){
  }
 }
 function reviewDraftWords(key){return reviewDrafts.get(key)?.edit.draft.feedback || '';}
+// Words or a Later date keep a draft; release() and hasDraft() use the same test.
+function reviewDraftHeld(key){
+ const draft=reviewDrafts.get(key)?.edit.draft;
+ return Boolean(draft?.feedback || draft?.later);
+}
 function restoreReviewDraft(form,draft){
  if(form.elements.feedback.type==='textarea') form.elements.feedback.value=draft.feedback;
- if(form.elements.later) form.elements.later.value=draft.later;
+ if(form.elements.later){
+  form.elements.later.value=draft.later;
+  if(draft.later) editedReviewLater.add(form);
+ }
  const assignee=form.elements.assignee;
  if(assignee){
   if(draft.assignee && ![...assignee.options].some(option=>option.value===draft.assignee)){
@@ -4817,11 +4852,10 @@ function bindCard(row,zone,settings){
    rememberReviewDraft(form);
    showReviewDraftNotice(key,anchor);
   },
-  release:()=>{if(!reviewDraftWords(key)) clearReviewDraft(key);},
+  release:()=>{if(!reviewDraftHeld(key)) clearReviewDraft(key);},
   hasDraft:()=>{
    rememberReviewDraft(form);
-   const draft=reviewDrafts.get(key)?.edit.draft;
-   return Boolean(draft?.feedback || draft?.later);
+   return reviewDraftHeld(key);
   },
  };
  revealDraft();
